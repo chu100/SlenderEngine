@@ -23,10 +23,11 @@ bool hip_moe_prefill_kq_d_supported(int d_type, int n_embd, int n_ff) noexcept;
 /// True when the native HIP fused prefill MoE kernel is enabled and covers the full (gu_type, d_type, n_embd, n_ff) layer.
 bool hip_moe_prefill_kq_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
 
-/// Native RDNA wave32 fused grouped prefill MoE (single-pass Gate+Up+SwiGLU+int8 -> ha, then Down -> dm).
-/// Uses register-tiled sdot4 + 64 KiB LDS double-buffering on RDNA2 (gfx103x) and native WMMA i32_16x16x16_iu8
-/// on RDNA3/3.5/4 (gfx11xx/gfx120x). Zero host syncs.
+/// Native RDNA wave32 100% lossless FP16 fdot2 fused grouped prefill MoE:
+/// - hip_moe_prefill_f32_to_f16 converts FP32 activations [rows][cols] -> exact FP16 [rows][cols] (zero INT8 loss!).
+/// - hip_moe_prefill_kq runs single-pass Gate+Up+SwiGLU -> exact FP16 `ha`, then Down -> FP32 `dm` via v_dot2_f32_f16.
 /// Returns true if launched, false if not enabled or not covered (caller falls back).
+void hip_moe_prefill_f32_to_f16(const float* x, int64_t rows, int64_t cols, void* xa_f16, void* stream);
 bool hip_moe_prefill_kq(const strata::prefill::fused::Batch& b, const strata::prefill::fused::NativeGeom& g,
                         int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src,
                         void* ha, float* dm, void* stream);

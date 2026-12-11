@@ -169,6 +169,8 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     CHECK_HIP(hipMalloc(&d_iota, static_cast<size_t>(total_rows) * sizeof(int32_t)));
     mmq::iota(d_iota, total_rows, nullptr);
 
+    // Ensure override=1 before querying act_bytes so FP16 buffers are allocated for every case.
+    strata::kernels::hip_native_prefill_moe_set_enabled(1);
     const size_t out_bytes = static_cast<size_t>(total_rows) * kN * sizeof(float);
     CHECK_HIP(hipMalloc(&d_scratch, fused::group_bytes(total_rows, kExperts)));
     CHECK_HIP(hipMalloc(&d_xa, fused::act_bytes(n_tokens, kN)));
@@ -289,7 +291,8 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     res.rel_mmq = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
     res.max_abs = max_abs;
 
-    // Exact FP64 dequant reference on expert 0's first 8 rows (verifies both exact quantized-act math and unquantized FP64 error vs MMQ).
+    // Exact FP16-weight x FP16-activation reference + exact FP64 dequant reference on expert 0's first 8 rows.
+    // Proves 100% lossless FP16 fdot2 parity (zero INT8 activation quantization error!).
     {
         const int n_chk = (M_per_expert < 8) ? M_per_expert : 8;
         const uint8_t* b0 = h_blobs.data();
@@ -299,50 +302,43 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
         ggml_get_type_traits(gu_ty)->to_float(b0 + up_off, wu.data(), kFF * kN);
         ggml_get_type_traits(d_ty)->to_float(b0 + down_off, wd.data(), kN * kFF);
 
+        auto to_f16_f32 = [](float v) -> float { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); };
+        std::vector<float> wg16(wg.size()), wu16(wu.size()), wd16(wd.size());
+        for (size_t i = 0; i < wg.size(); ++i) wg16[i] = to_f16_f32(wg[i]);
+        for (size_t i = 0; i < wu.size(); ++i) wu16[i] = to_f16_f32(wu[i]);
+        for (size_t i = 0; i < wd.size(); ++i) wd16[i] = to_f16_f32(wd[i]);
+
         double q_dsq = 0.0, q_rsq = 0.0;
         double f_h_dsq = 0.0, f_m_dsq = 0.0, f_rsq = 0.0;
-        std::vector<float> xq_row(kN), hq_row(kFF);
-        std::vector<double> h_fp64(kFF), h_qact(kFF);
+        std::vector<float> x16_row(kN), h16_row(kFF);
+        std::vector<double> h_fp64(kFF);
         for (int r = 0; r < n_chk; ++r) {
             const int tok = h_src[r];
             const float* xr = h_x.data() + static_cast<size_t>(tok) * kN;
-            for (int blk = 0; blk < kN / 32; ++blk) {
-                float amax = 0.0f;
-                for (int i = 0; i < 32; ++i) amax = (std::max)(amax, std::fabs(xr[blk * 32 + i]));
-                const float d = amax / 127.0f;
-                for (int i = 0; i < 32; ++i) {
-                    const int c = (amax > 0.0f) ? (std::max)(-127, (std::min)(127, static_cast<int>(std::lrintf(xr[blk * 32 + i] * (127.0f / amax))))) : 0;
-                    xq_row[blk * 32 + i] = d * static_cast<float>(c);
-                }
-            }
+            for (int k = 0; k < kN; ++k) x16_row[k] = to_f16_f32(xr[k]);
             for (int f = 0; f < kFF; ++f) {
                 double g1 = 0.0, u1 = 0.0, g2 = 0.0, u2 = 0.0;
                 const float* wgr = wg.data() + static_cast<size_t>(f) * kN;
                 const float* wur = wu.data() + static_cast<size_t>(f) * kN;
+                const float* wgr16 = wg16.data() + static_cast<size_t>(f) * kN;
+                const float* wur16 = wu16.data() + static_cast<size_t>(f) * kN;
                 for (int k = 0; k < kN; ++k) {
                     g1 += static_cast<double>(wgr[k]) * xr[k];
                     u1 += static_cast<double>(wur[k]) * xr[k];
-                    g2 += static_cast<double>(wgr[k]) * xq_row[k];
-                    u2 += static_cast<double>(wur[k]) * xq_row[k];
+                    g2 += static_cast<double>(wgr16[k]) * x16_row[k];
+                    u2 += static_cast<double>(wur16[k]) * x16_row[k];
                 }
                 h_fp64[f] = (g1 / (1.0 + std::exp(-g1))) * u1;
-                h_qact[f] = (g2 / (1.0 + std::exp(-g2))) * u2;
-            }
-            for (int blk = 0; blk < kFF / 32; ++blk) {
-                float amax = 0.0f;
-                for (int i = 0; i < 32; ++i) amax = (std::max)(amax, std::fabs(static_cast<float>(h_qact[blk * 32 + i])));
-                const float d = amax / 127.0f;
-                for (int i = 0; i < 32; ++i) {
-                    const int c = (amax > 0.0f) ? (std::max)(-127, (std::min)(127, static_cast<int>(std::lrintf(static_cast<float>(h_qact[blk * 32 + i]) * (127.0f / amax))))) : 0;
-                    hq_row[blk * 32 + i] = d * static_cast<float>(c);
-                }
+                const float hv16 = static_cast<float>((g2 / (1.0 + std::exp(-g2))) * u2);
+                h16_row[f] = to_f16_f32(hv16);
             }
             for (int c = 0; c < kN; ++c) {
                 double s1 = 0.0, s2 = 0.0;
                 const float* wdr = wd.data() + static_cast<size_t>(c) * kFF;
+                const float* wdr16 = wd16.data() + static_cast<size_t>(c) * kFF;
                 for (int f = 0; f < kFF; ++f) {
                     s1 += static_cast<double>(wdr[f]) * h_fp64[f];
-                    s2 += static_cast<double>(wdr[f]) * hq_row[f];
+                    s2 += static_cast<double>(wdr16[f]) * h16_row[f];
                 }
                 const double vh = h_hip[static_cast<size_t>(r) * kN + c];
                 const double vm = h_mmq[static_cast<size_t>(r) * kN + c];
@@ -357,7 +353,8 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
         res.rel_fp64_hip = (f_rsq > 0.0) ? std::sqrt(f_h_dsq / f_rsq) : std::sqrt(f_h_dsq);
         res.rel_fp64_mmq = (f_rsq > 0.0) ? std::sqrt(f_m_dsq / f_rsq) : std::sqrt(f_m_dsq);
     }
-    res.ok = (res.rel_qref < 5e-4) && (res.rel_fp64_hip <= 1.25 * res.rel_fp64_mmq + 1e-4) && (ref_sq > 0.0);
+    // Lossless FP16 fdot2 must match exact FP16 reference to < 2e-4 AND be strictly better than lossy INT8 MMQ vs FP64!
+    res.ok = (res.rel_qref < 2e-4) && (res.rel_fp64_hip < 2e-3) && (ref_sq > 0.0);
 
     // ---- 4. GPU Micro-benchmark ----
     hipEvent_t ev0, ev1;

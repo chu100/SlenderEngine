@@ -703,6 +703,9 @@ constexpr int kAQStage128 = kBT128 * kBK;          // 16,384 B
 constexpr int kADStage128 = kBT128 * 4 * 4;        // 2,048 B (float)
 constexpr int kBStage128  = kBN128 * kBRowStride;  // 18,432 B
 constexpr int kQ8Smem128  = kAST * (kAQStage128 + kADStage128 + kBStage128);  // 73,728 B (72 KiB)
+// 128x64x128 tile constants (8 warps = 2M x 4N, MT=4 NR=2, <=128 regs, 0 spills, full A+B double-buffered for 256<=N<2048)
+constexpr int kQ8Smem128x64 = kAST * (kAQStage128 + kADStage128 + kBStage);   // 55,296 B (54 KiB)
+static_assert(kQ8Smem128x64 == 55296, "128x64 Q8_0 double-stage dynamic SMEM = 54 KiB");
 
 inline bool single_stage_enabled() {
     static const bool on = [] {
@@ -885,7 +888,7 @@ struct GemmQ8Args {
 
 template <int S, int MT, int NR>
 __device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad_st, const uint8_t* b_st,
-                                            int shift, int warp_m, int warp_n, int group, int tig,
+                                            int shift, int warp_m, int warp_n, int group, int tig, int lane,
                                             int a_row, int a_col, float (&acc)[MT][NR][4]) {
     const int shfl_c0 = tig << 3;
     const int shfl_c1 = shfl_c0 + 4;
@@ -903,14 +906,26 @@ __device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad
             b0[r] = load_u32_smem<true>(bp + 2 + 4 * tig);
             b1[r] = load_u32_smem<true>(bp + 18 + 4 * tig);
         } else {
-            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(bp + 4 * tig);
-            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(bp + 4 + 4 * tig);
-            bd_self = __half2float(__ushort_as_half((uint16_t) w0));
-            b0[r] = __funnelshift_r(w0, w1, 16);
-            b1[r] = load_u32_smem<false>(bp + 18 + 4 * tig);
+            // bp is 4B-aligned (S=0: +0, S=2: +68): 2 aligned LDS.32 + 1 u16 tail + warp shuffle (50% fewer LDS, 0-ULP exact).
+            const uint32_t u0 = *reinterpret_cast<const uint32_t*>(bp + (tig << 2));
+            const uint32_t u1 = *reinterpret_cast<const uint32_t*>(bp + 16 + (tig << 2));
+            bd_self = __half2float(__ushort_as_half((uint16_t) u0));
+            uint32_t tail = 0u;
+            if (tig == 3) tail = *reinterpret_cast<const uint16_t*>(bp + 32);
+            const int next_lane = (lane & ~3) + ((tig + 1) & 3);
+            const uint32_t n0 = __shfl_sync(0xFFFFFFFFu, (tig == 0) ? u1 : u0, next_lane);
+            const uint32_t n1 = __shfl_sync(0xFFFFFFFFu, u1, next_lane);
+            b0[r] = __funnelshift_r(u0, n0, 16);
+            b1[r] = __funnelshift_r(u1, (tig < 3) ? n1 : tail, 16);
         }
         bd0[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c0);
         bd1[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c1);
+    }
+    float neg_m0[NR], neg_m1[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        neg_m0[r] = bd0[r] * (-12582912.0f);
+        neg_m1[r] = bd1[r] * (-12582912.0f);
     }
     const uint32_t aq_addr0 = aq_st_addr + (uint32_t) sw_a(warp_m * (MT * 16) + a_row, S * 32 + a_col);
     const float* ad_row0 = ad_st + (warp_m * (MT * 16) + group) * 4 + S;
@@ -921,13 +936,22 @@ __device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad
         const float ad0 = ad_row0[mt * 64];
         const float ad1 = ad_row0[mt * 64 + 32];
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            int id0, id1, id2, id3;
-            mma_s8_k32_magic(id0, id1, id2, id3, af0, af1, af2, af3, b0[r], b1[r]);
-            acc[mt][r][0] = fmaf(dotf_magic(id0), ad0 * bd0[r], acc[mt][r][0]);
-            acc[mt][r][1] = fmaf(dotf_magic(id1), ad0 * bd1[r], acc[mt][r][1]);
-            acc[mt][r][2] = fmaf(dotf_magic(id2), ad1 * bd0[r], acc[mt][r][2]);
-            acc[mt][r][3] = fmaf(dotf_magic(id3), ad1 * bd1[r], acc[mt][r][3]);
+        for (int r0 = 0; r0 < NR; r0 += 2) {
+            constexpr int kStep = (NR >= 2) ? 2 : 1;
+            int id[kStep][4];
+#pragma unroll
+            for (int j = 0; j < kStep; ++j) {
+                const int r = r0 + j;
+                mma_s8_k32_magic(id[j][0], id[j][1], id[j][2], id[j][3], af0, af1, af2, af3, b0[r], b1[r]);
+            }
+#pragma unroll
+            for (int j = 0; j < kStep; ++j) {
+                const int r = r0 + j;
+                acc[mt][r][0] = fmaf(ad0, fmaf(bd0[r], __int_as_float(id[j][0]), neg_m0[r]), acc[mt][r][0]);
+                acc[mt][r][1] = fmaf(ad0, fmaf(bd1[r], __int_as_float(id[j][1]), neg_m1[r]), acc[mt][r][1]);
+                acc[mt][r][2] = fmaf(ad1, fmaf(bd0[r], __int_as_float(id[j][2]), neg_m0[r]), acc[mt][r][2]);
+                acc[mt][r][3] = fmaf(ad1, fmaf(bd1[r], __int_as_float(id[j][3]), neg_m1[r]), acc[mt][r][3]);
+            }
         }
     }
 }
@@ -1094,10 +1118,10 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
             const float* ad_st = ad_base + ast * (kBT * 4);
             const int shift = (kt & 1) * 8;
 
-            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
+            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
 
             if (has_next) __syncthreads();
         }
@@ -1123,10 +1147,10 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
             const uint8_t* b_st = b_base + st * kBStage;
             const int shift = (kt & 1) * 8;
 
-            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
+            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
 
             if (has_next) __syncthreads();
         }
@@ -1223,28 +1247,129 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
     for (int kt = 0; kt < nkt; ++kt) {
         const int st = kt & 1;
         const bool has_next = (kt + 1 < nkt);
-        if (has_next) {
-            load_stage(st ^ 1, kt + 1);
-            cp_wait<1>();
-        } else {
-            cp_wait<0>();
-        }
+        cp_wait<0>();
         __syncthreads();
+        if (has_next) load_stage(st ^ 1, kt + 1);
 
         const uint32_t aq_st_addr = smem_addr(aq_base + st * kAQStage128);
         const float* ad_st = ad_base + st * (kBT128 * 4);
         const uint8_t* b_st = b_base + st * kBStage128;
         const int shift = (kt & 1) * 8;
 
-        q8_sub_step<0, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-        q8_sub_step<1, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-        q8_sub_step<2, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-        q8_sub_step<3, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, a_row, a_col, acc);
-
-        if (has_next) __syncthreads();
+        q8_sub_step<0, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<1, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<2, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<3, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
     }
 
     store_epilogue<4, 4, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
+#else
+    (void) p;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Kernel 3B: Medium-N Q8_0 128x64x128 (8 warps = 2M x 4N, MT=4 NR=2, <=128 regs, 54 KiB dynamic SMEM, full A+B DB)
+// Targets 256 <= total_n < 2048 (hc_down N=256, shared GU N=1024, qsa k/v N=512..1024), eliminating 64x64 SingleStage!
+// ---------------------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(kThreads128, 1)
+void q8_0_gemm_128x64_kernel(const GemmQ8Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* aq_base = smem;
+    float* ad_base = reinterpret_cast<float*>(aq_base + kAST * kAQStage128);
+    uint8_t* b_base = reinterpret_cast<uint8_t*>(ad_base + kAST * kBT128 * 4);
+
+    const int n_tiles = (p.num_segs == 1) ? p.nt_end[0] : ((p.num_segs == 2) ? p.nt_end[1] : p.nt_end[2]);
+    const int t_tiles = (p.T + kBT128 - 1) / kBT128;
+    constexpr int kG = 8;
+    const int gsz = kG * t_tiles;
+    const int grp = (int) blockIdx.x / gsz;
+    const int rem = (int) blockIdx.x - grp * gsz;
+    const int rg = (grp + 1) * kG <= n_tiles ? kG : (n_tiles - grp * kG);
+    const int nt = grp * kG + rem % rg;
+    const int tt = rem / rg;
+
+    int seg = 0;
+    int nt_local = nt;
+    if (p.num_segs > 1 && nt >= p.nt_end[0]) {
+        if (p.num_segs > 2 && nt >= p.nt_end[1]) {
+            seg = 2;
+            nt_local = nt - p.nt_end[1];
+        } else {
+            seg = 1;
+            nt_local = nt - p.nt_end[0];
+        }
+    }
+    const uint8_t* w_ptr = (seg == 0) ? p.w_q8[0] : ((seg == 1) ? p.w_q8[1] : p.w_q8[2]);
+    float* y_ptr = (seg == 0) ? p.Y[0] : ((seg == 1) ? p.Y[1] : p.Y[2]);
+    const int seg_N = (seg == 0) ? p.N[0] : ((seg == 1) ? p.N[1] : p.N[2]);
+    const int seg_ldy = (seg == 0) ? p.ldy[0] : ((seg == 1) ? p.ldy[1] : p.ldy[2]);
+
+    const int n0 = nt_local * kBN;
+    const int t0 = tt * kBT128;
+    const int nb = p.K >> 5;
+    const int nkt = p.K / kBK;
+    const uint32_t row_bytes = (uint32_t) nb * 34u;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 2;  // 0..1 (64 tokens each = 4x16)
+    const int warp_n = warp & 3;   // 0..3 (16 rows each = 2x8)
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_col = (lane >> 4) * 16;
+
+    auto load_stage = [&](int st, int kt) {
+        uint8_t* aq_st = aq_base + st * kAQStage128;
+        float* ad_st = ad_base + st * (kBT128 * 4);
+        uint8_t* b_st = b_base + st * kBStage;
+        const int k0 = kt * kBK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int q = tid + i * kThreads128;
+            const int r = q >> 3, c16 = q & 7;
+            const int tr = (t0 + r < p.T) ? (t0 + r) : (p.T - 1);
+            cp_async16_cg(aq_st + sw_a(r, c16 * 16), p.act_q + (size_t) tr * p.K + k0 + c16 * 16);
+        }
+        if (tid < kBT128) {
+            const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
+            cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
+        }
+        const int shift = (kt & 1) * 8;
+#pragma unroll
+        for (int i = tid; i < kBN * kBRowChunks; i += kThreads128) {
+            const int r = i / kBRowChunks;
+            const int c = i - r * kBRowChunks;
+            const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+            const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
+            cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+        }
+        cp_commit();
+    };
+
+    float acc[4][2][4] = {};
+    load_stage(0, 0);
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int st = kt & 1;
+        const bool has_next = (kt + 1 < nkt);
+        cp_wait<0>();
+        __syncthreads();
+        if (has_next) load_stage(st ^ 1, kt + 1);
+
+        const uint32_t aq_st_addr = smem_addr(aq_base + st * kAQStage128);
+        const float* ad_st = ad_base + st * (kBT128 * 4);
+        const uint8_t* b_st = b_base + st * kBStage;
+        const int shift = (kt & 1) * 8;
+
+        q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+    }
+
+    store_epilogue<4, 2, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
 #else
     (void) p;
 #endif
@@ -1346,14 +1471,21 @@ constexpr int kKqSmem64 = kAST * (kAQStage + kADStage + (KqTraits<TYPE>::kHasMin
 
 template <int TYPE>
 constexpr int kKqSmem128 = kAST * (kAQStage128 + kADStage128 + (KqTraits<TYPE>::kHasMin ? kADStage128 : 0) +
-                                   kBN128 * KqTraits<TYPE>::kStride);
+                                   kBN128 * KqTraits<TYPE>::kStride) +
+                           (KqTraits<TYPE>::kHasMin ? (8 * 4 * 32 * 4 * 2) : 0);
+
+template <int TYPE>
+constexpr int kKqSmem128x64 = kAST * (kAQStage128 + kADStage128 + (KqTraits<TYPE>::kHasMin ? kADStage128 : 0) +
+                                      kBN * KqTraits<TYPE>::kStride);
 
 static_assert(kKqSmem64<12, true> == 29696 && kKqSmem64<13, true> == 31744 && kKqSmem64<14, true> == 32768,
               "64x64 K-quant single-stage static SMEM fits 3 CTAs/SM (<= 32 KiB each, <= 96 KiB for 3 CTAs)");
 static_assert(kKqSmem64<12, false> == 38912 && kKqSmem64<13, false> == 43008 && kKqSmem64<14, false> == 47104,
               "64x64 K-quant double-stage static SMEM fits 2 CTAs/SM (<= 48 KiB)");
-static_assert(kKqSmem128<12> == 77824 && kKqSmem128<13> == 86016 && kKqSmem128<14> == 94208,
-              "128x128 K-quant double-stage dynamic SMEM <= 92 KiB");
+static_assert(kKqSmem128<12> == 86016 && kKqSmem128<13> == 94208 && kKqSmem128<14> == 94208,
+              "128x128 K-quant double-stage + pre-decoded scales dynamic SMEM <= 92 KiB");
+static_assert(kKqSmem128x64<12> == 59392 && kKqSmem128x64<13> == 63488 && kKqSmem128x64<14> == 65536,
+              "128x64 K-quant double-stage dynamic SMEM <= 64 KiB");
 
 struct GemmKqArgs {
     const uint8_t* w_blocks[3];
@@ -1631,6 +1763,12 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
         }
     }
 
+    float neg_m0[NR], neg_m1[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        neg_m0[r] = bd0[r] * (-12582912.0f);
+        neg_m1[r] = bd1[r] * (-12582912.0f);
+    }
     const uint32_t aq_addr0 = aq_st_addr + (uint32_t) sw_a(warp_m * (MT * 16) + a_row, S_LOCAL * 32 + a_col);
     const float* ad_row0 = ad_st + (warp_m * (MT * 16) + group) * 4 + S_LOCAL;
 #pragma unroll
@@ -1640,13 +1778,22 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
         const float ad0 = ad_row0[mt * 64];
         const float ad1 = ad_row0[mt * 64 + 32];
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            int id0, id1, id2, id3;
-            mma_s8_k32_magic(id0, id1, id2, id3, af0, af1, af2, af3, b0[r], b1[r]);
-            acc[mt][r][0] = fmaf(dotf_magic(id0), ad0 * bd0[r], acc[mt][r][0]);
-            acc[mt][r][1] = fmaf(dotf_magic(id1), ad0 * bd1[r], acc[mt][r][1]);
-            acc[mt][r][2] = fmaf(dotf_magic(id2), ad1 * bd0[r], acc[mt][r][2]);
-            acc[mt][r][3] = fmaf(dotf_magic(id3), ad1 * bd1[r], acc[mt][r][3]);
+        for (int r0 = 0; r0 < NR; r0 += 2) {
+            constexpr int kStep = (NR >= 2) ? 2 : 1;
+            int id[kStep][4];
+#pragma unroll
+            for (int j = 0; j < kStep; ++j) {
+                const int r = r0 + j;
+                mma_s8_k32_magic(id[j][0], id[j][1], id[j][2], id[j][3], af0, af1, af2, af3, b0[r], b1[r]);
+            }
+#pragma unroll
+            for (int j = 0; j < kStep; ++j) {
+                const int r = r0 + j;
+                acc[mt][r][0] = fmaf(ad0, fmaf(bd0[r], __int_as_float(id[j][0]), neg_m0[r]), acc[mt][r][0]);
+                acc[mt][r][1] = fmaf(ad0, fmaf(bd1[r], __int_as_float(id[j][1]), neg_m1[r]), acc[mt][r][1]);
+                acc[mt][r][2] = fmaf(ad1, fmaf(bd0[r], __int_as_float(id[j][2]), neg_m0[r]), acc[mt][r][2]);
+                acc[mt][r][3] = fmaf(ad1, fmaf(bd1[r], __int_as_float(id[j][3]), neg_m1[r]), acc[mt][r][3]);
+            }
         }
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
@@ -1654,6 +1801,129 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
 #else
     if constexpr (S_LOCAL == 1) __syncwarp();
 #endif
+}
+
+// Per-warp SMEM pre-decoded scale path for Q4_K / Q5_K 128x128 (0 shfl_sync, 0 persistent scale regs, 0 spills,
+// 4x fewer header loads, 50% fewer qs loads via pair reuse).
+template <int TYPE, int HALF, int MT, int NR>
+__device__ __forceinline__ void kq_half_steps_predec(uint32_t aq_st_addr, const float* ad_st, const float* as_st,
+                                                     const uint8_t* b_st, float* warp_sbd,
+                                                     int warp_m, int warp_n, int group, int tig, int lane,
+                                                     int a_row, int a_col, float (&acc)[MT][NR][4]) {
+    constexpr int kStride = KqTraits<TYPE>::kStride;
+    constexpr int kWarpRows = NR * 8;
+    constexpr int qs_off = (TYPE == 12) ? 16 : 48;
+    float* warp_sbm = warp_sbd + 4 * kWarpRows;
+
+    if (lane < kWarpRows) {
+        const uint8_t* bp = b_st + (warp_n * kWarpRows + lane) * kStride;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(bp);
+        const float dv = __half2float(__ushort_as_half((uint16_t) hdr.x));
+        const float mv = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+        const uint32_t s0w = hdr.y, s1w = hdr.z, s2w = hdr.w;
+#pragma unroll
+        for (int sl = 0; sl < 4; ++sl) {
+            const int sh = sl * 8;
+            int sc_i, mn_i;
+            if constexpr (HALF == 0) {
+                sc_i = (int) ((s0w >> sh) & 63u);
+                mn_i = (int) ((s1w >> sh) & 63u);
+            } else {
+                sc_i = (int) (((s2w >> sh) & 0xFu) | (((s0w >> (sh + 6)) & 3u) << 4));
+                mn_i = (int) (((s2w >> (sh + 4)) & 0xFu) | (((s1w >> (sh + 6)) & 3u) << 4));
+            }
+            warp_sbd[sl * kWarpRows + lane] = dv * (float) sc_i;
+            warp_sbm[sl * kWarpRows + lane] = -(mv * (float) mn_i);
+        }
+    }
+    __syncwarp();
+
+    uint32_t wh0[NR], wh1[NR];
+    if constexpr (TYPE == 13) {
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint8_t* qh = b_st + (warp_n * kWarpRows + r * 8 + group) * kStride + 16;
+            wh0[r] = *reinterpret_cast<const uint32_t*>(qh + 4 * tig);
+            wh1[r] = *reinterpret_cast<const uint32_t*>(qh + 16 + 4 * tig);
+        }
+    }
+
+#pragma unroll 1
+    for (int sl = 0; sl < 4; ++sl) {
+        const int j64 = HALF * 2 + (sl >> 1);
+        const int sh = (sl & 1) * 4;
+        const int s = HALF * 4 + sl;
+        uint32_t b0[NR], b1[NR];
+        float bd0[NR], bd1[NR];
+        const float* as_row0 = as_st + (warp_m * (MT * 16) + group) * 4 + sl;
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint8_t* q = b_st + (warp_n * kWarpRows + r * 8 + group) * kStride + qs_off + 32 * j64;
+            const uint32_t wl0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+            const uint32_t wl1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+            uint32_t bv0 = (wl0 >> sh) & 0x0F0F0F0Fu;
+            uint32_t bv1 = (wl1 >> sh) & 0x0F0F0F0Fu;
+            if constexpr (TYPE == 13) {
+                bv0 |= ((wh0[r] >> s) & 0x01010101u) << 4;
+                bv1 |= ((wh1[r] >> s) & 0x01010101u) << 4;
+            }
+            b0[r] = bv0; b1[r] = bv1;
+            const float2 bdv = *reinterpret_cast<const float2*>(warp_sbd + sl * kWarpRows + r * 8 + 2 * tig);
+            const float2 bmv = *reinterpret_cast<const float2*>(warp_sbm + sl * kWarpRows + r * 8 + 2 * tig);
+            bd0[r] = bdv.x; bd1[r] = bdv.y;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const float as0 = as_row0[mt * 64];
+                const float as1 = as_row0[mt * 64 + 32];
+                acc[mt][r][0] = fmaf(as0, bmv.x, acc[mt][r][0]);
+                acc[mt][r][1] = fmaf(as0, bmv.y, acc[mt][r][1]);
+                acc[mt][r][2] = fmaf(as1, bmv.x, acc[mt][r][2]);
+                acc[mt][r][3] = fmaf(as1, bmv.y, acc[mt][r][3]);
+            }
+        }
+        float neg_m0[NR], neg_m1[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            neg_m0[r] = bd0[r] * (-12582912.0f);
+            neg_m1[r] = bd1[r] * (-12582912.0f);
+        }
+        const uint32_t aq_addr0 = aq_st_addr + (uint32_t) sw_a(warp_m * (MT * 16) + a_row, sl * 32 + a_col);
+        const float* ad_row0 = ad_st + (warp_m * (MT * 16) + group) * 4 + sl;
+        uint32_t af0, af1, af2, af3;
+        ldmatrix_x4(af0, af1, af2, af3, aq_addr0);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const float ad0 = ad_row0[mt * 64];
+            const float ad1 = ad_row0[mt * 64 + 32];
+            uint32_t na0, na1, na2, na3;
+            if constexpr (MT > 1) {
+                if (mt + 1 < MT) {
+                    ldmatrix_x4(na0, na1, na2, na3, aq_addr0 + (uint32_t) ((mt + 1) * 16 * kBK));
+                }
+            }
+#pragma unroll
+            for (int r0 = 0; r0 < NR; r0 += 2) {
+                constexpr int kStep = (NR >= 2) ? 2 : 1;
+                int id[kStep][4];
+#pragma unroll
+                for (int j = 0; j < kStep; ++j) {
+                    const int r = r0 + j;
+                    mma_s8_k32_magic(id[j][0], id[j][1], id[j][2], id[j][3], af0, af1, af2, af3, b0[r], b1[r]);
+                }
+#pragma unroll
+                for (int j = 0; j < kStep; ++j) {
+                    const int r = r0 + j;
+                    acc[mt][r][0] = fmaf(ad0, fmaf(bd0[r], __int_as_float(id[j][0]), neg_m0[r]), acc[mt][r][0]);
+                    acc[mt][r][1] = fmaf(ad0, fmaf(bd1[r], __int_as_float(id[j][1]), neg_m1[r]), acc[mt][r][1]);
+                    acc[mt][r][2] = fmaf(ad1, fmaf(bd0[r], __int_as_float(id[j][2]), neg_m0[r]), acc[mt][r][2]);
+                    acc[mt][r][3] = fmaf(ad1, fmaf(bd1[r], __int_as_float(id[j][3]), neg_m1[r]), acc[mt][r][3]);
+                }
+            }
+            if constexpr (MT > 1) {
+                if (mt + 1 < MT) { af0 = na0; af1 = na1; af2 = na2; af3 = na3; }
+            }
+        }
+    }
 }
 
 template <int TYPE, int HALF, int MT, int NR, bool HoistScales>
@@ -1893,6 +2163,7 @@ void kq_gemm_128x128_kernel(const GemmKqArgs p) {
     float* ad_base = reinterpret_cast<float*>(aq_base + kAST * kAQStage128);
     float* as_base = kHasMin ? (ad_base + kAST * kBT128 * 4) : nullptr;
     uint8_t* b_base = reinterpret_cast<uint8_t*>(kHasMin ? (as_base + kAST * kBT128 * 4) : (ad_base + kAST * kBT128 * 4));
+    float* s_scales = kHasMin ? reinterpret_cast<float*>(b_base + kAST * kBStageKq128) : nullptr;
 
     const int n_tiles = (p.num_segs == 1) ? p.nt_end[0] : ((p.num_segs == 2) ? p.nt_end[1] : p.nt_end[2]);
     const int t_tiles = (p.T + kBT128 - 1) / kBT128;
@@ -1989,35 +2260,200 @@ void kq_gemm_128x128_kernel(const GemmKqArgs p) {
         const bool has_next_kb = (kb + 1 < nkb);
         const uint8_t* b_st = b_base + bst * kBStageKq128;
 
-        load_a(1, kt0 + 1);
-        if (has_next_kb) load_b(bst ^ 1, kb + 1);
-        cp_commit();
-        cp_wait<1>();
+        cp_wait<0>();
         __syncthreads();
 
-        KqScales<4, false> no_scales{};
-        kq_half_steps<TYPE, 0, 4, 4, false>(aq0_addr, ad0_ptr, as0_ptr, b_st, no_scales, kb, n0, seg_N, row_bytes,
-                                            warp_m, warp_n, group, tig, a_row, a_col, acc);
+        load_a(1, kt0 + 1);
+        cp_commit();
+        if (has_next_kb) {
+            load_b(bst ^ 1, kb + 1);
+            cp_commit();
+        }
+
+        if constexpr (kHasMin) {
+            float* warp_sbd = s_scales + warp * (4 * 32 * 2);
+            kq_half_steps_predec<TYPE, 0, 4, 4>(aq0_addr, ad0_ptr, as0_ptr, b_st, warp_sbd,
+                                                warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        } else {
+            KqScales<4, false> no_scales{};
+            kq_half_steps<TYPE, 0, 4, 4, false>(aq0_addr, ad0_ptr, as0_ptr, b_st, no_scales, kb, n0, seg_N, row_bytes,
+                                                warp_m, warp_n, group, tig, a_row, a_col, acc);
+        }
+
+        if (has_next_kb) cp_wait<1>();
+        else cp_wait<0>();
         __syncthreads();
 
         if (has_next_kb) {
             load_a(0, kt0 + 2);
             cp_commit();
-            cp_wait<1>();
-        } else {
-            cp_wait<0>();
         }
-        __syncthreads();
 
         const uint32_t aq1 = aq0_addr + (uint32_t) kAQStage128;
         const float* ad1 = ad0_ptr + kBT128 * 4;
         const float* as1 = kHasMin ? (as0_ptr + kBT128 * 4) : nullptr;
-        kq_half_steps<TYPE, 1, 4, 4, false>(aq1, ad1, as1, b_st, no_scales, kb, n0, seg_N, row_bytes,
-                                            warp_m, warp_n, group, tig, a_row, a_col, acc);
-        if (has_next_kb) __syncthreads();
+        if constexpr (kHasMin) {
+            float* warp_sbd = s_scales + warp * (4 * 32 * 2);
+            kq_half_steps_predec<TYPE, 1, 4, 4>(aq1, ad1, as1, b_st, warp_sbd,
+                                                warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        } else {
+            KqScales<4, false> no_scales{};
+            kq_half_steps<TYPE, 1, 4, 4, false>(aq1, ad1, as1, b_st, no_scales, kb, n0, seg_N, row_bytes,
+                                                warp_m, warp_n, group, tig, a_row, a_col, acc);
+        }
     }
 
     store_epilogue<4, 4, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
+#else
+    (void) p;
+#endif
+}
+
+// Kernel 5B: Medium-N K-quant (Q4_K / Q5_K / Q6_K) 128x64 INT8 TC GEMM (8 warps = 2M x 4N, MT=4 NR=2, <=128 regs,
+// 58/62/64 KiB dynamic SMEM, full A+B double-buffered, HoistScales=true, 0 spills).
+template <int TYPE>
+__global__ __launch_bounds__(kThreads128, 1)
+void kq_gemm_128x64_kernel(const GemmKqArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kHasMin = KqTraits<TYPE>::kHasMin;
+    constexpr int kBlockBytes = KqTraits<TYPE>::kBlockBytes;
+    constexpr int kChunks = KqTraits<TYPE>::kChunks;
+    constexpr int kStride = KqTraits<TYPE>::kStride;
+    constexpr int kBStageKq64 = kBN * kStride;
+
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* aq_base = smem;
+    float* ad_base = reinterpret_cast<float*>(aq_base + kAST * kAQStage128);
+    float* as_base = kHasMin ? (ad_base + kAST * kBT128 * 4) : nullptr;
+    uint8_t* b_base = reinterpret_cast<uint8_t*>(kHasMin ? (as_base + kAST * kBT128 * 4) : (ad_base + kAST * kBT128 * 4));
+
+    const int n_tiles = (p.num_segs == 1) ? p.nt_end[0] : ((p.num_segs == 2) ? p.nt_end[1] : p.nt_end[2]);
+    const int t_tiles = (p.T + kBT128 - 1) / kBT128;
+    constexpr int kG = 8;
+    const int gsz = kG * t_tiles;
+    const int grp = (int) blockIdx.x / gsz;
+    const int rem = (int) blockIdx.x - grp * gsz;
+    const int rg = (grp + 1) * kG <= n_tiles ? kG : (n_tiles - grp * kG);
+    const int nt = grp * kG + rem % rg;
+    const int tt = rem / rg;
+
+    int seg = 0;
+    int nt_local = nt;
+    if (p.num_segs > 1 && nt >= p.nt_end[0]) {
+        if (p.num_segs > 2 && nt >= p.nt_end[1]) {
+            seg = 2;
+            nt_local = nt - p.nt_end[1];
+        } else {
+            seg = 1;
+            nt_local = nt - p.nt_end[0];
+        }
+    }
+    const uint8_t* w_ptr = (seg == 0) ? p.w_blocks[0] : ((seg == 1) ? p.w_blocks[1] : p.w_blocks[2]);
+    float* y_ptr = (seg == 0) ? p.Y[0] : ((seg == 1) ? p.Y[1] : p.Y[2]);
+    const int seg_N = (seg == 0) ? p.N[0] : ((seg == 1) ? p.N[1] : p.N[2]);
+    const int seg_ldy = (seg == 0) ? p.ldy[0] : ((seg == 1) ? p.ldy[1] : p.ldy[2]);
+
+    const int n0 = nt_local * kBN;
+    const int t0 = tt * kBT128;
+    const int nb = p.K >> 5;
+    const int nkb = p.K >> 8;
+    const uint32_t row_bytes = (uint32_t) nkb * (uint32_t) kBlockBytes;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 2;
+    const int warp_n = warp & 3;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_col = (lane >> 4) * 16;
+
+    auto load_a = [&](int ast, int kt) {
+        uint8_t* aq_st = aq_base + ast * kAQStage128;
+        float* ad_st = ad_base + ast * (kBT128 * 4);
+        const int k0 = kt * kBK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int q = tid + i * kThreads128;
+            const int r = q >> 3, c16 = q & 7;
+            const int tr = (t0 + r < p.T) ? (t0 + r) : (p.T - 1);
+            cp_async16_cg(aq_st + sw_a(r, c16 * 16), p.act_q + (size_t) tr * p.K + k0 + c16 * 16);
+        }
+        if (tid < kBT128) {
+            const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
+            cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
+        } else if constexpr (kHasMin) {
+            const int r = tid - kBT128;
+            const int tr = (t0 + r < p.T) ? (t0 + r) : (p.T - 1);
+            float* as_st = as_base + ast * (kBT128 * 4);
+            cp_async16_cg(as_st + r * 4, p.act_s + (size_t) tr * nb + kt * 4);
+        }
+    };
+
+    auto load_b = [&](int bst, int kb) {
+        uint8_t* b_st = b_base + bst * kBStageKq64;
+#pragma unroll
+        for (int i = tid; i < kBN * kChunks; i += kThreads128) {
+            const int r = i / kChunks;
+            const int c = i - r * kChunks;
+            const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+            if constexpr (TYPE == 14) {
+                const size_t off = (size_t) gr * row_bytes + (size_t) kb * 210u;
+                const size_t aligned_off = off & ~size_t(15u);
+                cp_async16_cg(b_st + r * kStride + c * 16, w_ptr + aligned_off + c * 16);
+            } else {
+                const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kb * kBlockBytes + c * 16;
+                cp_async16_cg(b_st + r * kStride + c * 16, src);
+            }
+        }
+    };
+
+    const uint32_t aq0_addr = smem_addr(aq_base);
+    const float* ad0_ptr = ad_base;
+    const float* as0_ptr = kHasMin ? as_base : nullptr;
+
+    float acc[4][2][4] = {};
+    load_a(0, 0);
+    load_b(0, 0);
+    cp_commit();
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int bst = kb & 1;
+        const int kt0 = kb * 2;
+        const bool has_next_kb = (kb + 1 < nkb);
+        const uint8_t* b_st = b_base + bst * kBStageKq64;
+
+        cp_wait<0>();
+        __syncthreads();
+
+        load_a(1, kt0 + 1);
+        cp_commit();
+        if (has_next_kb) {
+            load_b(bst ^ 1, kb + 1);
+            cp_commit();
+        }
+
+        KqScales<2, true> scales{};
+        load_kq_scales<TYPE, 2, true>(b_st, warp_n, group, scales);
+        kq_half_steps<TYPE, 0, 4, 2, true>(aq0_addr, ad0_ptr, as0_ptr, b_st, scales, kb, n0, seg_N, row_bytes,
+                                           warp_m, warp_n, group, tig, a_row, a_col, acc);
+
+        if (has_next_kb) cp_wait<1>();
+        else cp_wait<0>();
+        __syncthreads();
+
+        if (has_next_kb) {
+            load_a(0, kt0 + 2);
+            cp_commit();
+        }
+
+        const uint32_t aq1 = aq0_addr + (uint32_t) kAQStage128;
+        const float* ad1 = ad0_ptr + kBT128 * 4;
+        const float* as1 = kHasMin ? (as0_ptr + kBT128 * 4) : nullptr;
+        kq_half_steps<TYPE, 1, 4, 2, true>(aq1, ad1, as1, b_st, scales, kb, n0, seg_N, row_bytes,
+                                           warp_m, warp_n, group, tig, a_row, a_col, acc);
+    }
+
+    store_epilogue<4, 2, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
 #else
     (void) p;
 #endif
@@ -2027,7 +2463,9 @@ std::atomic<int> g_avail[64];          // 0 unknown, 1 no, 2 yes
 std::atomic<int> g_num_sms[64];        // cached SM count per device
 std::atomic<int> g_cfg64_q8[64];       // carveout opt-in for 64x64 Q8_0 kernels
 std::atomic<int> g_cfg128_q8[64];      // 72 KiB dynamic SMEM opt-in
+std::atomic<int> g_cfg128x64_q8[64];   // 54 KiB dynamic SMEM opt-in
 std::atomic<int> g_cfg128_kq[3][64];   // per K-quant format (0=Q4_K, 1=Q5_K, 2=Q6_K)
+std::atomic<int> g_cfg128x64_kq[3][64];
 std::atomic<int> g_cfg64_kq[3][64];    // carveout opt-in for 64x64 K-quant kernels
 std::mutex g_mu;
 
@@ -2102,6 +2540,7 @@ bool configure_q8_128x128_current(int dev) {
     st = g_cfg128_q8[dev].load(std::memory_order_relaxed);
     if (st != 0) return st == 2;
     cudaFuncAttributes attr{};
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x128_kernel) == cudaSuccess &&
                     attr.ptxVersion >= 80 &&
                     cudaFuncSetAttribute(q8_0_gemm_128x128_kernel,
@@ -2109,6 +2548,24 @@ bool configure_q8_128x128_current(int dev) {
                                          kQ8Smem128) == cudaSuccess;
     if (!ok) (void) cudaGetLastError();
     g_cfg128_q8[dev].store(ok ? 2 : 1, std::memory_order_release);
+    return ok;
+}
+
+bool configure_q8_128x64_current(int dev) {
+    int st = g_cfg128x64_q8[dev].load(std::memory_order_acquire);
+    if (st != 0) return st == 2;
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_cfg128x64_q8[dev].load(std::memory_order_relaxed);
+    if (st != 0) return st == 2;
+    cudaFuncAttributes attr{};
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x64_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x64_kernel) == cudaSuccess &&
+                    attr.ptxVersion >= 80 &&
+                    cudaFuncSetAttribute(q8_0_gemm_128x64_kernel,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         kQ8Smem128x64) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    g_cfg128x64_q8[dev].store(ok ? 2 : 1, std::memory_order_release);
     return ok;
 }
 
@@ -2121,6 +2578,7 @@ bool configure_kq_128x128_current(int dev) {
     st = g_cfg128_kq[idx][dev].load(std::memory_order_relaxed);
     if (st != 0) return st == 2;
     cudaFuncAttributes attr{};
+    (void) cudaFuncSetAttribute(kq_gemm_128x128_kernel<TYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     const bool ok = cudaFuncGetAttributes(&attr, kq_gemm_128x128_kernel<TYPE>) == cudaSuccess &&
                     attr.ptxVersion >= 80 &&
                     cudaFuncSetAttribute(kq_gemm_128x128_kernel<TYPE>,
@@ -2128,6 +2586,26 @@ bool configure_kq_128x128_current(int dev) {
                                          kKqSmem128<TYPE>) == cudaSuccess;
     if (!ok) (void) cudaGetLastError();
     g_cfg128_kq[idx][dev].store(ok ? 2 : 1, std::memory_order_release);
+    return ok;
+}
+
+template <int TYPE>
+bool configure_kq_128x64_current(int dev) {
+    constexpr int idx = KqTraits<TYPE>::kIdx;
+    int st = g_cfg128x64_kq[idx][dev].load(std::memory_order_acquire);
+    if (st != 0) return st == 2;
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_cfg128x64_kq[idx][dev].load(std::memory_order_relaxed);
+    if (st != 0) return st == 2;
+    cudaFuncAttributes attr{};
+    (void) cudaFuncSetAttribute(kq_gemm_128x64_kernel<TYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    const bool ok = cudaFuncGetAttributes(&attr, kq_gemm_128x64_kernel<TYPE>) == cudaSuccess &&
+                    attr.ptxVersion >= 80 &&
+                    cudaFuncSetAttribute(kq_gemm_128x64_kernel<TYPE>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         kKqSmem128x64<TYPE>) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    g_cfg128x64_kq[idx][dev].store(ok ? 2 : 1, std::memory_order_release);
     return ok;
 }
 
@@ -2148,6 +2626,7 @@ void configure_kq_64x64_current(int dev) {
 inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
     int dev = -1;
     const bool have_dev = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+    const int num_sms = have_dev ? get_num_sms(dev) : 0;
 
     if (p.T >= 128 && total_n >= 2048 && have_dev && configure_q8_128x128_current(dev)) {
         int acc_nt = 0;
@@ -2156,9 +2635,25 @@ inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
             p.nt_end[s] = acc_nt;
         }
         const int t_tiles = (p.T + kBT128 - 1) / kBT128;
-        q8_0_gemm_128x128_kernel<<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128,
-                                   (cudaStream_t) stream>>>(p);
-        return;
+        if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
+            q8_0_gemm_128x128_kernel<<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128,
+                                       (cudaStream_t) stream>>>(p);
+            return;
+        }
+    }
+
+    if (p.T >= 128 && total_n >= 256 && have_dev && configure_q8_128x64_current(dev)) {
+        int acc_nt = 0;
+        for (int s = 0; s < p.num_segs; ++s) {
+            acc_nt += (p.N[s] + kBN - 1) / kBN;
+            p.nt_end[s] = acc_nt;
+        }
+        const int t_tiles = (p.T + kBT128 - 1) / kBT128;
+        if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
+            q8_0_gemm_128x64_kernel<<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128x64,
+                                      (cudaStream_t) stream>>>(p);
+            return;
+        }
     }
 
     const bool ss_env = single_stage_enabled();
@@ -2170,7 +2665,6 @@ inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
     }
     const int t_tiles = (p.T + kBT - 1) / kBT;
     const int base_ctas = acc_nt * t_tiles;
-    const int num_sms = have_dev ? get_num_sms(dev) : 0;
     const int sk = have_dev ? choose_split_k(total_n, base_ctas, p.K, num_sms, ss_env ? 3 : 2) : 1;
     // Only use single-stage (3 CTAs/SM) when grid actually exceeds 2 CTAs/SM; otherwise double-stage hides B latency
     const bool ss = ss_env && (num_sms <= 0 || base_ctas * sk > 2 * num_sms);
@@ -2189,6 +2683,7 @@ template <int TYPE>
 void launch_kq_args(GemmKqArgs& p, int total_n, void* stream) {
     int dev = -1;
     const bool have_dev = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+    const int num_sms = have_dev ? get_num_sms(dev) : 0;
 
     if (p.T >= 128 && total_n >= 2048 && have_dev && configure_kq_128x128_current<TYPE>(dev)) {
         int acc_nt = 0;
@@ -2197,9 +2692,25 @@ void launch_kq_args(GemmKqArgs& p, int total_n, void* stream) {
             p.nt_end[s] = acc_nt;
         }
         const int t_tiles = (p.T + kBT128 - 1) / kBT128;
-        kq_gemm_128x128_kernel<TYPE><<<(unsigned) (acc_nt * t_tiles), kThreads128, kKqSmem128<TYPE>,
-                                       (cudaStream_t) stream>>>(p);
-        return;
+        if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
+            kq_gemm_128x128_kernel<TYPE><<<(unsigned) (acc_nt * t_tiles), kThreads128, kKqSmem128<TYPE>,
+                                           (cudaStream_t) stream>>>(p);
+            return;
+        }
+    }
+
+    if (p.T >= 128 && total_n >= 256 && have_dev && configure_kq_128x64_current<TYPE>(dev)) {
+        int acc_nt = 0;
+        for (int s = 0; s < p.num_segs; ++s) {
+            acc_nt += (p.N[s] + kBN - 1) / kBN;
+            p.nt_end[s] = acc_nt;
+        }
+        const int t_tiles = (p.T + kBT128 - 1) / kBT128;
+        if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
+            kq_gemm_128x64_kernel<TYPE><<<(unsigned) (acc_nt * t_tiles), kThreads128, kKqSmem128x64<TYPE>,
+                                          (cudaStream_t) stream>>>(p);
+            return;
+        }
     }
 
     const bool ss_env = single_stage_enabled();
@@ -2211,7 +2722,6 @@ void launch_kq_args(GemmKqArgs& p, int total_n, void* stream) {
     }
     const int t_tiles = (p.T + kBT - 1) / kBT;
     const int base_ctas = acc_nt * t_tiles;
-    const int num_sms = have_dev ? get_num_sms(dev) : 0;
     const int sk = have_dev ? choose_split_k(total_n, base_ctas, p.K, num_sms, ss_env ? 3 : 2) : 1;
     const bool ss = ss_env && (num_sms <= 0 || base_ctas * sk > 2 * num_sms);
     if (sk > 1) {

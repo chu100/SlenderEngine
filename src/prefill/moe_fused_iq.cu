@@ -1304,26 +1304,48 @@ __host__ __device__ constexpr int v2_b_stride() {
     return V2Traits<WT>::kStride;
 }
 
-template <int WT, bool GU, int BT, int BN, int NST_A, int NST_B, bool CompactB = false>
+template <int WT, int BT, int BN, bool CompactB>
+__host__ __device__ constexpr bool v2_use_predecode_scales() {
+    if constexpr (WT == T_Q4_K) return (BT == 128);
+    if constexpr (WT == T_Q5_K) return (BT == 128) && CompactB;
+    if constexpr (WT == T_IQ4_XS || WT == T_Q8_0) return (BT == 128) || CompactB;
+    return false;
+}
+
+template <int WT, int BT, int BN, int NT, bool CompactB>
+__host__ __device__ constexpr size_t v2_scale_smem_bytes() {
+    if constexpr (!v2_use_predecode_scales<WT, BT, BN, CompactB>()) return 0u;
+    constexpr int kWarps = NT / 32;
+    constexpr int kWM = BT / 64;
+    constexpr int kWN = kWarps / kWM;
+    constexpr int kWarpRows = BN / kWN;
+    constexpr int kArrays = V2Traits<WT>::kHasMin ? 2 : 1;
+    return (size_t) kWarps * 4u * (size_t) kWarpRows * 4u * (size_t) kArrays;
+}
+
+template <int WT, bool GU, int BT, int BN, int NT, int NST_A, int NST_B, bool CompactB = false>
 __host__ __device__ constexpr size_t v2_smem_bytes() {
     constexpr size_t aq_stage = (size_t) BT * kV2BK;
     constexpr size_t am_stage = (size_t) BT * V2Traits<WT>::kMetaFloats * 4;
     constexpr size_t b_stage = (size_t) BN * (size_t) v2_b_stride<WT, CompactB>();
     constexpr size_t srow_bytes = ((size_t) BT * 4 + 15) / 16 * 16;
     constexpr size_t grid_bytes = (WT == T_IQ3_S) ? (512 * 4) : 0;
-    constexpr size_t loop_bytes = (size_t) NST_A * (aq_stage + am_stage) + (size_t) NST_B * b_stage + srow_bytes + grid_bytes;
+    constexpr size_t scale_bytes = v2_scale_smem_bytes<WT, BT, BN, NT, CompactB>();
+    constexpr size_t loop_bytes = (size_t) NST_A * (aq_stage + am_stage) + (size_t) NST_B * b_stage +
+                                  srow_bytes + grid_bytes + scale_bytes;
     constexpr size_t epi_bytes = GU ? (size_t) BT * (BN / 2) * 4 : 0;
     return loop_bytes > epi_bytes ? loop_bytes : epi_bytes;
 }
-static_assert(v2_smem_bytes<T_Q4_K,   true,  64, 128, 1, 2, true>()  == 47360u, "BT=64 Q4_K CompactB NST_B=2 = 46.25 KiB (2 CTAs/SM <= 99 KiB)");
-static_assert(v2_smem_bytes<T_IQ4_XS, true,  64, 128, 1, 2, true>()  == 46336u, "BT=64 IQ4_XS CompactB NST_B=2 = 45.25 KiB (2 CTAs/SM <= 99 KiB)");
-static_assert(v2_smem_bytes<T_Q4_K,   true, 128, 128, 2, 2, true>()  == 78336u, "BT=128 Q4_K CompactB NST_A=2 NST_B=2 = 76.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_IQ4_XS, true, 128, 128, 2, 2, true>()  == 74240u, "BT=128 IQ4_XS CompactB NST_A=2 NST_B=2 = 72.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_Q5_K,   true, 128, 128, 2, 2, true>()  == 86528u, "BT=128 Q5_K CompactB NST_A=2 NST_B=2 = 84.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_Q8_0,   true, 128, 128, 2, 2, true>()  == 74240u, "BT=128 Q8_0 CompactB NST_A=2 NST_B=2 = 72.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_Q6_K,   true, 128, 128, 2, 2, false>() == 98816u, "BT=128 Q6_K NST_A=2 NST_B=2 = 96.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_IQ3_S,  true, 128, 128, 2, 2, false>() == 76288u, "BT=128 IQ3_S NST_A=2 NST_B=2 = 74.5 KiB <= 99 KiB");
-static_assert(v2_smem_bytes<T_IQ4_NL, false,128, 128, 2, 2, false>() == 66048u, "BT=128 IQ4_NL NST_A=2 NST_B=2 = 64.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q4_K,   true,  64, 128, 128, 1, 2, true>()  == 47360u, "BT=64 BN=128 Q4_K CompactB NST_B=2 = 46.25 KiB (2 CTAs/SM <= 49.5 KiB)");
+static_assert(v2_smem_bytes<T_IQ4_XS, true,  64, 128, 128, 1, 2, true>()  == 48384u, "BT=64 BN=128 IQ4_XS CompactB NST_B=2 + s_scales = 47.25 KiB (2 CTAs/SM <= 49.5 KiB)");
+static_assert(v2_smem_bytes<T_Q8_0,   true,  64, 128, 128, 1, 2, true>()  == 48384u, "BT=64 BN=128 Q8_0 CompactB NST_B=2 + s_scales = 47.25 KiB (2 CTAs/SM <= 49.5 KiB)");
+static_assert(v2_smem_bytes<T_Q4_K,   true, 128, 128, 256, 2, 2, true>()  == 86528u, "BT=128 Q4_K CompactB NST_A=2 NST_B=2 + s_scales = 84.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ4_XS, true, 128, 128, 256, 2, 2, true>()  == 78336u, "BT=128 IQ4_XS CompactB NST_A=2 NST_B=2 + s_scales = 76.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q5_K,   true, 128, 128, 256, 2, 2, true>()  == 94720u, "BT=128 Q5_K CompactB NST_A=2 NST_B=2 + s_scales = 92.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q8_0,   true, 128, 128, 256, 2, 2, true>()  == 78336u, "BT=128 Q8_0 CompactB NST_A=2 NST_B=2 + s_scales = 76.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q6_K,   true, 128, 128, 256, 2, 2, false>() == 98816u, "BT=128 Q6_K NST_A=2 NST_B=2 = 96.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ3_S,  true, 128, 128, 256, 2, 2, false>() == 76288u, "BT=128 IQ3_S NST_A=2 NST_B=2 = 74.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ4_NL, false,128, 128, 256, 2, 2, false>() == 66048u, "BT=128 IQ4_NL NST_A=2 NST_B=2 = 64.5 KiB <= 99 KiB");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ int v2_sw_a(int row, int byte) {
@@ -1397,15 +1419,27 @@ __device__ __forceinline__ void v2_mma_step(const uint8_t* aq_ptr0, const float*
     const int t0_warp = warp_m * (MT * 16);
     const float* am_ptr0 = am_st + (t0_warp + group) * kMF;
 
+    // Exact IEEE-754 FMA cancellation of MAGIC (12582912.0f = 3*2^22, 2 mantissa bits; bd <= 19 mantissa bits ->
+    // neg_m = -bd * MAGIC is 100% exact with zero rounding error). Cuts FP32 ops/MMA by 25-33% (16->12, 12->8).
+    float neg_m0[kPer16 ? 1 : NR];
+    float neg_m1[kPer16 ? 1 : NR];
+    if constexpr (!kPer16) {
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            neg_m0[r] = bd0[r] * (-12582912.0f);
+            neg_m1[r] = bd1[r] * (-12582912.0f);
+        }
+    }
+
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         if (mt > 0 && mt * 16 >= warp_rows) break;
         const float ad0 = am_ptr0[mt * (16 * kMF) + d_off];
         const float ad1 = am_ptr0[(mt * 16 + 8) * kMF + d_off];
-        float sx0 = 0.0f, sx1 = 0.0f;
+        float s0 = 0.0f, s1 = 0.0f;
         if constexpr (kHasMin) {
-            sx0 = ad0 * am_ptr0[mt * (16 * kMF) + s_off];
-            sx1 = ad1 * am_ptr0[(mt * 16 + 8) * kMF + s_off];
+            s0 = am_ptr0[mt * (16 * kMF) + s_off];
+            s1 = am_ptr0[(mt * 16 + 8) * kMF + s_off];
         }
         uint32_t af_nxt[4];
         if constexpr (kPer16) {
@@ -1441,16 +1475,20 @@ __device__ __forceinline__ void v2_mma_step(const uint8_t* aq_ptr0, const float*
             }
 #pragma unroll
             for (int r = 0; r < NR; ++r) {
-                acc[mt][r][0] = fmaf(bd0[r] * ad0, dotf(id[r][0]), acc[mt][r][0]);
-                acc[mt][r][1] = fmaf(bd1[r] * ad0, dotf(id[r][1]), acc[mt][r][1]);
-                acc[mt][r][2] = fmaf(bd0[r] * ad1, dotf(id[r][2]), acc[mt][r][2]);
-                acc[mt][r][3] = fmaf(bd1[r] * ad1, dotf(id[r][3]), acc[mt][r][3]);
+                float t0 = fmaf(bd0[r], __int_as_float(id[r][0]), neg_m0[r]);
+                float t1 = fmaf(bd1[r], __int_as_float(id[r][1]), neg_m1[r]);
+                float t2 = fmaf(bd0[r], __int_as_float(id[r][2]), neg_m0[r]);
+                float t3 = fmaf(bd1[r], __int_as_float(id[r][3]), neg_m1[r]);
                 if constexpr (kHasMin) {
-                    acc[mt][r][0] = fmaf(bm0[r], sx0, acc[mt][r][0]);
-                    acc[mt][r][1] = fmaf(bm1[r], sx0, acc[mt][r][1]);
-                    acc[mt][r][2] = fmaf(bm0[r], sx1, acc[mt][r][2]);
-                    acc[mt][r][3] = fmaf(bm1[r], sx1, acc[mt][r][3]);
+                    t0 = fmaf(bm0[r], s0, t0);
+                    t1 = fmaf(bm1[r], s0, t1);
+                    t2 = fmaf(bm0[r], s1, t2);
+                    t3 = fmaf(bm1[r], s1, t3);
                 }
+                acc[mt][r][0] = fmaf(ad0, t0, acc[mt][r][0]);
+                acc[mt][r][1] = fmaf(ad0, t1, acc[mt][r][1]);
+                acc[mt][r][2] = fmaf(ad1, t2, acc[mt][r][2]);
+                acc[mt][r][3] = fmaf(ad1, t3, acc[mt][r][3]);
             }
         }
         if constexpr (MT > 1) {
@@ -1461,11 +1499,13 @@ __device__ __forceinline__ void v2_mma_step(const uint8_t* aq_ptr0, const float*
     }
 }
 
-template <int WT, int HALF, int SL, int MT, int NR, int AlignMode>
+template <int WT, int HALF, int SL, int MT, int NR, int AlignMode, bool PredecodeScales>
 __device__ __forceinline__ void v2_sub_step(const uint8_t* aq_st, const float* am_st, const uint8_t* b_st,
-                                            const int (&bp_off)[NR], const uint32_t (&kv)[4], int warp_rows,
+                                            const int (&bp_off)[NR], const uint32_t (&kv)[4],
+                                            const float* warp_sbd, int warp_rows,
                                             int warp_m, int group, int tig, int lane, int a_row, int a_col,
                                             int shfl_c0, int shfl_c1, float (&acc)[MT][NR][4]) {
+    constexpr int kWarpRows = NR * 8;
     const uint8_t* aq_ptr0 = aq_st + v2_sw_a(warp_m * (MT * 16) + a_row, SL * 32 + a_col);
     uint32_t af[4];
     ldsm4(af, aq_ptr0);
@@ -1476,14 +1516,14 @@ __device__ __forceinline__ void v2_sub_step(const uint8_t* aq_st, const float* a
         const int bpo = bp_off[r];
         if constexpr (WT == T_Q8_0) {
             const int sb_off = bpo + SL * 34;
-            float bd_self;
+            float bd_self = 0.0f;
             if constexpr (AlignMode == 0 && (SL & 1) == 1) {
-                bd_self = half_at(*reinterpret_cast<const uint16_t*>(b_st + sb_off));
+                if constexpr (!PredecodeScales) bd_self = half_at(*reinterpret_cast<const uint16_t*>(b_st + sb_off));
                 v2_load_pair_u32<0>(b_st, sb_off + 2, tig, lane, b0[r], b1[r]);
             } else if constexpr (AlignMode == 0 && (SL & 1) == 0) {
                 const uint32_t u0 = *reinterpret_cast<const uint32_t*>(b_st + sb_off + (tig << 2));
                 const uint32_t u1 = *reinterpret_cast<const uint32_t*>(b_st + sb_off + 16 + (tig << 2));
-                bd_self = half_at(u0);
+                if constexpr (!PredecodeScales) bd_self = half_at(u0);
                 uint32_t tail = 0;
                 if (tig == 3) tail = *reinterpret_cast<const uint16_t*>(b_st + sb_off + 32);
                 const int next_lane = (lane & ~3) + ((tig + 1) & 3);
@@ -1492,11 +1532,17 @@ __device__ __forceinline__ void v2_sub_step(const uint8_t* aq_st, const float* a
                 b0[r] = __funnelshift_r(u0, n0, 16);
                 b1[r] = __funnelshift_r(u1, (tig < 3) ? n1_shfl : tail, 16);
             } else {
-                bd_self = half_at(*reinterpret_cast<const uint16_t*>(b_st + sb_off));
+                if constexpr (!PredecodeScales) bd_self = half_at(*reinterpret_cast<const uint16_t*>(b_st + sb_off));
                 v2_load_pair_u32<2>(b_st, sb_off + 2, tig, lane, b0[r], b1[r]);
             }
-            bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
-            bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+            if constexpr (PredecodeScales) {
+                const float2 bdv = *reinterpret_cast<const float2*>(warp_sbd + SL * kWarpRows + r * 8 + 2 * tig);
+                bd0[r] = bdv.x;
+                bd1[r] = bdv.y;
+            } else {
+                bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
+                bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+            }
             bm0[r] = 0.0f; bm1[r] = 0.0f;
         } else if constexpr (WT == T_IQ4_NL) {
             const int sb_off = bpo + SL * 18;
@@ -1525,32 +1571,73 @@ __device__ __forceinline__ void v2_sub_step(const uint8_t* aq_st, const float* a
     v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, SL, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
 }
 
-template <int WT, int HALF, int MT, int NR, int AlignMode>
+template <int WT, int HALF, int MT, int NR, int AlignMode, bool PredecodeScales>
 __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const float* am_st, const uint8_t* b_st,
-                                                const int (&bp_off)[NR], const uint32_t (&kv)[4],
-                                                const uint32_t* s_grid, int warp_rows,
+                                                const int (&bp_off)[NR], int lane_bpo, float* warp_sbd,
+                                                const uint32_t (&kv)[4], const uint32_t* s_grid, int warp_rows,
                                                 int warp_m, int group, int tig, int lane, int a_row, int a_col,
                                                 int shfl_c0, int shfl_c1, float (&acc)[MT][NR][4]) {
     (void) s_grid;
+    (void) lane_bpo;
+    (void) warp_sbd;
+    constexpr int kWarpRows = NR * 8;
     if constexpr (WT == T_Q4_K || WT == T_Q5_K) {
-        // Pair-reused qs (50% fewer qs SMEM loads) + hoisted d/m/scales/qh per half
+        // Pair-reused qs (50% fewer qs SMEM loads) + either per-warp SMEM pre-decoded scales (0 shfl_sync, -20 regs)
+        // or hoisted d/m/scales in registers; qh hoisted once per half for Q5_K.
         constexpr int qs_base = (WT == T_Q4_K) ? 16 : 48;
-        float d_val[NR], m_val[NR];
-        uint32_t sc0[NR], sc1[NR], sc2[NR];
+        float* warp_sbm = PredecodeScales ? (warp_sbd + 4 * kWarpRows) : nullptr;
+        float d_val[PredecodeScales ? 1 : NR];
+        float m_val[PredecodeScales ? 1 : NR];
+        uint32_t sc0[PredecodeScales ? 1 : NR];
+        uint32_t sc1[PredecodeScales ? 1 : NR];
+        uint32_t sc2[PredecodeScales ? 1 : NR];
         uint32_t wh0[NR], wh1[NR];
+        if constexpr (PredecodeScales) {
+            if (lane < kWarpRows) {
+                const uint32_t dd = v2_load_u32<AlignMode>(b_st, lane_bpo);
+                const float dv = half_at(dd);
+                const float mv = half_at(dd >> 16);
+                const uint32_t s0w = v2_load_u32<AlignMode>(b_st, lane_bpo + 4);
+                const uint32_t s1w = v2_load_u32<AlignMode>(b_st, lane_bpo + 8);
+                const uint32_t s2w = (HALF == 1) ? v2_load_u32<AlignMode>(b_st, lane_bpo + 12) : 0u;
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const int bpo = bp_off[r];
-            const uint32_t dd = v2_load_u32<AlignMode>(b_st, bpo);
-            d_val[r] = half_at(dd);
-            m_val[r] = half_at(dd >> 16);
-            sc0[r] = v2_load_u32<AlignMode>(b_st, bpo + 4);
-            sc1[r] = v2_load_u32<AlignMode>(b_st, bpo + 8);
-            sc2[r] = (HALF == 1) ? v2_load_u32<AlignMode>(b_st, bpo + 12) : 0u;
+                for (int sl = 0; sl < 4; ++sl) {
+                    const int sh = sl << 3;
+                    uint32_t sc_i, mn_i;
+                    if constexpr (HALF == 0) {
+                        sc_i = (s0w >> sh) & 63u;
+                        mn_i = (s1w >> sh) & 63u;
+                    } else {
+                        const uint32_t s8 = (s2w >> sh) & 0xFFu;
+                        sc_i = (s8 & 0xFu) | (((s0w >> (sh + 6)) & 3u) << 4);
+                        mn_i = (s8 >> 4) | (((s1w >> (sh + 6)) & 3u) << 4);
+                    }
+                    warp_sbd[sl * kWarpRows + lane] = dv * (float) sc_i;
+                    warp_sbm[sl * kWarpRows + lane] = -(mv * (float) mn_i);
+                }
+            }
+            __syncwarp();
             if constexpr (WT == T_Q5_K) {
-                v2_load_pair_u32<AlignMode>(b_st, bpo + 16, tig, lane, wh0[r], wh1[r]);
-            } else {
-                wh0[r] = 0; wh1[r] = 0;
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    v2_load_pair_u32<AlignMode>(b_st, bp_off[r] + 16, tig, lane, wh0[r], wh1[r]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int bpo = bp_off[r];
+                const uint32_t dd = v2_load_u32<AlignMode>(b_st, bpo);
+                d_val[r] = half_at(dd);
+                m_val[r] = half_at(dd >> 16);
+                sc0[r] = v2_load_u32<AlignMode>(b_st, bpo + 4);
+                sc1[r] = v2_load_u32<AlignMode>(b_st, bpo + 8);
+                sc2[r] = (HALF == 1) ? v2_load_u32<AlignMode>(b_st, bpo + 12) : 0u;
+                if constexpr (WT == T_Q5_K) {
+                    v2_load_pair_u32<AlignMode>(b_st, bpo + 16, tig, lane, wh0[r], wh1[r]);
+                } else {
+                    wh0[r] = 0; wh1[r] = 0;
+                }
             }
         }
 #pragma unroll 1
@@ -1576,21 +1663,28 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
                     v1 |= ((wh1[r] >> s0) & 0x01010101u) << 4;
                 }
                 b0[r] = v0; b1[r] = v1;
-                uint32_t sc_i, mn_i;
-                if constexpr (HALF == 0) {
-                    sc_i = (sc0[r] >> sh0) & 63u;
-                    mn_i = (sc1[r] >> sh0) & 63u;
+                if constexpr (PredecodeScales) {
+                    const float2 bdv = *reinterpret_cast<const float2*>(warp_sbd + sl0 * kWarpRows + r * 8 + 2 * tig);
+                    const float2 bmv = *reinterpret_cast<const float2*>(warp_sbm + sl0 * kWarpRows + r * 8 + 2 * tig);
+                    bd0[r] = bdv.x; bd1[r] = bdv.y;
+                    bm0[r] = bmv.x; bm1[r] = bmv.y;
                 } else {
-                    const uint32_t s8 = (sc2[r] >> sh0) & 0xFFu;
-                    sc_i = (s8 & 0xFu) | (((sc0[r] >> (sh0 + 6)) & 3u) << 4);
-                    mn_i = (s8 >> 4) | (((sc1[r] >> (sh0 + 6)) & 3u) << 4);
+                    uint32_t sc_i, mn_i;
+                    if constexpr (HALF == 0) {
+                        sc_i = (sc0[r] >> sh0) & 63u;
+                        mn_i = (sc1[r] >> sh0) & 63u;
+                    } else {
+                        const uint32_t s8 = (sc2[r] >> sh0) & 0xFFu;
+                        sc_i = (s8 & 0xFu) | (((sc0[r] >> (sh0 + 6)) & 3u) << 4);
+                        mn_i = (s8 >> 4) | (((sc1[r] >> (sh0 + 6)) & 3u) << 4);
+                    }
+                    const float bd_self = d_val[r] * (float) sc_i;
+                    const float bm_self = -(m_val[r] * (float) mn_i);
+                    bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
+                    bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+                    bm0[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c0);
+                    bm1[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c1);
                 }
-                const float bd_self = d_val[r] * (float) sc_i;
-                const float bm_self = -(m_val[r] * (float) mn_i);
-                bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
-                bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
-                bm0[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c0);
-                bm1[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c1);
             }
             v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl0, warp_rows, warp_m, group, af0, b0, b1, bd0, bd1, bm0, bm1, acc);
             const int sl1 = sl0 + 1;
@@ -1608,21 +1702,28 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
                     v1 |= ((wh1[r] >> s1) & 0x01010101u) << 4;
                 }
                 b0[r] = v0; b1[r] = v1;
-                uint32_t sc_i, mn_i;
-                if constexpr (HALF == 0) {
-                    sc_i = (sc0[r] >> sh1) & 63u;
-                    mn_i = (sc1[r] >> sh1) & 63u;
+                if constexpr (PredecodeScales) {
+                    const float2 bdv = *reinterpret_cast<const float2*>(warp_sbd + sl1 * kWarpRows + r * 8 + 2 * tig);
+                    const float2 bmv = *reinterpret_cast<const float2*>(warp_sbm + sl1 * kWarpRows + r * 8 + 2 * tig);
+                    bd0[r] = bdv.x; bd1[r] = bdv.y;
+                    bm0[r] = bmv.x; bm1[r] = bmv.y;
                 } else {
-                    const uint32_t s8 = (sc2[r] >> sh1) & 0xFFu;
-                    sc_i = (s8 & 0xFu) | (((sc0[r] >> (sh1 + 6)) & 3u) << 4);
-                    mn_i = (s8 >> 4) | (((sc1[r] >> (sh1 + 6)) & 3u) << 4);
+                    uint32_t sc_i, mn_i;
+                    if constexpr (HALF == 0) {
+                        sc_i = (sc0[r] >> sh1) & 63u;
+                        mn_i = (sc1[r] >> sh1) & 63u;
+                    } else {
+                        const uint32_t s8 = (sc2[r] >> sh1) & 0xFFu;
+                        sc_i = (s8 & 0xFu) | (((sc0[r] >> (sh1 + 6)) & 3u) << 4);
+                        mn_i = (s8 >> 4) | (((sc1[r] >> (sh1 + 6)) & 3u) << 4);
+                    }
+                    const float bd_self = d_val[r] * (float) sc_i;
+                    const float bm_self = -(m_val[r] * (float) mn_i);
+                    bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
+                    bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+                    bm0[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c0);
+                    bm1[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c1);
                 }
-                const float bd_self = d_val[r] * (float) sc_i;
-                const float bm_self = -(m_val[r] * (float) mn_i);
-                bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
-                bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
-                bm0[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c0);
-                bm1[r] = __shfl_sync(0xffffffffu, bm_self, shfl_c1);
             }
             v2_mma_step<WT, MT, NR>(aq_ptr1, am_st, sl1, warp_rows, warp_m, group, af1, b0, b1, bd0, bd1, bm0, bm1, acc);
         }
@@ -1668,16 +1769,32 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
             v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
         }
     } else if constexpr (WT == T_IQ4_XS) {
-        // Hoisted d, scales_h, scales_l once per half
-        float d_val[NR];
-        uint32_t sh_val[NR], sl_val[NR];
+        float d_val[PredecodeScales ? 1 : NR];
+        uint32_t sh_val[PredecodeScales ? 1 : NR];
+        uint32_t sl_val[PredecodeScales ? 1 : NR];
+        if constexpr (PredecodeScales) {
+            if (lane < kWarpRows) {
+                const uint32_t hdr = v2_load_u32<AlignMode>(b_st, lane_bpo);
+                const float dv = half_at(hdr);
+                const uint32_t shv = hdr >> 16;
+                const uint32_t slv = v2_load_u32<AlignMode>(b_st, lane_bpo + 4);
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const int bpo = bp_off[r];
-            const uint32_t hdr = v2_load_u32<AlignMode>(b_st, bpo);
-            d_val[r] = half_at(hdr);
-            sh_val[r] = hdr >> 16;
-            sl_val[r] = v2_load_u32<AlignMode>(b_st, bpo + 4);
+                for (int sl = 0; sl < 4; ++sl) {
+                    const int S = HALF * 4 + sl;
+                    const uint32_t ls = ((slv >> (4 * S)) & 15u) | (((shv >> (2 * S)) & 3u) << 4);
+                    warp_sbd[sl * kWarpRows + lane] = dv * (float) ((int) ls - 32);
+                }
+            }
+            __syncwarp();
+        } else {
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int bpo = bp_off[r];
+                const uint32_t hdr = v2_load_u32<AlignMode>(b_st, bpo);
+                d_val[r] = half_at(hdr);
+                sh_val[r] = hdr >> 16;
+                sl_val[r] = v2_load_u32<AlignMode>(b_st, bpo + 4);
+            }
         }
 #pragma unroll
         for (int sl = 0; sl < 4; ++sl) {
@@ -1691,10 +1808,15 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
             for (int r = 0; r < NR; ++r) {
                 const uint32_t q4 = v2_load_u32<AlignMode>(b_st, bp_off[r] + 8 + 16 * S + (tig << 2));
                 table16(q4, kv, b0[r], b1[r]);
-                const uint32_t ls = ((sl_val[r] >> (4 * S)) & 15u) | (((sh_val[r] >> (2 * S)) & 3u) << 4);
-                const float bd_self = d_val[r] * (float) ((int) ls - 32);
-                bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
-                bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+                if constexpr (PredecodeScales) {
+                    const float2 bdv = *reinterpret_cast<const float2*>(warp_sbd + sl * kWarpRows + r * 8 + 2 * tig);
+                    bd0[r] = bdv.x; bd1[r] = bdv.y;
+                } else {
+                    const uint32_t ls = ((sl_val[r] >> (4 * S)) & 15u) | (((sh_val[r] >> (2 * S)) & 3u) << 4);
+                    const float bd_self = d_val[r] * (float) ((int) ls - 32);
+                    bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
+                    bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+                }
                 bm0[r] = 0.0f; bm1[r] = 0.0f;
             }
             v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
@@ -1744,38 +1866,47 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
             v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
         }
     } else {
-        v2_sub_step<WT, HALF, 0, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-        v2_sub_step<WT, HALF, 1, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-        v2_sub_step<WT, HALF, 2, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-        v2_sub_step<WT, HALF, 3, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+        if constexpr (WT == T_Q8_0 && PredecodeScales) {
+            if (lane < kWarpRows) {
+#pragma unroll
+                for (int sl = 0; sl < 4; ++sl) {
+                    warp_sbd[sl * kWarpRows + lane] = half_at(*reinterpret_cast<const uint16_t*>(b_st + lane_bpo + sl * 34));
+                }
+            }
+            __syncwarp();
+        }
+        v2_sub_step<WT, HALF, 0, MT, NR, AlignMode, PredecodeScales>(aq_st, am_st, b_st, bp_off, kv, warp_sbd, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+        v2_sub_step<WT, HALF, 1, MT, NR, AlignMode, PredecodeScales>(aq_st, am_st, b_st, bp_off, kv, warp_sbd, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+        v2_sub_step<WT, HALF, 2, MT, NR, AlignMode, PredecodeScales>(aq_st, am_st, b_st, bp_off, kv, warp_sbd, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+        v2_sub_step<WT, HALF, 3, MT, NR, AlignMode, PredecodeScales>(aq_st, am_st, b_st, bp_off, kv, warp_sbd, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
     }
 }
 
-template <int WT, int HALF, int MT, int NR>
+template <int WT, int HALF, int MT, int NR, bool PredecodeScales>
 __device__ __forceinline__ void v2_dispatch_half(bool align4_ok, int kb_idx, int warp_rows,
                                                  const uint8_t* aq_p, const float* am_p, const uint8_t* b_p,
-                                                 const int (&bp_off)[NR], const uint32_t (&kv)[4],
-                                                 const uint32_t* s_grid,
+                                                 const int (&bp_off)[NR], int lane_bpo, float* warp_sbd,
+                                                 const uint32_t (&kv)[4], const uint32_t* s_grid,
                                                  int warp_m, int group, int tig, int lane, int a_row, int a_col,
                                                  int shfl_c0, int shfl_c1, float (&acc)[MT][NR][4]) {
     if constexpr (WT == T_Q6_K) {
         if (align4_ok && ((kb_idx & 1) == 0)) {
-            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 0, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else if (align4_ok) {
-            v2_compute_half<WT, HALF, MT, NR, 1>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 1, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else {
-            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 2, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         }
     } else if constexpr (WT == T_IQ3_S) {
         (void) align4_ok;
         (void) kb_idx;
-        v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+        v2_compute_half<WT, HALF, MT, NR, 2, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
     } else {
         (void) kb_idx;
         if (align4_ok) {
-            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 0, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else {
-            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 2, PredecodeScales>(aq_p, am_p, b_p, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         }
     }
 }
@@ -1802,32 +1933,29 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
     constexpr int kStride = v2_b_stride<WT, CompactB>();
     constexpr bool kHasMin = V2Traits<WT>::kHasMin;
     constexpr int kMF = V2Traits<WT>::kMetaFloats;
+    constexpr bool kPredecodeScales = v2_use_predecode_scales<WT, BT, BN, CompactB>();
+    constexpr int kWarpRows = NR * 8;
     static_assert(K_DIM % kBK_W == 0, "K_DIM must be a multiple of weight super-block");
     static_assert((GU ? 2 * N_FF : N_EMBD) % BN == 0, "output dim must be a multiple of BN");
 
-    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
-    const int w = (int) blockIdx.x;
-    if (w >= nwork) return;
-    const int2 tl = tb.tiles[t0 + w / NFB];
-    const int fb = w % NFB, e = tl.x, row0 = tl.y;
-    if constexpr (BT > kTileRows) {
-        if ((row0 - tb.off[e]) % BT != 0) return;
-    }
-    const int nrows = min(BT, tb.off[e + 1] - row0);
-    if (nrows <= 0) return;
-    const uint8_t* blob = b.blob[e - b.e0];
-    if (blob == nullptr) return;
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int ntiles = t1 - t0;
+    if (ntiles <= 0) return;
 
     constexpr size_t kAQStage = (size_t) BT * kV2BK;
     constexpr size_t kAMStage = (size_t) BT * kMF * 4;
     constexpr size_t kBStage = (size_t) BN * kStride;
+    constexpr size_t kSrowBytes = ((size_t) BT * 4 + 15) / 16 * 16;
+    constexpr size_t kGridBytes = (WT == T_IQ3_S) ? (512 * 4) : 0;
 
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* aq_base = smem;
     float* am_base = reinterpret_cast<float*>(aq_base + NST_A * kAQStage);
     uint8_t* b_base = reinterpret_cast<uint8_t*>(am_base) + NST_A * kAMStage;
     int* srow = reinterpret_cast<int*>(b_base + NST_B * kBStage);
-    uint32_t* s_grid = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(srow) + (((size_t) BT * 4 + 15) / 16 * 16));
+    uint32_t* s_grid = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(srow) + kSrowBytes);
+    float* s_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_grid) + kGridBytes);
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -1839,16 +1967,12 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
     const int a_col = (lane >> 4) * 16;
     const int shfl_c0 = (2 * tig) * 4;
     const int shfl_c1 = (2 * tig + 1) * 4;
+    float* warp_sbd = kPredecodeScales ? (s_scales + warp * (4 * kWarpRows * (kHasMin ? 2 : 1))) : nullptr;
 
-    if (tid < BT) {
-        const int r = row0 + min(tid, nrows - 1);
-        srow[tid] = GU ? src[r] : r;
-    }
     if constexpr (WT == T_IQ3_S) {
 #pragma unroll
         for (int i = tid; i < 512; i += NT) s_grid[i] = iq3s_grid[i];
     }
-    __syncthreads();
 
     uint32_t kv[4] = {0, 0, 0, 0};
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
@@ -1856,400 +1980,455 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
 
-    int row_shift[NR];
-#pragma unroll
-    for (int r = 0; r < NR; ++r) {
-        const int rl = warp_n * (NR * 8) + r * 8 + group;
-        const uint8_t* rp = GU
-            ? blob + ((rl & 1) ? geo.up_off : 0) + (size_t) (fb * (BN / 2) + (rl >> 1)) * geo.gu_row
-            : blob + geo.down_off + (size_t) (fb * BN + rl) * geo.d_row;
-        row_shift[r] = (int) ((uintptr_t) rp & 15u);
-    }
-
-    const bool align4_ok = (((uintptr_t) blob | (GU ? (geo.gu_row | geo.up_off) : (geo.d_row | geo.down_off))) & 3u) == 0u;
-
-    auto load_a = [&](int ast, int kt) {
-        uint8_t* aq_st = aq_base + (size_t) ast * kAQStage;
-        uint8_t* am_st = reinterpret_cast<uint8_t*>(am_base) + (size_t) ast * kAMStage;
-        const size_t k_off = (size_t) (2 * kt) * AB;
-        constexpr int kCodeIters = (BT * 8) / NT;
-#pragma unroll
-        for (int i = 0; i < kCodeIters; ++i) {
-            const int q = tid + i * NT;
-            const int r = q >> 3, c8 = q & 7;
-            if (r < nrows) {
-                const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) (c8 >> 2) * AB + (c8 & 3) * 16;
-                cp16(aq_st + v2_sw_a(r, c8 * 16), src_p);
-            }
-        }
-        if constexpr (BT * 2 == NT) {
-            const int r = tid >> 1, h = tid & 1;
-            if (r < nrows) {
-                const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) h * AB + 64;
-                if constexpr (kHasMin) cp16(am_st + (r * 2 + h) * 16, src_p);
-                else cp8(am_st + (r * 2 + h) * 8, src_p);
-            }
-        } else if (tid < BT * 2) {
-            const int r = tid >> 1, h = tid & 1;
-            if (r < nrows) {
-                const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) h * AB + 64;
-                if constexpr (kHasMin) cp16(am_st + (r * 2 + h) * 16, src_p);
-                else cp8(am_st + (r * 2 + h) * 8, src_p);
-            }
-        }
-    };
-
     const int b_sub8 = tid & 7;
     const int b_row0 = tid >> 3;
     constexpr int kBRowStep = NT >> 3;  // 16 rows/iter for NT=128, 32 rows/iter for NT=256 (always even!)
-    const uint8_t* b_rp0 = GU
-        ? blob + ((b_row0 & 1) ? geo.up_off : 0) + (size_t) (fb * (BN / 2) + (b_row0 >> 1)) * geo.gu_row
-        : blob + geo.down_off + (size_t) (fb * BN + b_row0) * geo.d_row;
     const size_t b_rp_step = GU ? (size_t) (kBRowStep >> 1) * geo.gu_row : (size_t) kBRowStep * geo.d_row;
 
-    auto load_b = [&](int bst, int kb_idx) {
-        uint8_t* dst_r = b_base + (size_t) bst * kBStage + (size_t) b_row0 * kStride;
-        const uint8_t* src_p = b_rp0 + (size_t) kb_idx * kWBytes;
-        constexpr int kBIters = BN / kBRowStep;
-#pragma unroll 1
-        for (int bi = 0; bi < kBIters; ++bi) {
-            const uint8_t* base_p = (const uint8_t*) ((uintptr_t) src_p & ~(uintptr_t) 15);
-            const uint8_t* end_p = src_p + kWBytes;
-            if constexpr (kChunks <= 8) {
-                if (b_sub8 < kChunks) {
-                    const uint8_t* cs = base_p + b_sub8 * 16;
-                    if (cs < end_p) cp16(dst_r + b_sub8 * 16, cs);
-                }
-            } else {
-                // First 8 chunks (128 B) are always in-bounds for kWBytes >= 136 -> branchless 128B-coalesced cp.async
-                cp16(dst_r + b_sub8 * 16, base_p + b_sub8 * 16);
-                if (b_sub8 < kChunks - 8) {
-                    const uint8_t* cs = base_p + (b_sub8 + 8) * 16;
-                    if (cs < end_p) cp16(dst_r + (b_sub8 + 8) * 16, cs);
-                }
+    // Persistent CTA work loop: eliminates ~88% dead CTA launches and guarantees exact ±1 load balance for BT=128.
+    int cur_ti = t0;
+    int cur_valid = -1;
+    int2 cur_tl = make_int2(0, 0);
+    bool first_item = true;
+    for (int item = (int) blockIdx.x; ; item += (int) gridDim.x) {
+        const int want_vt = item / NFB;
+        const int fb = item - want_vt * NFB;
+        int2 tl;
+        if constexpr (BT > kTileRows) {
+            while (cur_valid < want_vt && cur_ti < t1) {
+                const int2 cand = tb.tiles[cur_ti++];
+                if ((cand.y - tb.off[cand.x]) % BT != 0) continue;
+                ++cur_valid;
+                cur_tl = cand;
             }
-            src_p += b_rp_step;
-            dst_r += (size_t) kBRowStep * kStride;
-        }
-    };
-
-    float acc[MT][NR][4];
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int r = 0; r < NR; ++r)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) acc[mt][r][q] = 0.0f;
-
-    const int warp_rows = nrows - warp_m * (MT * 16);
-    const bool warp_active = warp_rows > 0;
-
-    if constexpr (kBK_W == 256) {
-        constexpr int nkb = K_DIM / 256;
-        const uint8_t* aq0 = aq_base;
-        const uint8_t* aq1 = (NST_A >= 2) ? (aq_base + kAQStage) : aq_base;
-        const float* am0 = am_base;
-        const float* am1 = (NST_A >= 2) ? reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + kAMStage) : am_base;
-        if constexpr (NST_A == 1 && NST_B >= 2) {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kb = 0; kb < nkb; ++kb) {
-                const int bst = kb & 1;
-                const bool has_next = (kb + 1 < nkb);
-                const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
-                cp_wait<0>();
-                __syncthreads();
-
-                int bp_off[NR];
-                const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                for (int r = 0; r < NR; ++r) {
-                    const int rl = warp_n * (NR * 8) + r * 8 + group;
-                    bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                __syncthreads();
-
-                load_a(0, 2 * kb + 1);
-                cp_commit();
-                if (has_next) {
-                    load_b(bst ^ 1, kb + 1);
-                    cp_commit();
-                    cp_wait<1>();
-                } else {
-                    cp_wait<0>();
-                }
-                __syncthreads();
-
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                if (has_next) {
-                    __syncthreads();
-                    load_a(0, 2 * kb + 2);
-                    cp_commit();
-                }
-            }
-        } else if constexpr (NST_B >= 2) {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kb = 0; kb < nkb; ++kb) {
-                const int bst = kb & 1;
-                const bool has_next = (kb + 1 < nkb);
-                const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
-                load_a(1, 2 * kb + 1);
-                if (has_next) load_b(bst ^ 1, kb + 1);
-                cp_commit();
-                cp_wait<1>();
-                __syncthreads();
-
-                int bp_off[NR];
-                const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                for (int r = 0; r < NR; ++r) {
-                    const int rl = warp_n * (NR * 8) + r * 8 + group;
-                    bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                __syncthreads();
-
-                if (has_next) {
-                    load_a(0, 2 * kb + 2);
-                    cp_commit();
-                    cp_wait<1>();
-                } else {
-                    cp_wait<0>();
-                }
-                __syncthreads();
-
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                if (has_next) __syncthreads();
-            }
+            if (cur_valid < want_vt) break;
+            tl = cur_tl;
         } else {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kb = 0; kb < nkb; ++kb) {
-                const bool has_next = (kb + 1 < nkb);
-                load_a(1, 2 * kb + 1);
-                cp_commit();
-                cp_wait<1>();
-                __syncthreads();
-
-                int bp_off[NR];
-                const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                for (int r = 0; r < NR; ++r) {
-                    const int rl = warp_n * (NR * 8) + r * 8 + group;
-                    bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-
-                cp_wait<0>();
-                __syncthreads();
-                if (has_next) {
-                    load_a(0, 2 * kb + 2);
-                    cp_commit();
-                }
-
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-
-                if (has_next) {
-                    __syncthreads();
-                    load_b(0, kb + 1);
-                    cp_commit();
-                }
-            }
+            if (want_vt >= ntiles) break;
+            tl = tb.tiles[t0 + want_vt];
         }
-    } else {
-        // kBK_W == 128 (Q8_0, IQ4_NL)
-        constexpr int nkt = K_DIM / 128;
-        if constexpr (NST_A == 1 && NST_B >= 2) {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kt = 0; kt < nkt; ++kt) {
-                const int bst = kt & 1;
-                const bool has_next = (kt + 1 < nkt);
-                cp_wait<0>();
-                __syncthreads();
+        const int e = tl.x, row0 = tl.y;
+        const int nrows = min(BT, tb.off[e + 1] - row0);
+        if (nrows <= 0) continue;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
 
-                if (has_next) {
-                    load_b(bst ^ 1, kt + 1);
-                    cp_commit();
-                }
-                if (warp_active) {
-                    int bp_off[NR];
-                    const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                    for (int r = 0; r < NR; ++r) {
-                        const int rl = warp_n * (NR * 8) + r * 8 + group;
-                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                    }
-                    const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_base, am_base, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                }
-                if (has_next) {
-                    __syncthreads();
-                    load_a(0, kt + 1);
-                    cp_commit();
-                }
-            }
-        } else if constexpr (NST_B >= 2) {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kt = 0; kt < nkt; ++kt) {
-                const int st = kt & 1;
-                const bool has_next = (kt + 1 < nkt);
-                if (has_next) {
-                    load_a(st ^ 1, kt + 1);
-                    load_b(st ^ 1, kt + 1);
-                    cp_commit();
-                    cp_wait<1>();
-                } else {
-                    cp_wait<0>();
-                }
-                __syncthreads();
+        if (!first_item) __syncthreads();
+        first_item = false;
 
-                if (warp_active) {
-                    int bp_off[NR];
-                    const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                    for (int r = 0; r < NR; ++r) {
-                        const int rl = warp_n * (NR * 8) + r * 8 + group;
-                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                    }
-                    const uint8_t* aq_cur = aq_base + (size_t) st * kAQStage;
-                    const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) st * kAMStage);
-                    const uint8_t* b_cur = b_base + (size_t) st * kBStage;
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                }
-                if (has_next) __syncthreads();
-            }
-        } else {
-            load_a(0, 0);
-            load_b(0, 0);
-            cp_commit();
-            for (int kt = 0; kt < nkt; ++kt) {
-                const int ast = kt & 1;
-                const bool has_next = (kt + 1 < nkt);
-                if (has_next) {
-                    load_a(ast ^ 1, kt + 1);
-                    cp_commit();
-                    cp_wait<1>();
-                } else {
-                    cp_wait<0>();
-                }
-                __syncthreads();
-
-                if (warp_active) {
-                    int bp_off[NR];
-                    const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
-#pragma unroll
-                    for (int r = 0; r < NR; ++r) {
-                        const int rl = warp_n * (NR * 8) + r * 8 + group;
-                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
-                    }
-                    const uint8_t* aq_cur = aq_base + (size_t) ast * kAQStage;
-                    const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) ast * kAMStage);
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
-                }
-                if (has_next) {
-                    __syncthreads();
-                    load_b(0, kt + 1);
-                    cp_commit();
-                }
-            }
-        }
-    }
-
-    if constexpr (GU) {
-        // Reuse smem as h_smem[BT][BN / 2]: SwiGLU in registers -> store -> quant32 per 8 lanes
-        __syncthreads();
-        float* h_smem = reinterpret_cast<float*>(smem);
-        constexpr int kFeat = BN / 2;  // 32 for BN=64, 64 for BN=128
-        if (warp_active) {
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const int ta = warp_m * (MT * 16) + mt * 16 + group;
-                const int tb = ta + 8;
-#pragma unroll
-                for (int r = 0; r < NR; ++r) {
-                    const int fl = warp_n * (NR * 4) + r * 4 + tig;
-                    if (ta < nrows) {
-                        const float gt = acc[mt][r][0], up = acc[mt][r][1];
-                        const float hv = gt / (1.0f + __expf(-gt)) * up;
-                        h_smem[ta * kFeat + fl] = isfinite(hv) ? hv : 0.0f;
-                    }
-                    if (tb < nrows) {
-                        const float gt = acc[mt][r][2], up = acc[mt][r][3];
-                        const float hv = gt / (1.0f + __expf(-gt)) * up;
-                        h_smem[tb * kFeat + fl] = isfinite(hv) ? hv : 0.0f;
-                    }
-                }
-            }
+        if (tid < BT) {
+            const int r = row0 + min(tid, nrows - 1);
+            srow[tid] = GU ? src[r] : r;
         }
         __syncthreads();
-        // 8 consecutive lanes quantize one 32-feature block (4 floats/lane) -> coalesced 32B stores
-        const int sub = tid & 7;
-        constexpr int kBlocksPerRow = kFeat / 32;  // 1 for BN=64, 2 for BN=128
-        constexpr int kBlkStride = NT >> 3;        // 16 for NT=128, 32 for NT=256
-        for (int blk = tid >> 3; blk < BT * kBlocksPerRow; blk += kBlkStride) {
-            const int r = (kBlocksPerRow == 1) ? blk : (blk >> 1);
-            const int hh_local = (kBlocksPerRow == 1) ? 0 : (blk & 1);
-            const bool valid = (r < nrows);
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (valid) v = *reinterpret_cast<const float4*>(h_smem + r * kFeat + hh_local * 32 + sub * 4);
-            float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
-            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-            const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
-            const int q0 = __float2int_rn(v.x * inv);
-            const int q1 = __float2int_rn(v.y * inv);
-            const int q2 = __float2int_rn(v.z * inv);
-            const int q3 = __float2int_rn(v.w * inv);
-            int cs = (q0 + q1) + (q2 + q3);
-            cs += __shfl_xor_sync(0xffffffffu, cs, 4);
-            cs += __shfl_xor_sync(0xffffffffu, cs, 2);
-            cs += __shfl_xor_sync(0xffffffffu, cs, 1);
-            if (valid) {
-                const int blk64 = (kBlocksPerRow == 1) ? (fb >> 1) : fb;
-                const int hh = (kBlocksPerRow == 1) ? (fb & 1) : hh_local;
-                uint8_t* o = out + (size_t) (row0 + r) * ((N_FF / 64) * AB) + (size_t) blk64 * AB;
-                const uint32_t packed = ((uint32_t) (uint8_t) (int8_t) q0) |
-                                        ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
-                                        ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
-                                        ((uint32_t) (uint8_t) (int8_t) q3 << 24);
-                *reinterpret_cast<uint32_t*>(o + 32 * hh + 4 * sub) = packed;
-                if (sub == 0) {
-                    *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
-                    if constexpr (kHasMin || (N_FF % 256 == 0)) {
-                        *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) cs;
-                    }
-                }
-            }
-        }
-    } else if (warp_active) {
-        const bool aligned_dm = ((N_EMBD & 1) == 0) && (((uintptr_t) dm & 7u) == 0u);
-        const int rbase = fb * BN;
+
+        int row_shift[NR];
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            const int col = rbase + warp_n * (NR * 8) + r * 8 + 2 * tig;
+            const int rl = warp_n * kWarpRows + r * 8 + group;
+            const uint8_t* rp = GU
+                ? blob + ((rl & 1) ? geo.up_off : 0) + (size_t) (fb * (BN / 2) + (rl >> 1)) * geo.gu_row
+                : blob + geo.down_off + (size_t) (fb * BN + rl) * geo.d_row;
+            row_shift[r] = (int) ((uintptr_t) rp & 15u);
+        }
+        int lane_row_shift = 0;
+        if constexpr (kPredecodeScales) {
+            if (lane < kWarpRows) {
+                const int rl = warp_n * kWarpRows + lane;
+                const uint8_t* rp = GU
+                    ? blob + ((rl & 1) ? geo.up_off : 0) + (size_t) (fb * (BN / 2) + (rl >> 1)) * geo.gu_row
+                    : blob + geo.down_off + (size_t) (fb * BN + rl) * geo.d_row;
+                lane_row_shift = (int) ((uintptr_t) rp & 15u);
+            }
+        }
+
+        const bool align4_ok = (((uintptr_t) blob | (GU ? (geo.gu_row | geo.up_off) : (geo.d_row | geo.down_off))) & 3u) == 0u;
+
+        auto load_a = [&](int ast, int kt) {
+            uint8_t* aq_st = aq_base + (size_t) ast * kAQStage;
+            uint8_t* am_st = reinterpret_cast<uint8_t*>(am_base) + (size_t) ast * kAMStage;
+            const size_t k_off = (size_t) (2 * kt) * AB;
+            constexpr int kCodeIters = (BT * 8) / NT;
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const int ta = warp_m * (MT * 16) + mt * 16 + group;
-                const int tb = ta + 8;
-                if (ta < nrows) {
-                    float* dst = dm + (size_t) (row0 + ta) * N_EMBD + col;
-                    if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][0], acc[mt][r][1]);
-                    else { dst[0] = acc[mt][r][0]; dst[1] = acc[mt][r][1]; }
+            for (int i = 0; i < kCodeIters; ++i) {
+                const int q = tid + i * NT;
+                const int r = q >> 3, c8 = q & 7;
+                if (r < nrows) {
+                    const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) (c8 >> 2) * AB + (c8 & 3) * 16;
+                    cp16(aq_st + v2_sw_a(r, c8 * 16), src_p);
                 }
-                if (tb < nrows) {
-                    float* dst = dm + (size_t) (row0 + tb) * N_EMBD + col;
-                    if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][2], acc[mt][r][3]);
-                    else { dst[0] = acc[mt][r][2]; dst[1] = acc[mt][r][3]; }
+            }
+            if constexpr (BT * 2 == NT) {
+                const int r = tid >> 1, h = tid & 1;
+                if (r < nrows) {
+                    const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) h * AB + 64;
+                    if constexpr (kHasMin) cp16(am_st + (r * 2 + h) * 16, src_p);
+                    else cp8(am_st + (r * 2 + h) * 8, src_p);
+                }
+            } else if (tid < BT * 2) {
+                const int r = tid >> 1, h = tid & 1;
+                if (r < nrows) {
+                    const uint8_t* src_p = act + (size_t) srow[r] * ACT_LD + k_off + (size_t) h * AB + 64;
+                    if constexpr (kHasMin) cp16(am_st + (r * 2 + h) * 16, src_p);
+                    else cp8(am_st + (r * 2 + h) * 8, src_p);
+                }
+            }
+        };
+
+        const uint8_t* b_rp0 = GU
+            ? blob + ((b_row0 & 1) ? geo.up_off : 0) + (size_t) (fb * (BN / 2) + (b_row0 >> 1)) * geo.gu_row
+            : blob + geo.down_off + (size_t) (fb * BN + b_row0) * geo.d_row;
+
+        auto load_b = [&](int bst, int kb_idx) {
+            uint8_t* dst_r = b_base + (size_t) bst * kBStage + (size_t) b_row0 * kStride;
+            const uint8_t* src_p = b_rp0 + (size_t) kb_idx * kWBytes;
+            constexpr int kBIters = BN / kBRowStep;
+#pragma unroll 1
+            for (int bi = 0; bi < kBIters; ++bi) {
+                const uint8_t* base_p = (const uint8_t*) ((uintptr_t) src_p & ~(uintptr_t) 15);
+                const uint8_t* end_p = src_p + kWBytes;
+                if constexpr (kChunks <= 8) {
+                    if (b_sub8 < kChunks) {
+                        const uint8_t* cs = base_p + b_sub8 * 16;
+                        if (cs < end_p) cp16(dst_r + b_sub8 * 16, cs);
+                    }
+                } else {
+                    // First 8 chunks (128 B) are always in-bounds for kWBytes >= 136 -> branchless 128B-coalesced cp.async
+                    cp16(dst_r + b_sub8 * 16, base_p + b_sub8 * 16);
+                    if (b_sub8 < kChunks - 8) {
+                        const uint8_t* cs = base_p + (b_sub8 + 8) * 16;
+                        if (cs < end_p) cp16(dst_r + (b_sub8 + 8) * 16, cs);
+                    }
+                }
+                src_p += b_rp_step;
+                dst_r += (size_t) kBRowStep * kStride;
+            }
+        };
+
+        float acc[MT][NR][4];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int r = 0; r < NR; ++r)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[mt][r][q] = 0.0f;
+
+        const int warp_rows = nrows - warp_m * (MT * 16);
+        const bool warp_active = warp_rows > 0;
+
+        if constexpr (kBK_W == 256) {
+            constexpr int nkb = K_DIM / 256;
+            const uint8_t* aq0 = aq_base;
+            const uint8_t* aq1 = (NST_A >= 2) ? (aq_base + kAQStage) : aq_base;
+            const float* am0 = am_base;
+            const float* am1 = (NST_A >= 2) ? reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + kAMStage) : am_base;
+            if constexpr (NST_A == 1 && NST_B >= 2) {
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const int bst = kb & 1;
+                    const bool has_next = (kb + 1 < nkb);
+                    const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
+                    cp_wait<0>();
+                    __syncthreads();
+
+                    int bp_off[NR];
+                    const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        const int rl = warp_n * kWarpRows + r * 8 + group;
+                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                    }
+                    const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                    if (warp_active) v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    __syncthreads();
+
+                    load_a(0, 2 * kb + 1);
+                    cp_commit();
+                    if (has_next) {
+                        load_b(bst ^ 1, kb + 1);
+                        cp_commit();
+                        cp_wait<1>();
+                    } else {
+                        cp_wait<0>();
+                    }
+                    __syncthreads();
+
+                    if (warp_active) v2_dispatch_half<WT, 1, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    if (has_next) {
+                        __syncthreads();
+                        load_a(0, 2 * kb + 2);
+                        cp_commit();
+                    }
+                }
+            } else if constexpr (NST_B >= 2) {
+                // 2-barrier full-overlap pipeline: A1 overlaps Half 0, B_{kb+1} overlaps BOTH Half 0 & Half 1, A0_{kb+1} overlaps Half 1.
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const int bst = kb & 1;
+                    const bool has_next = (kb + 1 < nkb);
+                    const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
+                    cp_wait<0>();
+                    __syncthreads();
+
+                    load_a(1, 2 * kb + 1);
+                    cp_commit();
+                    if (has_next) {
+                        load_b(bst ^ 1, kb + 1);
+                        cp_commit();
+                    }
+
+                    int bp_off[NR];
+                    const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        const int rl = warp_n * kWarpRows + r * 8 + group;
+                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                    }
+                    const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                    if (warp_active) v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+
+                    if (has_next) cp_wait<1>();
+                    else cp_wait<0>();
+                    __syncthreads();
+
+                    if (has_next) {
+                        load_a(0, 2 * kb + 2);
+                        cp_commit();
+                    }
+                    if (warp_active) v2_dispatch_half<WT, 1, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq1, am1, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                }
+            } else {
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const bool has_next = (kb + 1 < nkb);
+                    load_a(1, 2 * kb + 1);
+                    cp_commit();
+                    cp_wait<1>();
+                    __syncthreads();
+
+                    int bp_off[NR];
+                    const int k_sh = (int) (((uint32_t) kb * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        const int rl = warp_n * kWarpRows + r * 8 + group;
+                        bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                    }
+                    const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                    if (warp_active) v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq0, am0, b_base, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+
+                    cp_wait<0>();
+                    __syncthreads();
+                    if (has_next) {
+                        load_a(0, 2 * kb + 2);
+                        cp_commit();
+                    }
+
+                    if (warp_active) v2_dispatch_half<WT, 1, MT, NR, kPredecodeScales>(align4_ok, kb, warp_rows, aq1, am1, b_base, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+
+                    if (has_next) {
+                        __syncthreads();
+                        load_b(0, kb + 1);
+                        cp_commit();
+                    }
+                }
+            }
+        } else {
+            // kBK_W == 128 (Q8_0, IQ4_NL)
+            constexpr int nkt = K_DIM / 128;
+            if constexpr (NST_A == 1 && NST_B >= 2) {
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kt = 0; kt < nkt; ++kt) {
+                    const int bst = kt & 1;
+                    const bool has_next = (kt + 1 < nkt);
+                    cp_wait<0>();
+                    __syncthreads();
+
+                    if (has_next) {
+                        load_b(bst ^ 1, kt + 1);
+                        cp_commit();
+                    }
+                    if (warp_active) {
+                        int bp_off[NR];
+                        const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                        for (int r = 0; r < NR; ++r) {
+                            const int rl = warp_n * kWarpRows + r * 8 + group;
+                            bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                        }
+                        const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                        const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
+                        v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kt, warp_rows, aq_base, am_base, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    }
+                    if (has_next) {
+                        __syncthreads();
+                        load_a(0, kt + 1);
+                        cp_commit();
+                    }
+                }
+            } else if constexpr (NST_B >= 2) {
+                // 1-barrier full-overlap pipeline for kBK_W == 128 (A_{kt+1} + B_{kt+1} overlap compute of kt).
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kt = 0; kt < nkt; ++kt) {
+                    const int st = kt & 1;
+                    const bool has_next = (kt + 1 < nkt);
+                    cp_wait<0>();
+                    __syncthreads();
+
+                    if (has_next) {
+                        load_a(st ^ 1, kt + 1);
+                        load_b(st ^ 1, kt + 1);
+                        cp_commit();
+                    }
+                    if (warp_active) {
+                        int bp_off[NR];
+                        const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                        for (int r = 0; r < NR; ++r) {
+                            const int rl = warp_n * kWarpRows + r * 8 + group;
+                            bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                        }
+                        const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                        const uint8_t* aq_cur = aq_base + (size_t) st * kAQStage;
+                        const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) st * kAMStage);
+                        const uint8_t* b_cur = b_base + (size_t) st * kBStage;
+                        v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_cur, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    }
+                }
+            } else {
+                load_a(0, 0);
+                load_b(0, 0);
+                cp_commit();
+                for (int kt = 0; kt < nkt; ++kt) {
+                    const int ast = kt & 1;
+                    const bool has_next = (kt + 1 < nkt);
+                    if (has_next) {
+                        load_a(ast ^ 1, kt + 1);
+                        cp_commit();
+                        cp_wait<1>();
+                    } else {
+                        cp_wait<0>();
+                    }
+                    __syncthreads();
+
+                    if (warp_active) {
+                        int bp_off[NR];
+                        const int k_sh = (int) (((uint32_t) kt * (uint32_t) kWBytes) & 15u);
+#pragma unroll
+                        for (int r = 0; r < NR; ++r) {
+                            const int rl = warp_n * kWarpRows + r * 8 + group;
+                            bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
+                        }
+                        const int lane_bpo = (warp_n * kWarpRows + lane) * kStride + ((lane_row_shift + k_sh) & 15);
+                        const uint8_t* aq_cur = aq_base + (size_t) ast * kAQStage;
+                        const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) ast * kAMStage);
+                        v2_dispatch_half<WT, 0, MT, NR, kPredecodeScales>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_base, bp_off, lane_bpo, warp_sbd, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    }
+                    if (has_next) {
+                        __syncthreads();
+                        load_b(0, kt + 1);
+                        cp_commit();
+                    }
+                }
+            }
+        }
+
+        if constexpr (GU) {
+            // Reuse smem as h_smem[BT][BN / 2]: SwiGLU in registers -> store -> quant32 per 8 lanes
+            __syncthreads();
+            float* h_smem = reinterpret_cast<float*>(smem);
+            constexpr int kFeat = BN / 2;  // 32 for BN=64, 64 for BN=128
+            if (warp_active) {
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int ta = warp_m * (MT * 16) + mt * 16 + group;
+                    const int tb = ta + 8;
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        const int fl = warp_n * (NR * 4) + r * 4 + tig;
+                        if (ta < nrows) {
+                            const float gt = acc[mt][r][0], up = acc[mt][r][1];
+                            const float hv = gt / (1.0f + __expf(-gt)) * up;
+                            h_smem[ta * kFeat + fl] = isfinite(hv) ? hv : 0.0f;
+                        }
+                        if (tb < nrows) {
+                            const float gt = acc[mt][r][2], up = acc[mt][r][3];
+                            const float hv = gt / (1.0f + __expf(-gt)) * up;
+                            h_smem[tb * kFeat + fl] = isfinite(hv) ? hv : 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            // 8 consecutive lanes quantize one 32-feature block (4 floats/lane) -> coalesced 32B stores
+            const int sub = tid & 7;
+            constexpr int kBlocksPerRow = kFeat / 32;  // 1 for BN=64, 2 for BN=128
+            constexpr int kBlkStride = NT >> 3;        // 16 for NT=128, 32 for NT=256
+            for (int blk = tid >> 3; blk < BT * kBlocksPerRow; blk += kBlkStride) {
+                const int r = (kBlocksPerRow == 1) ? blk : (blk >> 1);
+                const int hh_local = (kBlocksPerRow == 1) ? 0 : (blk & 1);
+                const bool valid = (r < nrows);
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (valid) v = *reinterpret_cast<const float4*>(h_smem + r * kFeat + hh_local * 32 + sub * 4);
+                float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                const int q0 = __float2int_rn(v.x * inv);
+                const int q1 = __float2int_rn(v.y * inv);
+                const int q2 = __float2int_rn(v.z * inv);
+                const int q3 = __float2int_rn(v.w * inv);
+                int cs = (q0 + q1) + (q2 + q3);
+                cs += __shfl_xor_sync(0xffffffffu, cs, 4);
+                cs += __shfl_xor_sync(0xffffffffu, cs, 2);
+                cs += __shfl_xor_sync(0xffffffffu, cs, 1);
+                if (valid) {
+                    const int blk64 = (kBlocksPerRow == 1) ? (fb >> 1) : fb;
+                    const int hh = (kBlocksPerRow == 1) ? (fb & 1) : hh_local;
+                    uint8_t* o = out + (size_t) (row0 + r) * ((N_FF / 64) * AB) + (size_t) blk64 * AB;
+                    const uint32_t packed = ((uint32_t) (uint8_t) (int8_t) q0) |
+                                            ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
+                                            ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
+                                            ((uint32_t) (uint8_t) (int8_t) q3 << 24);
+                    *reinterpret_cast<uint32_t*>(o + 32 * hh + 4 * sub) = packed;
+                    if (sub == 0) {
+                        *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
+                        if constexpr (kHasMin || (N_FF % 256 == 0)) {
+                            *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) cs;
+                        }
+                    }
+                }
+            }
+        } else if (warp_active) {
+            const bool aligned_dm = ((N_EMBD & 1) == 0) && (((uintptr_t) dm & 7u) == 0u);
+            const int rbase = fb * BN;
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int col = rbase + warp_n * kWarpRows + r * 8 + 2 * tig;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int ta = warp_m * (MT * 16) + mt * 16 + group;
+                    const int tb = ta + 8;
+                    if (ta < nrows) {
+                        float* dst = dm + (size_t) (row0 + ta) * N_EMBD + col;
+                        if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][0], acc[mt][r][1]);
+                        else { dst[0] = acc[mt][r][0]; dst[1] = acc[mt][r][1]; }
+                    }
+                    if (tb < nrows) {
+                        float* dst = dm + (size_t) (row0 + tb) * N_EMBD + col;
+                        if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][2], acc[mt][r][3]);
+                        else { dst[0] = acc[mt][r][2]; dst[1] = acc[mt][r][3]; }
+                    }
                 }
             }
         }
@@ -3276,7 +3455,7 @@ void try_setup_v2(uint64_t& mask, uint8_t (&occ_tab)[64]) {
         cudaGetLastError();
         return;
     }
-    const size_t sm = v2_smem_bytes<T, GU, BT, BN, NST_A, NST_B, CompactB>();
+    const size_t sm = v2_smem_bytes<T, GU, BT, BN, NT, NST_A, NST_B, CompactB>();
     int dev = 0, optin = 0;
     cudaGetDevice(&dev);
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
@@ -3521,18 +3700,15 @@ const DevInfo& dev_info() {
     try_setup_v2<T_IQ3_S,  false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
 
-    // CompactB BT=64 (2 CTAs/SM):
-    // - Q8_0 (kBK_W=128, 8B aligned): NST_A=1, NST_B=2, kStride=144 (45.25 KB SMEM -> 2 CTAs/SM)
-    // - Q4_K (kBK_W=256, 16B aligned): NST_A=1, NST_B=2, kChunks=9, kStride=144 (46.25 KB SMEM -> 2 CTAs/SM; overlaps 18 KiB B cp.async!)
-    // - Q5_K (kBK_W=256, 16B aligned): NST_A=2, NST_B=1, kChunks=11, kStride=176 (42.25 KB SMEM -> 2 CTAs/SM)
-    // - IQ4_XS (kBK_W=256, 8B aligned): NST_A=1, NST_B=2, kChunks=9, kStride=144 (45.25 KB SMEM -> 2 CTAs/SM; overlaps 18 KiB B cp.async!)
+    // CompactB BT=64, BN=128 (2 CTAs/SM <= 49.5 KiB, MT=4 NR=4 = 16 MMAs/ldsm4, NST_B=2):
+    // - Q4_K (kBK_W=256, 16B aligned): NST_A=1, NST_B=2, kStride=144 (46.25 KiB -> 2 CTAs/SM)
+    // - Q8_0 (kBK_W=128, 8B aligned):  NST_A=1, NST_B=2, kStride=144 + s_scales (47.25 KiB -> 2 CTAs/SM)
+    // - IQ4_XS (kBK_W=256, 8B aligned): NST_A=1, NST_B=2, kStride=144 + s_scales (47.25 KiB -> 2 CTAs/SM)
     try_setup_v2<T_Q4_K,   true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
-    try_setup_v2<T_Q5_K,   true,  64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
     try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
 
     try_setup_v2<T_Q4_K,   false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
-    try_setup_v2<T_Q5_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
     try_setup_v2<T_IQ4_XS, false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
 
@@ -3574,7 +3750,6 @@ const DevInfo& dev_info() {
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2560, 640>(d.ok_v2_64_2560_d,  d.occ_v2_64_2560_d);
 
     try_setup_v2<T_Q4_K,   true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
-    try_setup_v2<T_Q5_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_d,  d.occ_v2_db_2560_d);
@@ -3756,7 +3931,7 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
 template <int T, bool GU, int BT, int BN, int NT, int NST_A, int NST_B, int MIN_BLK, int N_EMBD, int N_FF, bool CompactB = false>
 void launch_v2_one(unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
                    const int32_t* src, void* out, float* dm, cudaStream_t s) {
-    constexpr size_t sm = v2_smem_bytes<T, GU, BT, BN, NST_A, NST_B, CompactB>();
+    constexpr size_t sm = v2_smem_bytes<T, GU, BT, BN, NT, NST_A, NST_B, CompactB>();
     native_v2_kernel<T, GU, BT, BN, NT, NST_A, NST_B, MIN_BLK, N_EMBD, N_FF, CompactB><<<grid, NT, sm, s>>>(
         b, g, tb, (const uint8_t*) act, src, (uint8_t*) out, dm);
 }
@@ -3792,7 +3967,6 @@ bool launch_v2_gu(bool use_db, unsigned grid, const Batch& b, const NativeGeom& 
     if (use_db) {
         switch (g.gu_type) {
             case T_Q4_K:   launch_v2_one<T_Q4_K,   true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
-            case T_Q5_K:   launch_v2_one<T_Q5_K,   true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             case T_Q8_0:   launch_v2_one<T_Q8_0,   true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             default: break;
@@ -3841,7 +4015,6 @@ bool launch_v2_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g
         if constexpr (N_FF % 256 == 0) {
             switch (g.d_type) {
                 case T_Q4_K:   launch_v2_one<T_Q4_K,   false, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
-                case T_Q5_K:   launch_v2_one<T_Q5_K,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
                 case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
                 default: break;
             }
@@ -4153,6 +4326,9 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
     }();
     if (off || env == 0 || !geom_ok(n_embd, n_ff)) return false;
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
+#endif
     const DevInfo& d = dev_info();
     if (!gu_covered_on(gu_type, n_embd, n_ff, d) || !d_covered_geom(d_type, n_embd, n_ff, d)) return false;
 #if !defined(__HIPCC__)
@@ -4213,6 +4389,13 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_native_prefill_moe_enabled()) {
+        strata::kernels::hip_moe_prefill_f32_to_f16(x, rows, cols, xa, stream);
+        ck(cudaGetLastError(), "quantize_act_native (hip f16)");
+        return;
+    }
+#endif
     const int64_t nblk = rows * (cols / 64);
     quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act_native");
@@ -4221,21 +4404,21 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
+        ck(cudaGetLastError(), "experts_native (hip_prefill_kq)");
+        return;
+    }
+#endif
     const DevInfo& d = dev_info();
     if (!gu_covered_on(g.gu_type, g.n_embd, g.n_ff, d) || !d_covered_geom(g.d_type, g.n_embd, g.n_ff, d)) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d (%dx%d) are not covered here\n",
                      g.gu_type, g.d_type, g.n_embd, g.n_ff);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
-        ck(cudaGetLastError(), "experts_native (hip_prefill_kq)");
-        return;
-    }
-#endif
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose
@@ -4372,16 +4555,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     bool ran_gu = false;
     if (try_v2) {
         const int64_t nfb_gu = (int64_t) ((2 * g.n_ff) / 128);
-        const unsigned g_v2 = (unsigned) (tiles * nfb_gu);
         const bool compact_ok_gu = v2_compact_b_ok(b, g, true, g.gu_type);
-        // Gate auto BT=128 (1 CTA/SM, 256T) to >44 SMs (e.g., 60-SM 4070 Ti); on 36-SM 5060 Ti, BT=64 NST_B=2 (2 CTAs/SM)
-        // measured faster on 32K UD-Q4_K_M prefill. STRATA_PF_IQ_V2_BT128=1/0 overrides.
-        const bool want_128_gu = (bt128_mode == 1) || (bt128_mode < 0 && d.sms > 44 && avg_rows >= 80.0 && est_tiles128 * nfb_gu >= d.sms);
+        // Unlock BT=128 BN=128 NST_A=2 NST_B=2 (2-barrier full overlap, persistent grid, pre-decoded SMEM scales) on all sm_80+
+        // whenever avg_rows >= 112 and >= 2 waves exist on 1-CTA/SM occupancy (avoids wave quantization on tiny sub-batches).
+        const bool want_128_gu = (bt128_mode == 1) || (bt128_mode < 0 && avg_rows >= 112.0 && est_tiles128 * nfb_gu >= 2 * d.sms);
         if (want_128_gu) {
             const uint64_t mask_128_db = is_2048 ? d.ok_v2_128_db_2048_gu : d.ok_v2_128_db_2560_gu;
             const uint64_t mask_128 = is_2048 ? d.ok_v2_128_2048_gu : d.ok_v2_128_2560_gu;
             const bool use_db_128 = ((mask_128_db & type_bit(g.gu_type)) != 0) && compact_ok_gu;
             if (use_db_128 || (mask_128 & type_bit(g.gu_type)) != 0) {
+                const int occ = (int) (use_db_128 ? (is_2048 ? d.occ_v2_128_db_2048_gu[g.gu_type] : d.occ_v2_128_db_2560_gu[g.gu_type])
+                                                  : (is_2048 ? d.occ_v2_128_2048_gu[g.gu_type]    : d.occ_v2_128_2560_gu[g.gu_type]));
+                const unsigned g_v2 = (unsigned) (std::max<int64_t>)(1, (std::min<int64_t>)(tiles * nfb_gu, (int64_t) d.sms * (std::max)(occ, 1)));
                 ran_gu = is_2048 ? launch_v2_128_gu<2048, 512>(use_db_128, g_v2, b, g, tb, xa, src, ha, s)
                                  : launch_v2_128_gu<2560, 640>(use_db_128, g_v2, b, g, tb, xa, src, ha, s);
             }
@@ -4391,6 +4576,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const uint64_t mask_gu_64 = is_2048 ? d.ok_v2_64_2048_gu : d.ok_v2_64_2560_gu;
             const bool use_db = ((mask_gu_db & type_bit(g.gu_type)) != 0) && compact_ok_gu;
             if (use_db || (mask_gu_64 & type_bit(g.gu_type)) != 0) {
+                const int occ = (int) (use_db ? (is_2048 ? d.occ_v2_db_2048_gu[g.gu_type] : d.occ_v2_db_2560_gu[g.gu_type])
+                                              : (is_2048 ? d.occ_v2_64_2048_gu[g.gu_type] : d.occ_v2_64_2560_gu[g.gu_type]));
+                const unsigned g_v2 = (unsigned) (std::max<int64_t>)(1, (std::min<int64_t>)(tiles * nfb_gu, (int64_t) d.sms * (std::max)(occ, 1)));
                 ran_gu = is_2048 ? launch_v2_gu<2048, 512>(use_db, g_v2, b, g, tb, xa, src, ha, s)
                                  : launch_v2_gu<2560, 640>(use_db, g_v2, b, g, tb, xa, src, ha, s);
             }
@@ -4405,14 +4593,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     bool ran_d = false;
     if (try_v2) {
         const int64_t nfb_d = (int64_t) (g.n_embd / 128);
-        const unsigned g_v2 = (unsigned) (tiles * nfb_d);
         const bool compact_ok_d = v2_compact_b_ok(b, g, false, g.d_type);
-        const bool want_128_d = (bt128_mode == 1) || (bt128_mode < 0 && d.sms > 44 && avg_rows >= 80.0 && est_tiles128 * nfb_d >= d.sms);
+        const bool want_128_d = (bt128_mode == 1) || (bt128_mode < 0 && avg_rows >= 112.0 && est_tiles128 * nfb_d >= 2 * d.sms);
         if (want_128_d) {
             const uint64_t mask_128_db = is_2048 ? d.ok_v2_128_db_2048_d : d.ok_v2_128_db_2560_d;
             const uint64_t mask_128 = is_2048 ? d.ok_v2_128_2048_d : d.ok_v2_128_2560_d;
             const bool use_db_128 = ((mask_128_db & type_bit(g.d_type)) != 0) && compact_ok_d;
             if (use_db_128 || (mask_128 & type_bit(g.d_type)) != 0) {
+                const int occ = (int) (use_db_128 ? (is_2048 ? d.occ_v2_128_db_2048_d[g.d_type] : d.occ_v2_128_db_2560_d[g.d_type])
+                                                  : (is_2048 ? d.occ_v2_128_2048_d[g.d_type]    : d.occ_v2_128_2560_d[g.d_type]));
+                const unsigned g_v2 = (unsigned) (std::max<int64_t>)(1, (std::min<int64_t>)(tiles * nfb_d, (int64_t) d.sms * (std::max)(occ, 1)));
                 ran_d = is_2048 ? launch_v2_128_d<2048, 512>(use_db_128, g_v2, b, g, tb, ha, src, dm, s)
                                 : launch_v2_128_d<2560, 640>(use_db_128, g_v2, b, g, tb, ha, src, dm, s);
             }
@@ -4422,6 +4612,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const uint64_t mask_d_64 = is_2048 ? d.ok_v2_64_2048_d : d.ok_v2_64_2560_d;
             const bool use_db = ((mask_d_db & type_bit(g.d_type)) != 0) && compact_ok_d;
             if (use_db || (mask_d_64 & type_bit(g.d_type)) != 0) {
+                const int occ = (int) (use_db ? (is_2048 ? d.occ_v2_db_2048_d[g.d_type] : d.occ_v2_db_2560_d[g.d_type])
+                                              : (is_2048 ? d.occ_v2_64_2048_d[g.d_type] : d.occ_v2_64_2560_d[g.d_type]));
+                const unsigned g_v2 = (unsigned) (std::max<int64_t>)(1, (std::min<int64_t>)(tiles * nfb_d, (int64_t) d.sms * (std::max)(occ, 1)));
                 ran_d = is_2048 ? launch_v2_d<2048, 512>(use_db, g_v2, b, g, tb, ha, src, dm, s)
                                 : launch_v2_d<2560, 640>(use_db, g_v2, b, g, tb, ha, src, dm, s);
             }

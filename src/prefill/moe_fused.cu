@@ -19,6 +19,9 @@
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_moe_prefill.hpp"
+#endif
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 
@@ -718,7 +721,14 @@ bool requested() {
     return env && available() && strata::prefill::pf_fused_override().load(std::memory_order_relaxed) != 0;
 }
 
-size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
+size_t act_bytes(int64_t rows, int64_t cols) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_native_prefill_moe_enabled()) {
+        return (size_t) rows * (size_t) cols * sizeof(uint16_t);
+    }
+#endif
+    return (size_t) rows * (size_t) (cols / 64) * AB;
+}
 size_t group_bytes(int64_t n, int n_expert) {
     return tiles_at(n_expert) + ((size_t) (n + kTileRows - 1) / kTileRows + (size_t) n_expert) * sizeof(int2);
 }
