@@ -5601,6 +5601,11 @@ int main(int argc, char** argv) {
         o.lookup_chain = 0;
         o.lookup_chain_given = true;
         o.lookup_max_t = 0;
+        // Explicit --spec 0 / --spec 1 must be genuinely drafter-free even when a preset supplies --draft / --mtp.
+        o.draft.clear();
+        o.draft_model.clear();
+        o.draft_tap.clear();
+        o.mtp.clear();
     }
     // Single-turn CLI never replays multi-turn KV history: disable DFlash2 host ring log unless explicitly set
     // (avoids 2 dead D2H cudaMemcpyAsync copies per draft round; kept ON in --serve for multi-turn KV replay).
@@ -7263,6 +7268,10 @@ int main(int argc, char** argv) {
                 o.lookup_chain = 0;
                 o.lookup_chain_given = true;
                 o.lookup_max_t = 0;
+                o.draft.clear();
+                o.draft_model.clear();
+                o.draft_tap.clear();
+                o.mtp.clear();
             }
             if (!o.spec_given && o.spec < 2) {
                 o.spec = 2;
