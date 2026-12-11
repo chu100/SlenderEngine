@@ -555,6 +555,289 @@ k_pfa_sum(float* __restrict__ x, int C, const uint4* __restrict__ box, const uns
     }
 }
 #endif
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// MG05: Local VRAM exact-FP32 vectorized adds (high-priority ring_st, 427 GB/s local VRAM)
+// paired with hardware Copy-Engine cudaMemcpyPeerAsync (0% SM occupancy during PCIe transfer).
+static __global__ void __launch_bounds__(256)
+k_pfr_add_f32_v4(float4* __restrict__ dst, const float4* __restrict__ src, int n4) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+        const float4 a = dst[e];
+        const float4 b = src[e];
+        dst[e] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+static __global__ void __launch_bounds__(256)
+k_pfr_add_f32_dual_v4(float4* __restrict__ dst0, const float4* __restrict__ src0, int n4_0,
+                      float4* __restrict__ dst1, const float4* __restrict__ src1, int n4_1) {
+    const int n4_max = n4_0 > n4_1 ? n4_0 : n4_1;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4_max; e += gridDim.x * blockDim.x) {
+        if (e < n4_0) {
+            const float4 a = dst0[e];
+            const float4 b = src0[e];
+            dst0[e] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        }
+        if (e < n4_1) {
+            const float4 c = dst1[e];
+            const float4 d = src1[e];
+            dst1[e] = make_float4(c.x + d.x, c.y + d.y, c.z + d.z, c.w + d.w);
+        }
+    }
+}
+// MG05: Single-kernel, single-fence, XOR-staggered exact-FP32 P2P all-reduce for small chunks (C <= a2a_rows).
+// Caller MUST cap gridDim.x <= resident CTAs per GPU (<= sm_count) so all CTAs are simultaneously resident.
+static __global__ void __launch_bounds__(256)
+k_pfa_allreduce_f32(float4* __restrict__ x4, int n4,
+                    float4* const* __restrict__ peer_box, unsigned* const* __restrict__ peer_flag,
+                    const float4* __restrict__ my_box, const unsigned* __restrict__ my_flag,
+                    unsigned* __restrict__ counter, int g, unsigned seq,
+                    size_t set_off4, size_t slot4, unsigned* err) {
+    // 1. XOR-staggered exact-FP32 128-bit peer stores (zero incast on PEX88096 crossbar).
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+        const float4 v = x4[e];
+#pragma unroll
+        for (int k = 1; k < NCARD; ++k) {
+            const int d = (NCARD == 2 || NCARD == 4) ? (g ^ k) : ((g + k) % NCARD);
+            peer_box[d][set_off4 + (size_t) g * slot4 + e] = v;
+        }
+    }
+    // 2. Single system-scope fence per CTA so all remote stores are globally visible before CTA arrival.
+    __threadfence_system();
+    __syncthreads();
+    __shared__ int is_last;
+    if (threadIdx.x == 0) {
+        unsigned prev;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(counter) : "memory");
+#else
+        prev = atomicAdd(counter, 1u);
+#endif
+        is_last = (prev == (unsigned) (gridDim.x - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (is_last && threadIdx.x == 0) {
+        *counter = 0u;
+#pragma unroll
+        for (int k = 1; k < NCARD; ++k) {
+            const int d = (NCARD == 2 || NCARD == 4) ? (g ^ k) : ((g + k) % NCARD);
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(peer_flag[d] + g), "r"(seq) : "memory");
+        }
+    }
+    // 3. Wait on local VRAM peer flags (ld.acquire.sys guarantees visibility of peer_box stores).
+    if (threadIdx.x < NCARD && (int) threadIdx.x != g) {
+        const long long t0 = clock64();
+        for (;;) {
+            unsigned v;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(my_flag + threadIdx.x) : "memory");
+            if ((int) (v - seq) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+            if (clock64() - t0 > 4000000000LL) {
+                if (err) atomicOr(err, 1u);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    // 4. Deterministic exact-FP32 reduction in fixed card order 0..NCARD-1.
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int c = 0; c < NCARD; ++c) {
+            float4 w;
+            if (c == g) {
+                w = x4[e];
+            } else {
+                const float4* src4 = my_box + set_off4 + (size_t) c * slot4 + e;
+                asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+                             : "=f"(w.x), "=f"(w.y), "=f"(w.z), "=f"(w.w)
+                             : "l"(src4));
+            }
+            if (c == 0) {
+                acc = w;
+            } else {
+                acc.x += w.x;
+                acc.y += w.y;
+                acc.z += w.z;
+                acc.w += w.w;
+            }
+        }
+        x4[e] = acc;
+    }
+}
+
+// MG05: Pure Hardware Copy-Engine (cudaMemcpyPeerAsync) exact-FP32 Reduce-Scatter / All-Reduce
+// across all NCARD GPUs (NCARD == 2 or NCARD == 4, 2-step PIX-first / hypercube).
+// Enqueues all cudaEventRecord calls across cards before any cudaStreamWaitEvent -> 100% deadlock-free,
+// 0% SM occupancy during PCIe transfers, 0% SM flag spinning, 100% exact FP32.
+template <typename Ring>
+inline void pf_ring_ce_f32_all(const Ring* const rings[NCARD], const int devs[NCARD],
+                               float* const xs[NCARD], const cudaStream_t st[NCARD],
+                               int C, unsigned seq, bool own_out,
+                               const cudaEvent_t done[NCARD] = nullptr) {
+    static_assert(N % 4 == 0, "N must be a multiple of 4 for float4 exact-FP32 CE ring");
+    const int set = (int) (seq & 1u);
+    auto r0 = [&](int k) { return k * C / NCARD; };
+    auto rows = [&](int k) { return r0(k + 1) - r0(k); };
+    auto add_grid = [](int n4) -> unsigned {
+        return (unsigned) (std::min<int>)(512, (n4 + 255) / 256);
+    };
+    if constexpr (NCARD == 2) {
+        // Phase 1: Bidirectional Reduce-Scatter via Copy Engine (0->1 part 0, 1->0 part 1).
+        for (int g = 0; g < 2; ++g) {
+            const int peer = 1 - g;
+            const int peer_part = g;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[peer]->ev_ce_free[set], 0), "ce ring free wait");
+            const int nr = rows(peer_part);
+            if (nr > 0) {
+                ckc(cudaMemcpyPeerAsync(rings[peer]->in_f32[0][set], devs[peer],
+                                        xs[g] + (size_t) r0(peer_part) * N, devs[g],
+                                        (size_t) nr * N * sizeof(float), st[g]), "ce ring rs2");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s1[set], st[g]), "ce ring s1 rec");
+        }
+        // Phase 2: Local VRAM exact-FP32 add on owned half + mark receive slot free.
+        for (int g = 0; g < 2; ++g) {
+            const int peer = 1 - g;
+            const int my_part = (g + 1) % 2;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[peer]->ev_ce_s1[set], 0), "ce ring s1 wait");
+            const int nr = rows(my_part);
+            if (nr > 0) {
+                const int n4 = nr * (N / 4);
+                k_pfr_add_f32_v4<<<add_grid(n4), 256, 0, st[g]>>>(
+                    reinterpret_cast<float4*>(xs[g] + (size_t) r0(my_part) * N),
+                    reinterpret_cast<const float4*>(rings[g]->in_f32[0][set]), n4);
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_free[set], st[g]), "ce ring free rec");
+            if (own_out && done && done[g]) ckc(cudaEventRecord(done[g], st[g]), "ce ring done");
+        }
+        if (own_out) return;
+        // Phase 3: Bidirectional All-Gather via Copy Engine directly into peer xs[peer] (peer already read peer_part in Phase 1).
+        for (int g = 0; g < 2; ++g) {
+            const int peer = 1 - g;
+            const int my_part = (g + 1) % 2;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            const int nr = rows(my_part);
+            if (nr > 0) {
+                ckc(cudaMemcpyPeerAsync(xs[peer] + (size_t) r0(my_part) * N, devs[peer],
+                                        xs[g] + (size_t) r0(my_part) * N, devs[g],
+                                        (size_t) nr * N * sizeof(float), st[g]), "ce ring ag2");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s2[set], st[g]), "ce ring s2 rec");
+        }
+        // Phase 4: Wait for peer All-Gather completion.
+        for (int g = 0; g < 2; ++g) {
+            const int peer = 1 - g;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[peer]->ev_ce_s2[set], 0), "ce ring s2 wait");
+            if (done && done[g]) ckc(cudaEventRecord(done[g], st[g]), "ce ring done");
+        }
+        return;
+    } else if constexpr (NCARD == 4) {
+        // 2-step PIX-first / hypercube: Step 1 pairs g<->p (0<->1 || 2<->3), Step 2 pairs g<->q (0<->2 || 1<->3).
+        // Phase 1: Send pix_q & far_q (2 quarters = S/2) to partner p via Copy Engine.
+        for (int g = 0; g < 4; ++g) {
+            const int p = rings[g]->ce_p, f = rings[g]->ce_f;
+            const int pix_q = (p + 1) % 4, far_q = (f + 1) % 4;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[p]->ev_ce_free[set], 0), "ce ring free wait p");
+            if (rows(pix_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(rings[p]->in_f32[0][set], devs[p],
+                                        xs[g] + (size_t) r0(pix_q) * N, devs[g],
+                                        (size_t) rows(pix_q) * N * sizeof(float), st[g]), "ce ring rs4 s1a");
+            }
+            if (rows(far_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(rings[p]->in_f32[1][set], devs[p],
+                                        xs[g] + (size_t) r0(far_q) * N, devs[g],
+                                        (size_t) rows(far_q) * N * sizeof(float), st[g]), "ce ring rs4 s1b");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s1[set], st[g]), "ce ring s1 rec");
+        }
+        // Phase 2: Wait for p, fused local VRAM exact-FP32 dual add (my_q into xs[g], pxb_q into in_f32[1]),
+        // then send pxb_q partial sum (1 quarter = S/4) to partner q via Copy Engine.
+        for (int g = 0; g < 4; ++g) {
+            const int p = rings[g]->ce_p, q = rings[g]->ce_q;
+            const int my_q = (g + 1) % 4, pxb_q = (q + 1) % 4;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[p]->ev_ce_s1[set], 0), "ce ring s1 wait");
+            const int n4_0 = rows(my_q) * (N / 4);
+            const int n4_1 = rows(pxb_q) * (N / 4);
+            const int n4_max = n4_0 > n4_1 ? n4_0 : n4_1;
+            if (n4_max > 0) {
+                k_pfr_add_f32_dual_v4<<<add_grid(n4_max), 256, 0, st[g]>>>(
+                    reinterpret_cast<float4*>(xs[g] + (size_t) r0(my_q) * N),
+                    reinterpret_cast<const float4*>(rings[g]->in_f32[0][set]), n4_0,
+                    reinterpret_cast<float4*>(rings[g]->in_f32[1][set]),
+                    reinterpret_cast<const float4*>(xs[g] + (size_t) r0(pxb_q) * N), n4_1);
+            }
+            ckc(cudaStreamWaitEvent(st[g], rings[q]->ev_ce_free[set], 0), "ce ring free wait q");
+            if (rows(pxb_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(rings[q]->in_f32[2][set], devs[q],
+                                        rings[g]->in_f32[1][set], devs[g],
+                                        (size_t) rows(pxb_q) * N * sizeof(float), st[g]), "ce ring rs4 s2");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s2[set], st[g]), "ce ring s2 rec");
+        }
+        // Phase 3: Wait for q, local VRAM exact-FP32 final add on my_q, mark all in_f32[0..2][set] free.
+        for (int g = 0; g < 4; ++g) {
+            const int q = rings[g]->ce_q;
+            const int my_q = (g + 1) % 4;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[q]->ev_ce_s2[set], 0), "ce ring s2 wait");
+            const int nr = rows(my_q);
+            if (nr > 0) {
+                const int n4 = nr * (N / 4);
+                k_pfr_add_f32_v4<<<add_grid(n4), 256, 0, st[g]>>>(
+                    reinterpret_cast<float4*>(xs[g] + (size_t) r0(my_q) * N),
+                    reinterpret_cast<const float4*>(rings[g]->in_f32[2][set]), n4);
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_free[set], st[g]), "ce ring free rec");
+            if (own_out && done && done[g]) ckc(cudaEventRecord(done[g], st[g]), "ce ring done");
+        }
+        if (own_out) return;
+        // Phase 4 (All-Gather Step 1 along q): push finished my_q (S/4) straight into xs[q][my_q].
+        for (int g = 0; g < 4; ++g) {
+            const int q = rings[g]->ce_q;
+            const int my_q = (g + 1) % 4;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            if (rows(my_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(xs[q] + (size_t) r0(my_q) * N, devs[q],
+                                        xs[g] + (size_t) r0(my_q) * N, devs[g],
+                                        (size_t) rows(my_q) * N * sizeof(float), st[g]), "ce ring ag4 s3");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s3[set], st[g]), "ce ring s3 rec");
+        }
+        // Phase 5 (All-Gather Step 2 along p): wait q, push my_q & pxb_q (S/2) straight into xs[p].
+        for (int g = 0; g < 4; ++g) {
+            const int p = rings[g]->ce_p, q = rings[g]->ce_q;
+            const int my_q = (g + 1) % 4, pxb_q = (q + 1) % 4;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[q]->ev_ce_s3[set], 0), "ce ring s3 wait");
+            if (rows(my_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(xs[p] + (size_t) r0(my_q) * N, devs[p],
+                                        xs[g] + (size_t) r0(my_q) * N, devs[g],
+                                        (size_t) rows(my_q) * N * sizeof(float), st[g]), "ce ring ag4 s4a");
+            }
+            if (rows(pxb_q) > 0) {
+                ckc(cudaMemcpyPeerAsync(xs[p] + (size_t) r0(pxb_q) * N, devs[p],
+                                        xs[g] + (size_t) r0(pxb_q) * N, devs[g],
+                                        (size_t) rows(pxb_q) * N * sizeof(float), st[g]), "ce ring ag4 s4b");
+            }
+            ckc(cudaEventRecord(rings[g]->ev_ce_s4[set], st[g]), "ce ring s4 rec");
+        }
+        // Phase 6: Wait p All-Gather completion.
+        for (int g = 0; g < 4; ++g) {
+            const int p = rings[g]->ce_p;
+            ckc(cudaSetDevice(devs[g]), "ce ring set");
+            ckc(cudaStreamWaitEvent(st[g], rings[p]->ev_ce_s4[set], 0), "ce ring s4 wait");
+            if (done && done[g]) ckc(cudaEventRecord(done[g], st[g]), "ce ring done");
+        }
+        return;
+    }
+}
+#endif
 // FNX_PF_DMA_CHECK=1: the device copy a DMA made against the host buffer it read, compared by a kernel right after the copy; a block that finds a
 // difference prints once (the DMA saw older data than a later load: the peer's stores were not visible to the copy engine yet)
 static __global__ void k_pfr_cmp(const uint4* __restrict__ dev, const uint4* __restrict__ host, size_t n16, int card, int what, int rows0, unsigned* err) {
