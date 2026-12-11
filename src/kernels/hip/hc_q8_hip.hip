@@ -75,7 +75,6 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("" : "+v"(bits));
     int out = bits;
     if constexpr (O == 1) {
         out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
@@ -88,10 +87,36 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
     } else if constexpr (O == 16) {
         out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
     }
-    asm volatile("" : "+v"(out));
     return out;
 #else
     return __shfl_xor(bits, O, 32);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
+#else
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    return static_cast<uint32_t>(__shfl(static_cast<int>(bits), lane & ~3, 32));
+#endif
+}
+
+__device__ __forceinline__ uint32_t dpp_row_shl1_u32(uint32_t bits) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
+#else
+    return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
 #endif
 }
 
@@ -105,6 +130,7 @@ __device__ __forceinline__ float wave32_sum(float v) {
     v += dpp_xor_f32<2>(v);
     v += dpp_xor_f32<4>(v);
     v += dpp_xor_f32<8>(v);
+    asm volatile("" : "+v"(v));
     v += dpp_xor_f32<16>(v);
     asm volatile("" : "+v"(v));
     return v;
@@ -115,6 +141,7 @@ __device__ __forceinline__ float wave32_max(float v) {
     v = fmaxf(v, dpp_xor_f32<2>(v));
     v = fmaxf(v, dpp_xor_f32<4>(v));
     v = fmaxf(v, dpp_xor_f32<8>(v));
+    asm volatile("" : "+v"(v));
     v = fmaxf(v, dpp_xor_f32<16>(v));
     asm volatile("" : "+v"(v));
     return v;
@@ -133,33 +160,45 @@ struct Q8Raw4 {
     uint32_t w1;
 };
 
+// P07: Branchless unified 1-load 4-block Q8_0 loader (1 full-wave global_load_dword + 2-lane bridge load,
+// keeping <=44 VGPRs for full RDNA2 wave occupancy) + 1-cycle DPP decoder (0 ds_bpermute!).
 __device__ __forceinline__ Q8Raw4 fetch_q8_4blocks(const uint8_t* __restrict__ src, int n_blks, int lane) {
-    const int n_u32 = (n_blks * 34 + 3) >> 2;
-    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
-    Q8Raw4 r;
-    r.w0 = (lane < n_u32) ? __ldg(s32 + lane) : 0u;
-    r.w1 = (lane + 32 < n_u32) ? __ldg(s32 + lane + 32) : 0u;
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(src);
+    const int bl = lane >> 3;
+    const int sub = lane & 7;
+    const int base = (bl >> 1) * 17;
+    const int w_idx = base + sub + ((bl & 1) ? 9 : 0);
+    Q8Raw4 r{0u, 0u};
+    if (bl < n_blks) {
+        r.w0 = __ldg(p32 + w_idx);
+    }
+    if (sub == 0 && (bl & 1) != 0) {
+        if (bl < n_blks) {
+            r.w1 = __ldg(p32 + base + 8);
+        } else if ((bl - 1) < n_blks) {
+            r.w1 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p32 + base + 8)));
+        }
+    }
     return r;
 }
 
 __device__ __forceinline__ void unpack_q8_4blocks_reg(Q8Raw4 r, int n_blks, int lane, int32_t& wq, float& wd) {
     const int bl = lane >> 3;
-    const int sub = lane & 7;
-    const int dw_idx = (bl * 17) >> 1;
-    const int w0_idx = ((bl * 17 + 1) >> 1) + sub;
-
-    const uint32_t dw = static_cast<uint32_t>(__shfl(static_cast<int>(r.w0), dw_idx, 32));
-    const uint32_t a = static_cast<uint32_t>(__shfl(static_cast<int>(r.w0), w0_idx & 31, 32));
-    const uint32_t ah = static_cast<uint32_t>(__shfl(static_cast<int>(r.w1), w0_idx & 31, 32));
-    const uint32_t b = static_cast<uint32_t>(__shfl(static_cast<int>(r.w0), (w0_idx + 1) & 31, 32));
+    const uint32_t src_d = ((bl & 1) == 0) ? r.w0 : r.w1;
+    uint32_t d_q = dpp_quad0_u32(src_d);
+    asm volatile("" : "+v"(d_q));
+    const uint32_t d_hi = static_cast<uint32_t>(dpp_xor_i32<4>(static_cast<int>(d_q)));
+    uint32_t d_word = ((lane & 4) == 0) ? d_q : d_hi;
+    uint32_t next_w0 = dpp_row_shl1_u32(src_d);
+    asm volatile("" : "+v"(next_w0), "+v"(d_word));
 
     if (bl < n_blks) {
-        const uint16_t d_bits = static_cast<uint16_t>((dw >> ((bl & 1) << 4)) & 0xFFFFu);
+        const uint16_t d_bits = static_cast<uint16_t>((d_word >> ((bl & 1) << 4)) & 0xFFFFu);
         wd = __half2float(__ushort_as_half(d_bits));
         if ((bl & 1) == 0) {
-            wq = static_cast<int32_t>((a >> 16) | (b << 16));
+            wq = static_cast<int32_t>((r.w0 >> 16) | (next_w0 << 16));
         } else {
-            wq = static_cast<int32_t>((w0_idx < 32) ? a : ah);
+            wq = static_cast<int32_t>(r.w0);
         }
     } else {
         wd = 0.0f;
@@ -173,7 +212,7 @@ __device__ __forceinline__ void unpack_q8_4blocks_reg(Q8Raw4 r, int n_blks, int 
 // Q8_0 down projection (eliminates the 8-block norm_quant launch and g_xq/g_xd global scratch round-trip).
 // =================================================================================================
 template <int N, int LR, int T>
-__global__ void __launch_bounds__(kThreads, 2)
+__global__ void __launch_bounds__(kThreads, (T <= 2) ? 4 : 2)
 hip_hc_q8_down_kernel(HipGrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int D = N * kHC;
     constexpr int PR = LR + kHC;
@@ -233,10 +272,13 @@ hip_hc_q8_down_kernel(HipGrMulti m, float* __restrict__ part, float* __restrict_
                 const int8_t qv = clamp_i8(static_cast<int>(rintf(xv * inv_d)));
                 const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
                 const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
-                const uint32_t p16 = b0 | (b1 << 8);
+                uint32_t p16 = b0 | (b1 << 8);
+                asm volatile("" : "+v"(p16));
                 const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
+                uint32_t packed = p16 | (p16_hi << 16);
+                asm volatile("" : "+v"(packed));
                 if ((lane & 3) == 0) {
-                    xq[k][b][lane >> 2] = static_cast<int32_t>(p16 | (p16_hi << 16));
+                    xq[k][b][lane >> 2] = static_cast<int32_t>(packed);
                 }
                 if (lane == 0) {
                     xd[k][b] = d;
@@ -429,10 +471,13 @@ hip_hc_q8_up_kernel(HipGrMulti m, const float* __restrict__ part, const float* _
         const int8_t qv = clamp_i8(static_cast<int>(rintf(lv * inv_d)));
         const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
         const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
-        const uint32_t p16 = b0 | (b1 << 8);
+        uint32_t p16 = b0 | (b1 << 8);
+        asm volatile("" : "+v"(p16));
         const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
+        uint32_t packed = p16 | (p16_hi << 16);
+        asm volatile("" : "+v"(packed));
         if ((lane & 3) == 0) {
-            lo_q[k][b][lane >> 2] = static_cast<int32_t>(p16 | (p16_hi << 16));
+            lo_q[k][b][lane >> 2] = static_cast<int32_t>(packed);
         }
         if (lane == 0) {
             lo_d[k][b] = d;

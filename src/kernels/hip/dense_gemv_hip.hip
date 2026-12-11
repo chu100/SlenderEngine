@@ -113,7 +113,6 @@ __device__ __forceinline__ float hip_fdot2_u32(uint32_t a_bits, uint32_t b_bits,
 template <int O>
 __device__ __forceinline__ int dpp_xor_i32(int bits) {
 #if STRATA_HIP_DGEMV_DPP
-    asm volatile("" : "+v"(bits));
     int out = bits;
     if constexpr (O == 1) {
         out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
@@ -126,7 +125,6 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
     } else if constexpr (O == 16) {
         out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
     }
-    asm volatile("" : "+v"(out));
     return out;
 #else
     return __shfl_xor(bits, O, 32);
@@ -135,11 +133,7 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
 
 __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
 #if STRATA_HIP_DGEMV_DPP
-    int b = static_cast<int>(bits);
-    asm volatile("" : "+v"(b));
-    int out = __builtin_amdgcn_mov_dpp(b, 0x000, 0xf, 0xf, true);  // quad_perm:[0,0,0,0]
-    asm volatile("" : "+v"(out));
-    return static_cast<uint32_t>(out);
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
 #else
     const int lane = static_cast<int>(threadIdx.x) & 31;
     return static_cast<uint32_t>(__shfl(static_cast<int>(bits), lane & ~3, 32));
@@ -148,11 +142,7 @@ __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
 
 __device__ __forceinline__ uint32_t dpp_row_shl1_u32(uint32_t bits) {
 #if STRATA_HIP_DGEMV_DPP
-    int b = static_cast<int>(bits);
-    asm volatile("" : "+v"(b));
-    int out = __builtin_amdgcn_mov_dpp(b, 0x101, 0xf, 0xf, true);  // row_shl:1 (lane i <- lane i+1)
-    asm volatile("" : "+v"(out));
-    return static_cast<uint32_t>(out);
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
 #else
     return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
 #endif
@@ -168,9 +158,30 @@ __device__ __forceinline__ float wave32_sum(float v) {
     v += dpp_xor_f32<2>(v);
     v += dpp_xor_f32<4>(v);
     v += dpp_xor_f32<8>(v);
+    asm volatile("" : "+v"(v));
     v += dpp_xor_f32<16>(v);
     asm volatile("" : "+v"(v));
     return v;
+}
+
+// P07: Cached GL1/GL2 weight stream loads (RDNA2 slc bypass kills coalescing & prefetch, regressing -30% BW).
+__device__ __forceinline__ uint32_t hip_nt_u32(const uint32_t* p) {
+    return __ldg(p);
+}
+__device__ __forceinline__ uint16_t hip_nt_u16(const uint16_t* p) {
+    return __ldg(p);
+}
+__device__ __forceinline__ int8_t hip_nt_i8(const int8_t* p) {
+    return __ldg(p);
+}
+__device__ __forceinline__ uint2 hip_nt_u2(const uint2* p) {
+    return __ldg(p);
+}
+__device__ __forceinline__ uint4 hip_nt_u4(const uint4* p) {
+    return __ldg(p);
+}
+__device__ __forceinline__ half2 hip_nt_h2(const half2* p) {
+    return __ldg(p);
 }
 
 // =================================================================================================
@@ -195,23 +206,24 @@ __device__ __forceinline__ Q8Raw8 fetch_q8_8blocks(const uint32_t* __restrict__ 
     Q8Raw8 r;
     if (in_pair < 4) {
         const int off = base + (in_pair << 1);
-        r.u0 = __ldg(p32 + off);
-        r.u1 = __ldg(p32 + off + 1);
+        r.u0 = hip_nt_u32(p32 + off);
+        r.u1 = hip_nt_u32(p32 + off + 1);
         r.u2 = 0u;
     } else {
         const int sub = in_pair - 4;
         const int off = base + 9 + (sub << 1);
-        r.u0 = (sub == 0) ? __ldg(p32 + base + 8) : 0u;
-        r.u1 = __ldg(p32 + off);
-        r.u2 = __ldg(p32 + off + 1);
+        r.u0 = (sub == 0) ? hip_nt_u32(p32 + base + 8) : 0u;
+        r.u1 = hip_nt_u32(p32 + off);
+        r.u2 = hip_nt_u32(p32 + off + 1);
     }
     return r;
 }
 
 __device__ __forceinline__ void decode_q8_8blocks(Q8Raw8 r, int lane, int& w0, int& w1, float& wd) {
     const int in_pair = lane & 7;
-    const uint32_t next_u0 = dpp_row_shl1_u32(r.u0);
-    const uint32_t d_word = dpp_quad0_u32(r.u0);
+    uint32_t next_u0 = dpp_row_shl1_u32(r.u0);
+    uint32_t d_word = dpp_quad0_u32(r.u0);
+    asm volatile("" : "+v"(next_u0), "+v"(d_word));
     if (in_pair < 4) {
         wd = __half2float(__ushort_as_half(static_cast<uint16_t>(d_word & 0xFFFFu)));
         w0 = static_cast<int>((r.u0 >> 16) | (r.u1 << 16));
@@ -226,12 +238,12 @@ __device__ __forceinline__ void decode_q8_8blocks(Q8Raw8 r, int lane, int& w0, i
 __device__ __forceinline__ void load_q8_tail_block(const uint8_t* __restrict__ row_bytes, int blk,
                                                    int sub, int& w0, int& w1, float& wd) {
     const uint16_t* bp = reinterpret_cast<const uint16_t*>(row_bytes + static_cast<size_t>(blk) * 34u);
-    wd = __half2float(__ushort_as_half(__ldg(bp)));
+    wd = __half2float(__ushort_as_half(hip_nt_u16(bp)));
     const int qoff = 1 + (sub << 2);  // in uint16_t units
-    const uint32_t a0 = static_cast<uint32_t>(__ldg(bp + qoff));
-    const uint32_t a1 = static_cast<uint32_t>(__ldg(bp + qoff + 1));
-    const uint32_t a2 = static_cast<uint32_t>(__ldg(bp + qoff + 2));
-    const uint32_t a3 = static_cast<uint32_t>(__ldg(bp + qoff + 3));
+    const uint32_t a0 = static_cast<uint32_t>(hip_nt_u16(bp + qoff));
+    const uint32_t a1 = static_cast<uint32_t>(hip_nt_u16(bp + qoff + 1));
+    const uint32_t a2 = static_cast<uint32_t>(hip_nt_u16(bp + qoff + 2));
+    const uint32_t a3 = static_cast<uint32_t>(hip_nt_u16(bp + qoff + 3));
     w0 = static_cast<int>(a0 | (a1 << 16));
     w1 = static_cast<int>(a2 | (a3 << 16));
 }
@@ -501,7 +513,7 @@ hip_bf16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* _
             for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
             const uint4* w4 = reinterpret_cast<const uint4*>(w_aux);
             for (int i = lane; i < n8; i += kWave) {
-                const uint4 wv = __ldg(w4 + i);
+                const uint4 wv = hip_nt_u4(w4 + i);
                 const float w0 = __uint_as_float(wv.x << 16);
                 const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
                 const float w2 = __uint_as_float(wv.y << 16);
@@ -529,7 +541,7 @@ hip_bf16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* _
                 }
             }
             for (int j = tail_start + lane; j < n_in; j += kWave) {
-                const float wf = __uint_as_float(static_cast<uint32_t>(__ldg(w_aux + j)) << 16);
+                const float wf = __uint_as_float(static_cast<uint32_t>(hip_nt_u16(w_aux + j)) << 16);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     acc[c] = fmaf(wf, __ldg(x + static_cast<int64_t>(c) * ldx + j), acc[c]);
@@ -565,7 +577,7 @@ hip_bf16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* _
         uint4 wv[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            wv[r] = __ldg(reinterpret_cast<const uint4*>(wp[r]) + i);
+            wv[r] = hip_nt_u4(reinterpret_cast<const uint4*>(wp[r]) + i);
         }
         const int xoff = i << 3;
 #pragma unroll
@@ -593,7 +605,7 @@ hip_bf16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* _
         float wf[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            wf[r] = __uint_as_float(static_cast<uint32_t>(__ldg(wp[r] + j)) << 16);
+            wf[r] = __uint_as_float(static_cast<uint32_t>(hip_nt_u16(wp[r] + j)) << 16);
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -655,7 +667,7 @@ hip_f16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __
         uint4 wv[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            wv[r] = __ldg(reinterpret_cast<const uint4*>(wp[r]) + i);
+            wv[r] = hip_nt_u4(reinterpret_cast<const uint4*>(wp[r]) + i);
         }
         const int xoff = i << 3;
 #pragma unroll
@@ -683,7 +695,7 @@ hip_f16_gemv_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __
         float wf[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            wf[r] = __half2float(__ushort_as_half(__ldg(wp[r] + j)));
+            wf[r] = __half2float(__ushort_as_half(hip_nt_u16(wp[r] + j)));
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -711,9 +723,9 @@ __device__ __forceinline__ void unpack_q4k_scales(const uint8_t* __restrict__ sc
                                                   int& sc0, int& sc1, int& m0, int& m1) {
     const uint32_t* sp32 = reinterpret_cast<const uint32_t*>(scales);
     const uint32_t shift16 = static_cast<uint32_t>(g & 1) << 4;
-    const uint32_t s0 = (__ldg(sp32 + 0) >> shift16) & 0xFFFFu;
-    const uint32_t s2 = (__ldg(sp32 + 1) >> shift16) & 0xFFFFu;
-    const uint32_t s4 = (__ldg(sp32 + 2) >> shift16) & 0xFFFFu;
+    const uint32_t s0 = (hip_nt_u32(sp32 + 0) >> shift16) & 0xFFFFu;
+    const uint32_t s2 = (hip_nt_u32(sp32 + 1) >> shift16) & 0xFFFFu;
+    const uint32_t s4 = (hip_nt_u32(sp32 + 2) >> shift16) & 0xFFFFu;
     const uint32_t hi = (g >= 2) ? 0xFFFFFFFFu : 0u;
     const uint32_t aux0 = ((s0 & 0x3F3Fu) & ~hi) | (((s4 & 0x0F0Fu) | ((s0 & 0xC0C0u) >> 2)) & hi);
     const uint32_t aux1 = ((s2 & 0x3F3Fu) & ~hi) | ((((s4 >> 4) & 0x0F0Fu) | ((s2 & 0xC0C0u) >> 2)) & hi);
@@ -737,9 +749,9 @@ struct Q45W {
 
 __device__ __forceinline__ Q45W load_q4k_lane(const Q4KBlk* __restrict__ blk, int il, int g) {
     Q45W r;
-    r.dm = __half22float2(__ldg(&blk->dm));
+    r.dm = __half22float2(hip_nt_h2(&blk->dm));
     unpack_q4k_scales(blk->scales, g, r.sc0, r.sc1, r.m0, r.m1);
-    const uint2 vl = __ldg(reinterpret_cast<const uint2*>(blk->qs) + il);
+    const uint2 vl = hip_nt_u2(reinterpret_cast<const uint2*>(blk->qs) + il);
     r.v0_lo = static_cast<int>(vl.x & 0x0F0F0F0Fu);
     r.v1_lo = static_cast<int>(vl.y & 0x0F0F0F0Fu);
     r.v0_hi = static_cast<int>((vl.x >> 4) & 0x0F0F0F0Fu);
@@ -749,10 +761,10 @@ __device__ __forceinline__ Q45W load_q4k_lane(const Q4KBlk* __restrict__ blk, in
 
 __device__ __forceinline__ Q45W load_q5k_lane(const Q5KBlk* __restrict__ blk, int il, int g, int sub) {
     Q45W r;
-    r.dm = __half22float2(__ldg(&blk->dm));
+    r.dm = __half22float2(hip_nt_h2(&blk->dm));
     unpack_q4k_scales(blk->scales, g, r.sc0, r.sc1, r.m0, r.m1);
-    const uint2 vl = __ldg(reinterpret_cast<const uint2*>(blk->qs) + il);
-    const uint2 vh_raw = __ldg(reinterpret_cast<const uint2*>(blk->qh) + sub);
+    const uint2 vl = hip_nt_u2(reinterpret_cast<const uint2*>(blk->qs) + il);
+    const uint2 vh_raw = hip_nt_u2(reinterpret_cast<const uint2*>(blk->qh) + sub);
     const uint32_t vh0 = vh_raw.x >> (g << 1);
     const uint32_t vh1 = vh_raw.y >> (g << 1);
     r.v0_lo = static_cast<int>((vl.x & 0x0F0F0F0Fu) | ((vh0 << 4) & 0x10101010u));
@@ -953,25 +965,25 @@ __device__ __forceinline__ Q6W load_q6k_lane(const uint8_t* __restrict__ ptr, in
     uint32_t vl, vh;
     if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ptr);
-        vl = __ldg(p32 + lane);
-        vh = __ldg(p32 + 32 + qh_idx) >> (q << 1);
-        r.d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(ptr + 208))));
+        vl = hip_nt_u32(p32 + lane);
+        vh = hip_nt_u32(p32 + 32 + qh_idx) >> (q << 1);
+        r.d = __half2float(__ushort_as_half(hip_nt_u16(reinterpret_cast<const uint16_t*>(ptr + 208))));
     } else {
         // Odd block (4k+2): ptr >= w_base + 210, so ptr - 2 is 4B-aligned and strictly in-bounds;
         // p32[52] reads bytes [206..209], strictly within this 210-byte block.
         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ptr - 2);
-        const uint32_t a = __ldg(p32 + lane);
+        const uint32_t a = hip_nt_u32(p32 + lane);
         const uint32_t next_a = dpp_row_shl1_u32(a);
-        const uint32_t b = ((lane & 15) == 15) ? __ldg(p32 + lane + 1) : next_a;
+        const uint32_t b = ((lane & 15) == 15) ? hip_nt_u32(p32 + lane + 1) : next_a;
         vl = (a >> 16) | (b << 16);
-        const uint32_t qa = __ldg(p32 + 32 + qh_idx);
+        const uint32_t qa = hip_nt_u32(p32 + 32 + qh_idx);
         const uint32_t next_qa = dpp_row_shl1_u32(qa);
-        const uint32_t qb = (sub == 7) ? __ldg(p32 + 33 + qh_idx) : next_qa;
+        const uint32_t qb = (sub == 7) ? hip_nt_u32(p32 + 33 + qh_idx) : next_qa;
         vh = ((qa >> 16) | (qb << 16)) >> (q << 1);
-        r.d = __half2float(__ushort_as_half(static_cast<uint16_t>(__ldg(p32 + 52) >> 16)));
+        r.d = __half2float(__ushort_as_half(static_cast<uint16_t>(hip_nt_u32(p32 + 52) >> 16)));
     }
-    r.sc0 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(ptr + 192 + sc_off)));
-    r.sc1 = static_cast<int>(__ldg(reinterpret_cast<const int8_t*>(ptr + 192 + sc_off + 4)));
+    r.sc0 = static_cast<int>(hip_nt_i8(reinterpret_cast<const int8_t*>(ptr + 192 + sc_off)));
+    r.sc1 = static_cast<int>(hip_nt_i8(reinterpret_cast<const int8_t*>(ptr + 192 + sc_off + 4)));
     // Exact byte-wise (code - 32) for 6-bit codes in [0, 63] without carry between bytes:
     const uint32_t u0 = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u);
     const uint32_t u1 = ((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u);

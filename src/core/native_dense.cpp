@@ -249,7 +249,7 @@ bool bf16_as_q8_0_slice(const strata::TensorInfo& tensor, const WeightRef& ref) 
 bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
     return bf16_as_q8_0_slice(tensor, ref) && tensor.shape[1] == (uint64_t) ref.ne1;
 }
-// STRATA_DENSE_ARENA (default ON on CUDA; opt-in on HIP): the matrices are carved from one allocation instead of one
+// STRATA_DENSE_ARENA (default ON on CUDA and HIP): the matrices are carved from one allocation instead of one
 // cudaMalloc each, so the 2 MiB granule rounding above is paid once, not per matrix.  The bytes, their 256-byte
 // alignment (cudaMalloc's) and every kernel are unchanged; only the addresses differ.  The arenas' ranges are kept
 // here so that no carved pointer is ever handed to cudaFree.
@@ -257,11 +257,7 @@ bool dense_arena_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_DENSE_ARENA");
         if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return v[0] == '1';
-#if !defined(STRATA_USE_HIP)
         return true;
-#else
-        return false;
-#endif
     }();
     return on;
 }
@@ -1463,6 +1459,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         weights_.reserve(pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
+        const bool want_soa_inplace = [] {
+            const char* v = std::getenv("STRATA_Q8_SOA_INPLACE");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        size_t soa_inplace_count = 0;
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
@@ -1474,9 +1475,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 packed_bytes += item.bytes;
                 ++packed_count;
                 weights_.push_back(item.packed.release());
+            } else if (want_soa_inplace && item.type == 8 && item.ref->ne0 >= 256 && (item.ref->ne0 % 32) == 0 &&
+                       item.ref->ne1 >= 256) {
+                if (strata::kernels::native_q8_0_soa_pack_in_place(item.data.get(), (int) item.ref->ne0,
+                                                                   (int) item.ref->ne1)) {
+                    packed_keys_.push_back(item.data.get());
+                    ++soa_inplace_count;
+                }
             }
             weights_.push_back(item.data.release());
         }
+        if (soa_inplace_count)
+            std::fprintf(stderr, "native dense: STRATA_Q8_SOA_INPLACE=1 repacked %zu Q8_0 matrices in-place (+0 MiB VRAM)\n",
+                         soa_inplace_count);
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);

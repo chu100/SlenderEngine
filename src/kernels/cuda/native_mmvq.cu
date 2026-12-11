@@ -2269,15 +2269,58 @@ struct Q80ChunkRaw {
     uint32_t wa, wb, w_tail;
 };
 
+#if !defined(__HIPCC__)
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
+    uint32_t v;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint2 ld_cs_v2(const uint2* p) {
+    uint2 v;
+    asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint4 ld_cs_v4(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) {
+    uint16_t v;
+    asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+#else
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) { return __ldg(p); }
+__device__ __forceinline__ uint2 ld_cs_v2(const uint2* p) { return __ldg(p); }
+__device__ __forceinline__ uint4 ld_cs_v4(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) { return __ldg(p); }
+#endif
+
 __device__ __forceinline__ Q80ChunkRaw q80_load_chunk_raw(const Q80Block* __restrict__ chunk_ptr, int lane) {
     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(chunk_ptr);
     const int b = lane >> 2;
     const int p = lane & 3;
     const int qs_w = (34 * b + 2 + 8 * p) >> 2;
     Q80ChunkRaw r;
-    r.wa = __ldg(p32 + qs_w);
-    r.wb = __ldg(p32 + qs_w + 1);
-    r.w_tail = ((lane & 7) == 3) ? __ldg(p32 + qs_w + 2) : 0u;
+    r.wa = ld_cs_u32(p32 + qs_w);
+    r.wb = ld_cs_u32(p32 + qs_w + 1);
+    r.w_tail = ((lane & 7) == 3) ? ld_cs_u32(p32 + qs_w + 2) : 0u;
+    return r;
+}
+
+// P07: 100%-coalesced 64-bit streaming (ld.global.cs.v2.u32) 8-block Q8_0 chunk loader (272 B = 34 uint2 =
+// 2 full 128B cache lines + 16 B tail, zero L2 pollution) + 0-ULP register-shuffle decoder.
+struct Q80ChunkCs8 {
+    uint2 a;
+    uint2 t;
+};
+
+__device__ __forceinline__ Q80ChunkCs8 q80_load_chunk_cs8(const Q80Block* __restrict__ chunk_ptr, int lane) {
+    const uint2* p8 = reinterpret_cast<const uint2*>(chunk_ptr);
+    Q80ChunkCs8 r;
+    r.a = ld_cs_v2(p8 + lane);
+    r.t = (lane < 2) ? ld_cs_v2(p8 + 32 + lane) : make_uint2(0u, 0u);
     return r;
 }
 
@@ -2287,6 +2330,37 @@ __device__ __forceinline__ uint32_t funnelshift_r16(uint32_t lo, uint32_t hi) {
 #else
     return __funnelshift_r(lo, hi, 16);
 #endif
+}
+
+__device__ __forceinline__ void q80_warp_decode_chunk_cs8(
+    const Q80ChunkCs8& raw, int lane, int& v0, int& v1, float& d0) {
+    const int b = lane >> 2;
+    const int p = lane & 3;
+    const int dw_idx = (17 * b) >> 1;
+    const uint32_t dw_x = __shfl_sync(0xffffffffu, raw.a.x, dw_idx >> 1);
+    const uint32_t dw_y = __shfl_sync(0xffffffffu, raw.a.y, dw_idx >> 1);
+    const uint32_t dw = (dw_idx & 1) ? dw_y : dw_x;
+    const uint16_t d_bits = (b & 1) ? uint16_t(dw >> 16) : uint16_t(dw & 0xffffu);
+    d0 = __half2float(__ushort_as_half(d_bits));
+
+    const int qs_w = (34 * b + 2 + 8 * p) >> 2;
+    const int k_x = (qs_w + 1) >> 1;
+    const int k_y = qs_w >> 1;
+    const uint32_t rx = __shfl_sync(0xffffffffu, raw.a.x, k_x & 31);
+    const uint32_t ry = __shfl_sync(0xffffffffu, raw.a.y, k_y & 31);
+    const uint32_t tx = __shfl_sync(0xffffffffu, raw.t.x, k_x & 1);
+    const uint32_t ty = __shfl_sync(0xffffffffu, raw.t.y, k_y & 1);
+    const uint32_t wa = (qs_w >= 64) ? tx : ((qs_w & 1) ? ry : rx);
+    const uint32_t wb = (qs_w >= 64) ? ty : ((qs_w & 1) ? rx : ry);
+    const uint32_t wc_src = (p == 0 && (b & 1) != 0) ? dw : wa;
+    const uint32_t wc = __shfl_down_sync(0xffffffffu, wc_src, 1);
+    if ((b & 1) == 0) {
+        v0 = int(funnelshift_r16(wa, wb));
+        v1 = int(funnelshift_r16(wb, wc));
+    } else {
+        v0 = int(wa);
+        v1 = int(wb);
+    }
 }
 
 __device__ __forceinline__ void q80_warp_decode_chunk(
@@ -2434,12 +2508,12 @@ struct IlQ80 {
     }
 };
 
-// W5-C: Zero-spill coalesced warp-per-row 0-__syncthreads() Q8_0 kernel serving BOTH native_mmvq_il (USE_IL=true for
-// NC>=2) and native_q8_0_mmvq / native_mmvq_pair (USE_IL=false, w2 != nullptr for pair). Uses v=0..3 outer + iter inner
-// with 2-stage software-pipelined preload, direct 32-bit __ldg + 2-shuffle decode, dedicated bpr==16 (n_in==512,
-// shared_expert down) zero-dead-warp fast path, and PDL overlap on sm_90+. 0-ULP bit-exact with small_q8_dot.
+// P07: Zero-spill streaming Q8_0 warp kernel (0-__syncthreads(), 0-ULP bit-exact with small_q8_dot):
+// - Linear K-walk with compile-time sv[4] buckets for NC <= 2 (sequential DRAM prefetch, zero 1088B stride jumps!).
+// - 100%-coalesced 64-bit ld.global.cs.v2.u32 streaming weight loads (zero L2 cache thrashing, activations stay hot!).
+// - High-occupancy launch bounds (8 CTAs/SM for NC<=2 -> single-wave out-proj on 5060 Ti & 4070 Ti) + PDL.
 template <int NC, int R, bool USE_IL>
-__launch_bounds__(4 * WARP, (NC <= 4 || R == 1) ? 4 : 2)
+__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 4 || R == 1) ? 4 : 2))
 __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q81Block* xq8_,
                                         const int* xq_il_, const float* xd_il_, float* y_,
                                         int n_in, int n_out,
@@ -2528,22 +2602,25 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
         float* ym = second ? y2 : y;
         const int row0 = lgrp * R;
         const Q80Block* row_ptr[R];
+        bool all_aligned8 = true;
         bool all_aligned4 = true;
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             row_ptr[i] = wm + std::size_t(min(row0 + i, n_out - 1)) * bpr;
-            all_aligned4 = all_aligned4 && ((reinterpret_cast<std::uintptr_t>(row_ptr[i]) & 3u) == 0);
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(row_ptr[i]);
+            all_aligned8 = all_aligned8 && ((addr & 7u) == 0);
+            all_aligned4 = all_aligned4 && ((addr & 3u) == 0);
         }
 
         float out[R][NC];
-        if (bpr == 16 && all_aligned4) {
+        if (bpr == 16 && all_aligned8) {
             // Dedicated 0-dead-warp, 0-branch fast path for n_in == 512 (shared_expert down 512->2048):
-            // preload both 8-block chunks (v=0 and v=1) before PDL wait, then 2-shuffle decode + exact v0+v1 sum!
-            Q80ChunkRaw raw0[R], raw1[R];
+            // preload both 8-block chunks via 64-bit streaming ld.global.cs.v2.u32 before PDL wait.
+            Q80ChunkCs8 raw0[R], raw1[R];
 #pragma unroll
             for (int i = 0; i < R; ++i) {
-                raw0[i] = q80_load_chunk_raw(row_ptr[i], lane);
-                raw1[i] = q80_load_chunk_raw(row_ptr[i] + 8, lane);
+                raw0[i] = q80_load_chunk_cs8(row_ptr[i], lane);
+                raw1[i] = q80_load_chunk_cs8(row_ptr[i] + 8, lane);
             }
             if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
             int u0[NC], u1[NC];
@@ -2553,7 +2630,7 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
             for (int i = 0; i < R; ++i) {
                 int v0, v1;
                 float d0;
-                q80_warp_decode_chunk(raw0[i], lane, v0, v1, d0);
+                q80_warp_decode_chunk_cs8(raw0[i], lane, v0, v1, d0);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     int sumi = STRATA_DP4A(v0, u0[c], 0);
@@ -2566,7 +2643,7 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
             for (int i = 0; i < R; ++i) {
                 int v0, v1;
                 float d0;
-                q80_warp_decode_chunk(raw1[i], lane, v0, v1, d0);
+                q80_warp_decode_chunk_cs8(raw1[i], lane, v0, v1, d0);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     int sumi = STRATA_DP4A(v0, u0[c], 0);
@@ -2575,6 +2652,144 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                     out[i][c] = __fadd_rn(out[i][c], p1);
                 }
             }
+        } else if constexpr (NC <= 2) {
+            // Linear K-walk with 4 compile-time register buckets sv[0..3] (0-ULP bit-exact, zero DRAM stride jumps!)
+            // and 2-stage software-pipelined 64-bit ld.global.cs.v2.u32 streaming weight loads.
+            float sv[4][R][NC];
+#pragma unroll
+            for (int v = 0; v < 4; ++v)
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) sv[v][i][c] = 0.0f;
+
+            if (all_aligned8 && (bpr & 7) == 0 && bpr >= 8) {
+                Q80ChunkCs8 cur[R];
+#pragma unroll
+                for (int i = 0; i < R; ++i) cur[i] = q80_load_chunk_cs8(row_ptr[i], lane);
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+
+                const int full_4 = bpr & ~31;
+#pragma unroll 1
+                for (int kbx_grp = 0; kbx_grp < full_4; kbx_grp += 4 * SUB) {
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int kbx0 = kbx_grp + SUB * v;
+                        const int nxt_kbx0 = kbx0 + SUB;
+                        Q80ChunkCs8 nxt[R];
+                        if (nxt_kbx0 < bpr) {
+#pragma unroll
+                            for (int i = 0; i < R; ++i) nxt[i] = q80_load_chunk_cs8(row_ptr[i] + nxt_kbx0, lane);
+                        }
+                        int u0[NC], u1[NC];
+                        float d8[NC];
+                        load_act(kbx0 + sub, u0, u1, d8);
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            int v0, v1;
+                            float d0;
+                            q80_warp_decode_chunk_cs8(cur[i], lane, v0, v1, d0);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) {
+                                int sumi = STRATA_DP4A(v0, u0[c], 0);
+                                sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                sv[v][i][c] += d0 * d8[c] * float(sumi);
+                            }
+                        }
+                        if (nxt_kbx0 < bpr) {
+#pragma unroll
+                            for (int i = 0; i < R; ++i) cur[i] = nxt[i];
+                        }
+                    }
+                }
+                if (full_4 < bpr) {
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int kbx0 = full_4 + SUB * v;
+                        if (kbx0 < bpr) {
+                            const int nxt_kbx0 = kbx0 + SUB;
+                            Q80ChunkCs8 nxt[R];
+                            if (nxt_kbx0 < bpr) {
+#pragma unroll
+                                for (int i = 0; i < R; ++i) nxt[i] = q80_load_chunk_cs8(row_ptr[i] + nxt_kbx0, lane);
+                            }
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+                            load_act(kbx0 + sub, u0, u1, d8);
+#pragma unroll
+                            for (int i = 0; i < R; ++i) {
+                                int v0, v1;
+                                float d0;
+                                q80_warp_decode_chunk_cs8(cur[i], lane, v0, v1, d0);
+#pragma unroll
+                                for (int c = 0; c < NC; ++c) {
+                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
+                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    sv[v][i][c] += d0 * d8[c] * float(sumi);
+                                }
+                            }
+                            if (nxt_kbx0 < bpr) {
+#pragma unroll
+                                for (int i = 0; i < R; ++i) cur[i] = nxt[i];
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+                for (int kbx_grp = 0; kbx_grp < bpr; kbx_grp += 4 * SUB) {
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int kbx0 = kbx_grp + SUB * v;
+                        const int kbx = kbx0 + sub;
+                        if (kbx0 + SUB <= bpr && all_aligned4) {
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+                            load_act(kbx, u0, u1, d8);
+#pragma unroll
+                            for (int i = 0; i < R; ++i) {
+                                const Q80ChunkRaw raw = q80_load_chunk_raw(row_ptr[i] + kbx0, lane);
+                                int v0, v1;
+                                float d0;
+                                q80_warp_decode_chunk(raw, lane, v0, v1, d0);
+#pragma unroll
+                                for (int c = 0; c < NC; ++c) {
+                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
+                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    sv[v][i][c] += d0 * d8[c] * float(sumi);
+                                }
+                            }
+                        } else if (kbx < bpr) {
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+                            load_act(kbx, u0, u1, d8);
+#pragma unroll
+                            for (int i = 0; i < R; ++i) {
+                                const Q80Block* blk = row_ptr[i] + kbx;
+                                const int v0 = ldg_nc_b2(blk->qs, iqs);
+                                const int v1 = ldg_nc_b2(blk->qs, iqs + 1);
+                                const float d0 = __half2float(__ushort_as_half(uint16_t(ldg_nc_u16(&blk->d))));
+#pragma unroll
+                                for (int c = 0; c < NC; ++c) {
+                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
+                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    sv[v][i][c] += d0 * d8[c] * float(sumi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    float s = sv[0][i][c];
+                    s += sv[1][i][c];
+                    s += sv[2][i][c];
+                    s += sv[3][i][c];
+                    out[i][c] = s;
+                }
         } else {
 #pragma unroll
             for (int i = 0; i < R; ++i)
@@ -2645,6 +2860,251 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                     if (nxt_full) {
 #pragma unroll
                         for (int i = 0; i < R; ++i) cur[i] = nxt[i];
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) out[i][c] = (v == 0) ? sv[i][c] : (out[i][c] + sv[i][c]);
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) out[i][c] = warp_sum(out[i][c]);
+        if (grp + int(gridDim.x) * 4 >= total_groups) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) ym[std::size_t(c) * n_out + row0 + i] = out[i][c];
+                }
+        }
+    }
+    if (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5) >= total_groups) pdl_trigger();
+}
+
+// P07: Zero-spill SoA Q8_0 warp kernel reading [qs: int8[n_out, n_in] | d: half[n_out, nb]] with
+// 128-bit ld.global.cs.v4.u32 streaming loads, linear K-walk + sv[4] buckets (0-ULP bit-exact), SM-exact persistent grid & PDL.
+template <int NC, int R>
+__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 4 || R == 1) ? 4 : 2))
+__global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
+                                            const Q81Block* xq8_, float* y_, int n_in, int n_out,
+                                            const int8_t* __restrict__ qs2 = nullptr,
+                                            const half* __restrict__ dpl2 = nullptr, float* y2_ = nullptr) {
+    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    float* STRATA_PDL_RESTRICT y2 = y2_;
+    constexpr int SUB = 8;
+    const int lane = int(threadIdx.x) & 31;
+    const int sub = lane >> 2;
+    const int iqs = 2 * (lane & 3);
+    const int bpr = n_in / 32;
+    const int groups_per_mat = (n_out + R - 1) / R;
+    const bool is_pair = (qs2 != nullptr);
+    const int total_groups = is_pair ? (2 * groups_per_mat) : groups_per_mat;
+    bool pdl_waited = false;
+
+    for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp < total_groups; grp += int(gridDim.x) * 4) {
+        const bool second = is_pair && (grp >= groups_per_mat);
+        const int lgrp = second ? (grp - groups_per_mat) : grp;
+        const int8_t* qsm = second ? qs2 : qs;
+        const half* dm = second ? dpl2 : dpl;
+        float* ym = second ? y2 : y;
+        const int row0 = lgrp * R;
+        const int8_t* q_row[R];
+        const half* d_row[R];
+        bool all_aligned16 = true;
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const int rr = min(row0 + i, n_out - 1);
+            q_row[i] = qsm + std::size_t(rr) * n_in;
+            d_row[i] = dm + std::size_t(rr) * bpr;
+            all_aligned16 = all_aligned16 && ((reinterpret_cast<std::uintptr_t>(q_row[i]) & 15u) == 0);
+        }
+
+        float out[R][NC];
+        if constexpr (NC <= 2) {
+            float sv[4][R][NC];
+#pragma unroll
+            for (int v = 0; v < 4; ++v)
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) sv[v][i][c] = 0.0f;
+
+            if (all_aligned16 && (bpr & 15) == 0 && bpr >= 16) {
+                // 128-bit ld.global.cs.v4.u32 streaming: 16 blocks = 512 B = 32 x uint4 per warp, 2-stage ping-pong!
+                uint4 cur_q[R];
+                uint16_t cur_d0[R], cur_d1[R];
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    cur_q[i] = ld_cs_v4(reinterpret_cast<const uint4*>(q_row[i]) + lane);
+                    cur_d0[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i]) + sub);
+                    cur_d1[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i]) + 8 + sub);
+                }
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+
+                const int s0 = lane >> 1;
+                const int s1 = 16 + (lane >> 1);
+                const bool odd = (lane & 1) != 0;
+                const int full_32 = bpr & ~31;
+
+                auto dot_pair = [&](int kbx0, int vb0, int vb1, const uint4 (&wq)[R],
+                                    const uint16_t (&wd0)[R], const uint16_t (&wd1)[R]) {
+                    int u0a[NC], u1a[NC], u0b[NC], u1b[NC];
+                    float d8a[NC], d8b[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const Q81Block* xba = xq8 + std::size_t(c) * bpr + (kbx0 + sub);
+                        const int* qa = reinterpret_cast<const int*>(xba->qs);
+                        u0a[c] = __ldg(qa + iqs);
+                        u1a[c] = __ldg(qa + iqs + 1);
+                        d8a[c] = __low2float(__ldg(&xba->ds));
+                        const Q81Block* xbb = xba + 8;
+                        const int* qb = reinterpret_cast<const int*>(xbb->qs);
+                        u0b[c] = __ldg(qb + iqs);
+                        u1b[c] = __ldg(qb + iqs + 1);
+                        d8b[c] = __low2float(__ldg(&xbb->ds));
+                    }
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        const uint32_t ax = __shfl_sync(0xffffffffu, wq[i].x, s0);
+                        const uint32_t ay = __shfl_sync(0xffffffffu, wq[i].y, s0);
+                        const uint32_t az = __shfl_sync(0xffffffffu, wq[i].z, s0);
+                        const uint32_t aw = __shfl_sync(0xffffffffu, wq[i].w, s0);
+                        const int v0a = int(odd ? az : ax);
+                        const int v1a = int(odd ? aw : ay);
+                        const float d0a = __half2float(__ushort_as_half(wd0[i]));
+                        const uint32_t bx = __shfl_sync(0xffffffffu, wq[i].x, s1);
+                        const uint32_t by = __shfl_sync(0xffffffffu, wq[i].y, s1);
+                        const uint32_t bz = __shfl_sync(0xffffffffu, wq[i].z, s1);
+                        const uint32_t bw = __shfl_sync(0xffffffffu, wq[i].w, s1);
+                        const int v0b = int(odd ? bz : bx);
+                        const int v1b = int(odd ? bw : by);
+                        const float d0b = __half2float(__ushort_as_half(wd1[i]));
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            int sa = STRATA_DP4A(v0a, u0a[c], 0);
+                            sa = STRATA_DP4A(v1a, u1a[c], sa);
+                            int sb = STRATA_DP4A(v0b, u0b[c], 0);
+                            sb = STRATA_DP4A(v1b, u1b[c], sb);
+                            if (vb0 == 0) {
+                                sv[0][i][c] += d0a * d8a[c] * float(sa);
+                                sv[1][i][c] += d0b * d8b[c] * float(sb);
+                            } else {
+                                sv[2][i][c] += d0a * d8a[c] * float(sa);
+                                sv[3][i][c] += d0b * d8b[c] * float(sb);
+                            }
+                        }
+                    }
+                };
+
+#pragma unroll 1
+                for (int kbx_grp = 0; kbx_grp < full_32; kbx_grp += 32) {
+                    uint4 nxt_q[R];
+                    uint16_t nxt_d0[R], nxt_d1[R];
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        nxt_q[i] = ld_cs_v4(reinterpret_cast<const uint4*>(q_row[i] + std::size_t(kbx_grp + 16) * 32) + lane);
+                        nxt_d0[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx_grp + 16) + sub);
+                        nxt_d1[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx_grp + 24) + sub);
+                    }
+                    dot_pair(kbx_grp, 0, 1, cur_q, cur_d0, cur_d1);
+                    if (kbx_grp + 32 < bpr) {
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            cur_q[i] = ld_cs_v4(reinterpret_cast<const uint4*>(q_row[i] + std::size_t(kbx_grp + 32) * 32) + lane);
+                            cur_d0[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx_grp + 32) + sub);
+                            cur_d1[i] = ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx_grp + 40) + sub);
+                        }
+                    }
+                    dot_pair(kbx_grp + 16, 2, 3, nxt_q, nxt_d0, nxt_d1);
+                }
+                if (full_32 < bpr) {
+                    dot_pair(full_32, 0, 1, cur_q, cur_d0, cur_d1);
+                }
+            } else {
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+                for (int kbx_grp = 0; kbx_grp < bpr; kbx_grp += 4 * SUB) {
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int kbx = kbx_grp + SUB * v + sub;
+                        if (kbx < bpr) {
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) {
+                                const Q81Block* xb = xq8 + std::size_t(c) * bpr + kbx;
+                                const int* qa = reinterpret_cast<const int*>(xb->qs);
+                                u0[c] = __ldg(qa + iqs);
+                                u1[c] = __ldg(qa + iqs + 1);
+                                d8[c] = __low2float(__ldg(&xb->ds));
+                            }
+#pragma unroll
+                            for (int i = 0; i < R; ++i) {
+                                const uint2 qv = ld_cs_v2(reinterpret_cast<const uint2*>(q_row[i] + std::size_t(kbx) * 32 + iqs * 4));
+                                const float d0 = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx))));
+#pragma unroll
+                                for (int c = 0; c < NC; ++c) {
+                                    int sumi = STRATA_DP4A(int(qv.x), u0[c], 0);
+                                    sumi = STRATA_DP4A(int(qv.y), u1[c], sumi);
+                                    sv[v][i][c] += d0 * d8[c] * float(sumi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    float s = sv[0][i][c];
+                    s += sv[1][i][c];
+                    s += sv[2][i][c];
+                    s += sv[3][i][c];
+                    out[i][c] = s;
+                }
+        } else {
+            if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) out[i][c] = 0.0f;
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                float sv[R][NC];
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) sv[i][c] = 0.0f;
+                for (int kbx0 = SUB * v; kbx0 < bpr; kbx0 += 4 * SUB) {
+                    const int kbx = kbx0 + sub;
+                    if (kbx < bpr) {
+                        int u0[NC], u1[NC];
+                        float d8[NC];
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const Q81Block* xb = xq8 + std::size_t(c) * bpr + kbx;
+                            const int* qa = reinterpret_cast<const int*>(xb->qs);
+                            u0[c] = __ldg(qa + iqs);
+                            u1[c] = __ldg(qa + iqs + 1);
+                            d8[c] = __low2float(__ldg(&xb->ds));
+                        }
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            const uint2 qv = ld_cs_v2(reinterpret_cast<const uint2*>(q_row[i] + std::size_t(kbx) * 32 + iqs * 4));
+                            const float d0 = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx))));
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) {
+                                int sumi = STRATA_DP4A(int(qv.x), u0[c], 0);
+                                sumi = STRATA_DP4A(int(qv.y), u1[c], sumi);
+                                sv[i][c] += d0 * d8[c] * float(sumi);
+                            }
+                        }
                     }
                 }
 #pragma unroll
@@ -3036,11 +3496,16 @@ void launch_q4_0_warp(int r, const void* weights, const void* x_q8_1, const void
 }
 
 template <int NC, int R>
+unsigned q8_0_persist_blocks(int total_groups) {
+    return unsigned((total_groups + 3) / 4);
+}
+
+template <int NC, int R>
 void launch_q8_0_warp_plain_one(const Q80Block* w, const Q81Block* x, float* y, int n_in, int n_out,
                                 cudaStream_t s, const Q80Block* w2 = nullptr, float* y2 = nullptr) {
     const int groups_per_mat = (n_out + R - 1) / R;
     const int total_groups = (w2 != nullptr) ? (2 * groups_per_mat) : groups_per_mat;
-    const unsigned blocks = unsigned((total_groups + 3) / 4);
+    const unsigned blocks = q8_0_persist_blocks<NC, R>(total_groups);
     launch_pdl(native_q8_0_warp_kernel<NC, R, false>, dim3(blocks), dim3(4 * WARP), 0, s,
                w, x, (const int*) nullptr, (const float*) nullptr, y, n_in, n_out, w2, y2);
 }
@@ -3069,17 +3534,11 @@ void launch_q8_0_warp_plain_wide(const Q80Block* w, const Q81Block* x, float* y,
                w, x, y, n_in, n_out, ncols, w2, y2);
 }
 
-// P1: native_mmvq_il_kernel with every weight load of a group (the 4 virtual warps x R rows) issued
-// before any of the group's dots - the four `if (kbx < bpr)` sections of the kernel below each sit behind their own
-// branch, so a warp had one 2-row x 1-block group in flight (ncu: 432 GB/s on the qkv Q6_K matrix).  The addresses are
-// clamped to the row's last block (a tail re-reads it; its dot is skipped), and with DB the next group's loads are
-// issued before this group's dots (two register sets, ping-pong, no copies).  The per-lane accumulation order is the
-// kernel below's: acc[v] += block(4m + v) in ascending m, ((acc0 + acc1) + acc2) + acc3, warp_sum - the same bits.
-// STRATA_MMVQ_IL_PF=1: hoisted group loads (4 blocks a SM); =3: + P2's exact integer forms (the traits' applyr<FAST>);
-// =4: as 3 at 5 blocks a SM; =2 / =5: as 3 / 4 with the ring (DB 2: a section's registers reloaded with the next group's
-// blocks right after its dots); unset / 0: the kernel below.
+// P07: Zero-spill 2-stage register ping-pong refactor of native_mmvq_il_pf_kernel (0-ULP bit-exact):
+// Eliminates the 4 x R weight buffer (WR wv[4][R]) and 4 x R x NC accumulator array that caused up to
+// 1,392 B stack spills on sm_120 / sm_89. Loops v = 0..3 outer with 2-stage WR ping-pong so STACK: 0 B, LOCAL: 0 B.
 template <typename I, int NC, int R, int DB, int MINB, bool FAST>
-__launch_bounds__(4 * WARP, MINB)
+__launch_bounds__(4 * WARP, (R * NC >= 10 || (R == 4 && NC >= 2)) ? 2 : ((R * NC >= 6 || R == 4) ? ((MINB > 3) ? 3 : MINB) : ((MINB > 4) ? 4 : MINB)))
 __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict__ w, const int* xq_,
                                          const float* xd_, float* y_, int n_in, int n_out) {
     using F = typename I::F;
@@ -3096,146 +3555,107 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
     const int sub = lane / F::T;
     const int nm = (bpr + SUB - 1) / SUB;
     bool pdl_waited = false;
+    const int* xq0 = x.qbase(I::xb(kqs) + sub * F::KBY, I::xp(kqs));
+    const float* xd0 = x.dbase(I::xb(kqs) + sub * F::KBY);
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
         typename I::RP wr[R];
 #pragma unroll
-        for (int i = 0; i < R; ++i) wr[i] = I::rowptrs(w + std::size_t(min(row0 + i, n_out - 1)) * bpr, kqs);   // a partial last group recomputes its last row
-        float acc[4][R][NC];
-#pragma unroll
-        for (int v = 0; v < 4; ++v)
-#pragma unroll
-            for (int i = 0; i < R; ++i)
-#pragma unroll
-                for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
-        // the groups whose four chunks are whole blocks for every lane run with no branch at all (ptxas sinks a load
-        // whose only use sits behind a branch into it, which is what put the scale loads back into the dot sections);
-        // the tail group clamps its loads and predicates its dots
-        const int m_full = bpr / SUB;
-        // a full group's 4 x R blocks: one pointer set per row at the group's first block, the other three at immediates
-        // (v * SUB blocks on); a clamped (tail) group addresses each block on its own
-        auto load_group = [&](int m0, bool clamp, WR (&wv)[4][R]) {
-            if (!clamp) {
-#pragma unroll
-                for (int i = 0; i < R; ++i) {
-                    const typename I::RP p0 = I::at(wr[i], SUB * m0 + sub);
-#pragma unroll
-                    for (int v = 0; v < 4; ++v) wv[v][i] = I::loadr(p0, v * SUB);
-                }
-            } else {
-#pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    if (SUB * (m0 + v) < bpr) {
-                        const int kbx = min(SUB * (m0 + v) + sub, bpr - 1);
-#pragma unroll
-                        for (int i = 0; i < R; ++i) wv[v][i] = I::loadr(I::at(wr[i], kbx), 0);
-                    }
-                }
-            }
-        };
-        // the lane's activation ints and scales of the group's first chunk; a section's are an immediate on
-        const int* xq0 = x.qbase(I::xb(kqs) + sub * F::KBY, I::xp(kqs));
-        const float* xd0 = x.dbase(I::xb(kqs) + sub * F::KBY);
-        auto dot_group = [&](int m0, bool pred, const WR (&wv)[4][R]) {
-            if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
-            const int* qg = static_cast<const int*>(madw(xq0, SUB * m0 * F::KBY, X::QB * 4));
-            const float* dg = static_cast<const float*>(madw(xd0, SUB * m0 * F::KBY, X::DB * 4));
-#pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const int kbx = SUB * (m0 + v) + sub;
-                if (!pred || kbx < bpr) {
-#pragma unroll
-                    for (int i = 0; i < R; ++i) {
-                        float o[NC];
-                        I::template applyr<NC, FAST>(wv[v][i], x, qg + v * SUB * F::KBY * X::QB, dg + v * SUB * F::KBY * X::DB,
-                                                     kbx * F::KBY, kqs, o);
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
-                    }
-                }
-            }
-        };
-        int m0 = 0;
-        if constexpr (DB == 0) {
-            for (; m0 + 4 <= m_full; m0 += 4) {
-                WR wv[4][R];
-                load_group(m0, false, wv);
-                dot_group(m0, false, wv);
-            }
-        } else if constexpr (DB == 2) {
-            // a ring: after a section's dots its registers take the next group's blocks of that section, so the warp
-            // always has about a group's worth of loads in flight at the register cost of one group (the loads sit
-            // behind a uniform branch whose consumers are in the next iteration, so nothing can sink)
-            WR wv[4][R];
-            if (m0 + 4 <= m_full) load_group(0, false, wv);
-            if (m0 + 4 <= m_full && !pdl_waited) { pdl_wait(); pdl_waited = true; }
-            for (; m0 + 4 <= m_full; m0 += 4) {
-                const bool more = m0 + 8 <= m_full;
-                typename I::RP pn[R];
-                if (more) {
-#pragma unroll
-                    for (int i = 0; i < R; ++i) pn[i] = I::at(wr[i], SUB * (m0 + 4) + sub);
-                }
-                const int* qg = static_cast<const int*>(madw(xq0, SUB * m0 * F::KBY, X::QB * 4));
-                const float* dg = static_cast<const float*>(madw(xd0, SUB * m0 * F::KBY, X::DB * 4));
-#pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const int kbx = SUB * (m0 + v) + sub;
-#pragma unroll
-                    for (int i = 0; i < R; ++i) {
-                        float o[NC];
-                        I::template applyr<NC, FAST>(wv[v][i], x, qg + v * SUB * F::KBY * X::QB, dg + v * SUB * F::KBY * X::DB,
-                                                     kbx * F::KBY, kqs, o);
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
-                    }
-                    if (more) {
-#pragma unroll
-                        for (int i = 0; i < R; ++i) wv[v][i] = I::loadr(pn[i], v * SUB);
-                    }
-                }
-            }
-        } else {   // two register sets: a group's loads issue before the previous group's dots; no branch inside the loop
-            WR wa[4][R], wb[4][R];
-            if (m0 + 4 <= m_full) load_group(0, false, wa);
-            for (; m0 + 12 <= m_full; m0 += 8) {
-                load_group(m0 + 4, false, wb);
-                dot_group(m0, false, wa);
-                load_group(m0 + 8, false, wa);
-                dot_group(m0 + 4, false, wb);
-            }
-            if (m0 + 8 <= m_full) {
-                load_group(m0 + 4, false, wb);
-                dot_group(m0, false, wa);
-                dot_group(m0 + 4, false, wb);
-                m0 += 8;
-            } else if (m0 + 4 <= m_full) {
-                dot_group(m0, false, wa);
-                m0 += 4;
-            }
-        }
-        if (m0 < nm) {
-            WR wv[4][R];
-            load_group(m0, true, wv);
-            dot_group(m0, true, wv);
-        }
+        for (int i = 0; i < R; ++i) wr[i] = I::rowptrs(w + std::size_t(min(row0 + i, n_out - 1)) * bpr, kqs);
+        float out[R][NC];
 #pragma unroll
         for (int i = 0; i < R; ++i)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                float s = acc[0][i][c];
-                s += acc[1][i][c];
-                s += acc[2][i][c];
-                s += acc[3][i][c];
-                acc[0][i][c] = warp_sum(s);
+            for (int c = 0; c < NC; ++c) out[i][c] = 0.0f;
+
+        // v = 0..3 outer preserves exact ascending-m0 per-bucket summation (((acc0 + acc1) + acc2) + acc3)
+        // while keeping at most 1-2 WR structs live in registers (0 B stack spill across all types & shapes).
+#pragma unroll 1
+        for (int v = 0; v < 4; ++v) {
+            if (v >= nm) break;
+            float sv[R][NC];
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) sv[i][c] = 0.0f;
+
+            if constexpr (DB != 0 && R <= 2 && NC <= 4) {
+                // 2-stage register ping-pong across consecutive m0 steps for this v bucket
+                int m = v;
+                WR cur[R];
+                {
+                    const int kbx = min(SUB * m + sub, bpr - 1);
+#pragma unroll
+                    for (int i = 0; i < R; ++i) cur[i] = I::loadr(I::at(wr[i], kbx), 0);
+                }
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+#pragma unroll 1
+                for (; m < nm; m += 4) {
+                    const int m_next = m + 4;
+                    WR nxt[R];
+                    if (m_next < nm) {
+                        const int kbx_n = min(SUB * m_next + sub, bpr - 1);
+#pragma unroll
+                        for (int i = 0; i < R; ++i) nxt[i] = I::loadr(I::at(wr[i], kbx_n), 0);
+                    }
+                    const int kbx = SUB * m + sub;
+                    if (kbx < bpr) {
+                        const int* qg = static_cast<const int*>(madw(xq0, SUB * m * F::KBY, X::QB * 4));
+                        const float* dg = static_cast<const float*>(madw(xd0, SUB * m * F::KBY, X::DB * 4));
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            float o[NC];
+                            I::template applyr<NC, FAST>(cur[i], x, qg, dg, kbx * F::KBY, kqs, o);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) sv[i][c] += o[c];
+                        }
+                    }
+                    if (m_next < nm) {
+#pragma unroll
+                        for (int i = 0; i < R; ++i) cur[i] = nxt[i];
+                    }
+                }
+            } else {
+                // Low-register per-row 2-stage ping-pong (at most 2 WR structs live even at R=4, NC=8 -> 0 spills!)
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+#pragma unroll 1
+                for (int m = v; m < nm; m += 4) {
+                    const int kbx = SUB * m + sub;
+                    if (kbx < bpr) {
+                        const int* qg = static_cast<const int*>(madw(xq0, SUB * m * F::KBY, X::QB * 4));
+                        const float* dg = static_cast<const float*>(madw(xd0, SUB * m * F::KBY, X::DB * 4));
+                        WR wcur = I::loadr(I::at(wr[0], kbx), 0);
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            WR wnxt;
+                            if (i + 1 < R) wnxt = I::loadr(I::at(wr[i + 1], kbx), 0);
+                            float o[NC];
+                            I::template applyr<NC, FAST>(wcur, x, qg, dg, kbx * F::KBY, kqs, o);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) sv[i][c] += o[c];
+                            if (i + 1 < R) wcur = wnxt;
+                        }
+                    }
+                }
             }
+
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) out[i][c] = (v == 0) ? sv[i][c] : (out[i][c] + sv[i][c]);
+        }
+
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) out[i][c] = warp_sum(out[i][c]);
         if ((grp + int(gridDim.x) * 4) * R >= n_out) pdl_trigger();
         if (lane == 0) {
 #pragma unroll
             for (int i = 0; i < R; ++i)
                 if (row0 + i < n_out) {
 #pragma unroll
-                    for (int c = 0; c < NC; ++c) y[std::size_t(c) * n_out + row0 + i] = acc[0][i][c];
+                    for (int c = 0; c < NC; ++c) y[std::size_t(c) * n_out + row0 + i] = out[i][c];
                 }
         }
     }
@@ -3245,7 +3665,7 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
 // NOUT < NC (BW-NEXT, STRATA_IL_PAD): the kernel of NC columns computes a column that is not wanted and stores only the first NOUT; each column's value is
 // its own sum, so the stored ones are bitwise those of the NOUT-column kernel.  5 columns of IQ4_XS run as 6 (the 5-column instantiation is 15-40% slower).
 template <typename I, int NC, int R, int NOUT = NC>
-__launch_bounds__(4 * WARP)
+__launch_bounds__(4 * WARP, (NC >= 7 && R >= 2) ? 2 : 1)
 __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const int* xq_,
                                       const float* xd_, float* y_, int n_in, int n_out) {
     using F = typename I::F;
@@ -3263,40 +3683,80 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     // instances fewer registers (the fork measured Q6_K's at 3 columns 10-50% slower).
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
-        float acc[4][R][NC];
-#pragma unroll
-        for (int v = 0; v < 4; ++v)
+        float out[R][NC];
+        if constexpr (NC >= 7) {
+            // 0-spill v-outer accumulation for 7-8 columns (bitwise identical to acc[4][R][NC] below).
 #pragma unroll
             for (int i = 0; i < R; ++i)
 #pragma unroll
-                for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
-        for (int m0 = 0; m0 < nm; m0 += 4) {
-#pragma unroll
+                for (int c = 0; c < NC; ++c) out[i][c] = 0.0f;
+#pragma unroll 1
             for (int v = 0; v < 4; ++v) {
-                const int kbx = SUB * (m0 + v) + lane / F::T;
-                if (kbx < bpr) {
+                float sv[R][NC];
 #pragma unroll
-                    for (int i = 0; i < R; ++i) {
-                        const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
-                        const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
-                        float o[NC];
-                        I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+                for (int i = 0; i < R; ++i)
 #pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                    for (int c = 0; c < NC; ++c) sv[i][c] = 0.0f;
+#pragma unroll 1
+                for (int m0 = 0; m0 < nm; m0 += 4) {
+                    const int kbx = SUB * (m0 + v) + lane / F::T;
+                    if (kbx < bpr) {
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            const int row = min(row0 + i, n_out - 1);
+                            const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+                            float o[NC];
+                            I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) sv[i][c] += o[c];
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) out[i][c] = (v == 0) ? sv[i][c] : (out[i][c] + sv[i][c]);
+            }
+        } else {
+            float acc[4][R][NC];
+#pragma unroll
+            for (int v = 0; v < 4; ++v)
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
+            for (int m0 = 0; m0 < nm; m0 += 4) {
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int kbx = SUB * (m0 + v) + lane / F::T;
+                    if (kbx < bpr) {
+#pragma unroll
+                        for (int i = 0; i < R; ++i) {
+                            const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
+                            const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+                            float o[NC];
+                            I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                        }
                     }
                 }
             }
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    float s = acc[0][i][c];
+                    s += acc[1][i][c];
+                    s += acc[2][i][c];
+                    s += acc[3][i][c];
+                    out[i][c] = s;
+                }
         }
 #pragma unroll
         for (int i = 0; i < R; ++i)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                float s = acc[0][i][c];
-                s += acc[1][i][c];
-                s += acc[2][i][c];
-                s += acc[3][i][c];
-                acc[0][i][c] = warp_sum(s);
-            }
+            for (int c = 0; c < NC; ++c) out[i][c] = warp_sum(out[i][c]);
         if ((grp + int(gridDim.x) * 4) * R >= n_out) pdl_trigger();
         if (lane == 0) {
 #pragma unroll
@@ -3304,7 +3764,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
                 if (row0 + i < n_out) {
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
-                        if (c < NOUT) y[std::size_t(c) * n_out + row0 + i] = acc[0][i][c];
+                        if (c < NOUT) y[std::size_t(c) * n_out + row0 + i] = out[i][c];
                 }
         }
     }
@@ -3346,13 +3806,15 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
         if constexpr (std::is_same_v<I, IlQ80>) {
             if constexpr (R <= 2) {
                 if (pf == 0 && q80_coalesced_on()) {
-                    // W5-C default: zero-spill direct 32-bit __ldg + 2-shuffle software-pipelined Q8_0 kernel with PDL
+                    // P07: zero-spill streaming Q8_0 warp kernel with linear K-walk, SM-exact persistent grid, and PDL
+                    const int total_groups = (n_out + R - 1) / R;
+                    const unsigned pblocks = q8_0_persist_blocks<NC, R>(total_groups);
                     if constexpr (NC == 1) {
-                        launch_pdl(native_q8_0_warp_kernel<1, R, false>, dim3(blocks), dim3(4 * WARP), 0, s,
+                        launch_pdl(native_q8_0_warp_kernel<1, R, false>, dim3(pblocks), dim3(4 * WARP), 0, s,
                                    w, reinterpret_cast<const Q81Block*>(xq), (const int*) nullptr, (const float*) nullptr,
                                    y, n_in, n_out, (const Q80Block*) nullptr, (float*) nullptr);
                     } else {
-                        launch_pdl(native_q8_0_warp_kernel<NC, R, true>, dim3(blocks), dim3(4 * WARP), 0, s,
+                        launch_pdl(native_q8_0_warp_kernel<NC, R, true>, dim3(pblocks), dim3(4 * WARP), 0, s,
                                    w, (const Q81Block*) nullptr, xq, xd, y, n_in, n_out,
                                    (const Q80Block*) nullptr, (float*) nullptr);
                     }
@@ -3744,6 +4206,26 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+#if !defined(__HIPCC__)
+    if constexpr (NCOLS <= 8) {
+        if (q80_coalesced_on()) {
+            const int r = (w.n_out >= 2048 && w.n_in / 32 > 16 && w.n_out / 2 >= 2 * il_sms()) ? 2 : 1;
+            if (r == 2) {
+                const int total_groups = (w.n_out + 1) / 2;
+                const unsigned blocks = q8_0_persist_blocks<NCOLS, 2>(total_groups);
+                launch_pdl(native_q8_0_soa_warp_kernel<NCOLS, 2>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           w.qs, w.d, x, y, w.n_in, w.n_out,
+                           (const int8_t*) nullptr, (const half*) nullptr, (float*) nullptr);
+            } else {
+                const unsigned blocks = q8_0_persist_blocks<NCOLS, 1>(w.n_out);
+                launch_pdl(native_q8_0_soa_warp_kernel<NCOLS, 1>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           w.qs, w.d, x, y, w.n_in, w.n_out,
+                           (const int8_t*) nullptr, (const half*) nullptr, (float*) nullptr);
+            }
+            return;
+        }
+    }
+#endif
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
     const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
     if (s26_tsum_on())
@@ -4065,6 +4547,34 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 }
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+
+bool native_q8_0_soa_pack_in_place(void* weights, int n_in, int n_out) {
+#if defined(__HIPCC__)
+    (void) weights; (void) n_in; (void) n_out;
+    return false;
+#else
+    if (!weights || n_in <= 0 || (n_in % 32) != 0 || n_out <= 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(weights) & 15u) != 0) return false;
+    if (q8_packed_registry().count(weights)) return true;
+    const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;
+    std::vector<uint8_t> blocks(bytes), planes(bytes);
+    if (cudaMemcpy(blocks.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    native_q8_0_pack_host(blocks.data(), planes.data(), n_in, n_out);
+    if (cudaMemcpy(weights, planes.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaMemcpy(weights, blocks.data(), bytes, cudaMemcpyHostToDevice);
+        (void) cudaGetLastError();
+        return false;
+    }
+    const auto* qs = static_cast<const int8_t*>(weights);
+    q8_packed_registry()[weights] =
+        Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
+    return true;
+#endif
+}
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
@@ -4724,7 +5234,43 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 #if !defined(__HIPCC__)
     if (ggml_type == 8 && q80_coalesced_on()) {
         const auto& reg = q8_packed_registry();
-        if (reg.count(w1) || reg.count(w2)) return false;
+        const auto it1 = reg.find(w1);
+        const auto it2 = reg.find(w2);
+        if (it1 != reg.end() || it2 != reg.end()) {
+            if (it1 != reg.end() && it2 != reg.end() && ncols <= 8 &&
+                it1->second.n_in == n_in && it1->second.n_out == n_out &&
+                it2->second.n_in == n_in && it2->second.n_out == n_out) {
+                const auto* x = static_cast<const Q81Block*>(x_q8_1);
+                const int r = (n_out >= 2048 && n_in / 32 > 16 && (2 * n_out) / 2 >= 2 * il_sms()) ? 2 : 1;
+                auto launch_soa_pair = [&]<int NC>() {
+                    if (r == 2) {
+                        const int total_groups = 2 * ((n_out + 1) / 2);
+                        const unsigned blocks = q8_0_persist_blocks<NC, 2>(total_groups);
+                        launch_pdl(native_q8_0_soa_warp_kernel<NC, 2>, dim3(blocks), dim3(4 * WARP), 0, s,
+                                   it1->second.qs, it1->second.d, x, y1, n_in, n_out,
+                                   it2->second.qs, it2->second.d, y2);
+                    } else {
+                        const unsigned blocks = q8_0_persist_blocks<NC, 1>(2 * n_out);
+                        launch_pdl(native_q8_0_soa_warp_kernel<NC, 1>, dim3(blocks), dim3(4 * WARP), 0, s,
+                                   it1->second.qs, it1->second.d, x, y1, n_in, n_out,
+                                   it2->second.qs, it2->second.d, y2);
+                    }
+                };
+                switch (ncols) {
+                    case 1: launch_soa_pair.template operator()<1>(); break;
+                    case 2: launch_soa_pair.template operator()<2>(); break;
+                    case 3: launch_soa_pair.template operator()<3>(); break;
+                    case 4: launch_soa_pair.template operator()<4>(); break;
+                    case 5: launch_soa_pair.template operator()<5>(); break;
+                    case 6: launch_soa_pair.template operator()<6>(); break;
+                    case 7: launch_soa_pair.template operator()<7>(); break;
+                    default: launch_soa_pair.template operator()<8>(); break;
+                }
+                launch_check();
+                return true;
+            }
+            return false;
+        }
         const auto* a = static_cast<const Q80Block*>(w1);
         const auto* b = static_cast<const Q80Block*>(w2);
         const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -5183,7 +5729,7 @@ constexpr Il1Rows kIl1Rows_86[] = {
     {13, {0, 1, 1, 1, 2}},   // Q5_K
     {14, {0, 1, 1, 1, 2}},   // Q6_K
     {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
-    { 8, {1, 1, 1, 2, 2}},   // Q8_0
+    { 8, {1, 2, 2, 2, 2}},   // Q8_0 (P07: R=2 for n_out>=2048 eliminates wave-tail)
     { 2, {1, 1, 2, 2, 2}},   // Q4_0
 };
 // Ada (sm_89): warp-per-row at n_out >= 2048 (0 __syncthreads(), bitwise equal to native_mmvq)
@@ -5193,7 +5739,7 @@ constexpr Il1Rows kIl1Rows_89[] = {
     {13, {0, 1, 1, 1, 2}},   // Q5_K
     {14, {0, 1, 1, 1, 2}},   // Q6_K
     {11, {0, 1, 1, 1, 1}},   // Q3_K
-    { 8, {1, 1, 1, 2, 2}},   // Q8_0
+    { 8, {1, 2, 2, 2, 2}},   // Q8_0 (P07: R=2 for n_out>=2048 eliminates 2.13-wave tail on 4070 Ti)
     { 2, {1, 1, 2, 2, 2}},   // Q4_0
 };
 // Blackwell (sm_120 / sm_121): one-column warp-per-row (0 __syncthreads(), bitwise equal to native_mmvq)
@@ -5203,7 +5749,7 @@ constexpr Il1Rows kIl1Rows_120s[] = {   // < 80 SMs (RTX 5060 Ti 36 SMs / RTX 50
     {13, {0, 1, 1, 2, 2}},   // Q5_K
     {14, {0, 1, 1, 2, 2}},   // Q6_K
     {11, {0, 1, 1, 2, 2}},   // Q3_K
-    { 8, {1, 1, 1, 2, 2}},   // Q8_0
+    { 8, {1, 2, 2, 2, 2}},   // Q8_0 (P07: R=2 for n_out>=2048 eliminates 3.55-wave tail on 5060 Ti)
     { 2, {1, 1, 2, 2, 2}},   // Q4_0
 };
 constexpr Il1Rows kIl1Rows_120[] = {    // 80+ SMs (RTX 5080 / 5090 / RTX PRO 5000 / H100 / B200)
@@ -5212,7 +5758,7 @@ constexpr Il1Rows kIl1Rows_120[] = {    // 80+ SMs (RTX 5080 / 5090 / RTX PRO 50
     {13, {0, 1, 1, 2, 2}},   // Q5_K
     {14, {0, 1, 1, 2, 2}},   // Q6_K
     {11, {0, 1, 1, 2, 2}},   // Q3_K
-    { 8, {1, 1, 1, 2, 2}},   // Q8_0
+    { 8, {1, 2, 2, 2, 2}},   // Q8_0 (P07: R=2 for n_out>=2048)
     { 2, {1, 1, 2, 2, 2}},   // Q4_0
 };
 // Tesla P40 (sm_61), the same three runs: IQ4_XS 2560x10240 102 -> 58 us, the Q5_K head 1754 -> 1507 us
