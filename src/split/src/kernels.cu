@@ -2646,6 +2646,17 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 #if FNX_KPART == 3
 size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
 
+// MG08: FNX_HC_V3=1 (default on Qwen4 CUDA): 36-SM balanced (grid=sms*2=72 CTAs) L2::evict_first Q8S HC kernel.
+// FNX_HC_V3=0 reverts to 64-CTA k_hc_v2; FNX_HC_V2=0 reverts to legacy 32-CTA k_hc for A/B testing.
+bool hc_v3_on() {
+#if FNX_QWEN4 && !FNX_HIP
+    static const bool on = env_int("FNX_HC_V3", 1) != 0 && env_int("FNX_HC_V2", 1) != 0;
+    return on;
+#else
+    return false;
+#endif
+}
+
 // FNX_HC_V2=1 (default on Qwen4 CUDA): 64-block 256-thread coalesced 128B uint4 Q8S hyper-connection kernel.
 // FNX_HC_V2=0 reverts to the legacy 32-block k_hc kernel for A/B parity testing.
 bool hc_v2_on() {
@@ -2658,7 +2669,7 @@ bool hc_v2_on() {
 }
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3 on Flash-Next; on Qwen4:
-// 2 with k_hc_v2 where 64 blocks make 2 hot-spin barriers cheaper past T=2, or 8 with legacy k_hc).
+// 2 with k_hc_v2/v3 where 64..72 blocks make 2 hot-spin barriers cheaper past T=2, or 8 with legacy k_hc).
 int hc1_rows() {
     static const int rows = [] {
         const long long r = env_int("FNX_HC1", FNX_QWEN4 ? (hc_v2_on() ? 2 : 8) : 3);
@@ -2670,6 +2681,7 @@ int hc1_rows() {
 
 int hc_blocks() {
 #if FNX_QWEN4 && !FNX_HIP
+    if (hc_v3_on()) return H3_BLOCKS;
     if (hc_v2_on()) return H2_BLOCKS;
 #endif
     return H_BLOCKS;
@@ -2702,7 +2714,18 @@ int hc_prepare(float* scratch, int cap) {
     const int max_blocks = hc_blocks();
     if (cap < 0 || cap > max_blocks) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(max_blocks) + " (0: none), got " + std::to_string(cap));
 #if FNX_QWEN4 && !FNX_HIP
-    if (hc_v2_on()) {
+    if (hc_v3_on()) {
+        // k_hc_v3 (L2::evict_first ping-pong) serves T<=2; k_hc_v2 serves T>=3 (both use H3_BLOCKS == H2_BLOCKS == 64)
+        int bv0 = 1, bv1 = 1, b0 = 1, b1 = 1, b2 = 1, b3 = 1;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bv0, k_hc_v3<2, true>, H3_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bv1, k_hc_v3<2, false>, H3_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b0, k_hc_v2<MAXT, false, false>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b1, k_hc_v2<MAXT, false, true>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, k_hc_v2<8, true, false>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b3, k_hc_v2<8, true, true>, H2_DT, 0);
+        const int bpsm = std::max(1, std::min({2, bv0, bv1, b0, b1, b2, b3}));
+        hc_grid_[dev] = std::min(sms * bpsm, cap ? cap : H3_BLOCKS);
+    } else if (hc_v2_on()) {
         int b0 = 1, b1 = 1, b2 = 1, b3 = 1;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b0, k_hc_v2<MAXT, false, false>, H2_DT, 0);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b1, k_hc_v2<MAXT, false, true>, H2_DT, 0);
@@ -2743,6 +2766,15 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
 #if FNX_QWEN4 && !FNX_HIP
+    if (hc_v3_on() && T <= 2) {
+        switch (T) {
+            case 1: hc_v3_launch<1>(a, s, one, grid); break;
+            case 2: hc_v3_launch<2>(a, s, one, grid); break;
+            default: throw std::runtime_error("hc_read: T out of range");
+        }
+        ck_launch("hc_read_v3");
+        return;
+    }
     if (hc_v2_on()) {
         switch (T) {
             case 1: hc_v2_launch<1>(a, s, one, grid); break;
@@ -3994,10 +4026,20 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
                        float* chw, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const int ch = (2 * nk + nv) * HS;
+#if FNX_GDN_TC_ON
+    // MG08: FNX_PF_GDN_WY=1 (default on CUDA sm_80+, ALL quant types including IQ!):
+    // Zero-HBM fused conv1d+SiLU+L2 + exact 24-bit FP32 WY scan + DSMEM fused norm; k_gdn_pf_hist runs AFTER so hin is never clobbered!
+    static const bool gdn_wy = fnx::env_int("FNX_PF_GDN_WY", 1) != 0;
+    if (gdn_wy && gdn_wy_fused_run(qkvz, ab, hist, convw, dt, a, nw, S, ctl, nk, nv, vmap, C, eps, y32, s)) {
+        k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
+        ck_launch("gdn_prompt");
+        return;
+    }
+#endif
     k_gdn_pf_conv<<<dim3(C, 2 * nk + nv), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
 #if FNX_GDN_TC_ON
-    // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
+    // FNX_PFX_GDN_TC: legacy f16x3 TC scan fallback when FNX_PF_GDN_WY=0
     static const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
     if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
@@ -4034,7 +4076,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
             float *s0, *yr;
             if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) ck_launch("gdn check: alloc");
             cudaMemcpyAsync(s0, S, ns * 4, cudaMemcpyDeviceToDevice, s);
-            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
+            k_gdn_pf_rec<<<nv * GDN_PF_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
             y_ref.resize(ny), s_ref.resize(ns);
             cudaMemcpyAsync(y_ref.data(), yr, ny * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(s_ref.data(), S, ns * 4, cudaMemcpyDeviceToHost, s);
@@ -4059,7 +4101,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         }
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
-        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
+        k_gdn_pf_rec<<<nv * GDN_PF_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
         k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
     }
     ck_launch("gdn_prompt");

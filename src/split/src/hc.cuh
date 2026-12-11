@@ -245,26 +245,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
-    // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
-    // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
-    // waits for them); a later share's load after the last share's up part
+    // Stream w_up inside Phase 3 per stream (avoids holding 36 weight regs across grid_sync -> 0 B STACK on k_hc!)
     const int uj = t % H_TPRU, udd = t / H_TPRU;
     const bool ulive = t < H_UPC * H_TPRU && uj < H_UB;
     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
-    uint4 wq[HC][2] = {};
-    uint16_t wsh[HC] = {};
-    const auto load_up = [&](int vb) {
-        if (ulive)
-#pragma unroll
-            for (int cc = 0; cc < HC; ++cc) {
-                const size_t urow = (size_t) cc * N + vb * H_UPC + udd;
-                const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
-                wq[cc][0] = __ldg(wp);
-                wq[cc][1] = __ldg(wp + 1);
-                wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
-            }
-    };
-    load_up(blockIdx.x);
     grid_sync(a.bar, a.err, grid);
     if constexpr (ONE) {
         // ---------------- reduce, in every block: rs, then lo per (token k, lo block b) a warp into lq / ld
@@ -272,30 +256,24 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         __syncthreads();
         for (int it = warp; it < T * (LR / 32); it += H_DT / 32) {
             const int k = it / (LR / 32), r = (it % (LR / 32)) * 32 + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
             float sum = 0.f;
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
                 float p = 0.f;
 #pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
+                for (int ss = 0; ss < H_SPS; ++ss) p += __ldcg(a.part + ((size_t) (cc * H_SPS + ss) * T + k) * H_ROWS + r);
                 sum = fmaf(rs[k][cc], p, sum);
             }
             q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
         }
         if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
             const int k = warp, r = LR + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
             float sum = 0.f;
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
                 float p = 0.f;
 #pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
+                for (int ss = 0; ss < H_SPS; ++ss) p += __ldcg(a.part + ((size_t) (cc * H_SPS + ss) * T + k) * H_ROWS + r);
                 sum = fmaf(rs[k][cc], p, sum);
             }
             a.inject[k * HC + lane] = sum;
@@ -308,19 +286,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         for (int it = blockIdx.x * (H_DT / 32) + warp; it < ITEMS; it += grid * (H_DT / 32)) {
             const bool inj_item = it >= T * (LR / 32);
             const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
-            // every lane runs the same path (q8_block shuffles across the warp); only an inject item's first HC lanes
-            // have a row
             const bool active = !inj_item || (a.w_inj && lane < HC);
             const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
             float sum = 0.f;
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
                 float p = 0.f;
 #pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
+                for (int ss = 0; ss < H_SPS; ++ss) p += __ldcg(a.part + ((size_t) (cc * H_SPS + ss) * T + k) * H_ROWS + r);
                 sum = fmaf(rs_of(a, k, cc), p, sum);
             }
             if (inj_item) {
@@ -335,26 +308,26 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
     __syncthreads();
     }
-    // ---------------- up, share vb = 32 columns b
+    // ---------------- up, share vb = H_UPC columns b
     vb = blockIdx.x;
     do {
-    if (vb != blockIdx.x) {
-        __syncthreads();   // the last share is done with gs / ms
-        load_up(vb);
-    }
-    float wsc[HC];
+    if (vb != blockIdx.x) __syncthreads();   // the last share is done with gs / ms
 #pragma unroll
-    for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive ? f16(wsh[cc]) : 0.f;
-    // one pass per row k, rolled (see the down part): the lane's block of lo against its block of each stream's row
+    for (int cc = 0; cc < HC; ++cc) {
+        uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
+        float wsc = 0.f;
+        if (ulive) {
+            const size_t urow = (size_t) cc * N + (size_t) vb * H_UPC + udd;
+            const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
+            w0 = __ldg(wp);
+            w1 = __ldg(wp + 1);
+            wsc = f16(__ldg(a.w_up.d + urow * (LR / 32) + uj));
+        }
 #pragma unroll 1
-    for (int k = 0; k < T; ++k) {
-        const int4* xp = reinterpret_cast<const int4*>(&lq[k][(ulive ? uj : 0) * 32]);
-        const int4 x0 = xp[0], x1 = xp[1];
-        const float dl = ld[k][ulive ? uj : 0];
-        float acc[HC];
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) {
-            const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
+        for (int k = 0; k < T; ++k) {
+            const int4* xp = reinterpret_cast<const int4*>(&lq[k][(ulive ? uj : 0) * 32]);
+            const int4 x0 = xp[0], x1 = xp[1];
+            const float dl = ld[k][ulive ? uj : 0];
             int sacc = fnx_dp4a((int) w0.x, x0.x, 0);
             sacc = fnx_dp4a((int) w0.y, x0.y, sacc);
             sacc = fnx_dp4a((int) w0.z, x0.z, sacc);
@@ -363,14 +336,11 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             sacc = fnx_dp4a((int) w1.y, x1.y, sacc);
             sacc = fnx_dp4a((int) w1.z, x1.z, sacc);
             sacc = fnx_dp4a((int) w1.w, x1.w, sacc);
-            acc[cc] = wsc[cc] * dl * (float) sacc;
+            float acc = wsc * dl * (float) sacc;
+#pragma unroll
+            for (int o = 1; o < H_TPRU; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (t < H_UPC * H_TPRU && uj == 0) gs[k][cc][udd] = acc;
         }
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) {
-#pragma unroll
-            for (int o = 1; o < H_TPRU; o <<= 1) acc[cc] += __shfl_xor_sync(0xffffffffu, acc[cc], o);
-            if (t < H_UPC * H_TPRU && uj == 0) gs[k][cc][udd] = acc[cc];   // the sigmoid below, once per element on
-        }                                                                      // every lane (here a warp issued it for 2)
     }
     __syncthreads();
     // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
@@ -723,196 +693,399 @@ template <int T> void hc_v2_launch(const HcArgs& a, cudaStream_t st, bool one, i
     if (grid < H2_BLOCKS) k_hc_v2<T, false, true><<<grid, H2_DT, 0, st>>>(a);
     else k_hc_v2<T, false, false><<<grid, H2_DT, 0, st>>>(a);
 }
+
+#if !FNX_HIP
+// ========================================================================================================
+// MG08: Double-Buffered cp.async.cg.L2::evict_first Hyper-Connections Kernel v3 (FNX_HC_V3=1 on Qwen4 CUDA)
+//   - 64 tiles = 16 slices x 4 row-groups of 64 rows (same 4x R quantization as v2!) & 64 up tiles of 32 cols
+//     (1 exact q8_1 block/tile -> ZERO inter-CTA atomics, ZERO __threadfence(), ZERO global mixed re-reads!)
+//   - Launches grid = min(64, sms*2) = 64 resident CTAs on 36-SM RTX 5060 Ti (1 tile/CTA, 0 tile loops!)
+//   - 100% of w_down (.q + .d) and w_up (.q + .d) streamed via 4-stage ping-pong cp.async.cg.L2::cache_hint
+//     with L2::evict_first policy (340 MiB/tok bypasses L2 -> pins TP4's 15.0 MiB FP32 GDN state S in L2!)
+//   - Compile-time constant ping-pong slot0/slot1 helpers avoid sm_120 ptxas [R+UR] LDGSTS descriptor bug
+//   - 0 B STACK / 0 B LOCAL across T=1..16
+// ========================================================================================================
+constexpr int H3_SL = 512, H3_NS = D / H3_SL, H3_SPS = N / H3_SL;
+constexpr int H3_RG = 4, H3_RPG = LR / H3_RG;              // 4 row groups x 64 rows (4 stages x 16 rows = 2 rows/warp)
+constexpr int H3_DT = 256, H3_WARPS = H3_DT / 32;
+constexpr int H3_BLOCKS = H3_NS * H3_RG;                   // 64 down tiles == 64 up tiles
+constexpr int H3_UPC = N / H3_BLOCKS;                      // 32 cols/up tile = 1 exact q8_1 block (0 atomics!)
+static_assert(H3_NS == 16 && H3_RG == 4 && H3_RPG == 64 && H3_BLOCKS == 64 && H3_UPC == 32 && LR == 256,
+              "hc_v3 Qwen4 geometry");
+
+__device__ __forceinline__ uint64_t hc_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
 #endif
-
-// ---------------- HC Sequence Parallel (reduce-scatter / all-gather / sharded write)
-// Scatters the 4-stream Hyper-Connections residual D = HC * N (or single-stream N) across NCARD ranks so
-// each rank reduces and holds only its owned slice (N instead of 4 * N on 4 cards -> up to 4x fewer bytes).
-// Works identically over P2P device mailboxes (HIP fine-grained peer push) and mapped page-locked host
-// mailboxes (non-P2P host-staged fallback): zero peer-enable API calls here.
-#if !defined(FNX_SHARED_TU) || !FNX_SHARED_TU
-__host__ __device__ constexpr bool hc_sp_stream_sharded() { return (HC % NCARD) == 0; }
-
-__host__ __device__ constexpr int hc_sp_col_lo(int card, int total_cols) {
-    if (NCARD <= 1 || total_cols <= 0) return 0;
-    const int nvec = total_cols / 4;
-    if ((nvec % NCARD) == 0) return card * (total_cols / NCARD);
-    return (nvec >= NCARD) ? (nvec * card / NCARD) * 4 : (total_cols * card) / NCARD;
 }
 
-__host__ __device__ constexpr int hc_sp_col_hi(int card, int total_cols) {
-    if (NCARD <= 1 || total_cols <= 0) return total_cols > 0 ? total_cols : 0;
-    if (card == NCARD - 1) return total_cols;
-    return hc_sp_col_lo(card + 1, total_cols);
+__device__ __forceinline__ void hc_cp16_evict(void* smem, const void* gmem, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(sa), "l"(gmem), "l"(policy) : "memory");
+#else
+    (void) policy;
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 
-__host__ __device__ constexpr int hc_sp_col_len(int card, int total_cols) {
-    return hc_sp_col_hi(card, total_cols) - hc_sp_col_lo(card, total_cols);
+__device__ __forceinline__ void hc_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
-__host__ __device__ constexpr int hc_sp_max_shard_cols(int total_cols) {
-    int m = 0;
-    for (int c = 0; c < NCARD; ++c) {
-        const int len = hc_sp_col_len(c, total_cols);
-        if (len > m) m = len;
-    }
-    return m;
+__device__ __forceinline__ void hc_cp_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
-struct HcSpExchange {
-    int card = 0;
-    unsigned long long* peer_mail[NCARD] = {};  // per-card mailbox: [2 sets][NCARD senders][rows * max_shard_cols]
-    unsigned* err = nullptr;                    // bit 1: peer timeout, bit 2: non-finite addend
-    bool p2p = false;                           // true: device P2P mailbox, false: mapped host-staged fallback
-    int rows = MAXT;
+template <int T> struct HcV3Down {
+    uint4 s_wq[2][H3_WARPS][2][32];     // 16,384 B: 2 ping-pong slots x 8 warps x 2 rows x 32 uint4 (512 B)
+    uint16_t s_wd[2][16][H3_SL / 32];   //  1,024 B: 2 ping-pong slots x 16 rows x 16 fp16 scales
+    int8_t xq[T][H3_SL];                //  T * 512 B
+    float xd[T][H3_SL / 32];            //  T *  64 B
+    float red_ss[T][H3_WARPS];          //  T *  32 B
+    float red_inj[T][H3_WARPS];         //  T *  32 B
 };
 
-constexpr size_t hc_sp_mail_words(int max_rows, int total_cols) {
-    return (size_t) 2 * (size_t) NCARD * (size_t) max_rows * (size_t) hc_sp_max_shard_cols(total_cols);
+template <int T> struct HcV3Up {
+    uint4 s_wq[2][HC][8][LR / 16];      // 16,384 B: 2 ping-pong slots x 4 streams x 8 cols x 16 uint4
+    uint16_t s_wd[2][HC][8][LR / 32];   //  1,024 B: 2 ping-pong slots x 4 streams x 8 cols x 8 fp16 scales
+    int8_t lq[T][LR];                   //  T * 256 B
+    float ld[T][LR / 32];               //  T *  32 B
+    float rs[T][HC];                    //  T *  16 B
+    float gs[T][HC][8];                 //  T * 128 B
+    float mx[T][H3_UPC];                //  T * 128 B (all 32 cols for 0-atomic in-CTA q8_1!)
+};
+
+template <int T, bool ONE>
+__global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
+    __shared__ __align__(16) union {
+        HcV3Down<T> dn;
+        HcV3Up<T> up;
+    } smem;
+    auto& dn = smem.dn;
+    auto& up = smem.up;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const unsigned grid = gridDim.x;
+    const uint64_t l2_ef_dn = hc_l2_evict_first_policy();
+
+    // ---------------- Phase 1: Down (64 tiles = 16 slices x 4 row-groups of 64 rows, 4-stage ping-pong L2::evict_first)
+    for (int vb = (int) blockIdx.x; vb < H3_BLOCKS; vb += (int) grid) {
+        if (vb != (int) blockIdx.x) __syncthreads();
+        const int s = vb >> 2, grp = vb & 3;
+        const int col0 = s * H3_SL, c = col0 / N, i0 = col0 - c * N;
+        const int grp_row0 = grp * H3_RPG;
+
+        auto preload_dn_0 = [&](int stg) {
+            const int r0 = grp_row0 + stg * 16;
+            const int rb = r0 + warp * 2;
+            const uint4* w0 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 0) * D + col0);
+            const uint4* w1 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 1) * D + col0);
+            hc_cp16_evict(&dn.s_wq[0][warp][0][lane], w0 + lane, l2_ef_dn);
+            hc_cp16_evict(&dn.s_wq[0][warp][1][lane], w1 + lane, l2_ef_dn);
+            if (warp == 0) {
+                const int dr = lane >> 1, dh = lane & 1;
+                const uint16_t* wd_src = a.w_down.d + ((size_t) (r0 + dr) * D + col0) / 32 + dh * 8;
+                hc_cp16_evict(&dn.s_wd[0][dr][dh * 8], wd_src, l2_ef_dn);
+            }
+            hc_cp_commit();
+        };
+        auto preload_dn_1 = [&](int stg) {
+            const int r0 = grp_row0 + stg * 16;
+            const int rb = r0 + warp * 2;
+            const uint4* w0 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 0) * D + col0);
+            const uint4* w1 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 1) * D + col0);
+            hc_cp16_evict(&dn.s_wq[1][warp][0][lane], w0 + lane, l2_ef_dn);
+            hc_cp16_evict(&dn.s_wq[1][warp][1][lane], w1 + lane, l2_ef_dn);
+            if (warp == 0) {
+                const int dr = lane >> 1, dh = lane & 1;
+                const uint16_t* wd_src = a.w_down.d + ((size_t) (r0 + dr) * D + col0) / 32 + dh * 8;
+                hc_cp16_evict(&dn.s_wd[1][dr][dh * 8], wd_src, l2_ef_dn);
+            }
+            hc_cp_commit();
+        };
+
+        // Cycle-0 L2::evict_first async preload of stage 0 (rows 0..15) overlapped with R load + q8_block + ss + w_inj!
+        preload_dn_0(0);
+
+        const bool do_inj = (a.w_inj != nullptr);
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int col = p * H3_DT + t;
+            const int blk = p * H3_WARPS + warp;
+            const float wn = __ldg(a.w_norm + col0 + col);
+            const float wi = do_inj ? bf(__ldg(a.w_inj + (size_t) grp * D + col0 + col)) : 0.f;
+#pragma unroll 1
+            for (int k = 0; k < T; ++k) {
+                const float rv = rprime(a, k, c, i0 + col);
+                if (grp == 0) {
+                    const float vs = wsum(rv * rv);
+                    if (lane == 0) dn.red_ss[k][warp] = (p == 0) ? vs : (dn.red_ss[k][warp] + vs);
+                }
+                const float xv = rv * wn;
+                if (do_inj) {
+                    const float vi = wsum(wi * xv);
+                    if (lane == 0) dn.red_inj[k][warp] = (p == 0) ? vi : (dn.red_inj[k][warp] + vi);
+                }
+                q8_block(xv, &dn.xq[k][blk * 32], &dn.xd[k][blk]);
+            }
+        }
+        hc_cp_wait0();
+        __syncthreads();
+        if (grp == 0 && t < T) {
+            float v = 0.f;
+#pragma unroll
+            for (int w = 0; w < H3_WARPS; ++w) v += dn.red_ss[t][w];
+            a.ssp[(size_t) t * H3_NS + s] = v;
+        }
+        if (do_inj && t < T) {
+            float v = 0.f;
+#pragma unroll
+            for (int w = 0; w < H3_WARPS; ++w) v += dn.red_inj[t][w];
+            a.part[((size_t) s * T + t) * H_ROWS + LR + grp] = v;
+        }
+
+        const int blk = lane >> 1;
+        auto run_dn_stage = [&](int slot_idx, int stg) {
+            const int row_base = grp_row0 + stg * 16 + warp * 2;
+            const uint4 u0 = dn.s_wq[slot_idx][warp][0][lane];
+            const uint4 u1 = dn.s_wq[slot_idx][warp][1][lane];
+            const float sc0 = f16(dn.s_wd[slot_idx][warp * 2 + 0][blk]);
+            const float sc1 = f16(dn.s_wd[slot_idx][warp * 2 + 1][blk]);
+            if constexpr (T <= 8) {
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const int4 xv = *reinterpret_cast<const int4*>(&dn.xq[k][lane * 16]);
+                    const float xdk = dn.xd[k][blk];
+                    const float v0 = wsum(sc0 * xdk * (float) dot16i(u0, xv));
+                    const float v1 = wsum(sc1 * xdk * (float) dot16i(u1, xv));
+                    if (lane == 0) {
+                        a.part[((size_t) s * T + k) * H_ROWS + row_base + 0] = v0;
+                        a.part[((size_t) s * T + k) * H_ROWS + row_base + 1] = v1;
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) {
+                    const int4 xv = *reinterpret_cast<const int4*>(&dn.xq[k][lane * 16]);
+                    const float xdk = dn.xd[k][blk];
+                    const float v0 = wsum(sc0 * xdk * (float) dot16i(u0, xv));
+                    const float v1 = wsum(sc1 * xdk * (float) dot16i(u1, xv));
+                    if (lane == 0) {
+                        a.part[((size_t) s * T + k) * H_ROWS + row_base + 0] = v0;
+                        a.part[((size_t) s * T + k) * H_ROWS + row_base + 1] = v1;
+                    }
+                }
+            }
+        };
+
+        // 4-stage ping-pong down projection (100% overlap of stage stg+1 DMA behind stage stg dp4a!)
+        preload_dn_1(1); run_dn_stage(0, 0); hc_cp_wait0(); __syncthreads();
+        preload_dn_0(2); run_dn_stage(1, 1); hc_cp_wait0(); __syncthreads();
+        preload_dn_1(3); run_dn_stage(0, 2); hc_cp_wait0(); __syncthreads();
+        run_dn_stage(1, 3);
+    }
+
+    grid_sync(a.bar, a.err, grid);
+
+    // Compile-time constant slot0/slot1 preload helpers for Phase 3 (4 streams x 8 cols = 8,192 B int8 + 512 B scales)
+    const uint64_t l2_ef_up = hc_l2_evict_first_policy();
+    auto preload_up_0 = [&](int col_base) {
+        const int cc = t >> 6, ui = t & 63;
+        const size_t base_row = (size_t) cc * N + (size_t) col_base;
+        const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + base_row * LR);
+        uint4* dst = &up.s_wq[0][cc][0][0];
+        hc_cp16_evict(dst + ui, wp + ui, l2_ef_up);
+        hc_cp16_evict(dst + 64 + ui, wp + 64 + ui, l2_ef_up);
+        if (warp == 0) {
+            const int sc_c = lane >> 3, sc_d = lane & 7;
+            const size_t srow = (size_t) sc_c * N + (size_t) col_base + sc_d;
+            hc_cp16_evict(&up.s_wd[0][sc_c][sc_d][0], a.w_up.d + srow * (LR / 32), l2_ef_up);
+        }
+        hc_cp_commit();
+    };
+    auto preload_up_1 = [&](int col_base) {
+        const int cc = t >> 6, ui = t & 63;
+        const size_t base_row = (size_t) cc * N + (size_t) col_base;
+        const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + base_row * LR);
+        uint4* dst = &up.s_wq[1][cc][0][0];
+        hc_cp16_evict(dst + ui, wp + ui, l2_ef_up);
+        hc_cp16_evict(dst + 64 + ui, wp + 64 + ui, l2_ef_up);
+        if (warp == 0) {
+            const int sc_c = lane >> 3, sc_d = lane & 7;
+            const size_t srow = (size_t) sc_c * N + (size_t) col_base + sc_d;
+            hc_cp16_evict(&up.s_wd[1][sc_c][sc_d][0], a.w_up.d + srow * (LR / 32), l2_ef_up);
+        }
+        hc_cp_commit();
+    };
+
+    // ---------------- Phase 2: Reduce (rs, loq/lod, inject) overlapped with Phase 3 stage 0 DMA!
+    if constexpr (ONE) {
+        if ((int) blockIdx.x < H3_BLOCKS) preload_up_0((int) blockIdx.x * H3_UPC);
+        if (t < T * HC) up.rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+        __syncthreads();
+        for (int it = warp; it < T * (LR / 32); it += H3_WARPS) {
+            const int k = it / (LR / 32), r = (it % (LR / 32)) * 32 + lane;
+            float sum = 0.f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.f;
+#pragma unroll
+                for (int ss = 0; ss < H3_SPS; ++ss)
+                    p += __ldcg(a.part + ((size_t) (cc * H3_SPS + ss) * T + k) * H_ROWS + r);
+                sum = fmaf(up.rs[k][cc], p, sum);
+            }
+            q8_block(silu_(sum / (float) HC), &up.lq[k][r & ~31], &up.ld[k][r / 32]);
+        }
+        if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
+            const int k = warp, r = LR + lane;
+            float sum = 0.f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.f;
+#pragma unroll
+                for (int ss = 0; ss < H3_SPS; ++ss)
+                    p += __ldcg(a.part + ((size_t) (cc * H3_SPS + ss) * T + k) * H_ROWS + r);
+                sum = fmaf(up.rs[k][cc], p, sum);
+            }
+            a.inject[k * HC + lane] = sum;
+        }
+        hc_cp_wait0();
+        __syncthreads();
+    } else {
+        constexpr int ITEMS = T * (LR / 32) + T;
+        for (int it = (int) blockIdx.x * H3_WARPS + warp; it < ITEMS; it += (int) grid * H3_WARPS) {
+            const bool inj_item = it >= T * (LR / 32);
+            const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
+            const bool active = !inj_item || (a.w_inj && lane < HC);
+            const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
+            float sum = 0.f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.f;
+#pragma unroll
+                for (int ss = 0; ss < H3_SPS; ++ss)
+                    p += __ldcg(a.part + ((size_t) (cc * H3_SPS + ss) * T + k) * H_ROWS + r);
+                sum = fmaf(rs_of(a, k, cc), p, sum);
+            }
+            if (inj_item) {
+                if (active) a.inject[k * HC + lane] = sum;
+            } else {
+                q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+            }
+        }
+        grid_sync(a.bar, a.err, grid);
+        if ((int) blockIdx.x < H3_BLOCKS) preload_up_0((int) blockIdx.x * H3_UPC);
+        if (t < T * HC) up.rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+        for (int e = t; e < T * LR / 4; e += H3_DT)
+            reinterpret_cast<int*>(&up.lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
+        for (int e = t; e < T * (LR / 32); e += H3_DT)
+            up.ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
+        hc_cp_wait0();
+        __syncthreads();
+    }
+
+    // ---------------- Phase 3: 4-Stage Double-Buffered Up (32 cols/CTA = 1 exact q8_1 block, 0 atomics!)
+    const int uj = t & 7, r_idx = t >> 3;
+    const int r_cc = r_idx >> 3, r_dd = r_idx & 7;
+    for (int vb = (int) blockIdx.x; vb < H3_BLOCKS; vb += (int) grid) {
+        const int d0 = vb * H3_UPC;
+        if (vb != (int) blockIdx.x) {
+            preload_up_0(d0);
+            hc_cp_wait0();
+            __syncthreads();
+        }
+        auto run_up_stage = [&](int slot_idx, int stg) {
+            const int col_off = stg * 8;
+            const uint4 w0 = up.s_wq[slot_idx][r_cc][r_dd][uj];
+            const uint4 w1 = up.s_wq[slot_idx][r_cc][r_dd][8 + uj];
+            const float sc0 = f16(up.s_wd[slot_idx][r_cc][r_dd][uj >> 1]);
+            const float sc1 = f16(up.s_wd[slot_idx][r_cc][r_dd][4 + (uj >> 1)]);
+            if constexpr (T <= 8) {
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const int4 x0 = *reinterpret_cast<const int4*>(&up.lq[k][uj * 16]);
+                    const int4 x1 = *reinterpret_cast<const int4*>(&up.lq[k][128 + uj * 16]);
+                    float v = fmaf(sc0 * up.ld[k][uj >> 1], (float) dot16i(w0, x0),
+                                   sc1 * up.ld[k][4 + (uj >> 1)] * (float) dot16i(w1, x1));
+#pragma unroll
+                    for (int o = 1; o < 8; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    if (uj == 0) {
+                        const int dc = d0 + col_off + r_dd;
+                        const float rv = rprime(a, k, r_cc, dc);
+                        if (a.bo) a.R[(size_t) k * D + r_cc * N + dc] = rv;
+                        up.gs[k][r_cc][r_dd] = sigm(v) * (rv * __ldg(a.w_norm + r_cc * N + dc) * up.rs[k][r_cc]);
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) {
+                    const int4 x0 = *reinterpret_cast<const int4*>(&up.lq[k][uj * 16]);
+                    const int4 x1 = *reinterpret_cast<const int4*>(&up.lq[k][128 + uj * 16]);
+                    float v = fmaf(sc0 * up.ld[k][uj >> 1], (float) dot16i(w0, x0),
+                                   sc1 * up.ld[k][4 + (uj >> 1)] * (float) dot16i(w1, x1));
+#pragma unroll
+                    for (int o = 1; o < 8; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    if (uj == 0) {
+                        const int dc = d0 + col_off + r_dd;
+                        const float rv = rprime(a, k, r_cc, dc);
+                        if (a.bo) a.R[(size_t) k * D + r_cc * N + dc] = rv;
+                        up.gs[k][r_cc][r_dd] = sigm(v) * (rv * __ldg(a.w_norm + r_cc * N + dc) * up.rs[k][r_cc]);
+                    }
+                }
+            }
+            __syncthreads();
+            for (int e = t; e < T * 8; e += H3_DT) {
+                const int col = e & 7, k = e >> 3;
+                const float sum = (up.gs[k][0][col] + up.gs[k][1][col] + up.gs[k][2][col] + up.gs[k][3][col]) / (float) HC;
+                a.mixed[(size_t) k * N + d0 + col_off + col] = sum;
+                if (a.q8) up.mx[k][col_off + col] = sum;
+            }
+        };
+
+        preload_up_1(d0 +  8); run_up_stage(0, 0); hc_cp_wait0(); __syncthreads();
+        preload_up_0(d0 + 16); run_up_stage(1, 1); hc_cp_wait0(); __syncthreads();
+        preload_up_1(d0 + 24); run_up_stage(0, 2); hc_cp_wait0(); __syncthreads();
+        run_up_stage(1, 3);
+
+        if (a.q8) {
+            __syncthreads();
+            for (int k = warp; k < T; k += H3_WARPS) {
+                const float xi = up.mx[k][lane];
+                const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+                const float dq = amax / 127.0f;
+                block_q8_1& yq = a.q8[(size_t) k * (N / 32) + vb];
+                const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
+                yq.qs[lane] = qv;
+                if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
+                if (a.tq) {
+                    a.tq[(size_t) k * N + vb * 32 + lane] = qv;
+                    if (lane == 0) a.td[(size_t) k * (N / 32) + vb] = __half2float(__float2half(dq));
+                }
+            }
+        }
+        if (vb + (int) grid < H3_BLOCKS) __syncthreads();
+    }
 }
 
-__device__ __forceinline__ float hc_sp_take(const unsigned long long* p, unsigned tag, unsigned* err) {
-    const long long t0 = clock64();
-    for (;;) {
-        const unsigned long long w = *reinterpret_cast<const volatile unsigned long long*>(p);
-        if (static_cast<unsigned>(w >> 32) == tag) return __uint_as_float(static_cast<unsigned>(w & 0xffffffffu));
-        if (clock64() - t0 > 4000000000LL) {
-            if (err) atomicOr(err, 1u);
-            return 0.0f;
+template <int T> void hc_v3_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
+    if constexpr (T <= 8) {
+        if (one) {
+            k_hc_v3<T, true><<<grid, H3_DT, 0, st>>>(a);
+            return;
         }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-        __nanosleep(32);
+    }
+    k_hc_v3<T, false><<<grid, H3_DT, 0, st>>>(a);
+}
 #endif
-    }
-}
-
-// Reduce-scatter over [T, total_cols] (e.g. total_cols = N or D = HC * N):
-// Each card pushes tagged FP32 words ONLY to each peer's owned slice, then reduces ONLY its own slice
-// [col_lo(card), col_hi(card)) from its local mailbox in deterministic card order 0..NCARD-1.
-__global__ void k_hc_sp_reduce_scatter(HcSpExchange ex, const float* __restrict__ in, float* __restrict__ out_shard,
-                                       int T, int total_cols, const unsigned* __restrict__ tagp, int call) {
-    const unsigned tag = *tagp * 256u + static_cast<unsigned>(call) + 1u;
-    const int g = ex.card;
-    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int stride = static_cast<int>(gridDim.x * blockDim.x);
-    const size_t slot = (size_t) ex.rows * (size_t) hc_sp_max_shard_cols(total_cols);
-    const size_t set_off = (size_t) (tag & 1u) * (size_t) NCARD * slot;
-
-    // 1. Push each peer d's owned slice of `in` into peer d's mailbox slot [sender = g].
-#pragma unroll
-    for (int d = 0; d < NCARD; ++d) {
-        if (d == g) continue;
-        const int clo = hc_sp_col_lo(d, total_cols);
-        const int slen = hc_sp_col_len(d, total_cols);
-        const int tot = T * slen;
-        unsigned long long* dst = ex.peer_mail[d] + set_off + (size_t) g * slot;
-        for (int e = tid; e < tot; e += stride) {
-            const int t = e / slen, lc = e - t * slen;
-            const float v = in[(size_t) t * total_cols + clo + lc];
-            if (!isfinite(v) && ex.err) atomicOr(ex.err, 2u);
-            const unsigned long long word = (static_cast<unsigned long long>(tag) << 32) | __float_as_uint(v);
-            *reinterpret_cast<volatile unsigned long long*>(dst + e) = word;
-        }
-    }
-    __threadfence_system();
-
-    // 2. Reduce ONLY this card's owned slice [my_lo, my_lo + my_len) in card order 0..NCARD-1.
-    const int my_lo = hc_sp_col_lo(g, total_cols);
-    const int my_len = hc_sp_col_len(g, total_cols);
-    const int my_tot = T * my_len;
-    const unsigned long long* mine = ex.peer_mail[g] + set_off;
-    for (int e = tid; e < my_tot; e += stride) {
-        if (ex.err && (*reinterpret_cast<const volatile unsigned*>(ex.err) & 1u)) return;
-        const int t = e / my_len, lc = e - t * my_len;
-        float sum = 0.0f;
-#pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            const float w = (src == g) ? in[(size_t) t * total_cols + my_lo + lc]
-                                       : hc_sp_take(mine + (size_t) src * slot + e, tag, ex.err);
-            sum = (src == 0) ? w : (sum + w);
-        }
-        out_shard[e] = sum;
-    }
-}
-
-// All-gather over [T, total_cols]: each card pushes its owned shard [T, my_len] to every peer's mailbox
-// and gathers every peer's shard into `out_full` ([T, total_cols]).
-__global__ void k_hc_sp_all_gather(HcSpExchange ex, const float* __restrict__ in_shard, float* __restrict__ out_full,
-                                   int T, int total_cols, const unsigned* __restrict__ tagp, int call) {
-    const unsigned tag = *tagp * 256u + static_cast<unsigned>(call) + 1u;
-    const int g = ex.card;
-    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int stride = static_cast<int>(gridDim.x * blockDim.x);
-    const size_t slot = (size_t) ex.rows * (size_t) hc_sp_max_shard_cols(total_cols);
-    const size_t set_off = (size_t) (tag & 1u) * (size_t) NCARD * slot;
-
-    const int my_lo = hc_sp_col_lo(g, total_cols);
-    const int my_len = hc_sp_col_len(g, total_cols);
-    const int my_tot = T * my_len;
-    for (int e = tid; e < my_tot; e += stride) {
-        const int t = e / my_len, lc = e - t * my_len;
-        const float v = in_shard[e];
-        out_full[(size_t) t * total_cols + my_lo + lc] = v;
-        const unsigned long long word = (static_cast<unsigned long long>(tag) << 32) | __float_as_uint(v);
-#pragma unroll
-        for (int d = 0; d < NCARD; ++d) {
-            if (d == g) continue;
-            *reinterpret_cast<volatile unsigned long long*>(ex.peer_mail[d] + set_off + (size_t) g * slot + e) = word;
-        }
-    }
-    __threadfence_system();
-
-    const unsigned long long* mine = ex.peer_mail[g] + set_off;
-#pragma unroll
-    for (int src = 0; src < NCARD; ++src) {
-        if (src == g) continue;
-        const int clo = hc_sp_col_lo(src, total_cols);
-        const int slen = hc_sp_col_len(src, total_cols);
-        const int tot = T * slen;
-        for (int e = tid; e < tot; e += stride) {
-            if (ex.err && (*reinterpret_cast<const volatile unsigned*>(ex.err) & 1u)) return;
-            const int t = e / slen, lc = e - t * slen;
-            out_full[(size_t) t * total_cols + clo + lc] = hc_sp_take(mine + (size_t) src * slot + e, tag, ex.err);
-        }
-    }
-}
-
-// Sequence-parallel HC residual update operating ONLY on this card's owned slice [col_lo, col_lo + my_len) of D = HC * N.
-__global__ void k_hc_sp_write_shard(float* __restrict__ R_shard, const float* __restrict__ bo,
-                                    const float* __restrict__ inj, int T, int col_lo, int my_len) {
-    const int tot = T * my_len;
-    for (int e = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); e < tot;
-         e += static_cast<int>(gridDim.x * blockDim.x)) {
-        const int t = e / my_len;
-        const int lc = e - t * my_len;
-        const int gcol = col_lo + lc;
-        const int c = gcol / N;
-        const int col = gcol - c * N;
-        R_shard[e] = fmaf(bo[(size_t) t * N + col], 2.0f * sigm(inj[t * HC + c] / (float) HC), R_shard[e]);
-    }
-}
-
-inline void hc_sp_reduce_scatter(const HcSpExchange& ex, const float* in, float* out_shard, int T, int total_cols,
-                                 const unsigned* tag, int call, cudaStream_t st) {
-    const int max_e = T * hc_sp_max_shard_cols(total_cols);
-    const int grid = max_e > 0 ? std::min(40, std::max(1, (max_e + 255) / 256)) : 1;
-    k_hc_sp_reduce_scatter<<<grid, 256, 0, st>>>(ex, in, out_shard, T, total_cols, tag, call);
-}
-
-inline void hc_sp_all_gather(const HcSpExchange& ex, const float* in_shard, float* out_full, int T, int total_cols,
-                             const unsigned* tag, int call, cudaStream_t st) {
-    const int max_e = T * hc_sp_max_shard_cols(total_cols);
-    const int grid = max_e > 0 ? std::min(40, std::max(1, (max_e + 255) / 256)) : 1;
-    k_hc_sp_all_gather<<<grid, 256, 0, st>>>(ex, in_shard, out_full, T, total_cols, tag, call);
-}
-
-inline void hc_sp_write_shard(float* R_shard, const float* bo, const float* inj, int T, int card, cudaStream_t st) {
-    const int clo = hc_sp_col_lo(card, D);
-    const int len = hc_sp_col_len(card, D);
-    const int tot = T * len;
-    if (tot <= 0) return;
-    k_hc_sp_write_shard<<<std::min(64, (tot + 255) / 256), 256, 0, st>>>(R_shard, bo, inj, T, clo, len);
-}
 #endif
 
 }  // namespace

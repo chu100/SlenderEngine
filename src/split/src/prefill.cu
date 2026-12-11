@@ -2289,9 +2289,194 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
 }
 #endif
 
+#if !FNX_HIP
+// MG08: Fused Q8S w_up HMMA + sigmoid(up)*(R*w_norm*rs) + mean_c -> mixed + mixh (zero up32 HBM pass, zero launch_q8s_f16!).
+// Tile: BM=32 tokens x BN=32 cols, BK=32 (1 Q8S block), 128 threads = 4 warps (warp c owns stream c in 0..HC-1).
+constexpr int UPM_LD = 40;
+static_assert(HC == 4 && (N % 32) == 0 && (LR % 32) == 0, "k_gr_upmix_q8s geometry");
+
+__global__ void __launch_bounds__(128, 4)
+k_gr_upmix_q8s(const __half* __restrict__ lo16, const int8_t* __restrict__ w_up_q, const uint16_t* __restrict__ w_up_d,
+               const float* __restrict__ R, const float* __restrict__ wn, const float* __restrict__ rs,
+               float* __restrict__ mixed, __half* __restrict__ mixh, int nr) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) union {
+        struct {
+            __half sa[32][UPM_LD];       // 2,560 B: lo16 tile [32 tokens][32 K]
+            __half sb[HC][32][UPM_LD];   // 10,240 B: dequanted w_up [4 streams][32 cols][32 K]
+        } mma;
+        float sg[HC][32][32];            // 16,384 B: gated stream terms for mean_c epilogue
+    } smem;
+
+    const int col0 = (int) blockIdx.x * 32;
+    const int t0 = (int) blockIdx.y * 32;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+
+    float acc[2][4][4] = {};
+    const int a_r = (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int a_c = 8 * (lane >> 4);
+    const int b_r = 8 * (lane >> 4) + (lane & 7);
+    const int b_c = 8 * ((lane >> 3) & 1);
+
+#pragma unroll 1
+    for (int kb = 0; kb < LR / 32; ++kb) {
+        // 1. Stage lo16[32][32] into smem.mma.sa (1 uint4 per thread = 128 uint4s)
+        {
+            const int r = tid >> 2;
+            const int c8 = (tid & 3) * 8;
+            *reinterpret_cast<uint4*>(&smem.mma.sa[r][c8]) =
+                (t0 + r < nr) ? *reinterpret_cast<const uint4*>(lo16 + (size_t) (t0 + r) * LR + kb * 32 + c8)
+                              : make_uint4(0u, 0u, 0u, 0u);
+        }
+        // 2. Warp `warp` dequants stream `warp`'s 32 rows x 32 int8s of w_up directly into smem.mma.sb[warp]
+        {
+            const int h = lane & 1;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int r = p * 16 + (lane >> 1);
+                const size_t urow = (size_t) warp * N + (size_t) (col0 + r);
+                const uint4 q16 = __ldg(reinterpret_cast<const uint4*>(w_up_q + urow * LR + kb * 32 + h * 16));
+                const float sc = __half2float(__ushort_as_half(__ldg(w_up_d + urow * (LR / 32) + kb)));
+                auto pack4 = [sc](uint32_t w) -> uint2 {
+                    const int8_t b0 = (int8_t) (w & 0xffu);
+                    const int8_t b1 = (int8_t) ((w >> 8) & 0xffu);
+                    const int8_t b2 = (int8_t) ((w >> 16) & 0xffu);
+                    const int8_t b3 = (int8_t) ((w >> 24) & 0xffu);
+                    union { __half2 hh; uint32_t u; } c0, c1;
+                    c0.hh = __floats2half2_rn((float) b0 * sc, (float) b1 * sc);
+                    c1.hh = __floats2half2_rn((float) b2 * sc, (float) b3 * sc);
+                    return make_uint2(c0.u, c1.u);
+                };
+                const uint2 p0 = pack4(q16.x), p1 = pack4(q16.y), p2 = pack4(q16.z), p3 = pack4(q16.w);
+                *reinterpret_cast<uint4*>(&smem.mma.sb[warp][r][h * 16 + 0]) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+                *reinterpret_cast<uint4*>(&smem.mma.sb[warp][r][h * 16 + 8]) = make_uint4(p2.x, p2.y, p3.x, p3.y);
+            }
+        }
+        __syncthreads();
+        // 3. 2 k16 steps of m16n8k16 FP32-accum HMMA (16 HMMAs/warp per BK=32 block)
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t ra[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const unsigned addr = (unsigned) __cvta_generic_to_shared(&smem.mma.sa[16 * mt + a_r][16 * ks + a_c]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(ra[mt][0]), "=r"(ra[mt][1]), "=r"(ra[mt][2]), "=r"(ra[mt][3]) : "r"(addr));
+            }
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                uint32_t rb[4];
+                const unsigned addr = (unsigned) __cvta_generic_to_shared(&smem.mma.sb[warp][16 * hf + b_r][16 * ks + b_c]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(rb[0]), "=r"(rb[1]), "=r"(rb[2]), "=r"(rb[3]) : "r"(addr));
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[mt][2 * hf + 0][0]), "+f"(acc[mt][2 * hf + 0][1]),
+                          "+f"(acc[mt][2 * hf + 0][2]), "+f"(acc[mt][2 * hf + 0][3])
+                        : "r"(ra[mt][0]), "r"(ra[mt][1]), "r"(ra[mt][2]), "r"(ra[mt][3]), "r"(rb[0]), "r"(rb[1]));
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[mt][2 * hf + 1][0]), "+f"(acc[mt][2 * hf + 1][1]),
+                          "+f"(acc[mt][2 * hf + 1][2]), "+f"(acc[mt][2 * hf + 1][3])
+                        : "r"(ra[mt][0]), "r"(ra[mt][1]), "r"(ra[mt][2]), "r"(ra[mt][3]), "r"(rb[2]), "r"(rb[3]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // 4. Fused epilogue: sigmoid(up) * (R * w_norm * rs) -> smem.sg[warp][32][32], reading L2-hot R!
+    float2 wn2[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+        wn2[nt] = *reinterpret_cast<const float2*>(wn + (size_t) warp * N + col0 + 8 * nt + 2 * tig);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tr0 = 16 * mt + gid;
+        const int tr1 = tr0 + 8;
+        const float rs0 = (t0 + tr0 < nr) ? rs[(size_t) (t0 + tr0) * HC + warp] : 0.f;
+        const float rs1 = (t0 + tr1 < nr) ? rs[(size_t) (t0 + tr1) * HC + warp] : 0.f;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int j = 8 * nt + 2 * tig;
+            if (t0 + tr0 < nr) {
+                const float2 r0 = *reinterpret_cast<const float2*>(R + (size_t) (t0 + tr0) * D + (size_t) warp * N + col0 + j);
+                const float g0 = pf_sigm(acc[mt][nt][0]) * (r0.x * wn2[nt].x * rs0);
+                const float g1 = pf_sigm(acc[mt][nt][1]) * (r0.y * wn2[nt].y * rs0);
+                *reinterpret_cast<float2*>(&smem.sg[warp][tr0][j]) = make_float2(g0, g1);
+            }
+            if (t0 + tr1 < nr) {
+                const float2 r1 = *reinterpret_cast<const float2*>(R + (size_t) (t0 + tr1) * D + (size_t) warp * N + col0 + j);
+                const float g2 = pf_sigm(acc[mt][nt][2]) * (r1.x * wn2[nt].x * rs1);
+                const float g3 = pf_sigm(acc[mt][nt][3]) * (r1.y * wn2[nt].y * rs1);
+                *reinterpret_cast<float2*>(&smem.sg[warp][tr1][j]) = make_float2(g2, g3);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 5. Stream mean_c -> coalesced float4 write to mixed + uint2 write to mixh
+    const int e_r = tid >> 3;
+    const int e_c4 = (tid & 7) * 4;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int r = it * 16 + e_r;
+        if (t0 + r < nr) {
+            const float4 g0 = *reinterpret_cast<const float4*>(&smem.sg[0][r][e_c4]);
+            const float4 g1 = *reinterpret_cast<const float4*>(&smem.sg[1][r][e_c4]);
+            const float4 g2 = *reinterpret_cast<const float4*>(&smem.sg[2][r][e_c4]);
+            const float4 g3 = *reinterpret_cast<const float4*>(&smem.sg[3][r][e_c4]);
+            const float4 m4 = make_float4((g0.x + g1.x + g2.x + g3.x) * 0.25f,
+                                          (g0.y + g1.y + g2.y + g3.y) * 0.25f,
+                                          (g0.z + g1.z + g2.z + g3.z) * 0.25f,
+                                          (g0.w + g1.w + g2.w + g3.w) * 0.25f);
+            *reinterpret_cast<float4*>(mixed + (size_t) (t0 + r) * N + col0 + e_c4) = m4;
+            union { __half2 hh; uint32_t u; } h0, h1;
+            h0.hh = __floats2half2_rn(m4.x, m4.y);
+            h1.hh = __floats2half2_rn(m4.z, m4.w);
+            *reinterpret_cast<uint2*>(mixh + (size_t) (t0 + r) * N + col0 + e_c4) = make_uint2(h0.u, h1.u);
+        }
+    }
+#else
+    (void) lo16; (void) w_up_q; (void) w_up_d; (void) R; (void) wn; (void) rs; (void) mixed; (void) mixh; (void) nr;
+    __trap();
+#endif
+}
+#endif
+
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr) {
+#if !FNX_HIP && FNX_ARCH >= 80
+    // MG08: L2-tiled 256-token strip pf_hc_read + fused Q8S HMMA gr_upmix_q8s (3x less HC DRAM, 0 up32 HBM pass!).
+    // Toggle FNX_PF_HC_UPMIX=0 to revert to legacy 5-pass unfused path for A/B benchmarking.
+    static const bool upmix_on = env_int("FNX_PF_HC_UPMIX", 1) != 0;
+    if (upmix_on) {
+        launch_q8s_f16(w_down.q, w_down.d, (size_t) LR * D, p.wh, s);
+        __half* xh_strip = reinterpret_cast<__half*>(p.up32);   // 4 MiB L2-hot strip scratch (disjoint from p.xh!)
+        __half* mixh_out = mixh ? mixh : p.xh;
+        constexpr int HC_STRIP = 256;
+        for (int t0 = 0; t0 < C; t0 += HC_STRIP) {
+            const int nr = std::min(HC_STRIP, C - t0);
+            float* R_s = R + (size_t) t0 * D;
+            const float* bo_s = bo ? bo + (size_t) t0 * N : nullptr;
+            const float* ip_s = inj_prev ? inj_prev + (size_t) t0 * HC : nullptr;
+            float* inj_s = inject ? inject + (size_t) t0 * HC : nullptr;
+            k_hcb_prep<<<nr, HCB_THREADS, 0, s>>>(R_s, bo_s, ip_s, w_norm, p.rs, xh_strip, eps, w_inj, inj_s);
+            if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, xh_strip, nr, p.lo32, s)))
+                pf_gemm(p, p.wh, LR, D, xh_strip, nr, p.lo32, LR, s);
+            k_hcb_lo<<<grid_for((size_t) nr * LR), 256, 0, s>>>(p.lo32, nr * LR, p.lo16);
+            k_gr_upmix_q8s<<<dim3(N / 32, (nr + 31) / 32), 128, 0, s>>>(
+                p.lo16, w_up.q, w_up.d, R_s, w_norm, p.rs, mixed + (size_t) t0 * N, mixh_out + (size_t) t0 * N, nr);
+        }
+        ckc(cudaGetLastError(), "hc read upmix");
+        return;
+    }
+#endif
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     // w_down (LR=256 x D=8192): p.xh is already FP16 from k_hcb_prep and w_down is only 4 MB FP16, so calibrated 0-ULP
     // cublasLt avoids quantizing 16-32 MB of p.xh while staying bit-identical across C=1024/2048/4096.
@@ -3523,13 +3708,19 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const bool use_ce_micro = false;
 #endif
     const bool lone_tail = pf_[0]->hcs;
-    const int lone_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);   // fewer whole chunks than this: the tail stays with them (one pass, the chunks hide each other's sums)
+    const int lone_min = (int) env_int("FNX_PF_HCSPLIT_MIN",
+#if !FNX_HIP
+        pf_[0]->hcs_peer ? 1 : 3
+#else
+        3
+#endif
+    );
     auto chunks_of = [&](size_t i0, int half) {
         std::vector<PfChunk> ch;
         for (size_t i = i0; i < nt && (int) ch.size() < K; i += chunk_c) {
             const size_t e = std::min(nt, i + chunk_c);
-            const bool tail_breaks_hs = (use_ce_micro && pf_[0]->hcs_mode != 1) ? ((e - i) < 512) : ((e - i) != chunk_c);
-            if (lone_tail && (int) ch.size() >= lone_min && tail_breaks_hs) break;
+            const bool short_tail = (pf_[0]->hcs_mode == 1) ? ((e - i) != (size_t) chunk_c) : ((e - i) < 512);
+            if (lone_tail && (int) ch.size() >= lone_min && short_tail) break;
             ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
         }
         return ch;
@@ -3629,17 +3820,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     static const int hs_full = (int) env_int("FNX_PF_HCSPLIT_FULL", 0);   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
-    static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
+    static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN",
+#if !FNX_HIP
+        pf_[0]->hcs_peer ? 1 : 3
+#else
+        3
+#endif
+    );
     if ((int) chunks.size() < hcs_min) hs = false;
     for (const PfChunk& ck : chunks) {
-        const int csz = (int) ck.tokens.size();
-#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-        const bool allow_sub = pf_[0]->pf_peer_ce && pf_[0]->hcs_mode != 1;
-#else
-        const bool allow_sub = false;
-#endif
-        if (csz < 512 || (!allow_sub && csz != pf_c_) ||
-            (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || csz != 4096)))
+        if ((int) ck.tokens.size() < 512 ||
+            (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096)))
             hs = false;
     }
     // CUDA 13.x cublasGemmEx/cublasSgemm can invoke cuKernelSetAttribute() on the first launch of an unseen chunk
@@ -3666,6 +3857,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     wg(LR, D, p.lo32, LR);
                     if (sub_lo > 0) pf_gemm(p, p.wh, LR, D, p.xh, sub_lo, p.lo32, LR, b.st);
                     if (sub_hi > 0 && sub_hi != sub_lo) pf_gemm(p, p.wh, LR, D, p.xh, sub_hi, p.lo32, LR, b.st);
+#if !FNX_HIP && FNX_ARCH >= 80
+                    // Pre-warm 256-token L2-strip down GEMM widths (including any tail) so CUDA 13.x never context-syncs under peer barriers
+                    auto warm_hc_down = [&](int n_rows) {
+                        if (n_rows <= 0) return;
+                        const int s0 = std::min(256, n_rows);
+                        if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, p.xh, s0, p.lo32, b.st)))
+                            pf_gemm(p, p.wh, LR, D, p.xh, s0, p.lo32, LR, b.st);
+                        const int rem = n_rows % 256;
+                        if (rem > 0 && rem != s0) {
+                            if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, p.xh, rem, p.lo32, b.st)))
+                                pf_gemm(p, p.wh, LR, D, p.xh, rem, p.lo32, LR, b.st);
+                        }
+                    };
+                    warm_hc_down(cw);
+                    if (sub_lo > 0) warm_hc_down(sub_lo);
+                    if (sub_hi > 0 && sub_hi != sub_lo) warm_hc_down(sub_hi);
+#endif
 #if !FNX_HIP
                     if (!p.imma_dense)
 #endif
