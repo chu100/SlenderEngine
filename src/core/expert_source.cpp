@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/dma_batch.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/layer.hpp"
@@ -1766,6 +1767,7 @@ void FileExpertSource::close() {
     direct_ahead_stop();
     inputs_.clear();
     if (complement_arena_ != nullptr) {
+        if (complement_host_ != nullptr) strata::core::dma_unregister_host_range(complement_host_);
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
@@ -1779,6 +1781,7 @@ void FileExpertSource::close() {
         }
     }
     if (xstage_ != nullptr) {
+        strata::core::dma_unregister_host_range(xstage_);
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
     }
@@ -4913,6 +4916,8 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         complement_full_ = p.full_complement;
         through_padded_ = p.through_padded;
         complement_ready_.store(true, std::memory_order_release);
+        if (complement_pinned_ && complement_host_ != nullptr && complement_device_ != nullptr && complement_pin_limit_ > 0)
+            strata::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
     }
 
     // Defer page-cache release until AFTER complement_ready_ is true (GPU and foreground decode are idle).
@@ -6051,6 +6056,8 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
         complement_full_ = full_complement;
         complement_ready_.store(true, std::memory_order_release);
+        if (complement_pinned_ && complement_host_ != nullptr && complement_device_ != nullptr && complement_pin_limit_ > 0)
+            strata::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
     }
     const double pin_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.1f s%s%s\n",
@@ -6309,6 +6316,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     for (const uint64_t b : layer_blob_bytes_) blob = std::max(blob, b);
     if (blob == 0 || n <= 0) { err = "FileExpertSource: no expert geometry for the exchange buffers"; return false; }
     if (xstage_ != nullptr) {
+        strata::core::dma_unregister_host_range(xstage_);
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
@@ -6343,7 +6351,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                 distinct_sizes.push_back(expert_blob_bytes(l, e));
     }
     const std::vector<uint64_t>& class_sizes = is_mixed_exp && !distinct_sizes.empty() ? distinct_sizes : layer_blob_bytes_;
-    const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(class_sizes, (size_t) n, (size_t) bounce);
+    const uint64_t rotate_total = detail::ExchangeStorage::exchange_slab_bytes_needed(class_sizes, (size_t) n, (size_t) bounce);
     const bool eligible = requested && !auto_blocked &&
                           rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
                           complement_pinned_ && !complement_partial_ && !through_padded_ &&
@@ -6369,6 +6377,12 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     xstage_ = (uint8_t*) p;
     xstage_cap_ = n;
     xstage_blob_ = blob;
+    if (xstage_pinned_) {
+        void* xd = nullptr;
+        if (cudaHostGetDevicePointer(&xd, p, 0) == cudaSuccess && xd != nullptr)
+            strata::core::dma_register_host_range(p, xd, total);
+        else (void) cudaGetLastError();
+    }
     if (requested && (rotate_explicit || eligible)) {
         std::string reason = "requires a fully mapped/pinned RAM complement";
         void* device = nullptr;
@@ -6381,11 +6395,13 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                     const int64_t expert = n_expert_ > 0 ? (int64_t) (i % (size_t) n_expert_) : 0;
                     sizes[i] = layer < n_layers_ ? expert_blob_bytes(layer, expert) : 0;
                 }
-                if (exchange_storage_.initialize_sized(complement_offsets_, sizes, (uint8_t*)complement_host_, complement_device_,
+                if (exchange_storage_.initialize_slab(complement_offsets_, sizes, (uint8_t*)complement_host_, complement_device_,
                         complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)n, (size_t)bounce, reason)) {
                     std::fprintf(stderr, "FileExpertSource: exchange buffer rotation enabled: %lld buffers in %zu block sizes "
-                                         "(largest %llu bytes, %.2f GiB page-locked); no host commit memcpy\n",
-                                 (long long)n, exchange_storage_.block_sizes(), (unsigned long long)blob,
+                                         "(%slargest %llu bytes, %.2f GiB page-locked); no host commit memcpy\n",
+                                 (long long)n, exchange_storage_.block_sizes(),
+                                 exchange_storage_.slab_pooled() ? "slab-pooled, " : "",
+                                 (unsigned long long)blob,
                                  (double)total / 1073741824.0);
                 }
             } catch (const std::bad_alloc&) { reason = "buffer metadata allocation failed"; }
@@ -7633,20 +7649,66 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             fixed = std::clamp((acc + 128) >> 8, 0, nmiss);
             d.pcie_err = std::clamp(acc - fixed * 256, -128, 127);
         }
-        // STRATA_PCIE_MIN1 (default ON on CUDA and HIP, opt-out =0): with >= 2 misses give the PCIe lane at least one
-        // miss so it runs in parallel with the CPU pool and keeps STRATA_ADAPT_FETCH admitting hot experts into VRAM.
-        // For nmiss == 1, PcieModel::pick handles tie-breaking, warmup, and non-starvation probing (and when PcieModel
-        // is off with ADAPT_FETCH active, want_min1 routes the single miss over PCIe).
+        // STRATA_PCIE_MIN1 (default ON, opt-out =0): when calibrated PcieModel is ready, use exact min-makespan
+        // p* = argmin_p max(T_cpu(nmiss - p), T_pcie_exposed(p)) and drop forced min-1 whenever
+        // T_cpu(nmiss) < T_pcie_exposed(1) (with a lightweight 1-in-64 probe so calibration stays fresh).
         static const bool pcie_min1 = [] {
             const char* v = std::getenv("STRATA_PCIE_MIN1");
             return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
         }();
         const bool fetch_can_l = d.fetch_can(d.layers);
-        const bool want_min1 = pcie_min1 && pcie_ok &&
-                               ((nmiss >= 2 && (fetch_can_l || (d.pcie_num > 0 && !d.pcie_model.ready()))) ||
-                                (nmiss == 1 && fetch_can_l && !d.pcie_model.on));
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed, want_min1, pcie_min1 && fetch_can_l) : 0;
-        if (want_min1 && m < 1) m = 1;
+        int m = 0;
+        if (pcie_ok && nmiss > 0) {
+            PcieModel& pm = d.pcie_model;
+            if (pm.ready()) {
+                auto t_cpu = [&](int p) -> double {
+                    const int nc = nmiss - p;
+                    return nc > 0 ? (pm.a + pm.c * (double) nc + pm.d * (double) p) : pm.p0;
+                };
+                auto t_pcie = [&](int p) -> double {
+                    if (p == 0) return pm.g0;
+                    return pm.gpu_fit_pos ? (std::max)(pm.g0, pm.g1 + pm.g * (double) p)
+                                          : (pm.g0 + pm.g * (double) p);
+                };
+                const double t_cpu_all = t_cpu(0);
+                const double t_pcie_1 = t_pcie(1);
+                const bool cpu_beats_pcie1 = (t_cpu_all < t_pcie_1);
+                const bool min1_ok = pcie_min1 && !cpu_beats_pcie1 && (nmiss >= 2 && fetch_can_l);
+                const int p_lo = min1_ok ? 1 : 0;
+                double best = 1e300;
+                int p_star = p_lo;
+                for (int p = p_lo; p <= nmiss; ++p) {
+                    const double mk = (std::max)(t_cpu(p), t_pcie(p));
+                    if (mk < best - 1e-6) {
+                        best = mk;
+                        p_star = p;
+                    }
+                }
+                if (nmiss == 1 && p_star == 0 && !cpu_beats_pcie1) {
+                    const double mk0 = (std::max)(t_cpu(0), t_pcie(0));
+                    const double mk1 = (std::max)(t_cpu(1), t_pcie(1));
+                    if (mk1 <= mk0 + 1e-3) p_star = 1;
+                }
+                m = p_star;
+                // Lightweight 1-in-64 probe so calibration stays fresh without stalling fast CPU pools.
+                if (m == 0) {
+                    if ((++pm.explore_zero & 63u) == 0) m = 1;
+                } else if (m == nmiss) {
+                    if ((++pm.explore & 63u) == 0) m = nmiss - 1;
+                } else if (!pm.gpu_fit_pos && m == 1 && (++pm.explore & 63u) == 0) {
+                    m = (std::min)(nmiss, 2);
+                }
+            } else if (pm.on) {
+                if (pm.ngpu_p < 4) m = 1;
+                else if (pm.ncpu < 8) m = 0;
+                else m = (pcie_min1 && nmiss >= 2 && (fetch_can_l || d.pcie_num > 0)) ? (std::max)(fixed, 1) : fixed;
+            } else {
+                const bool want_min1 = pcie_min1 &&
+                                       ((nmiss >= 2 && (fetch_can_l || d.pcie_num > 0)) ||
+                                        (nmiss == 1 && fetch_can_l));
+                m = want_min1 ? (std::max)(fixed, 1) : fixed;
+            }
+        }
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
@@ -7823,6 +7885,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
                     const int32_t slot = d.res_mut[lb + (size_t) e];
                     if (slot < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                        (!d.in_flight.empty() && d.in_flight[lb + (size_t) e] != 0) ||
                         (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
                         (d.fetch_require_ram_victim && !d.src->in_ram_tier(d.layers, e))) continue;
                     const uint64_t room = d.cache_slot_off
@@ -7857,6 +7920,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 int nv = 0;
                 for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                     if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                        (!d.in_flight.empty() && d.in_flight[lb + (size_t) e] != 0) ||
                         (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
                         (d.fetch_require_ram_victim && !d.src->in_ram_tier(d.layers, e))) continue;
                     if (nv < nc) vic[nv++] = e;
@@ -9295,8 +9359,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             pin_start_.push_back(r.first);
             pin_end_.push_back(r.first + r.second);
             pin_dev_.push_back((const uint8_t*) d);
+            strata::core::dma_register_host_range(base_ + r.first, d, (size_t) r.second);
         }
         if (!ranges_) {
+            for (uint64_t off : pin_start_) strata::core::dma_unregister_host_range(base_ + off);
             pin_start_.clear(); pin_end_.clear(); pin_dev_.clear();
             pinned_bytes_ = 0;
         } else {
@@ -9308,14 +9374,20 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         }
     } else if (a->registered_bytes > 0) {
         std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
-        for (uint64_t off : starts) {
+        for (size_t si = 0; si < starts.size(); ++si) {
+            const uint64_t off = starts[si];
             void* d = nullptr;
             if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
                 (void) cudaGetLastError();
+                for (size_t k = 0; k < dev_slice_.size(); ++k)
+                    strata::core::dma_unregister_host_range(base_ + starts[k]);
                 dev_slice_.clear();
                 break;
             }
             dev_slice_.push_back((const uint8_t*) d);
+            const uint64_t len = (si + 1 < starts.size()) ? (starts[si + 1] - off)
+                                                          : (a->registered_bytes > off ? a->registered_bytes - off : 0);
+            if (len > 0) strata::core::dma_register_host_range(base_ + off, d, (size_t) len);
         }
     }
     blobs_ = n_layers * n_expert;
@@ -9331,6 +9403,17 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    if (base_ != nullptr) {
+        for (uint64_t off : pin_start_) strata::core::dma_unregister_host_range(base_ + off);
+        if (arena_ != nullptr) {
+            const auto* a = (const PinnedArena*) arena_;
+            if (a->slice_bytes > 0) {
+                for (uint64_t off : a->slice_starts) strata::core::dma_unregister_host_range(base_ + off);
+            } else {
+                strata::core::dma_unregister_host_range(base_);
+            }
+        }
+    }
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif

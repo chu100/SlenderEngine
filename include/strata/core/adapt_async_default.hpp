@@ -19,7 +19,8 @@ namespace strata::core {
 struct AdaptAsyncAuto {
     int flag = -1;               ///< --adapt-async on the command line: -1 not given, else 0 / 1
     int env = -1;                ///< STRATA_ADAPT_ASYNC: -1 unset, else its value (0 = off)
-    bool cuda = false;           ///< a CUDA build (the HIP builds keep it opt-in)
+    bool cuda = false;           ///< a CUDA build
+    bool hip = false;            ///< a HIP build (supports dual-stream non-blocking async swaps)
     bool serve = false;
     bool adaptive = false;       ///< --adapt-every and --adapt-swaps both above 0
     bool arena = false;          ///< the experts come from the RAM arena (every expert in RAM)
@@ -44,7 +45,7 @@ inline bool adapt_async_self_decides(const AdaptAsyncAuto& a, const char** why_n
     auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
     if (a.flag >= 0) return no("--adapt-async was given");          // the user's choice, 0 or 1, is applied as before
     if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
-    if (!a.cuda) return no("not a CUDA build");
+    if (!a.cuda && !a.hip) return no("not a CUDA or HIP build");
     if (!a.serve) return no("it needs --serve");
     if (!a.adaptive) return no("the adaptive tier is off");
     if (!a.arena) return no("not the expert arena");
@@ -57,7 +58,7 @@ inline bool adapt_async_self_decides(const AdaptAsyncAuto& a, const char** why_n
     return true;
 }
 
-/// true: single-GPU CUDA `--serve --batch` with the resident expert arena or `--resident-experts` (RAM complement)
+/// true: single-GPU CUDA/HIP `--serve --batch` with the resident expert arena or `--resident-experts` (RAM complement)
 /// defaults `--adapt-async 1` on directly.
 /// Measured in `--batch 12` (and `--batch-mtp`): blocking adapt stalls ~5.7 ms/window (~12% of wall time), whereas
 /// asynchronous adapt drops adapt wait to ~0.07 ms/window while maintaining 84-87% VRAM hits.
@@ -67,7 +68,7 @@ inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_
     auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
     if (a.flag >= 0) return no("--adapt-async was given");
     if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
-    if (!a.cuda) return no("not a CUDA build");
+    if (!a.cuda && !a.hip) return no("not a CUDA or HIP build");
     if (!a.serve) return no("it needs --serve");
     if (!a.adaptive) return no("the adaptive tier is off");
     if (!a.arena && !a.resident_cpu_experts && !resident_cpu_experts) return no("not the expert arena or --resident-experts");
@@ -80,15 +81,35 @@ inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_
     return true;
 }
 
-/// true: single-GPU CUDA solo `--serve` (no `--batch`) with the resident expert arena or `--resident-experts`
+/// true: single-GPU CUDA/HIP solo `--serve` (no `--batch`) with the resident expert arena or `--resident-experts`
 /// (RAM complement) defaults `--adapt-async 1` on directly from token 0, skipping the 128-window blocking warmup.
 /// Off switches: `--adapt-async 0`, `STRATA_ADAPT_ASYNC=0`.
 inline bool adapt_async_solo_default(const AdaptAsyncAuto& a, const char** why_not = nullptr) {
     auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
     if (a.flag >= 0) return no("--adapt-async was given");
     if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
-    if (!a.cuda) return no("not a CUDA build");
+    if (!a.cuda && !a.hip) return no("not a CUDA or HIP build");
     if (!a.serve) return no("it needs --serve");
+    if (!a.adaptive) return no("the adaptive tier is off");
+    if (!a.arena && !a.resident_cpu_experts) return no("not the expert arena or --resident-experts");
+    if (a.multi_gpu) return no("a layer split");
+    if (a.pipeline_windows) return no("--pipeline-windows");
+    if (a.batch) return no("--batch slots");
+    if (a.peer) return no("--peer-device");
+    if (a.remote_opt) return no("--remote-expert-opt");
+    if (a.adapt_overlap) return no("STRATA_ADAPT_OVERLAP");
+    return true;
+}
+
+/// true: single-GPU CUDA/HIP CLI decode (`!a.serve`) with the resident expert arena or `--resident-experts`
+/// defaults non-blocking full-duplex async adaptive swaps ON directly from token 0.
+/// Off switches: `--adapt-async 0`, `STRATA_ADAPT_ASYNC=0`.
+inline bool adapt_async_cli_default(const AdaptAsyncAuto& a, const char** why_not = nullptr) {
+    auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
+    if (a.flag >= 0) return no("--adapt-async was given");
+    if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
+    if (!a.cuda && !a.hip) return no("not a CUDA or HIP build");
+    if (a.serve) return no("--serve uses solo/batch defaults");
     if (!a.adaptive) return no("the adaptive tier is off");
     if (!a.arena && !a.resident_cpu_experts) return no("not the expert arena or --resident-experts");
     if (a.multi_gpu) return no("a layer split");

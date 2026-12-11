@@ -715,8 +715,14 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
                           int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
     if (!src.complement_ready() || swaps.empty()) return true;
     struct Staged { int32_t layer, out_layer, in, out; int64_t q; };
+    struct DevBatch {
+        SwapHome home;
+        std::vector<void*> dst;
+        std::vector<const void*> src_p;
+        std::vector<size_t> bytes;
+    };
     std::vector<Staged> staged;
-    std::vector<SwapHome> used;
+    std::vector<DevBatch> batches;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     const auto& lay_sw = strata::kernels::cpu::expert_layout();
@@ -727,27 +733,36 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.out_layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
+        uint8_t* xdst = src.exchange_buffer(q, s.out_layer, s.out);
+        if (xdst == nullptr) continue;   // slab pool full for this size class: defer swap to a later round
         const SwapHome home = locate(s.out_layer);
-        const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.out_layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer, s.out), home.cache->device_slot(slot),
-                            (size_t) lay_sw.blob_bytes(s.out_layer, s.out), cudaMemcpyDeviceToHost,
-                            home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "slenderengine: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
-                         (int) slot, home.dev, cudaGetErrorString(e));
-            return false;
+        DevBatch* db = nullptr;
+        for (DevBatch& b : batches) {
+            if (b.home.stream == home.stream && b.home.dev == home.dev) { db = &b; break; }
         }
-        bool seen = false;
-        for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
-        if (!seen) used.push_back(home);
+        if (db == nullptr) { batches.push_back({home, {}, {}, {}}); db = &batches.back(); }
+        db->dst.push_back(xdst);
+        db->src_p.push_back(home.cache->device_slot(slot));
+        db->bytes.push_back((size_t) lay_sw.blob_bytes(s.out_layer, s.out));
         staged.push_back({s.layer, s.out_layer, s.in, s.out, q});
         kept.push_back(s);
     }
     if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const strata::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "slenderengine: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
+        const int dma_mode = strata::core::dma_batch_async_mode();
+        for (const DevBatch& b : batches) {
+            const strata::core::OnDevice on(b.home.dev);
+            if (const cudaError_t e = strata::core::copy_blobs_d2h(b.dst.data(), b.src_p.data(), b.bytes.data(),
+                                                                   b.dst.size(), b.home.stream, dma_mode);
+                e != cudaSuccess) {
+                std::fprintf(stderr, "slenderengine: copy back (device %d) failed: %s\n", b.home.dev, cudaGetErrorString(e));
+                return false;
+            }
+        }
+        for (const DevBatch& b : batches) {
+            const strata::core::OnDevice on(b.home.dev);
+            if (const cudaError_t e = cudaStreamSynchronize(b.home.stream); e != cudaSuccess) {
+                std::fprintf(stderr, "slenderengine: copy back sync (device %d) failed: %s\n", b.home.dev, cudaGetErrorString(e));
                 return false;
             }
         }
@@ -14107,7 +14122,9 @@ int main(int argc, char** argv) {
         strata::core::AdaptAsyncAuto aa;
         aa.flag = o.adapt_async_given;
         aa.env = strata::core::adapt_async_env();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+        aa.hip = true;
+#elif !defined(STRATA_GPU_METAL)
         aa.cuda = true;
 #endif
         aa.serve = o.serve;
@@ -14131,6 +14148,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: --adapt-async 1 on by default for single-GPU %s --batch "
                                  "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n",
                          o.resident_cpu_experts ? "resident-experts" : "resident-arena");
+        } else if (strata::core::adapt_async_cli_default(aa)) {
+            o.adapt_async = 1;
+            std::fprintf(stderr, "slenderengine: --adapt-async 1 on by default for single-GPU %s CLI "
+                                 "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n",
+                         o.resident_cpu_experts ? "resident-experts" : "resident-arena");
         } else {
             o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
         }
@@ -14140,8 +14162,7 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_PIPELINE_ADAPT_ASYNC");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        const char* why = !o.serve ? "it needs --serve"
-                        : o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "the adaptive tier is off"
+        const char* why = o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "the adaptive tier is off"
                         : !o.resident_cpu_experts && srcp != &arena_src ? "it needs the resident RAM mode, --resident-experts, or the expert arena"
                         : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
                         : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
@@ -18326,7 +18347,8 @@ int main(int argc, char** argv) {
             adapt_prev_cpu = drive.d.multi_entries;
             adapt_prev_off = drive.d.offload_entries;
             if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
-            const bool burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
+            const bool warm_seeded = !o.expert_profile.empty() && adapt_recent_hr >= 0.85;
+            const bool burst = (!warm_seeded && adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
             ++adapt_rounds_seen;
             return burst;
         };
@@ -18855,7 +18877,7 @@ int main(int argc, char** argv) {
         // Wave 6 W6-B: pace async transfers in BOTH arena (default 16) and complement mode (default 12,
         // avoiding an unpaced 96-expert D2H+H2D burst); STRATA_ADAPT_ASYNC_BATCH or STRATA_ADAPT_BATCH overrides.
         const bool a_inline = a_arena && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
-        const bool a_wait = a_arena && a_env("STRATA_ADAPT_ASYNC_WAIT", 1) != 0;
+        const bool a_wait = a_arena && a_env("STRATA_ADAPT_ASYNC_WAIT", 0) != 0;
         const int a_batch_def = (a_arena && o.adapt_async == 1) ? 16 : 0;
         const size_t a_batch = (size_t) (std::max)(0, [](int def) {
             if (const char* v = std::getenv("STRATA_ADAPT_ASYNC_BATCH"); v != nullptr && *v != 0) return std::atoi(v);
@@ -19093,46 +19115,63 @@ int main(int argc, char** argv) {
         };
         auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache (pipelined path), then its event
             AHome& h = ahomes[(size_t) hi];
-            bool any = false;
-            {
-                const strata::core::OnDevice on(h.dev);
-                for (const ASwap& w : aswaps) {
-                    if (w.home != hi || !w.exchange) continue;
-                    nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_back)");
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer, w.out), h.cache->device_slot(w.slot),
-                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
-                                                              cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
-                        std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
-                                     (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
-                        a_err = true;
-                    }
-                    any = true;
-                }
+            std::vector<void*> b_dst;
+            std::vector<const void*> b_src;
+            std::vector<size_t> b_sz;
+            for (ASwap& w : aswaps) {
+                if (w.home != hi || !w.exchange || w.slot < 0) continue;
+                uint8_t* xdst = src.exchange_buffer(w.j, w.out_layer, w.out);
+                if (xdst == nullptr) { w.slot = -1; continue; }
+                nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_back)");
+                b_dst.push_back(xdst);
+                b_src.push_back(h.cache->device_slot(w.slot));
+                b_sz.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out));
             }
-            if (any) a_mark(h);
+            if (!b_dst.empty()) {
+                const strata::core::OnDevice on(h.dev);
+                if (const cudaError_t e = strata::core::copy_blobs_d2h(b_dst.data(), b_src.data(), b_sz.data(),
+                                                                       b_dst.size(), h.stream,
+                                                                       strata::core::dma_batch_async_mode());
+                    e != cudaSuccess) {
+                    std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back (CUDA%d) failed: %s\n",
+                                 h.dev, cudaGetErrorString(e));
+                    a_err = true;
+                }
+                a_mark(h);
+            }
         };
         auto a_copy_back_batch = [&]() {   // step 1's paced D2H copies back (serial loop: up to a_batch exchanges per tick)
             for (AHome& h : ahomes) h.used = false;
-            std::vector<uint8_t> used(ahomes.size(), 0);
+            std::vector<std::vector<void*>> b_dst(ahomes.size());
+            std::vector<std::vector<const void*>> b_src(ahomes.size());
+            std::vector<std::vector<size_t>> b_sz(ahomes.size());
             size_t sent = 0;
             while (a_back_bi < aswaps.size() && (a_batch == 0 || sent < a_batch)) {
-                const ASwap& w = aswaps[a_back_bi++];
-                if (!w.exchange) continue;
+                ASwap& w = aswaps[a_back_bi++];
+                if (!w.exchange || w.slot < 0) continue;
+                uint8_t* xdst = src.exchange_buffer(w.j, w.out_layer, w.out);
+                if (xdst == nullptr) { w.slot = -1; continue; }
                 AHome& h = ahomes[(size_t) w.home];
-                const strata::core::OnDevice on(h.dev);
                 nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_copy_back_batch)");
-                if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer, w.out), h.cache->device_slot(w.slot),
-                                                          (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
-                                                          cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
-                    std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
-                                 (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
-                    a_err = true;
-                }
-                used[(size_t) w.home] = 1;
+                b_dst[(size_t) w.home].push_back(xdst);
+                b_src[(size_t) w.home].push_back(h.cache->device_slot(w.slot));
+                b_sz[(size_t) w.home].push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out));
                 ++sent;
             }
-            for (size_t hi = 0; hi < ahomes.size(); ++hi)
-                if (used[hi]) a_mark(ahomes[hi]);
+            const int dma_mode = strata::core::dma_batch_async_mode();
+            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                if (b_dst[hi].empty()) continue;
+                AHome& h = ahomes[hi];
+                const strata::core::OnDevice on(h.dev);
+                if (const cudaError_t e = strata::core::copy_blobs_d2h(b_dst[hi].data(), b_src[hi].data(), b_sz[hi].data(),
+                                                                       b_dst[hi].size(), h.stream, dma_mode);
+                    e != cudaSuccess) {
+                    std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back (CUDA%d) failed: %s\n",
+                                 h.dev, cudaGetErrorString(e));
+                    a_err = true;
+                }
+                a_mark(h);
+            }
         };
         auto a_from = [&](const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
@@ -19179,17 +19218,33 @@ int main(int argc, char** argv) {
             a_back_bi = 0;
             a_copy_back_batch();
         };
-        auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in
-            std::vector<uint8_t> used(ahomes.size(), 0);
+        auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in (batched)
+            std::vector<std::vector<void*>> b_dst(ahomes.size());
+            std::vector<std::vector<const void*>> b_src(ahomes.size());
+            std::vector<std::vector<size_t>> b_sz(ahomes.size());
             for (size_t i = a_lo; i < a_hi; ++i) {   // (the batch; all the round's swaps unless the arena caps it)
                 const ASwap& w = aswaps[i];
                 if (const uint8_t* b = a_from(w)) {
-                    a_in_one(w, b);
-                    used[(size_t) w.home] = 1;
+                    nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_copy_in)");
+                    b_dst[(size_t) w.home].push_back(ahomes[(size_t) w.home].cache->device_slot(w.slot));
+                    b_src[(size_t) w.home].push_back(b);
+                    b_sz[(size_t) w.home].push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.in));
                 }
             }
-            for (size_t hi = 0; hi < ahomes.size(); ++hi)
-                if (used[hi]) a_mark(ahomes[hi]);
+            const int dma_mode = strata::core::dma_batch_async_mode();
+            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                if (b_dst[hi].empty()) continue;
+                AHome& h = ahomes[hi];
+                const strata::core::OnDevice on(h.dev);
+                if (const cudaError_t e = strata::core::copy_blobs(b_dst[hi].data(), b_src[hi].data(), b_sz[hi].data(),
+                                                                   b_dst[hi].size(), h.stream, dma_mode);
+                    e != cudaSuccess) {
+                    std::fprintf(stderr, "slenderengine serve: adaptive tier: copy in (CUDA%d) failed: %s\n",
+                                 h.dev, cudaGetErrorString(e));
+                    a_err = true;
+                }
+                a_mark(h);
+            }
         };
         auto a_post_batch = [&]() {   // step 2: the next batch of copies in goes to the job thread (all of them but for the arena's cap)
             a_lo = a_bi;
@@ -26734,6 +26789,35 @@ int main(int argc, char** argv) {
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
+    // Overlapped post-prefill lent-slot refill: submits hottest-first batched H2D chunks on a dedicated non-blocking
+    // stream ordered after prefill via GPU event, overlapping refill behind verify setup & graph capture.
+    struct AsyncLentRefill {
+        struct Chunk {
+            size_t lo = 0, hi = 0;
+            cudaEvent_t ev = nullptr;
+            bool landed = false;
+        };
+        std::vector<std::pair<int32_t, int32_t>> items;
+        std::vector<Chunk> chunks;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t prefill_done_ev = nullptr;
+        size_t unlanded = 0;
+        double submit_ms = 0.0;
+        Clock::time_point t_start{};
+        bool active() const { return unlanded > 0; }
+        void release_cuda() {
+            if (stream != nullptr) (void) cudaStreamSynchronize(stream);
+            for (Chunk& c : chunks) {
+                if (c.ev != nullptr) { (void) cudaEventDestroy(c.ev); c.ev = nullptr; }
+            }
+            if (prefill_done_ev != nullptr) { (void) cudaEventDestroy(prefill_done_ev); prefill_done_ev = nullptr; }
+            if (stream != nullptr) { (void) cudaStreamDestroy(stream); stream = nullptr; }
+            chunks.clear();
+            items.clear();
+            unlanded = 0;
+        }
+        ~AsyncLentRefill() { release_cuda(); }
+    } async_lent;
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     PreparedVision cli_vis;
     if (!o.cli_images.empty() || !o.cli_emb.empty()) {
@@ -27072,28 +27156,107 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
-                                                        : xcache.fill_slot_queued(slot, b, err, nb))) {
+            // Sort hottest-first so the most frequently routed lent experts land in VRAM first.
+            std::sort(lent.begin(), lent.end(), [&](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+                const uint32_t ca = (size_t) a.first < prompt_counts_saved.size() ? prompt_counts_saved[(size_t) a.first] : 0u;
+                const uint32_t cb = (size_t) b.first < prompt_counts_saved.size() ? prompt_counts_saved[(size_t) b.first] : 0u;
+                if (ca != cb) return ca > cb;
+                const int32_t ra = (size_t) a.first < profile_rank.size() ? profile_rank[(size_t) a.first] : INT32_MAX;
+                const int32_t rb = (size_t) b.first < profile_rank.size() ? profile_rank[(size_t) b.first] : INT32_MAX;
+                return ra < rb;
+            });
+            bool can_overlap_lent = !refill_blocking() && !o.deterministic && native_pack && !lent.empty();
+            if (can_overlap_lent) {
+                for (const auto& [i, slot] : lent) {
+                    const int64_t l = (int64_t) i / g.n_expert, e = (int64_t) i % g.n_expert;
+                    if (!srcp->pinned(l, e) || srcp->transient(l, e) || srcp->blob_stable(l, e) == nullptr) {
+                        can_overlap_lent = false;
+                        break;
+                    }
+                }
+            }
+            if (can_overlap_lent &&
+                cudaStreamCreateWithFlags(&async_lent.stream, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreateWithFlags(&async_lent.prefill_done_ev, cudaEventDisableTiming) == cudaSuccess) {
+                const int dma_mode = strata::core::dma_batch_async_mode();
+                if (cudaEventRecord(async_lent.prefill_done_ev, (cudaStream_t) 0) == cudaSuccess)
+                    (void) cudaStreamWaitEvent(async_lent.stream, async_lent.prefill_done_ev, 0);
+                else (void) cudaGetLastError();
+                constexpr size_t kLentChunk = 128;
+                void* cp_dst[kLentChunk];
+                const void* cp_src[kLentChunk];
+                size_t cp_bytes[kLentChunk];
+                async_lent.items = lent;
+                async_lent.t_start = tr;
+                const auto& lay_lr = strata::kernels::cpu::expert_layout();
+                bool ok_submit = true;
+                for (size_t lo = 0; lo < async_lent.items.size(); lo += kLentChunk) {
+                    const size_t hi = (std::min)(async_lent.items.size(), lo + kLentChunk);
+                    const size_t m = hi - lo;
+                    for (size_t j = 0; j < m; ++j) {
+                        const int32_t i = async_lent.items[lo + j].first;
+                        const int32_t slot = async_lent.items[lo + j].second;
+                        const int64_t l = (int64_t) i / g.n_expert, e = (int64_t) i % g.n_expert;
+                        cp_dst[j] = xcache.device_slot(slot);
+                        cp_src[j] = srcp->blob_stable(l, e);
+                        cp_bytes[j] = (size_t) lay_lr.blob_bytes(l, e);
+                        if (cp_dst[j] == nullptr || cp_src[j] == nullptr) { ok_submit = false; break; }
+                    }
+                    if (!ok_submit) break;
+                    if (const cudaError_t ce = strata::core::copy_blobs(cp_dst, cp_src, cp_bytes, m,
+                                                                        async_lent.stream, dma_mode);
+                        ce != cudaSuccess) {
+                        err = std::string("async lent-slot refill failed: ") + cudaGetErrorString(ce);
+                        ok_submit = false;
+                        break;
+                    }
+                    xcache.note_external_fills((int64_t) m);
+                    cudaEvent_t ev = nullptr;
+                    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventRecord(ev, async_lent.stream) != cudaSuccess) {
+                        if (ev != nullptr) (void) cudaEventDestroy(ev);
+                        err = "async lent-slot refill event record failed";
+                        ok_submit = false;
+                        break;
+                    }
+                    async_lent.chunks.push_back({lo, hi, ev, false});
+                }
+                if (!ok_submit) {
+                    async_lent.release_cuda();
                     std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
-                if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-                host_res[(size_t) i] = slot;
-            }
-            if (!xcache.sync_queued(err)) {
-                std::fprintf(stderr, "slenderengine: refilling the lent slots failed: %s\n", err.c_str());
-                return 1;
-            }
+                (void) cudaStreamQuery(async_lent.stream);
+                async_lent.unlanded = async_lent.chunks.size();
+                async_lent.submit_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr).count();
+                std::fprintf(stderr, "slenderengine: %zu lent slots queued for async refill in %.1f ms "
+                                     "(overlapped with verify setup/capture)\n",
+                             async_lent.items.size(), async_lent.submit_ms);
+            } else {
+                async_lent.release_cuda();
+                for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
+                    if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
+                                                            : xcache.fill_slot_queued(slot, b, err, nb))) {
+                        std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
+                    host_res[(size_t) i] = slot;
+                }
+                if (!xcache.sync_queued(err)) {
+                    std::fprintf(stderr, "slenderengine: refilling the lent slots failed: %s\n", err.c_str());
+                    return 1;
+                }
 #if defined(_WIN32)
-            for (const auto& [i, slot] : lent)
-                srcp->release(i / g.n_expert, i % g.n_expert);
+                for (const auto& [i, slot] : lent)
+                    srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
-            res_put(d_res);
-            std::fprintf(stderr, "slenderengine: %zu lent slots refilled in %.1f ms\n", lent.size(),
-                         std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+                res_put(d_res);
+                std::fprintf(stderr, "slenderengine: %zu lent slots refilled in %.1f ms\n", lent.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+            }
         }
 #if defined(STRATA_HAVE_DFLASH2)
         prefill.clear_taps();
@@ -27404,6 +27567,54 @@ int main(int argc, char** argv) {
             return 2;
         }
         mem_mark("the head and the prompt path");
+        // Progressive non-blocking landing of overlapped post-prefill lent-slot refill chunks.
+        auto poll_async_lent = [&](bool wait_all, bool sync_dres_now, int64_t at_round) {
+            if (!async_lent.active()) return;
+            bool any_landed = false;
+            for (auto& ch : async_lent.chunks) {
+                if (ch.landed) continue;
+                if (wait_all) {
+                    (void) cudaEventSynchronize(ch.ev);
+                } else if (cudaEventQuery(ch.ev) != cudaSuccess) {
+                    break;   // chunks complete in FIFO order on async_lent.stream
+                }
+                ch.landed = true;
+                --async_lent.unlanded;
+                (void) cudaEventDestroy(ch.ev);
+                ch.ev = nullptr;
+                any_landed = true;
+                for (size_t k = ch.lo; k < ch.hi; ++k) {
+                    const int32_t idx = async_lent.items[k].first;
+                    const int32_t slot = async_lent.items[k].second;
+                    host_res[(size_t) idx] = slot;
+#if defined(_WIN32)
+                    srcp->release((int64_t) idx / g.n_expert, (int64_t) idx % g.n_expert);
+#endif
+                    if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) idx] = 0;
+                    if (!sync_dres_now) {
+                        drive.d.res_dirty_idx.push_back(idx);
+                        drive.d.res_dirty = true;
+                    }
+                }
+            }
+            if (any_landed && sync_dres_now && d_res != nullptr) res_put(d_res);
+            if (!async_lent.active() && !async_lent.items.empty()) {
+                const double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - async_lent.t_start).count();
+                std::fprintf(stderr, "slenderengine: %zu lent slots landed asynchronously (exposed %.1f ms, total %.1f ms, round %lld)\n",
+                             async_lent.items.size(), async_lent.submit_ms, tot_ms, (long long) at_round);
+                async_lent.release_cuda();
+            }
+        };
+        if (async_lent.active()) {
+            // If all experts will be 100% resident once lent slots land, finish landing before Verifier::init()
+            // so the zero-doorbell all_resident_ graph activates; otherwise publish any already-landed chunks non-blockingly.
+            size_t non_res = 0;
+            for (int32_t s : host_res) if (s < 0) ++non_res;
+            size_t unlanded_items = 0;
+            for (const auto& ch : async_lent.chunks) if (!ch.landed) unlanded_items += (ch.hi - ch.lo);
+            const bool would_be_all_res = (non_res <= unlanded_items);
+            poll_async_lent(would_be_all_res, /*sync_dres_now=*/true, -1);
+        }
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -27523,7 +27734,9 @@ int main(int argc, char** argv) {
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fbytes0 = src.file_blob_bytes(), fall0 = src.file_read_bytes();
         const double fms0 = src.file_ms();
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) {
+        const bool cli_all_experts_resident = !async_lent.active() && !host_res.empty() &&
+            std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !cli_all_experts_resident) {
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
             // Queue 9 (Item 9.3): Segmented SLRU partition inside [0, usable_slots).
             const int64_t slru_usable0 = (kvg.on && kvg.lo < xcache.slots()) ? kvg.lo : xcache.slots();
@@ -27583,6 +27796,13 @@ int main(int argc, char** argv) {
                 drive.d.fetch_require_ram_victim = (srcp == &src);
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
+                if (async_lent.active()) {
+                    for (const auto& ch : async_lent.chunks) {
+                        if (ch.landed) continue;
+                        for (size_t k = ch.lo; k < ch.hi; ++k)
+                            drive.d.in_flight[(size_t) async_lent.items[k].first] = 1;
+                    }
+                }
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
@@ -27606,11 +27826,14 @@ int main(int argc, char** argv) {
             res_back.assign(host_res.size(), 0);
             drive.d.dres_check = res_back.data();
         }
-        drive.d.evict_sync = d_res != nullptr && !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1) &&
+        const bool cli_adapt_async = !drive.d.usage.empty() && !o.deterministic && o.adapt_async != 0;
+        drive.d.evict_sync = d_res != nullptr && !drive.d.usage.empty() &&
+                             (cli_adapt_async || adapt_nowait() || adapt_lag() > 1) &&
                              (adapt_evict_sync() || drive.d.fetch_admit > 0);
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
-        int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
+        int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync || async_lent.active())
+                                 ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
         std::vector<int32_t> alias_dirty_idx;
         std::vector<uint64_t> alias_dirty_vals;
         struct PreLaunchOff {
@@ -27623,7 +27846,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, drive.d, res_pairs};
-        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || la_dyn_ptrs)
+        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || la_dyn_ptrs || async_lent.active())
             ver.set_pre_launch([&](cudaStream_t cs, std::string& e) -> bool {
                 if (drive.d.res_dirty) {
                     const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -27670,8 +27893,14 @@ int main(int argc, char** argv) {
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
+        cudaStream_t adapt_d2h_stream = nullptr;
         if (!drive.d.usage.empty() && cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
             std::fprintf(stderr, "slenderengine: cannot create the refill stream\n");
+            return 1;
+        }
+        if (cli_adapt_async && cudaStreamCreateWithFlags(&adapt_d2h_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            std::fprintf(stderr, "slenderengine: cannot create the D2H refill stream\n");
+            if (adapt_stream != nullptr) (void) cudaStreamDestroy(adapt_stream);
             return 1;
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -27679,7 +27908,9 @@ int main(int argc, char** argv) {
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
+        cudaEvent_t adapt_d2h_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        if (cli_adapt_async) cudaEventCreateWithFlags(&adapt_d2h_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
@@ -27707,8 +27938,10 @@ int main(int argc, char** argv) {
             }
             pending.clear();
             pending_age = 0;
-            // Ordered on ver.stream() (matching --serve res_upload_async): avoids legacy stream-0 WDDM pipeline drain.
-            if (d_res != nullptr && res_put(d_res, ver.stream()) == cudaSuccess) {   // the whole table: the hook has nothing left
+            // When pre-launch kernel patching (evict_sync) is active on the non-blocking async path, let pre_launch_
+            // patch only the changed entries on ver.stream() instead of uploading the entire residency table.
+            if (!(cli_adapt_async && drive.d.evict_sync) && d_res != nullptr &&
+                res_put(d_res, ver.stream()) == cudaSuccess) {
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
@@ -27763,7 +27996,8 @@ int main(int argc, char** argv) {
             adapt_prev_cpu = drive.d.multi_entries;
             adapt_prev_off = drive.d.offload_entries;
             if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
-            const bool cold_burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
+            const bool warm_seeded = !o.expert_profile.empty() && adapt_recent_hr >= 0.85;
+            const bool cold_burst = (!warm_seeded && adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
             ++adapt_rounds_seen;
             // Clamp win_tok_ema scaling so wide speculative windows (e.g. DFlash2 --spec 4/8) do not starve adaptation.
             const float eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
@@ -27958,7 +28192,7 @@ int main(int argc, char** argv) {
                 pin_blobs(std::move(spans), pin_live);
             }
             // STRATA_DMA_BATCH (F12): the round's copies as one cudaMemcpyBatchAsync; mode 0 is the loop of one copy each
-            const int dma_mode = strata::core::dma_batch_mode();
+            const int dma_mode = strata::core::dma_batch_async_mode();
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
@@ -28003,6 +28237,487 @@ int main(int argc, char** argv) {
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
+        };
+        // Unified non-blocking full-duplex async adaptive tier for CLI (CUDA & HIP):
+        //   Idle -> Picking (background JobThread on snapshots, NEVER joined on round boundary)
+        //        -> CopyBack (batched D2H on adapt_d2h_stream; direct swaps launch H2D on adapt_stream in full-duplex)
+        //        -> CopyIn   (batched H2D on adapt_stream once adapt_d2h_ev completes; ZERO host cudaStreamSynchronize)
+        //        -> Idle     (poll adapt_ev non-blockingly at round boundary, commit & patch d_res via pre_launch_).
+        struct CliAsyncSwap {
+            float gain = 0.0f;
+            int32_t layer = 0, in = 0, out = 0, out_layer = 0;
+            int32_t slot = -1;
+            int64_t q = -1;
+            bool exchange = false;
+        };
+        enum class CliAdaptState { Idle, Picking, CopyBack, CopyIn };
+        CliAdaptState cli_state = CliAdaptState::Idle;
+        std::vector<float> cli_usage_snap;
+        std::vector<int32_t> cli_res_snap;
+        std::vector<uint32_t> cli_slru_tick_snap, cli_slru_pcie_snap;
+        std::vector<uint16_t> cli_slru_hits_snap;
+        uint32_t cli_slru_now_snap = 0, cli_slru_prev_snap = 0;
+        std::vector<uint8_t> cli_slot_rec_snap;
+        int64_t cli_slot_usable_snap = 0;
+        std::vector<strata::core::SlruGraduation> cli_grads;
+        int64_t cli_tail_swaps_round = 0;
+        std::vector<uint8_t> cli_fetched_l_snap;
+        float cli_cand_floor = 1.0f;
+        float cli_eff_min_gain = o.adapt_min_gain;
+        int cli_eff_swaps = o.adapt_swaps;
+        std::vector<CliAsyncSwap> cli_picked, cli_exch_pending, cli_direct_tmp;
+        std::vector<void*> cli_d2h_dst, cli_cp_dst;
+        std::vector<const void*> cli_d2h_src, cli_cp_src;
+        std::vector<size_t> cli_d2h_bytes, cli_cp_bytes;
+        // Pre-spawn persistent adaptive JobThread before the decode loop so Round 3 never pays pthread_create inside ms_adapt.
+        std::unique_ptr<JobThread> adapt_sync_job = cli_adapt_async ? std::make_unique<JobThread>() : nullptr;
+        struct CliAdaptResourcesGuard {
+            std::unique_ptr<JobThread>& jt;
+            cudaStream_t& s_h2d;
+            cudaStream_t& s_d2h;
+            cudaEvent_t& ev_h2d;
+            cudaEvent_t& ev_d2h;
+            ~CliAdaptResourcesGuard() {
+                if (jt) jt->wait();
+                if (s_d2h != nullptr) (void) cudaStreamSynchronize(s_d2h);
+                if (s_h2d != nullptr) (void) cudaStreamSynchronize(s_h2d);
+                if (ev_d2h != nullptr) { (void) cudaEventDestroy(ev_d2h); ev_d2h = nullptr; }
+                if (ev_h2d != nullptr) { (void) cudaEventDestroy(ev_h2d); ev_h2d = nullptr; }
+                if (s_d2h != nullptr) { (void) cudaStreamDestroy(s_d2h); s_d2h = nullptr; }
+                if (s_h2d != nullptr) { (void) cudaStreamDestroy(s_h2d); s_h2d = nullptr; }
+            }
+        } cli_adapt_res_guard{adapt_sync_job, adapt_stream, adapt_d2h_stream, adapt_ev, adapt_d2h_ev};
+
+        auto cli_pick_swaps_bg = [&]() {
+            struct Entry { float u; int32_t rank, layer, e; };
+            std::vector<Entry> cand, vict;
+            cli_picked.clear();
+            cli_grads.clear();
+            cli_tail_swaps_round = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const bool allow_cross = cross_layer_adapt;
+            auto fetch_skips = [&](int32_t l, int32_t e) {
+                return !cli_fetched_l_snap.empty() && l >= 0 && (size_t) l < cli_fetched_l_snap.size() &&
+                       cli_fetched_l_snap[(size_t) l] != 0 && srcp->pinned(l, e);
+            };
+            auto score_pool = [&](const std::vector<int32_t>& layers, uint64_t min_room) {
+                cand.clear();
+                vict.clear();
+                for (const int32_t l : layers) {
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    const float* u = cli_usage_snap.data() + base;
+                    const int32_t* r = cli_res_snap.data() + base;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t rk = profile_rank[base + (size_t) e];
+                        if (r[e] < 0) {
+                            if (u[e] >= cli_cand_floor && !helper_holds(l, e) && !fetch_skips(l, e))
+                                cand.push_back({u[e], rk, l, e});
+                        } else if (!allow_cross || xcache.slot_room(r[e]) >= min_room) {
+                            vict.push_back({u[e], rk, l, e});
+                        }
+                    }
+                }
+                if (cand.empty() || vict.empty()) return;
+                std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
+                    return a.u != b.u ? a.u > b.u : a.rank < b.rank;
+                });
+                const size_t nc = std::min(cand.size(), vict.size());
+                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                  [](const Entry& a, const Entry& b) {
+                                      return a.u != b.u ? a.u < b.u : a.rank > b.rank;
+                                  });
+                for (size_t i = 0; i < nc; ++i) {
+                    if (cand[i].u < vict[i].u + cli_eff_min_gain) break;
+                    const int32_t slot = cli_res_snap[(size_t) vict[i].layer * (size_t) g.n_expert + (size_t) vict[i].e];
+                    cli_picked.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer, slot, -1, false});
+                }
+            };
+            if (!cli_slru_tick_snap.empty()) {
+                std::vector<uint8_t> local_rec = cli_slot_rec_snap;
+                strata::core::SlruPlanConfig cfg;
+                cfg.n_expert = g.n_expert;
+                cfg.usage = cli_usage_snap.data();
+                cfg.host_res = cli_res_snap.data();
+                cfg.profile_rank = profile_rank.data();
+                cfg.last_tick = cli_slru_tick_snap.data();
+                cfg.tail_hits = cli_slru_hits_snap.data();
+                cfg.pcie_tick = cli_slru_pcie_snap.empty() ? nullptr : cli_slru_pcie_snap.data();
+                cfg.total_experts = cli_usage_snap.size();
+                cfg.last_adapt_tick = cli_slru_prev_snap;
+                cfg.cand_floor = cli_cand_floor;
+                cfg.eff_min_gain = cli_eff_min_gain;
+                cfg.min_gain_tail = 1.0f;
+                cfg.write_through = drive.d.slru_write_through;
+                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e) || fetch_skips(l, e); };
+                std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
+                if (allow_cross) {
+                    std::map<uint64_t, std::vector<int32_t>> pools;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t)
+                                pools[(uint64_t) lay.tier_format(l, t).bytes].push_back((int32_t) l);
+                        } else {
+                            pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                        }
+                    }
+                    for (const auto& [bb, layers] : pools) {
+                        const uint64_t exact_rm = lay.mixed_experts
+                            ? (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, xcache.slot_guard()) : 0ull;
+                        strata::core::SlruPoolInput pin{0, &layers, &xcache, cli_slot_usable_snap,
+                                                        bb + (uint64_t) xcache.slot_guard(), true,
+                                                        lay.mixed_experts ? bb : 0ull, exact_rm};
+                        strata::core::slru_score_pool(pin, cfg, local_rec, cli_grads, core_sw, tail_sw);
+                    }
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t) {
+                                const uint64_t tb = (uint64_t) lay.tier_format(l, t).bytes;
+                                const uint64_t tr = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) tb, xcache.slot_guard());
+                                strata::core::SlruPoolInput pin{0, &one, &xcache, cli_slot_usable_snap, tr, false, tb, tr};
+                                strata::core::slru_score_pool(pin, cfg, local_rec, cli_grads, core_sw, tail_sw);
+                            }
+                        } else {
+                            strata::core::SlruPoolInput pin{0, &one, &xcache, cli_slot_usable_snap, 0, false};
+                            strata::core::slru_score_pool(pin, cfg, local_rec, cli_grads, core_sw, tail_sw);
+                        }
+                    }
+                }
+                strata::core::slru_merge_swaps(core_sw, tail_sw, cli_eff_swaps, merged);
+                for (const auto& ms : merged) {
+                    const int32_t slot = cli_res_snap[(size_t) ms.out_layer * (size_t) g.n_expert + (size_t) ms.out];
+                    if (slot < 0) continue;
+                    if (ms.tail_swap) ++cli_tail_swaps_round;
+                    cli_picked.push_back({ms.gain, ms.layer, ms.in, ms.out, ms.out_layer, slot, -1, false});
+                }
+            } else {
+                if (lay.mixed_experts) {
+                    const bool comp_ram = (srcp == &src && src.complement_ready());
+                    auto score_mixed = [&](const std::vector<int32_t>& layers) {
+                        std::vector<strata::core::MixedAdaptCand> mc;
+                        std::vector<strata::core::MixedAdaptVict> mv;
+                        const int64_t guard = xcache.slot_guard();
+                        for (const int32_t l : layers) {
+                            const size_t base = (size_t) l * (size_t) g.n_expert;
+                            const float* u = cli_usage_snap.data() + base;
+                            const int32_t* r = cli_res_snap.data() + base;
+                            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                                const int32_t rk = profile_rank[base + (size_t) e];
+                                const uint64_t bb = lay.blob_bytes(l, e);
+                                if (r[e] < 0) {
+                                    if (u[e] >= cli_cand_floor && !helper_holds(l, e) && !fetch_skips(l, e)) {
+                                        const uint64_t req = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, guard);
+                                        mc.push_back({u[e], rk, l, e, req, bb});
+                                    }
+                                } else {
+                                    const bool has_ram = !comp_ram || src.has_resident(l, e);
+                                    mv.push_back({u[e], rk, l, e, r[e], xcache.slot_room(r[e]), bb, has_ram});
+                                }
+                            }
+                        }
+                        std::vector<strata::core::MixedAdaptSwap> msw;
+                        strata::core::pick_mixed_adaptive_swaps(mc, mv, cli_eff_min_gain, comp_ram, msw);
+                        for (const auto& s : msw) {
+                            const int32_t slot = cli_res_snap[(size_t) s.out_layer * (size_t) g.n_expert + (size_t) s.out];
+                            if (slot >= 0) cli_picked.push_back({s.gain, s.layer, s.in, s.out, s.out_layer, slot, -1, false});
+                        }
+                    };
+                    if (allow_cross) {
+                        std::vector<int32_t> all_layers((size_t) g.n_layers);
+                        for (int64_t l = 0; l < g.n_layers; ++l) all_layers[(size_t) l] = (int32_t) l;
+                        score_mixed(all_layers);
+                    } else {
+                        std::vector<int32_t> one(1);
+                        for (int64_t l = 0; l < g.n_layers; ++l) { one[0] = (int32_t) l; score_mixed(one); }
+                    }
+                } else if (allow_cross) {
+                    std::map<uint64_t, std::vector<int32_t>> pools;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                    for (const auto& [bb, layers] : pools)
+                        score_pool(layers, bb + (uint64_t) xcache.slot_guard());
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) { one[0] = (int32_t) l; score_pool(one, 0); }
+                }
+                std::sort(cli_picked.begin(), cli_picked.end(),
+                          [](const CliAsyncSwap& a, const CliAsyncSwap& b) { return a.gain > b.gain; });
+                if ((int) cli_picked.size() > cli_eff_swaps) cli_picked.resize((size_t) cli_eff_swaps);
+            }
+        };
+
+        auto cli_adapt_start = [&]() {
+            if (!cli_adapt_async || cli_state != CliAdaptState::Idle || async_lent.active() || !pending.empty()) return;
+            const Clock::time_point ta = Clock::now();
+            ++adapt_rounds;
+            const int64_t dh = drive.d.cache_hits - adapt_prev_hits;
+            const int64_t dm = (drive.d.multi_entries - adapt_prev_cpu) + (drive.d.offload_entries - adapt_prev_off);
+            adapt_prev_hits = drive.d.cache_hits;
+            adapt_prev_cpu = drive.d.multi_entries;
+            adapt_prev_off = drive.d.offload_entries;
+            if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
+            const bool warm_seeded = !o.expert_profile.empty() && adapt_recent_hr >= 0.85;
+            const bool cold_burst = (!warm_seeded && adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
+            ++adapt_rounds_seen;
+            const float eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
+            cli_cand_floor = (std::max)(1.0f, 0.55f * eff_tok);
+            cli_eff_min_gain = o.adapt_min_gain * (std::max)(0.5f, eff_tok / 2.5f);
+            cli_eff_swaps = cold_burst ? (std::max)(o.adapt_swaps, 256) : o.adapt_swaps;
+            cli_usage_snap = drive.d.usage;
+            cli_res_snap = host_res;
+            if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
+                cli_fetched_l_snap = drive.d.fetch_avail;
+                std::fill(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), (uint8_t) 0);
+            } else {
+                cli_fetched_l_snap.clear();
+            }
+            if (drive.d.slru_enabled()) {
+                cli_slru_tick_snap = drive.d.slru_last_tick;
+                cli_slru_hits_snap = drive.d.slru_tail_hits;
+                cli_slru_pcie_snap = drive.d.slru_pcie_tick;
+                cli_slru_now_snap = drive.d.slru_tick;
+                cli_slru_prev_snap = drive.d.slru_last_adapt_tick;
+                cli_slot_rec_snap = xcache.slru_slot_tags();
+                cli_slot_usable_snap = xcache.slru_usable_slots();
+            } else {
+                cli_slru_tick_snap.clear();
+            }
+            for (float& v : drive.d.usage) v *= o.adapt_decay;
+            if (!adapt_sync_job) adapt_sync_job = std::make_unique<JobThread>();
+            adapt_sync_job->post(cli_pick_swaps_bg);
+            cli_state = CliAdaptState::Picking;
+            ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+        };
+
+        auto cli_adapt_poll = [&]() -> bool {
+            if (!cli_adapt_async || cli_state == CliAdaptState::Idle) return true;
+            const Clock::time_point ta = Clock::now();
+            const int dma_mode = strata::core::dma_batch_async_mode();
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            auto finish = [&](bool ok) {
+                ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                return ok;
+            };
+            for (;;) {
+                if (cli_state == CliAdaptState::Picking) {
+                    if (!adapt_sync_job || !adapt_sync_job->idle()) return finish(true);
+                    if (!cli_grads.empty()) {
+                        for (const auto& gr : cli_grads) {
+                            if (gr.tail_idx >= 0 && gr.core_idx >= 0 &&
+                                (size_t) gr.tail_idx < host_res.size() && (size_t) gr.core_idx < host_res.size() &&
+                                host_res[(size_t) gr.tail_idx] == gr.tail_slot &&
+                                host_res[(size_t) gr.core_idx] == gr.core_slot &&
+                                xcache.swap_slot_segments(gr.tail_slot, gr.core_slot)) {
+                                if ((size_t) gr.tail_idx < drive.d.slru_tail_hits.size()) drive.d.slru_tail_hits[(size_t) gr.tail_idx] = 0;
+                                if ((size_t) gr.core_idx < drive.d.slru_tail_hits.size()) drive.d.slru_tail_hits[(size_t) gr.core_idx] = 0;
+                                ++drive.d.slru_graduations;
+                            }
+                        }
+                        cli_grads.clear();
+                    }
+                    if (!cli_slru_tick_snap.empty()) {
+                        drive.d.slru_last_adapt_tick = cli_slru_now_snap;
+                        drive.d.slru_tail_swaps += cli_tail_swaps_round;
+                        cli_tail_swaps_round = 0;
+                    }
+                    cli_exch_pending.clear();
+                    cli_direct_tmp.clear();
+                    cli_d2h_dst.clear();
+                    cli_d2h_src.clear();
+                    cli_d2h_bytes.clear();
+                    auto& direct_swaps = cli_direct_tmp;
+                    auto& d2h_dst = cli_d2h_dst;
+                    auto& d2h_src = cli_d2h_src;
+                    auto& d2h_bytes = cli_d2h_bytes;
+                    const bool comp_on = (srcp == &src && src.complement_ready());
+                    for (CliAsyncSwap& s : cli_picked) {
+                        const size_t in = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
+                        const size_t out = (size_t) s.out_layer * (size_t) g.n_expert + (size_t) s.out;
+                        if (host_res[out] != s.slot || s.slot < 0 || host_res[in] >= 0) continue;
+                        const bool need_exch = comp_on && src.has_resident(s.layer, s.in) && !src.has_resident(s.out_layer, s.out);
+                        if (need_exch) {
+                            if (lay.mixed_experts && lay.blob_bytes(s.out_layer, s.out) != lay.blob_bytes(s.layer, s.in))
+                                continue;
+                            const int64_t q = (int64_t) cli_exch_pending.size();
+                            if (q >= src.exchange_capacity()) continue;
+                            uint8_t* xdst = src.exchange_buffer(q, s.out_layer, s.out);
+                            if (xdst == nullptr) continue;   // slab class full: defer to a later round
+                            nib::guard_raw(s.out_layer, "the async adaptive tier's copy back (CLI)");
+                            s.q = q;
+                            s.exchange = true;
+                            d2h_dst.push_back(xdst);
+                            d2h_src.push_back(xcache.device_slot(s.slot));
+                            d2h_bytes.push_back((size_t) lay.blob_bytes(s.out_layer, s.out));
+                            cli_exch_pending.push_back(s);
+                            if (!drive.d.in_flight.empty()) {
+                                drive.d.in_flight[in] = 1;
+                                drive.d.in_flight[out] = 1;
+                            }
+                        } else {
+                            direct_swaps.push_back(s);
+                        }
+                    }
+                    cli_picked.clear();
+                    // Launch D2H for exchange swaps on adapt_d2h_stream (ZERO host sync)
+                    if (!d2h_dst.empty()) {
+                        if (const cudaError_t e = strata::core::copy_blobs_d2h(d2h_dst.data(), d2h_src.data(),
+                                                                               d2h_bytes.data(), d2h_dst.size(),
+                                                                               adapt_d2h_stream, dma_mode);
+                            e != cudaSuccess) {
+                            std::fprintf(stderr, "slenderengine: async adaptive D2H failed: %s\n", cudaGetErrorString(e));
+                            return finish(false);
+                        }
+                        cudaEventRecord(adapt_d2h_ev, adapt_d2h_stream);
+                        (void) cudaStreamQuery(adapt_d2h_stream);
+                    }
+                    // Simultaneously launch H2D for direct swaps on adapt_stream (full-duplex with D2H!)
+                    if (!direct_swaps.empty()) {
+                        if (pin_blobs_on()) {
+                            std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+                            for (const CliAsyncSwap& s : direct_swaps)
+                                if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
+                                    spans.emplace_back((uintptr_t) b, (uintptr_t) b + lay.blob_bytes(s.layer, s.in));
+                            pin_blobs(std::move(spans), pin_live);
+                        }
+                        cli_cp_dst.clear();
+                        cli_cp_src.clear();
+                        cli_cp_bytes.clear();
+                        auto& cp_dst = cli_cp_dst;
+                        auto& cp_src = cli_cp_src;
+                        auto& cp_bytes = cli_cp_bytes;
+                        for (const CliAsyncSwap& s : direct_swaps) {
+                            const size_t in = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
+                            const size_t out = (size_t) s.out_layer * (size_t) g.n_expert + (size_t) s.out;
+                            const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                            const size_t blob_n = (size_t) lay.blob_bytes(s.layer, s.in);
+                            nib::guard_raw(s.layer, "the async adaptive tier's direct copy in (CLI)");
+                            if (b == nullptr) {
+                                std::fprintf(stderr, "slenderengine: async adaptive direct refill missing blob\n");
+                                return finish(false);
+                            }
+                            if (dma_mode != 0) {
+                                cp_dst.push_back(xcache.device_slot(s.slot));
+                                cp_src.push_back(b);
+                                cp_bytes.push_back(blob_n);
+                            } else if (adapt_copy_h2d(xcache.device_slot(s.slot), b, blob_n, adapt_stream) != cudaSuccess) {
+                                std::fprintf(stderr, "slenderengine: async adaptive direct H2D failed\n");
+                                return finish(false);
+                            }
+                            host_res[out] = strata::core::kNotResident;
+                            drive.d.slru_reset_tail_hits(s.layer, s.in);
+                            drive.d.slru_reset_tail_hits(s.out_layer, s.out);
+                            srcp->prefetch(s.out_layer, s.out);
+                            pending.emplace_back((int32_t) in, s.slot);
+                            if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;
+                            if (drive.d.evict_sync) {
+                                drive.d.res_dirty_idx.push_back((int32_t) out);
+                                drive.d.res_dirty = true;
+                            }
+                        }
+                        if (!cp_dst.empty() &&
+                            strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
+                                                     adapt_stream, dma_mode) != cudaSuccess) {
+                            std::fprintf(stderr, "slenderengine: async adaptive direct batched H2D failed\n");
+                            return finish(false);
+                        }
+                        cudaEventRecord(adapt_ev, adapt_stream);
+                        (void) cudaStreamQuery(adapt_stream);
+                    }
+                    swaps_total += (int64_t) (direct_swaps.size() + cli_exch_pending.size());
+                    if (!cli_exch_pending.empty()) cli_state = CliAdaptState::CopyBack;
+                    else if (!pending.empty()) cli_state = CliAdaptState::CopyIn;
+                    else cli_state = CliAdaptState::Idle;
+                    return finish(true);
+                }
+                if (cli_state == CliAdaptState::CopyBack) {
+                    const cudaError_t q = cudaEventQuery(adapt_d2h_ev);
+                    if (q == cudaErrorNotReady) return finish(true);
+                    if (q != cudaSuccess) {
+                        std::fprintf(stderr, "slenderengine: async adaptive D2H query failed: %s\n", cudaGetErrorString(q));
+                        return finish(false);
+                    }
+                    if (pin_blobs_on()) {
+                        std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+                        for (const CliAsyncSwap& s : cli_exch_pending)
+                            if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
+                                spans.emplace_back((uintptr_t) b, (uintptr_t) b + lay.blob_bytes(s.layer, s.in));
+                        pin_blobs(std::move(spans), pin_live);
+                    }
+                    cli_cp_dst.clear();
+                    cli_cp_src.clear();
+                    cli_cp_bytes.clear();
+                    auto& cp_dst = cli_cp_dst;
+                    auto& cp_src = cli_cp_src;
+                    auto& cp_bytes = cli_cp_bytes;
+                    bool any_h2d = false;
+                    for (const CliAsyncSwap& s : cli_exch_pending) {
+                        const size_t in = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
+                        const size_t out = (size_t) s.out_layer * (size_t) g.n_expert + (size_t) s.out;
+                        if (!drive.d.in_flight.empty()) drive.d.in_flight[out] = 0;
+                        if (host_res[out] != s.slot) {
+                            if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 0;
+                            continue;
+                        }
+                        if (!src.stage_exchange(s.layer, s.in, s.out, s.q, s.out_layer)) {
+                            std::fprintf(stderr, "slenderengine: async stage_exchange refused layer %d in %d out_layer %d out %d\n",
+                                         (int) s.layer, (int) s.in, (int) s.out_layer, (int) s.out);
+                            return finish(false);
+                        }
+                        const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                        const size_t blob_n = (size_t) lay.blob_bytes(s.layer, s.in);
+                        nib::guard_raw(s.layer, "the async adaptive tier's exchange copy in (CLI)");
+                        if (b == nullptr) {
+                            std::fprintf(stderr, "slenderengine: async adaptive exchange refill missing blob\n");
+                            return finish(false);
+                        }
+                        if (dma_mode != 0) {
+                            cp_dst.push_back(xcache.device_slot(s.slot));
+                            cp_src.push_back(b);
+                            cp_bytes.push_back(blob_n);
+                        } else if (adapt_copy_h2d(xcache.device_slot(s.slot), b, blob_n, adapt_stream) != cudaSuccess) {
+                            std::fprintf(stderr, "slenderengine: async adaptive exchange H2D failed\n");
+                            return finish(false);
+                        }
+                        any_h2d = true;
+                        host_res[out] = strata::core::kNotResident;
+                        drive.d.slru_reset_tail_hits(s.layer, s.in);
+                        drive.d.slru_reset_tail_hits(s.out_layer, s.out);
+                        srcp->prefetch(s.out_layer, s.out);
+                        pending.emplace_back((int32_t) in, s.slot);
+                        if (drive.d.evict_sync) {
+                            drive.d.res_dirty_idx.push_back((int32_t) out);
+                            drive.d.res_dirty = true;
+                        }
+                    }
+                    cli_exch_pending.clear();
+                    if (!cp_dst.empty() &&
+                        strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
+                                                 adapt_stream, dma_mode) != cudaSuccess) {
+                        std::fprintf(stderr, "slenderengine: async adaptive exchange batched H2D failed\n");
+                        return finish(false);
+                    }
+                    if (any_h2d) {
+                        cudaEventRecord(adapt_ev, adapt_stream);
+                        (void) cudaStreamQuery(adapt_stream);
+                    }
+                    cli_state = pending.empty() ? CliAdaptState::Idle : CliAdaptState::CopyIn;
+                    return finish(true);
+                }
+                if (cli_state == CliAdaptState::CopyIn) {
+                    if (pending.empty()) { cli_state = CliAdaptState::Idle; return finish(true); }
+                    const cudaError_t q = cudaEventQuery(adapt_ev);
+                    if (q == cudaErrorNotReady) return finish(true);
+                    if (q != cudaSuccess) {
+                        std::fprintf(stderr, "slenderengine: async adaptive H2D query failed: %s\n", cudaGetErrorString(q));
+                        return finish(false);
+                    }
+                    apply_pending(false);
+                    cli_state = CliAdaptState::Idle;
+                    return finish(true);
+                }
+            }
         };
         int64_t p = spec_pos;
         int32_t x = (int32_t) tok;
@@ -28199,7 +28914,6 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
-        std::unique_ptr<JobThread> adapt_sync_job;   // persistent worker for blocking adapt rounds (matches --serve)
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -28329,11 +29043,17 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
-            // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
-            // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
-            // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
-            if (adapt_nowait()) apply_pending(false);
-                else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+            // Progressive non-blocking landing of overlapped post-prefill lent-slot refill chunks.
+            if (async_lent.active()) poll_async_lent(/*wait_all=*/false, /*sync_dres_now=*/false, rounds);
+            // Unified non-blocking full-duplex async swaps (default ON for CUDA & HIP) poll without blocking.
+            // Blocking fallback (--adapt-async 0 / --deterministic) keeps #463's explicit wait.
+            if (cli_adapt_async) {
+                if (!cli_adapt_poll()) return 1;
+            } else if (adapt_nowait()) {
+                apply_pending(false);
+            } else if (pending.empty() || ++pending_age >= adapt_lag()) {
+                apply_pending(true);
+            }
             if (!drive.d.fetch_log.empty()) {   // STRATA_ADAPT_FETCH_VERIFY: each admitted slot read back
                 static int64_t checked = 0, bad = 0;
                 cudaDeviceSynchronize();
@@ -28449,7 +29169,10 @@ int main(int argc, char** argv) {
                 bool& live;
                 ~AdaptSyncGuard() { if (live && jt) { jt->wait(); live = false; } }
             } adapt_sync_guard{adapt_sync_job, adapt_launched};
-            if (!drive.d.usage.empty() && ((rounds + 1) % adapt_eff_every(rounds)) == 0) {
+            if (cli_adapt_async) {
+                if (!drive.d.usage.empty() && ((rounds + 1) % adapt_eff_every(rounds)) == 0)
+                    cli_adapt_start();
+            } else if (!drive.d.usage.empty() && !async_lent.active() && ((rounds + 1) % adapt_eff_every(rounds)) == 0) {
                 if (!adapt_sync_job) adapt_sync_job = std::make_unique<JobThread>();
                 adapt_sync_job->post([&] { adapt_ok = adapt(); });
                 adapt_launched = true;

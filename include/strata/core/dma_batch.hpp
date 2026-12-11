@@ -16,12 +16,12 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <unordered_map>
 
 namespace strata::core {
 
@@ -35,69 +35,287 @@ inline int dma_batch_mode(int default_mode = 0) {
     return mode;
 }
 
+/// Default batch mode for dedicated-stream asynchronous refills & adaptive swaps:
+/// CUDA 13.4+ defaults to 2 (cudaMemcpyFlagPreferOverlapWithCompute), CUDA 13.0-13.3 to 1, others to 0.
+/// Respects STRATA_DMA_BATCH when set.
+inline int dma_batch_async_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_DMA_BATCH");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13040
+        return 2;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        return 1;
+#else
+        return 0;
+#endif
+    }();
+    return mode;
+}
+
 namespace detail {
 
-// A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
-// (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
-inline cudaError_t host_alias(const void* p, const void** out) {
-    static std::mutex mu;
-    static std::unordered_map<const void*, const void*> cache;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        const auto it = cache.find(p);
-        if (it != cache.end()) { *out = it->second; return cudaSuccess; }
+// Lock-free O(1) registered host-range table: [host_lo, host_hi) -> dev_base.
+// Replaces per-pointer mutex + unordered_map lookups (128x per batch) with a seqlock-protected flat table
+// holding the few contiguous pinned arenas (complement, exchange slab, stage buffers).
+struct HostRangeTable {
+    static constexpr size_t kMaxRanges = 64;
+    struct Entry {
+        std::atomic<uintptr_t> lo{0};
+        std::atomic<uintptr_t> hi{0};
+        std::atomic<uintptr_t> dev{0};
+    };
+    std::mutex write_mu;
+    std::atomic<uint32_t> seq{0};
+    std::atomic<size_t> count{0};
+    Entry entries[kMaxRanges];
+
+    void register_range(const void* host, const void* dev, size_t bytes) {
+        if (host == nullptr || dev == nullptr || bytes == 0) return;
+        const uintptr_t lo = (uintptr_t) host;
+        const uintptr_t hi = lo + (uintptr_t) bytes;
+        if (hi <= lo) return;
+        const uintptr_t dev_base = (uintptr_t) dev;
+        std::lock_guard<std::mutex> lk(write_mu);
+        const uint32_t s = seq.load(std::memory_order_relaxed);
+        seq.store(s + 1u, std::memory_order_release);
+        const size_t n = count.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < n; ++i) {
+            if (entries[i].lo.load(std::memory_order_relaxed) == lo) {
+                entries[i].hi.store(hi, std::memory_order_relaxed);
+                entries[i].dev.store(dev_base, std::memory_order_relaxed);
+                seq.store(s + 2u, std::memory_order_release);
+                return;
+            }
+        }
+        if (n < kMaxRanges) {
+            entries[n].lo.store(lo, std::memory_order_relaxed);
+            entries[n].hi.store(hi, std::memory_order_relaxed);
+            entries[n].dev.store(dev_base, std::memory_order_relaxed);
+            count.store(n + 1u, std::memory_order_relaxed);
+        }
+        seq.store(s + 2u, std::memory_order_release);
     }
+
+    void unregister_range(const void* host) {
+        if (host == nullptr) return;
+        const uintptr_t lo = (uintptr_t) host;
+        std::lock_guard<std::mutex> lk(write_mu);
+        const size_t n = count.load(std::memory_order_relaxed);
+        size_t idx = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (entries[i].lo.load(std::memory_order_relaxed) == lo) { idx = i; break; }
+        }
+        if (idx == n) return;
+        const uint32_t s = seq.load(std::memory_order_relaxed);
+        seq.store(s + 1u, std::memory_order_release);
+        const size_t last = n - 1u;
+        if (idx != last) {
+            entries[idx].lo.store(entries[last].lo.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            entries[idx].hi.store(entries[last].hi.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            entries[idx].dev.store(entries[last].dev.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        count.store(last, std::memory_order_relaxed);
+        seq.store(s + 2u, std::memory_order_release);
+    }
+
+    bool lookup(const void* p, const void** out) const {
+        const uintptr_t addr = (uintptr_t) p;
+        for (;;) {
+            const uint32_t s0 = seq.load(std::memory_order_acquire);
+            if (s0 & 1u) continue;
+            const size_t n = count.load(std::memory_order_relaxed);
+            const void* found = nullptr;
+            for (size_t i = 0; i < n; ++i) {
+                const uintptr_t lo = entries[i].lo.load(std::memory_order_relaxed);
+                const uintptr_t hi = entries[i].hi.load(std::memory_order_relaxed);
+                if (addr >= lo && addr < hi) {
+                    found = (const void*) (entries[i].dev.load(std::memory_order_relaxed) + (addr - lo));
+                    break;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == s0) {
+                if (found != nullptr) { *out = found; return true; }
+                return false;
+            }
+        }
+    }
+};
+
+inline HostRangeTable& host_range_table() {
+    static HostRangeTable table;
+    return table;
+}
+
+// Permanent error latch shared across translation units if the driver/runtime ever refuses cudaMemcpyBatchAsync.
+inline std::atomic<bool>& batch_disabled() {
+    static std::atomic<bool> disabled{false};
+    return disabled;
+}
+
+// Resolve device-visible alias for a pinned host pointer: lock-free O(1) range table first, runtime fallback otherwise.
+inline cudaError_t host_alias(const void* p, const void** out) {
+    if (host_range_table().lookup(p, out)) return cudaSuccess;
     void* alias = nullptr;
     const cudaError_t e = cudaHostGetDevicePointer(&alias, const_cast<void*>(p), 0);
-    if (e != cudaSuccess) return e;
-    std::lock_guard<std::mutex> lk(mu);
-    cache.emplace(p, alias);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return e;
+    }
     *out = alias;
     return cudaSuccess;
 }
 
 }  // namespace detail
 
-/// `n` independent copies, dst[i] <- src[i] (bytes[i] each), on `stream`.  The sources are immutable pinned host
+inline void dma_register_host_range(const void* host, const void* dev, size_t bytes) {
+    detail::host_range_table().register_range(host, dev, bytes);
+}
+
+inline void dma_unregister_host_range(const void* host) {
+    detail::host_range_table().unregister_range(host);
+}
+
+/// `n` independent H2D copies, dst[i] <- src[i] (bytes[i] each), on `stream`.  The sources are immutable pinned host
 /// blobs and the destinations disjoint; the caller keeps them alive until the stream completes.  Ordering with
 /// earlier and later work on the stream is that of the copies one by one.  Returns the first error (the loop
 /// continues past none: the first failing copy ends it).
 inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
                               cudaStream_t stream, int batch_mode) {
     if (n == 0) return cudaSuccess;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    size_t off = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     constexpr size_t cap = 128;
-    if (batch_mode != 0 && n > 1 && n <= cap) {
-        std::array<const void*, cap> srcs{};
-        bool aliased = true;
-        for (size_t i = 0; i < n; ++i)
-            if (detail::host_alias(src[i], &srcs[i]) != cudaSuccess) { aliased = false; break; }
-        if (aliased) {
-            cudaMemcpyAttributes attr{};
-            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    // CUDA 13 forbids legacy NULL stream (0) in cudaMemcpyBatchAsync (returns cudaErrorInvalidValue).
+    if (batch_mode != 0 && n > 1 && stream != nullptr &&
+        !detail::batch_disabled().load(std::memory_order_relaxed)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.srcLocHint.type = cudaMemLocationTypeHost;
+        attr.srcLocHint.id = 0;
+        attr.dstLocHint.type = cudaMemLocationTypeDevice;
+        attr.dstLocHint.id = dev;
 #if CUDART_VERSION >= 13040
-            if (batch_mode == 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+        if (batch_mode >= 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
 #endif
+        while (off < n) {
+            const size_t rem = n - off;
+            if (rem == 1) break;
+            const size_t m = rem < cap ? rem : cap;
+            std::array<const void*, cap> srcs{};
+            bool aliased = true;
+            for (size_t i = 0; i < m; ++i) {
+                if (detail::host_alias(src[off + i], &srcs[i]) != cudaSuccess) { aliased = false; break; }
+            }
+            if (!aliased) {
+                // Non-pinned/unmapped source in this slice: submit this slice via cudaMemcpyAsync without latching.
+                for (size_t i = 0; i < m; ++i) {
+                    const cudaError_t e = cudaMemcpyAsync(dst[off + i], src[off + i], bytes[off + i],
+                                                          cudaMemcpyHostToDevice, stream);
+                    if (e != cudaSuccess) return e;
+                }
+                off += m;
+                continue;
+            }
             size_t first = 0;
             std::array<void*, cap> dsts{};
             std::array<size_t, cap> sizes{};
-            for (size_t i = 0; i < n; ++i) { dsts[i] = dst[i]; sizes[i] = bytes[i]; }
-            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &first, 1, stream);
-            if (e == cudaSuccess) return cudaSuccess;
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            for (size_t i = 0; i < m; ++i) { dsts[i] = dst[off + i]; sizes[i] = bytes[off + i]; }
+            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), m,
+                                                       &attr, &first, 1, stream);
+            if (e == cudaSuccess) {
+                off += m;
+                continue;
+            }
+            if (!detail::batch_disabled().exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",
                              cudaGetErrorString(e));
             }
             (void) cudaGetLastError();
+            break;
         }
     }
 #else
     (void) batch_mode;
 #endif
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = off; i < n; ++i) {
         const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, stream);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+/// `n` independent D2H copies, dst[i] <- src[i] (bytes[i] each), on `stream`.  Destinations are disjoint pinned host
+/// buffers and sources are device pointers.
+inline cudaError_t copy_blobs_d2h(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                  cudaStream_t stream, int batch_mode) {
+    if (n == 0) return cudaSuccess;
+    size_t off = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    constexpr size_t cap = 128;
+    if (batch_mode != 0 && n > 1 && stream != nullptr &&
+        !detail::batch_disabled().load(std::memory_order_relaxed)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.srcLocHint.type = cudaMemLocationTypeDevice;
+        attr.srcLocHint.id = dev;
+        attr.dstLocHint.type = cudaMemLocationTypeHost;
+        attr.dstLocHint.id = 0;
+#if CUDART_VERSION >= 13040
+        if (batch_mode >= 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+#endif
+        while (off < n) {
+            const size_t rem = n - off;
+            if (rem == 1) break;
+            const size_t m = rem < cap ? rem : cap;
+            std::array<void*, cap> dsts{};
+            bool aliased = true;
+            for (size_t i = 0; i < m; ++i) {
+                const void* alias = nullptr;
+                if (detail::host_alias(dst[off + i], &alias) != cudaSuccess) { aliased = false; break; }
+                dsts[i] = const_cast<void*>(alias);
+            }
+            if (!aliased) {
+                for (size_t i = 0; i < m; ++i) {
+                    const cudaError_t e = cudaMemcpyAsync(dst[off + i], src[off + i], bytes[off + i],
+                                                          cudaMemcpyDeviceToHost, stream);
+                    if (e != cudaSuccess) return e;
+                }
+                off += m;
+                continue;
+            }
+            size_t first = 0;
+            std::array<const void*, cap> srcs{};
+            std::array<size_t, cap> sizes{};
+            for (size_t i = 0; i < m; ++i) { srcs[i] = src[off + i]; sizes[i] = bytes[off + i]; }
+            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), m,
+                                                       &attr, &first, 1, stream);
+            if (e == cudaSuccess) {
+                off += m;
+                continue;
+            }
+            if (!detail::batch_disabled().exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",
+                             cudaGetErrorString(e));
+            }
+            (void) cudaGetLastError();
+            break;
+        }
+    }
+#else
+    (void) batch_mode;
+#endif
+    for (size_t i = off; i < n; ++i) {
+        const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToHost, stream);
         if (e != cudaSuccess) return e;
     }
     return cudaSuccess;
@@ -107,8 +325,8 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
 inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
                                      cudaStream_t stream, int batch_mode) {
     if (n <= 0) return cudaSuccess;
-    constexpr size_t cap = 128;
-    if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
+    constexpr int cap = 128;
+    if (batch_mode == 0 || stream == nullptr) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {
             const cudaError_t e = cudaMemcpyAsync(dst + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return e;
@@ -118,8 +336,17 @@ inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, in
     void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here ("template argument 2 is invalid")
     const void* s[cap] = {};
     size_t b[cap] = {};
-    for (int i = 0; i < n; ++i) { d[i] = dst + (size_t) i * bytes; s[i] = src[i]; b[i] = bytes; }
-    return copy_blobs(d, s, b, (size_t) n, stream, batch_mode);
+    for (int off = 0; off < n; off += cap) {
+        const int m = (n - off) < cap ? (n - off) : cap;
+        for (int i = 0; i < m; ++i) {
+            d[i] = dst + (size_t) (off + i) * bytes;
+            s[i] = src[off + i];
+            b[i] = bytes;
+        }
+        const cudaError_t e = copy_blobs(d, s, b, (size_t) m, stream, batch_mode);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
 }
 
 }  // namespace strata::core
