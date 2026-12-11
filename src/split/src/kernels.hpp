@@ -504,6 +504,8 @@ struct Ring {
     // [2 sets][NCARD sources][MAXT * N / 2] tagged words (fine-grained device memory); peer_pk[d]: card d's
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
+    void* rtr_pk = nullptr;      // dedicated router AllGather mailbox (2 sets x NCARD x MAXT x (NEXP/NCARD) f32 + flags)
+    void* peer_rtr_pk[NCARD] = {};
     bool peer = false;
     int pix_peer = -1;   // NCARD == 4 2x2 PIX topology: same-switch PIX partner
     int pxb_peer = -1;   // NCARD == 4 2x2 PIX topology: cross-switch PXB partner
@@ -538,6 +540,14 @@ inline void ring_call_check(int call, const char* who) {
 }
 // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
+
+// Row-sharded exact FP32 router + 1-hop P2P AllGather (dedicated mailbox r.rtr_pk, 0-ULP bit-exact with full FP32)
+size_t rtr_mailbox_bytes();
+void router_route_sharded(const float* W_shard, int r0, int nr, const float* x, float* logits, int T,
+                          int* topi, float* topw, Job* jobs_gu, Job* jobs_dn, int* njobs,
+                          const Ring& r, const unsigned* tag, int rtr_layer, void* st,
+                          const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr,
+                          const Q8S* sh_gu = nullptr, int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr);
 
 // R += bo * 2 sigmoid(inj / HC) per stream: a pending write applied on its own (before the PLE block)
 void hc_write(float* R, const float* bo, const float* inj, int T, void* st);

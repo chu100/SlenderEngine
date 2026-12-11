@@ -1001,6 +1001,16 @@ struct Up {
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
         return put<float>(h.data(), h.size() * 4);
     }
+    // Row-sharded exact FP32 router: rows [r0, r0 + nr) of t1 followed by all rows of t2 (shared expert gate)
+    float* f32_cat_shard(const Tensor& t1, int r0, int nr, const Tensor& t2, size_t row_floats) {
+        if (t1.type != T_F32 || t2.type != T_F32 || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if ((size_t) t1.ne[0] != row_floats || r0 < 0 || nr <= 0 || r0 + nr > t1.ne[1])
+            throw std::runtime_error(t1.name + ": invalid router shard [" + std::to_string(r0) + ", +" + std::to_string(nr) + ")");
+        const float* p1 = (const float*) t1.data + (size_t) r0 * row_floats;
+        std::vector<float> h(p1, p1 + (size_t) nr * row_floats);
+        h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + (size_t) t2.ne[0] * t2.ne[1]);
+        return put<float>(h.data(), h.size() * 4);
+    }
     uint16_t* bf16_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
         if (t1.ne[0] != t2.ne[0] || (size_t) t1.ne[0] != row_floats)
             throw std::runtime_error(t1.name + " and " + t2.name + " do not stack as bf16");
@@ -1050,14 +1060,42 @@ struct Up {
             place(w, h, bytes, stride, host_of);
             return w;
         }
-        // Unaligned column slice of a super-block quant (e.g. Q4_K/Q5_K/IQ4_XS with ffs=128 on TP4):
-        // repack 32-element sub-blocks losslessly to compact 32-block formats:
-        //   - Q4_K -> Q4_1 (20 B/32, -16.7% vs Q5_1; opt-out SLENDER_DOWN_Q41=0 / FNX_DOWN_Q41=0 falls back to Q5_1)
-        //   - Q5_K -> Q5_1 (24 B/32)
-        //   - IQ4_XS -> IQ4_NL (18 B/32)
-        // unless FNX_SLICE_Q8=1 forces legacy Q8_0 re-quantization.
+        // Unaligned column slice of a 256-weight super-block quant (e.g. Q4_K/Q5_K/IQ4_XS with ffs=128 on TP4):
+        // Default ON (FNX_DOWN_128=1): 0-ULP bit-exact 128-element half-superblocks (exact FP32 d*sc*d8, zero FP16 sub-block loss):
+        //   - Q4_K -> Q4_K_128 (80 B/128w, same size as lossy Q4_1, -16.7% vs Q5_1)
+        //   - Q5_K -> Q5_K_128 (96 B/128w, same size as lossy Q5_1)
+        //   - IQ4_XS -> IQ4_XS_128 (72 B/128w, same size as lossy IQ4_NL)
+        // Opt-out FNX_DOWN_128=0 falls back to legacy 32-block slice repackers; FNX_SLICE_Q8=1 forces Q8_0.
         static const bool force_q8 = env_flag("FNX_SLICE_Q8");
-        static const bool down_q41 = env_int("FNX_DOWN_Q41", 1) != 0;
+        static const bool down_128 = env_int("FNX_DOWN_128", 1) != 0;
+        if (!force_q8 && down_128 && (c0 % 128 == 0 && c1 % 128 == 0) &&
+            (t.type == T_Q4_K || t.type == T_Q5_K || t.type == T_IQ4_XS)) {
+            DW w;
+            if (t.type == T_Q4_K) w.type = T_Q4_K_128;
+            else if (t.type == T_Q5_K) w.type = T_Q5_K_128;
+            else w.type = T_IQ4_XS_128;
+            const size_t blk_b = (w.type == T_Q4_K_128) ? sizeof(conv::block_q4_K_128)
+                                                        : (w.type == T_Q5_K_128 ? sizeof(conv::block_q5_K_128) : sizeof(conv::block_iq4_xs_128));
+            w.n_in = c1 - c0;
+            w.n_out = (int) t.ne[1];
+            w.row_bytes = (size_t) (w.n_in / 128) * blk_b;
+            stride = (size_t) w.n_out * w.row_bytes;
+            std::vector<uint8_t> tmp;
+            const size_t bytes = (size_t) t.ne[2] * stride;
+            uint8_t* h = expert_buf(bytes, host_of, tmp);
+            for (int64_t e = 0; e < t.ne[2]; ++e) {
+                for (int r = 0; r < w.n_out; ++r) {
+                    const uint8_t* sr = t.data + e * src_mat + (size_t) r * src_row;
+                    uint8_t* dr = &h[e * stride + (size_t) r * w.row_bytes];
+                    if (t.type == T_Q4_K) conv::slice_q4k_to_q4k_128(sr, c0, c1, dr);
+                    else if (t.type == T_Q5_K) conv::slice_q5k_to_q5k_128(sr, c0, c1, dr);
+                    else conv::slice_iq4xs_to_iq4xs_128(sr, c0, c1, dr);
+                }
+            }
+            place(w, h, bytes, stride, host_of);
+            return w;
+        }
+        static const bool down_q41 = env_int("FNX_DOWN_Q41", 0) != 0;
         if (!force_q8 && (t.type == T_Q4_K || t.type == T_Q5_K || t.type == T_IQ4_XS)) {
             DW w;
             if (t.type == T_IQ4_XS) w.type = T_IQ4_NL;
@@ -1444,7 +1482,7 @@ struct RepStage {
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts, RepStage* rep_src = nullptr, bool rep_skip = false) {
+               Store* store, bool host_experts, int card_idx = 0, RepStage* rep_src = nullptr, bool rep_skip = false) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1523,20 +1561,6 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     cw.L[l].hc_up[h] = Q8S{reinterpret_cast<int8_t*>(base + ou.first), reinterpret_cast<uint16_t*>(base + ou.second)};
                 });
             }
-            const Tensor& gi = L(l, "ffn_gate_inp.weight");
-            const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
-            if (gi.ne[1] != NEXP || gs.ne[1] != 1)
-                throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
-                                         std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
-                                         " gate rows and 1 shared row k_router_route reads");
-            const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
-            if (router_bf16) {
-                const size_t orot = rep_src->pack_bf16_cat(gi, gs, N);
-                rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router_bf16 = reinterpret_cast<uint16_t*>(base + orot); });
-            } else {
-                const size_t orot = rep_src->pack_f32_cat(gi, gs, N);
-                rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router = reinterpret_cast<float*>(base + orot); });
-            }
         } else if (!rep_skip) {
             for (int h = 0; h < 2; ++h) {
                 w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
@@ -1554,15 +1578,41 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 }
                 w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
             }
+        }
+        {
             const Tensor& gi = L(l, "ffn_gate_inp.weight");
             const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
             if (gi.ne[1] != NEXP || gs.ne[1] != 1)
                 throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
                                          std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                          " gate rows and 1 shared row k_router_route reads");
-            const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
-            if (router_bf16) w.router_bf16 = up.bf16_cat(gi, gs, N);
-            else w.router = up.f32_cat(gi, gs, N);
+            const bool router_bf16 = env_int("FNX_ROUTER_BF16", 0) != 0;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            const char* no_p2p = env_raw("STRATA_NO_P2P");
+            const bool router_shard = !router_bf16 && (NEXP % NCARD == 0) &&
+                                      env_int("FNX_ROUTER_SHARD", 1) != 0 &&
+                                      env_int("FNX_PEER", 1) != 0 &&
+                                      !(no_p2p && std::strcmp(no_p2p, "1") == 0);
+#else
+            const bool router_shard = false;
+#endif
+            if (router_shard) {
+                constexpr int nr = NEXP / NCARD;
+                w.router_r0 = card_idx * nr;
+                w.router_nr = nr;
+                w.router = up.f32_cat_shard(gi, w.router_r0, w.router_nr, gs, N);
+            } else if (rep_src) {
+                if (router_bf16) {
+                    const size_t orot = rep_src->pack_bf16_cat(gi, gs, N);
+                    rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router_bf16 = reinterpret_cast<uint16_t*>(base + orot); });
+                } else {
+                    const size_t orot = rep_src->pack_f32_cat(gi, gs, N);
+                    rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router = reinterpret_cast<float*>(base + orot); });
+                }
+            } else if (!rep_skip) {
+                if (router_bf16) w.router_bf16 = up.bf16_cat(gi, gs, N);
+                else w.router = up.f32_cat(gi, gs, N);
+            }
         }
         if (!is_attn(l)) {
             if (const Tensor* t_qkv = L_opt(l, "attn_qkv.weight")) {
@@ -1969,7 +2019,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (sg.ne[0] != N || sg.ne[1] != 1)
             throw std::runtime_error("mtp: mlp.shared_expert_gate.weight is " + std::to_string(sg.ne[0]) + " by " +
                                      std::to_string(sg.ne[1]) + ", not the " + std::to_string(N) + " by 1 it reads");
-        if (env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0) {
+        if (env_int("FNX_ROUTER_BF16", 0) != 0) {
             std::vector<uint16_t> h((size_t) (NEXP + 1) * N);
             std::memcpy(h.data(), bf16_of(r), (size_t) NEXP * N * 2);
             std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
@@ -2100,7 +2150,7 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
         const Tensor& gs = T("ffn_gate_inp_shexp.weight");
         if (gi.ne[1] != NEXP || gi.ne[0] != N || gs.ne[1] != 1 || gs.ne[0] != N)
             throw std::runtime_error("mtp: router weight shape mismatch");
-        if (env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0) {
+        if (env_int("FNX_ROUTER_BF16", 0) != 0) {
             w.router_bf16 = up.bf16_cat(gi, gs, N);
         } else {
             std::vector<float> rbuf((size_t) (NEXP + 1) * N);
@@ -2748,7 +2798,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty(),
+                          how == Load::HOLD || !resident.empty(), c,
                           (p2p_bcast && c == 0) ? &rep_stage : nullptr,
                           (p2p_bcast && c > 0));
             } catch (const std::exception& e) {
@@ -2959,7 +3009,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 960, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 968, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

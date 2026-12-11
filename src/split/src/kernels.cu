@@ -191,7 +191,7 @@ constexpr int MMVQ_THREADS = 128;
 
 // G lanes per weight row; a block covers MMVQ_THREADS / G rows of one job
 template <ggml_type type, int G>
-__global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
+__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
                                                      int nrows, int ncols, const Job* __restrict__ jobs,
                                                      const int* __restrict__ njobs, int njobs_max,
                                                      const block_q8_1* __restrict__ y, int y_stride,
@@ -235,7 +235,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #if FNX_KPART == 0 || FNX_KPART == 2 || FNX_KPART == 8 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 #include "moe.cuh"
 #endif
-#if FNX_KPART == 2 || FNX_KPART == 9 || FNX_KPART == 10
+#if FNX_KPART == 2
 #include "moe_q4k.cuh"
 #endif
 
@@ -286,11 +286,12 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     }
 }
 
-// k_gemv_f32<T, 4>'s block for `row`, in a block of Q8S_THREADS (warps past the four take no columns), the same sums
+// k_gemv_f32's block-per-row case in a block of Q8S_THREADS: uses all 8 warps when N is a multiple of 1024 (Qwen4 N=2048,
+// 27B N=5120 -> 2x faster and half the wv regs), falling back to 4 warps when N is not (Flash-Next N=2560).
 template <int T>
 __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
                                             int row) {
-    constexpr int WPR = 4, NC = N / 4 / (32 * WPR);
+    constexpr int WPR = (N % (4 * 32 * 8) == 0) ? 8 : 4, NC = N / 4 / (32 * WPR);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     __shared__ float red[T][WPR];
     if (warp < WPR) {
@@ -298,7 +299,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
         float4 wv[NC];
 #pragma unroll
         for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
-#pragma unroll
+#pragma unroll 1
         for (int t = 0; t < T; ++t) {
             const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + warp * NC * 32;
             float a = 0.f;
@@ -324,7 +325,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
 // a Q8_0 matrix (q8s) and a small f32 one (gemv_f32's block-per-row case) in one launch instead of two streams: the
 // f32 rows' blocks first (short; they start at once), then the q8s blocks
 template <int T, int R, bool SPLIT>
-__global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+__global__ void __launch_bounds__(Q8S_THREADS, 2) k_q8s_ab(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
                                                        const int8_t* __restrict__ tq, const float* __restrict__ td, const float* __restrict__ W,
                                                        const float* __restrict__ x, float* __restrict__ yf, int rf) {
     if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
@@ -426,13 +427,18 @@ __global__ void k_combine(const float* part, const float* topw, const float* sh,
 __global__ void k_gdn_conv(const float* x, float* hist, const float* w, float* out, int ch, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
-    float win[3 + MAXT];
-    for (int i = 0; i < 3; ++i) win[i] = hist[i * ch + c];
-    for (int t = 0; t < T; ++t) win[3 + t] = x[(size_t) t * ch + c];
+    float h0 = hist[0 * ch + c], h1 = hist[1 * ch + c], h2 = hist[2 * ch + c];
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
-    for (int t = 0; t < T; ++t)
-        out[(size_t) t * ch + c] = silu_(w0 * win[t] + w1 * win[t + 1] + w2 * win[t + 2] + w3 * win[t + 3]);
-    for (int i = 0; i < 3; ++i) hist[i * ch + c] = win[T + i];
+    for (int t = 0; t < T; ++t) {
+        const float xt = x[(size_t) t * ch + c];
+        out[(size_t) t * ch + c] = silu_(w0 * h0 + w1 * h1 + w2 * h2 + w3 * xt);
+        h0 = h1;
+        h1 = h2;
+        h2 = xt;
+    }
+    hist[0 * ch + c] = h0;
+    hist[1 * ch + c] = h1;
+    hist[2 * ch + c] = h2;
 }
 
 // L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
@@ -1133,22 +1139,30 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
 }
 
 // part 2 per channel: the dilated causal conv over the history (9 rows) and this window, silu, residual update
-// hsnap [MAXT][9][D]: the history kept when only the first n rows are (variant n - 1, n < T)
+// hsnap [MAXT][9][D]: the history kept when only the first n rows are (variant n - 1, n < T). Zero local arrays (0 B STACK).
 __global__ void k_ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= D) return;
-    constexpr int H = 9, DIL = 3;
-    float pad[H + MAXT];
-    for (int i = 0; i < H; ++i) pad[i] = hist[i * D + ch];
-    for (int t = 0; t < T; ++t) pad[H + t] = normd[(size_t) t * D + ch];
+    constexpr int H = 9;
+    float h0 = hist[0 * D + ch], h1 = hist[1 * D + ch], h2 = hist[2 * D + ch];
+    float h3 = hist[3 * D + ch], h4 = hist[4 * D + ch], h5 = hist[5 * D + ch];
+    float h6 = hist[6 * D + ch], h7 = hist[7 * D + ch], h8 = hist[8 * D + ch];
+    const float w0 = w[ch * 4 + 0], w1 = w[ch * 4 + 1], w2 = w[ch * 4 + 2], w3 = w[ch * 4 + 3];
     for (int t = 0; t < T; ++t) {
-        float s = 0.f;
-        for (int k = 0; k < 4; ++k) s += w[ch * 4 + k] * pad[H + t - (3 - k) * DIL];
+        const float xt = normd[(size_t) t * D + ch];
+        const float s = w0 * h0 + w1 * h3 + w2 * h6 + w3 * xt;
         R[(size_t) t * D + ch] += gated[(size_t) t * D + ch] + silu_(s);
+        h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = xt;
+        if (t + 1 < T) {
+            const size_t base = (size_t) t * H * D + ch;
+            hsnap[base + 0 * D] = h0; hsnap[base + 1 * D] = h1; hsnap[base + 2 * D] = h2;
+            hsnap[base + 3 * D] = h3; hsnap[base + 4 * D] = h4; hsnap[base + 5 * D] = h5;
+            hsnap[base + 6 * D] = h6; hsnap[base + 7 * D] = h7; hsnap[base + 8 * D] = h8;
+        }
     }
-    for (int i = 0; i < H; ++i) hist[i * D + ch] = pad[T + i];
-    for (int n = 1; n < T; ++n)
-        for (int i = 0; i < H; ++i) hsnap[((size_t) (n - 1) * H + i) * D + ch] = pad[n + i];
+    hist[0 * D + ch] = h0; hist[1 * D + ch] = h1; hist[2 * D + ch] = h2;
+    hist[3 * D + ch] = h3; hist[4 * D + ch] = h4; hist[5 * D + ch] = h5;
+    hist[6 * D + ch] = h6; hist[7 * D + ch] = h7; hist[8 * D + ch] = h8;
 }
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
@@ -2855,6 +2869,203 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     ck_launch("ring_sum");
 }
 
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+namespace {
+// Row-sharded exact FP32 router + 1-hop P2P AllGather (dedicated 33 KiB r.rtr_pk mailbox) + parallel Top-K & O(1) jobs.
+// Each card owns R_SHARD = NEXP / NCARD expert rows (64 on TP4, 128 on TP2) + 1 shared-expert gate row in exact FP32.
+// 0-ULP bit-exact with full FP32 router, 2x less VRAM & BW than replicated BF16, 0 B STACK.
+template <int T>
+__global__ void __launch_bounds__(RR_THREADS, 2) k_router_route_sharded(const float* __restrict__ W_shard, int r0,
+                                                                     const float* __restrict__ x, float* __restrict__ logits,
+                                                                     int* __restrict__ topi, float* __restrict__ topw,
+                                                                     Job* __restrict__ gu, Job* __restrict__ dn,
+                                                                     int* __restrict__ njobs, unsigned* __restrict__ counter,
+                                                                     Ring r, const unsigned* __restrict__ tagp, int rtr_layer,
+                                                                     int hotspin, const ExpertCache ec, int layer, int* list,
+                                                                     const ShexpUp su) {
+    static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
+    static_assert(NEXP % NCARD == 0 && (NEXP / NCARD) % 4 == 0, "sharded router expects NEXP divisible by 4 * NCARD");
+    constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;
+    constexpr int R_SHARD = NEXP / NCARD, RVEC = R_SHARD / 4;
+    const int nrr = (int) gridDim.x - su.blocks;
+    if ((int) blockIdx.x >= nrr) {
+        shexp_up_block<T>(su, blockIdx.x - nrr);
+        return;
+    }
+    const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp / RR_WPR, half = warp % RR_WPR;
+    const int row = (int) blockIdx.x * RR_ROWS + rw;
+    __shared__ float rsum[T][RR_THREADS / 32];
+    if (row < R_SHARD + 1) {
+        const float4* w4 = reinterpret_cast<const float4*>(W_shard + (size_t) row * N) + half * NC * 32;
+        float4 wv[NC];
+#pragma unroll
+        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+#pragma unroll 1
+        for (int t = 0; t < T; t += 2) {
+            const bool two = t + 1 < T;
+            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
+            const float4* y4 = two ? x4 + N / 4 : x4;
+            float a = 0.f, c = 0.f;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+            }
+            a = wsum(a);
+            c = wsum(c);
+            if (lane == 0) {
+                rsum[t][warp] = a;
+                if (two) rsum[t + 1][warp] = c;
+            }
+        }
+    }
+    __syncthreads();
+    for (int q = e; q < T * RR_ROWS; q += RR_THREADS) {
+        const int t = q / RR_ROWS, rr = q % RR_ROWS, srow = (int) blockIdx.x * RR_ROWS + rr;
+        if (srow < R_SHARD + 1) {
+            const int lrow = (srow < R_SHARD) ? (r0 + srow) : NEXP;
+            logits[(size_t) t * L + lrow] = rsum[t][rr * RR_WPR] + rsum[t][rr * RR_WPR + 1];
+        }
+    }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (e == 0) last = atomicAdd(counter, 1u) == (unsigned) nrr - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+
+    // 1-hop P2P AllGather of T * R_SHARD FP32 logits (256 B/tok on TP4, 512 B/tok on TP2) via dedicated r.rtr_pk mailbox
+    const int g = r.card;
+    const int set = rtr_layer & 1;
+    const unsigned rtag = (*tagp) * 256u + (unsigned) (180 + rtr_layer);
+    constexpr size_t slot_v = (size_t) MAXT * RVEC;
+    constexpr size_t set_v = (size_t) NCARD * slot_v;
+    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
+    constexpr size_t flag_stride_u32 = 32u;
+    auto flag_ptr = [&](void* base, int src) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
+               + ((size_t) set * NCARD + src) * flag_stride_u32;
+    };
+    const int total_v = T * RVEC;
+    for (int idx = e; idx < total_v; idx += RR_THREADS) {
+        const int t = idx / RVEC, v = idx % RVEC;
+        const float* sp = logits + (size_t) t * L + r0 + v * 4;
+        uint4 u4;
+        u4.x = __float_as_uint(__ldcg(sp + 0));
+        u4.y = __float_as_uint(__ldcg(sp + 1));
+        u4.z = __float_as_uint(__ldcg(sp + 2));
+        u4.w = __float_as_uint(__ldcg(sp + 3));
+        const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) t * RVEC + v;
+#pragma unroll
+        for (int d = 0; d < NCARD; ++d) {
+            if (d != g) peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_rtr_pk[d]) + off_v, u4);
+        }
+    }
+    __syncthreads();
+    if (e == 0) {
+        __threadfence_system();
+#pragma unroll
+        for (int d = 0; d < NCARD; ++d) {
+            if (d != g) peer_st_release_u32(flag_ptr(r.peer_rtr_pk[d], g), rtag);
+        }
+        const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+        int spin = 0;
+        while (pending) {
+#pragma unroll
+            for (int src = 0; src < NCARD; ++src) {
+                if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.rtr_pk, src)) == rtag) {
+                    pending &= ~(1u << src);
+                }
+            }
+            if (!pending) break;
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(r.err, 1u);
+                break;
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin > hotspin) __nanosleep(32);
+#endif
+        }
+    }
+    __syncthreads();
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    const uint4* mine_set = reinterpret_cast<const uint4*>(r.rtr_pk) + (size_t) set * set_v;
+#pragma unroll
+    for (int src = 0; src < NCARD; ++src) {
+        if (src == g) continue;
+        for (int idx = e; idx < total_v; idx += RR_THREADS) {
+            const int t = idx / RVEC, v = idx % RVEC;
+            const uint4 u4 = peer_ld_v4_u32(mine_set + (size_t) src * slot_v + (size_t) t * RVEC + v);
+            float* dp = logits + (size_t) t * L + src * R_SHARD + v * 4;
+            dp[0] = __uint_as_float(u4.x);
+            dp[1] = __uint_as_float(u4.y);
+            dp[2] = __uint_as_float(u4.z);
+            dp[3] = __uint_as_float(u4.w);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    router_select_and_build_jobs<T>(logits, topi, topw, gu, dn, njobs, counter, ec, layer, list);
+}
+}  // namespace
+#endif
+
+size_t rtr_mailbox_bytes() {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    constexpr int R_SHARD = NEXP / NCARD, RVEC = R_SHARD / 4;
+    constexpr size_t payload_bytes = (size_t) 2 * NCARD * MAXT * RVEC * sizeof(uint4);
+    constexpr size_t flag_bytes = (size_t) 2 * NCARD * 32u * sizeof(unsigned);
+    return payload_bytes + flag_bytes;
+#else
+    return 0;
+#endif
+}
+
+void router_route_sharded(const float* W_shard, int r0, int nr, const float* x, float* logits, int T,
+                          int* topi, float* topw, Job* jobs_gu, Job* jobs_dn, int* njobs,
+                          const Ring& r, const unsigned* tag, int rtr_layer, void* st,
+                          const ExpertCache* ec, int layer, int* list,
+                          const Q8S* sh_gu, int sh_rows, const void* sh_y, float* sh_out) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (nr != NEXP / NCARD) throw std::runtime_error("router_route_sharded: unexpected shard row count");
+    cudaStream_t s = (cudaStream_t) st;
+    ShexpUp su;
+    if (sh_gu) {
+        if (sh_rows < 1 || sh_rows >= 4096) throw std::runtime_error("router_route_sharded: the shared gate|up takes 1..4095 rows");
+        for (int k = 0; k < Q8S_SEGS; ++k) su.w.q[k] = sh_gu->q, su.w.d[k] = sh_gu->d, su.w.out[k] = sh_out, su.w.end[k] = sh_rows, su.w.stride[k] = sh_rows;
+        su.rows = sh_rows, su.cols = N, su.blocks = (sh_rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+        su.y = (const block_q8_1*) sh_y;
+        int8_t* tq;
+        float* td;
+        twin_of(sh_y, N, tq, td);
+        su.tq = tq, su.td = td;
+    }
+    const int grid = (nr + 1 + RR_ROWS - 1) / RR_ROWS + su.blocks;
+    unsigned* counter = (unsigned*) (njobs + 1);
+    const ExpertCache none{};
+    const int hs = peer_hotspin_iters();
+    if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route_sharded: a cache plan needs its layer and list");
+#define FNX_RRS(t) case t: k_router_route_sharded<t><<<grid, RR_THREADS, 0, s>>>(W_shard, r0, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, r, tag, rtr_layer, hs, ec ? *ec : none, layer, list, su); break;
+    switch (T) {
+        FNX_RRS(1) FNX_RRS(2) FNX_RRS(3) FNX_RRS(4) FNX_RRS(5) FNX_RRS(6) FNX_RRS(7) FNX_RRS(8)
+        FNX_RRS(9) FNX_RRS(10) FNX_RRS(11) FNX_RRS(12) FNX_RRS(13) FNX_RRS(14) FNX_RRS(15) FNX_RRS(16)
+        default: throw std::runtime_error("router_route_sharded: T out of range");
+    }
+#undef FNX_RRS
+    ck_launch("router_route_sharded");
+#else
+    (void) W_shard; (void) r0; (void) nr; (void) x; (void) logits; (void) T;
+    (void) topi; (void) topw; (void) jobs_gu; (void) jobs_dn; (void) njobs;
+    (void) r; (void) tag; (void) rtr_layer; (void) st; (void) ec; (void) layer;
+    (void) list; (void) sh_gu; (void) sh_rows; (void) sh_y; (void) sh_out;
+    throw std::runtime_error("router_route_sharded: unsupported build configuration");
+#endif
+}
+
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
                 const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st) {
     if (n < TOPK_N) throw std::runtime_error("top_tokens: a vocabulary slice smaller than the candidates");
@@ -3482,10 +3693,14 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 }
 
 #endif
-#if FNX_KPART == 2 || FNX_KPART == 9 || FNX_KPART == 11
+#if FNX_KPART == 2 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 void moe_gate_up_plain(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st);
 void moe_gate_up_iq_sd(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                       const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act);
+                       bool fuse_act);
+void gu_q4k_launch_fn(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* y, float* out,
+                      void* st, bool fuse_act = false);
+void gu_q4k_big_launch_fn(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* y, float* out,
+                          void* st);
 #endif
 #if FNX_KPART == 9
 namespace {
@@ -3497,7 +3712,7 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
     switch (A.type) {
         case T_Q4_K:
             if (down) moe_launch<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq);
-            else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            else gu_q4k_launch_fn(T, A, sa, jobs, njobs, njobs_max, in, (float*) out, st, false);
             break;
         case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_Q4_1: moe_launch<GGML_TYPE_Q4_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
@@ -3509,6 +3724,18 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
         case T_IQ3_S: moe_launch<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_IQ3_XXS: moe_launch<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_IQ2_S: moe_launch<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
+        case T_Q4_K_128:
+            if (!down) throw std::runtime_error("moe_gate_up: T_Q4_K_128 is down-only");
+            moe_down_128_launch<T_Q4_K_128>(w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq);
+            break;
+        case T_Q5_K_128:
+            if (!down) throw std::runtime_error("moe_gate_up: T_Q5_K_128 is down-only");
+            moe_down_128_launch<T_Q5_K_128>(w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq);
+            break;
+        case T_IQ4_XS_128:
+            if (!down) throw std::runtime_error("moe_gate_up: T_IQ4_XS_128 is down-only");
+            moe_down_128_launch<T_IQ4_XS_128>(w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq);
+            break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down" : "moe_gate_up");
@@ -3551,57 +3778,62 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 #endif
 #if FNX_KPART == 11
 void moe_gate_up_iq_sd(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                       const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act) {
-    ShexpDown sd{};
-    if (sh_down) {
-        if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
-        for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
-        sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
-    }
+                       bool fuse_act) {
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     const int T = njobs_max / TOPK;
     cudaStream_t s = (cudaStream_t) st;
     const block_q8_1* y = (const block_q8_1*) xq;
     switch (A.type) {
-        case T_IQ4_NL: gu_sd_launch<GGML_TYPE_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ4_XS: gu_sd_launch<GGML_TYPE_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ3_S: gu_sd_launch<GGML_TYPE_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ3_XXS: gu_sd_launch<GGML_TYPE_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ2_S: gu_sd_launch<GGML_TYPE_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
+        case T_IQ4_NL: gu_sd_launch<GGML_TYPE_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_IQ4_XS: gu_sd_launch<GGML_TYPE_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_IQ3_S: gu_sd_launch<GGML_TYPE_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_IQ3_XXS: gu_sd_launch<GGML_TYPE_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_IQ2_S: gu_sd_launch<GGML_TYPE_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        default: throw std::runtime_error("moe_gate_up: unsupported IQ expert type " + std::to_string(A.type));
     }
-    ck_launch(fuse_act ? "moe_gate_up (fused swiglu+q8_1)" : "moe_gate_up (with the shared expert)");
+    ck_launch(fuse_act ? "moe_gate_up (fused swiglu+q8_1)" : "moe_gate_up");
 }
 #endif
 #if FNX_KPART == 2
+void gu_q4k_launch_fn(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* y, float* out,
+                      void* st, bool fuse_act) {
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) y, out, (cudaStream_t) st, fuse_act);
+}
+void gu_q4k_big_launch_fn(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* y, float* out,
+                          void* st) {
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    gu_q4k_big_launch(w, jobs, njobs, njobs_cap, (const block_q8_1*) y, out, (cudaStream_t) st);
+}
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
                  const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act) {
+    const int T = njobs_max / TOPK;
+    cudaStream_t s = (cudaStream_t) st;
+    if (sh_down) {
+        if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
+        ShexpDown sd{};
+        for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
+        sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
+        shexp_down_launch(sd, T, s);
+    }
     if (!sh_down && !fuse_act) {
         moe_gate_up_plain(A, sa, jobs, njobs, njobs_max, xq, gu, st);
         return;
     }
     if (A.type == T_IQ4_NL || A.type == T_IQ4_XS || A.type == T_IQ3_S || A.type == T_IQ3_XXS || A.type == T_IQ2_S) {
-        moe_gate_up_iq_sd(A, sa, jobs, njobs, njobs_max, xq, gu, st, sh_down, sh_ffs, sh_gu, sh_out, fuse_act);
+        moe_gate_up_iq_sd(A, sa, jobs, njobs, njobs_max, xq, gu, st, fuse_act);
         return;
     }
-    ShexpDown sd{};
-    if (sh_down) {
-        if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
-        for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
-        sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
-    }
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
-    const int T = njobs_max / TOPK;
-    cudaStream_t s = (cudaStream_t) st;
     const block_q8_1* y = (const block_q8_1*) xq;
     switch (A.type) {
-        case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_Q5_K: gu_sd_launch<GGML_TYPE_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_Q4_1: gu_sd_launch<GGML_TYPE_Q4_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_Q5_1: gu_sd_launch<GGML_TYPE_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_Q4_0: gu_sd_launch<GGML_TYPE_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_Q8_0: gu_sd_launch<GGML_TYPE_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
+        case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_Q5_K: gu_sd_launch<GGML_TYPE_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_Q4_1: gu_sd_launch<GGML_TYPE_Q4_1>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_Q5_1: gu_sd_launch<GGML_TYPE_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_Q4_0: gu_sd_launch<GGML_TYPE_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        case T_Q8_0: gu_sd_launch<GGML_TYPE_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, fuse_act); break;
+        default: throw std::runtime_error("moe_gate_up: unsupported expert type " + std::to_string(A.type));
     }
     ck_launch(fuse_act ? "moe_gate_up (fused swiglu+q8_1)" : "moe_gate_up (with the shared expert)");
 }
@@ -3615,11 +3847,7 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
     switch (A.type) {
         case T_Q4_K:
             if (down) moe_launch_big<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
-            else {
-                if (w.ncols != N || w.row_a != (size_t) N / 256 * 144) throw std::runtime_error("moe gate|up q4_K: row layout");
-                k_moe_gu_q4k_big<<<dim3((w.nrows + Q4K_ROWS - 1) / Q4K_ROWS, njobs_cap), Q4K_THREADS, 0, s>>>(w, jobs, njobs,
-                                                                                                         (const block_q8_1*) in, (float*) out);
-            }
+            else gu_q4k_big_launch_fn(A, sa, jobs, njobs, njobs_cap, in, (float*) out, st);
             break;
         case T_Q5_K: moe_launch_big<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_1: moe_launch_big<GGML_TYPE_Q4_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
@@ -3631,6 +3859,18 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_IQ3_S: moe_launch_big<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ3_XXS: moe_launch_big<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ2_S: moe_launch_big<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q4_K_128:
+            if (!down) throw std::runtime_error("moe_gate_up_big: T_Q4_K_128 is down-only");
+            moe_down_big_128_launch<T_Q4_K_128>(w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            break;
+        case T_Q5_K_128:
+            if (!down) throw std::runtime_error("moe_gate_up_big: T_Q5_K_128 is down-only");
+            moe_down_big_128_launch<T_Q5_K_128>(w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            break;
+        case T_IQ4_XS_128:
+            if (!down) throw std::runtime_error("moe_gate_up_big: T_IQ4_XS_128 is down-only");
+            moe_down_big_128_launch<T_IQ4_XS_128>(w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");

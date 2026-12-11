@@ -5,6 +5,32 @@ namespace {
 
 constexpr int Q8S_THREADS = 256, Q8S_SEGS = 3;
 
+__device__ __forceinline__ int4 fnx_ldg_evict_i4(const int4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !FNX_HIP
+    int4 v;
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.s32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 fnx_ldg_evict_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !FNX_HIP
+    uint4 v;
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
 // up to Q8S_SEGS matrices over the same activations in one launch, their rows one after another: segment s holds rows
 // [end[s - 1], end[s]) of the launch, its own weights and output (row r of the segment at out[s][t * stride[s] + r])
 struct Q8Segs {
@@ -38,28 +64,30 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             dr[r] = q8s_pick(s, g.d[0], g.d[1], g.d[2]) + (size_t) lr * nb;
         }
     }
-    auto wq = [&](int r) { return SEG ? qr[r] : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
-    auto wd = [&](int r) { return SEG ? dr[r] : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
+    auto wq = [&](int r) {
+        if constexpr (SEG) return qr[r];
+        else return g.q[0] + (size_t) min(row0 + r, rows - 1) * cols;
+    };
+    auto wd = [&](int r) {
+        if constexpr (SEG) return dr[r];
+        else return g.d[0] + (size_t) min(row0 + r, rows - 1) * nb;
+    };
     float acc[Q8S_R][T];
 #pragma unroll
     for (int r = 0; r < Q8S_R; ++r)
 #pragma unroll
         for (int t = 0; t < T; ++t) acc[r][t] = 0.f;
-    if constexpr ((T > 8 && Q8S_R >= 2) || (Q8S_R >= 4 && T > 4)) {
-        // the step's weights for the warp's rows held, the activations TC rows at a time against them: all T rows'
-        // held took up to ~160 registers (16 rows, 4 a warp: one block an SM, 12% occupancy). kbench, 16 rows: the
-        // head 722 -> 495 us, qkvz 60 -> 48; at 5-8 rows it pays only with 4 rows a warp, and not at all with 1. Each
-        // sum takes the same steps in the same order
-        constexpr int TC = 4;
+    if constexpr (T > 4) {
+        // Hoist the step's weights across TC activations at a time: fixes the T=6..8 REG 160 occupancy cliff
+        // (keeping REG <= 96 and 0 B STACK for all T=5..16 and Q8S_R=1,2,4). Each sum takes the same steps in the same order.
+        constexpr int TC = (Q8S_R >= 4 && T >= 10) ? 1 : ((Q8S_R >= 4 || T > 8) ? 2 : 4);
 #pragma unroll 1
         for (int c = lane * 16; c < cols; c += 512) {
             const int b = c >> 5, half = (c >> 4) & 1;
             int4 w[Q8S_R];
-            float dw[Q8S_R];
 #pragma unroll
             for (int r = 0; r < Q8S_R; ++r) {
-                w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-                dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+                w[r] = fnx_ldg_evict_i4(reinterpret_cast<const int4*>(wq(r) + c));
             }
 #pragma unroll
             for (int t0 = 0; t0 < T; t0 += TC) {
@@ -87,6 +115,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
                 for (int r = 0; r < Q8S_R; ++r) {
                     if (row0 + r >= rows) break;
+                    const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
                     for (int tt = 0; tt < TC; ++tt) {
                         if (t0 + tt >= T) break;
@@ -94,13 +123,13 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                         s = fnx_dp4a(w[r].y, a[tt][1], s);
                         s = fnx_dp4a(w[r].z, a[tt][2], s);
                         s = fnx_dp4a(w[r].w, a[tt][3], s);
-                        acc[r][t0 + tt] = fmaf(dw[r] * da[tt], (float) s, acc[r][t0 + tt]);
+                        acc[r][t0 + tt] = fmaf(dw * da[tt], (float) s, acc[r][t0 + tt]);
                     }
                 }
             }
         }
     } else {
-#pragma unroll 2
+#pragma unroll 1
     for (int c = lane * 16; c < cols; c += 512) {
         const int b = c >> 5, half = (c >> 4) & 1;
         int a[T][4];
@@ -126,7 +155,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
         for (int r = 0; r < Q8S_R; ++r) {
             if (row0 + r >= rows) break;
-            const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+            const int4 w = fnx_ldg_evict_i4(reinterpret_cast<const int4*>(wq(r) + c));
             const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -155,8 +184,8 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 }
 
 template <int T, int Q8S_R, bool SPLIT, bool SEG>
-__global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
-                                                    const int8_t* __restrict__ tq, const float* __restrict__ td) {
+__global__ void __launch_bounds__(Q8S_THREADS, 2) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                                        const int8_t* __restrict__ tq, const float* __restrict__ td) {
     q8s_block<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
 }
 
@@ -179,13 +208,17 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
     if (s.tq) q8s_block<T, 1, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
     else q8s_block<T, 1, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
 }
-// Fast 8-lanes-per-row shared-expert down path when ffs == 128 (4 rows/warp, 32 rows/block = 100% lane utilization,
-// 4x fewer redundant SwiGLU blocks vs 32-lane q8s_block where lanes 8..31 sat idle). 0-ULP bit-exact.
-template <int T> __device__ __noinline__ void shexp_down_128(const ShexpDown& s, int bx0, int nbx) {
+#if FNX_KPART == 2
+// Standalone zero-spill shared-expert down kernels (decoupled from k_moe_gu_q4k / k_moe_gu_sd to eliminate
+// 416 ABI stack-spilling calls and ~10 KB/CTA dead SMEM). All 3 variants are 0-ULP bit-exact.
+
+// TP4 (ffs == 128): 8 lanes/row, 4 rows/warp, 32 rows/block = 100% lane utilization.
+template <int T>
+__global__ void __launch_bounds__(Q8S_THREADS) k_shexp_down_128(const ShexpDown s) {
     __shared__ __align__(16) int8_t tq[T * 128];
     __shared__ float td[T * 4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int it = warp; it < T * 4; it += blockDim.x / 32) {
+    for (int it = warp; it < T * 4; it += Q8S_THREADS / 32) {
         const int t = it >> 2, b = it & 3;
         const float* g = s.gu + (size_t) t * 256;
         const float xi = silu_(g[b * 32 + lane]) * g[128 + b * 32 + lane];
@@ -194,38 +227,75 @@ template <int T> __device__ __noinline__ void shexp_down_128(const ShexpDown& s,
         if (lane == 0) td[t * 4 + b] = __half2float(__float2half(d));
     }
     __syncthreads();
-    constexpr int RPB = Q8S_THREADS / 8;  // 32 rows per 256-thread block
-    const int nqb = (s.rows + RPB - 1) / RPB;
-    const int r_in_blk = threadIdx.x >> 3;
-    const int sub_lane = threadIdx.x & 7;  // 0..7 -> 16 bytes each = 128 cols in 1 step!
+    constexpr int RPB = Q8S_THREADS / 8;   // 32 rows per 256-thread block
+    const int row = (int) blockIdx.x * RPB + (threadIdx.x >> 3);
+    if (row >= s.rows) return;
+    const int sub_lane = threadIdx.x & 7;  // 0..7 -> 16 bytes each = 128 cols in 1 step
     const int b = sub_lane >> 1;           // 0..3 -> Q8_0 block index
-    for (int bx = bx0; bx < nqb; bx += nbx) {
-        const int row = bx * RPB + r_in_blk;
-        if (row >= s.rows) continue;
-        const int4 w = __ldg(reinterpret_cast<const int4*>(s.w.q[0] + (size_t) row * 128 + sub_lane * 16));
-        const float dw = __half2float(__ushort_as_half(__ldg(s.w.d[0] + (size_t) row * 4 + b)));
+    const int4 w = fnx_ldg_evict_i4(reinterpret_cast<const int4*>(s.w.q[0] + (size_t) row * 128 + sub_lane * 16));
+    const float dw = __half2float(__ushort_as_half(__ldg(s.w.d[0] + (size_t) row * 4 + b)));
 #pragma unroll 1
-        for (int t = 0; t < T; ++t) {
-            const int4 a = *reinterpret_cast<const int4*>(tq + t * 128 + sub_lane * 16);
-            const float da = td[t * 4 + b];
-            int dp = fnx_dp4a(w.x, a.x, 0);
-            dp = fnx_dp4a(w.y, a.y, dp);
-            dp = fnx_dp4a(w.z, a.z, dp);
-            dp = fnx_dp4a(w.w, a.w, dp);
-            float v = (dw * da) * (float) dp;
-            v += __shfl_xor_sync(0xffffffffu, v, 4);
-            v += __shfl_xor_sync(0xffffffffu, v, 2);
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
-            if (sub_lane == 0) s.w.out[0][(size_t) t * s.w.stride[0] + row] = v;
-        }
+    for (int t = 0; t < T; ++t) {
+        const int4 a = *reinterpret_cast<const int4*>(tq + t * 128 + sub_lane * 16);
+        const float da = td[t * 4 + b];
+        int dp = fnx_dp4a(w.x, a.x, 0);
+        dp = fnx_dp4a(w.y, a.y, dp);
+        dp = fnx_dp4a(w.z, a.z, dp);
+        dp = fnx_dp4a(w.w, a.w, dp);
+        float v = (dw * da) * (float) dp;
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (sub_lane == 0) s.w.out[0][(size_t) t * s.w.stride[0] + row] = v;
     }
 }
 
-template <int T> __device__ __noinline__ void shexp_down_generic(const ShexpDown& s, int bx0, int nbx) {
+// TP2 (ffs == 256): 16 lanes/row, 2 rows/warp, 16 rows/block = 100% lane utilization (fixes 50% idle lanes on TP2).
+template <int T>
+__global__ void __launch_bounds__(Q8S_THREADS) k_shexp_down_256(const ShexpDown s) {
+    __shared__ __align__(16) int8_t tq[T * 256];
+    __shared__ float td[T * 8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int it = warp; it < T * 8; it += Q8S_THREADS / 32) {
+        const int t = it >> 3, b = it & 7;
+        const float* g = s.gu + (size_t) t * 512;
+        const float xi = silu_(g[b * 32 + lane]) * g[256 + b * 32 + lane];
+        const float amax = wmax(fabsf(xi)), d = amax / 127.0f;
+        tq[t * 256 + b * 32 + lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+        if (lane == 0) td[t * 8 + b] = __half2float(__float2half(d));
+    }
+    __syncthreads();
+    constexpr int RPB = Q8S_THREADS / 16;  // 16 rows per 256-thread block
+    const int row = (int) blockIdx.x * RPB + (threadIdx.x >> 4);
+    if (row >= s.rows) return;
+    const int sub_lane = threadIdx.x & 15; // 0..15 -> 16 bytes each = 256 cols in 1 step
+    const int b = sub_lane >> 1;           // 0..7 -> Q8_0 block index
+    const int4 w = fnx_ldg_evict_i4(reinterpret_cast<const int4*>(s.w.q[0] + (size_t) row * 256 + sub_lane * 16));
+    const float dw = __half2float(__ushort_as_half(__ldg(s.w.d[0] + (size_t) row * 8 + b)));
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const int4 a = *reinterpret_cast<const int4*>(tq + t * 256 + sub_lane * 16);
+        const float da = td[t * 8 + b];
+        int dp = fnx_dp4a(w.x, a.x, 0);
+        dp = fnx_dp4a(w.y, a.y, dp);
+        dp = fnx_dp4a(w.z, a.z, dp);
+        dp = fnx_dp4a(w.w, a.w, dp);
+        float v = (dw * da) * (float) dp;
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (sub_lane == 0) s.w.out[0][(size_t) t * s.w.stride[0] + row] = v;
+    }
+}
+
+// Generic ffs (e.g. Flash-Next ffs == 320 or asymmetric TP): standalone zero-spill launch.
+template <int T>
+__global__ void __launch_bounds__(Q8S_THREADS) k_shexp_down_generic(const ShexpDown s) {
     __shared__ __align__(16) int8_t tq[T * SH_MAXF];
     __shared__ float td[T * (SH_MAXF / 32)];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
-    for (int it = warp; it < T * nb; it += blockDim.x / 32) {
+    for (int it = warp; it < T * nb; it += Q8S_THREADS / 32) {
         const int t = it / nb, b = it % nb;
         const float* g = s.gu + (size_t) t * 2 * s.ffs;
         const float xi = silu_(g[b * 32 + lane]) * g[s.ffs + b * 32 + lane];
@@ -234,18 +304,40 @@ template <int T> __device__ __noinline__ void shexp_down_generic(const ShexpDown
         if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
     }
     __syncthreads();
-    const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
+    q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, blockIdx.x);
 }
 
-// this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
-// k_swiglu_stacked makes its split twin
-template <int T> __device__ __noinline__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
-    if (s.ffs == 128) {
-        shexp_down_128<T>(s, bx0, nbx);
+void shexp_down_launch(const ShexpDown& sd, int T, cudaStream_t s) {
+    if (!sd.rows) return;
+    if (sd.ffs == 128) {
+        const int grid = (sd.rows + (Q8S_THREADS / 8) - 1) / (Q8S_THREADS / 8);
+#define FNX_SD128(t) case t: k_shexp_down_128<t><<<grid, Q8S_THREADS, 0, s>>>(sd); break;
+        switch (T) {
+            FNX_SD128(1) FNX_SD128(2) FNX_SD128(3) FNX_SD128(4) FNX_SD128(5) FNX_SD128(6) FNX_SD128(7) FNX_SD128(8)
+            FNX_SD128(9) FNX_SD128(10) FNX_SD128(11) FNX_SD128(12) FNX_SD128(13) FNX_SD128(14) FNX_SD128(15) FNX_SD128(16)
+            default: throw std::runtime_error("shexp_down_128: T out of range");
+        }
+#undef FNX_SD128
+    } else if (sd.ffs == 256) {
+        const int grid = (sd.rows + (Q8S_THREADS / 16) - 1) / (Q8S_THREADS / 16);
+#define FNX_SD256(t) case t: k_shexp_down_256<t><<<grid, Q8S_THREADS, 0, s>>>(sd); break;
+        switch (T) {
+            FNX_SD256(1) FNX_SD256(2) FNX_SD256(3) FNX_SD256(4) FNX_SD256(5) FNX_SD256(6) FNX_SD256(7) FNX_SD256(8)
+            FNX_SD256(9) FNX_SD256(10) FNX_SD256(11) FNX_SD256(12) FNX_SD256(13) FNX_SD256(14) FNX_SD256(15) FNX_SD256(16)
+            default: throw std::runtime_error("shexp_down_256: T out of range");
+        }
+#undef FNX_SD256
     } else {
-        shexp_down_generic<T>(s, bx0, nbx);
+        const int grid = (sd.rows + (Q8S_THREADS / 32) - 1) / (Q8S_THREADS / 32);
+#define FNX_SDG(t) case t: k_shexp_down_generic<t><<<grid, Q8S_THREADS, 0, s>>>(sd); break;
+        switch (T) {
+            FNX_SDG(1) FNX_SDG(2) FNX_SDG(3) FNX_SDG(4) FNX_SDG(5) FNX_SDG(6) FNX_SDG(7) FNX_SDG(8)
+            FNX_SDG(9) FNX_SDG(10) FNX_SDG(11) FNX_SDG(12) FNX_SDG(13) FNX_SDG(14) FNX_SDG(15) FNX_SDG(16)
+            default: throw std::runtime_error("shexp_down_generic: T out of range");
+        }
+#undef FNX_SDG
     }
 }
+#endif
 
 }  // namespace

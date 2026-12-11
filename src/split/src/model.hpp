@@ -191,8 +191,10 @@ struct LayerW {
     Q8S hc_down[2];                    // [LR][D]
     Q8S hc_up[2];                      // [D][LR]
     uint16_t* hc_inj[2] = {};          // bf16 [HC][D]
-    float* router = nullptr;           // f32 [NEXP + 1][N]: the router's rows, then the shared expert's gate
-    uint16_t* router_bf16 = nullptr;   // bf16 [NEXP + 1][N] when FNX_ROUTER_BF16=1 (2x decode router BW, -42 MB/card VRAM)
+    float* router = nullptr;           // f32 [NEXP + 1][N] (or [router_nr + 1][N] when row-sharded)
+    uint16_t* router_bf16 = nullptr;   // bf16 [NEXP + 1][N] when FNX_ROUTER_BF16=1 (opt-in)
+    int router_r0 = 0;                 // row-sharded FP32 router: first expert row owned by this card
+    int router_nr = 0;                 // row-sharded FP32 router: expert rows owned (0 = full replicated)
     // recurrent slice: this card's key heads and their value heads
     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]
     DW qkvz;                           // qkv rows then z rows, one matrix

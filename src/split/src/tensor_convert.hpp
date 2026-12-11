@@ -341,6 +341,75 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
             }
         }
         return;
+    case T_Q4_K_128:
+        for (size_t b = 0; b < n / 128; ++b) {
+            const uint8_t* p = src + b * 80;
+            uint16_t dh, mh;
+            std::memcpy(&dh, p + 0, 2);
+            std::memcpy(&mh, p + 2, 2);
+            const float d = h2f(dh), mn = h2f(mh);
+            const uint8_t* sc = p + 4;
+            const uint8_t* m = p + 8;
+            const uint8_t* q = p + 16;
+            float* o = y + b * 128;
+            for (int jg = 0; jg < 2; ++jg) {
+                const float d1 = d * (float) sc[2 * jg], mm1 = mn * (float) m[2 * jg];
+                const float d2 = d * (float) sc[2 * jg + 1], mm2 = mn * (float) m[2 * jg + 1];
+                for (int l = 0; l < 32; ++l) *o++ = d1 * (float) (q[l] & 0xF) - mm1;
+                for (int l = 0; l < 32; ++l) *o++ = d2 * (float) (q[l] >> 4) - mm2;
+                q += 32;
+            }
+        }
+        return;
+    case T_Q5_K_128:
+        for (size_t b = 0; b < n / 128; ++b) {
+            const uint8_t* p = src + b * 96;
+            uint16_t dh, mh;
+            std::memcpy(&dh, p + 0, 2);
+            std::memcpy(&mh, p + 2, 2);
+            const float d = h2f(dh), mn = h2f(mh);
+            const uint8_t* sc = p + 4;
+            const uint8_t* m = p + 8;
+            const uint8_t* qh = p + 16;
+            const uint8_t* ql = p + 32;
+            float* o = y + b * 128;
+            for (int jg = 0; jg < 2; ++jg) {
+                const float d1 = d * (float) sc[2 * jg], mm1 = mn * (float) m[2 * jg];
+                const float d2 = d * (float) sc[2 * jg + 1], mm2 = mn * (float) m[2 * jg + 1];
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t hb = qh[l & 15];
+                    const int sh = (l < 16 ? 0 : 4) + 2 * jg;
+                    *o++ = d1 * (float) ((ql[l] & 0xF) + (((hb >> sh) & 1u) ? 16 : 0)) - mm1;
+                }
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t hb = qh[l & 15];
+                    const int sh = (l < 16 ? 0 : 4) + 2 * jg + 1;
+                    *o++ = d2 * (float) ((ql[l] >> 4) + (((hb >> sh) & 1u) ? 16 : 0)) - mm2;
+                }
+                ql += 32;
+            }
+        }
+        return;
+    case T_IQ4_XS_128:
+        for (size_t b = 0; b < n / 128; ++b) {
+            const uint8_t* p = src + b * 72;
+            uint16_t dh;
+            std::memcpy(&dh, p + 0, 2);
+            const float d = h2f(dh);
+            const int8_t* sc = reinterpret_cast<const int8_t*>(p + 4);
+            const uint8_t* qs = p + 8;
+            float* o = y + b * 128;
+            for (int ib = 0; ib < 4; ++ib) {
+                const float dl = d * (float) sc[ib];
+                for (int j = 0; j < 16; ++j) {
+                    o[j] = dl * (float) kvalues_iq4nl()[qs[j] & 0xF];
+                    o[j + 16] = dl * (float) kvalues_iq4nl()[qs[j] >> 4];
+                }
+                o += 32;
+                qs += 16;
+            }
+        }
+        return;
     case T_Q6_K:
         for (size_t b = 0; b < n / 256; ++b) {
             const uint8_t* p = src + b * 210;
@@ -453,6 +522,97 @@ inline void repack_q2_0_to_q4_0(Tensor& t, std::vector<uint8_t>& out) {
     t.nbytes = out.size();
     t.shard = -1;
     t.offset = 0;
+}
+
+// 0-ULP bit-exact 128-element half-superblock formats for unaligned 256-superblock slices (e.g. TP4 ffs=128):
+// Preserve exact FP16 superblock d/dmin and integer sub-block scales so GPU dequant uses exact FP32 d * sc * d8
+// with zero FP16 sub-block rounding or subnormal flush (0-ULP identical to unsplit Q4_K / Q5_K / IQ4_XS).
+struct block_q4_K_128 {
+    uint16_t d;       // FP16 superblock scale
+    uint16_t dmin;    // FP16 superblock min
+    uint8_t sc[4];    // unpacked 6-bit scales for 4 sub-blocks
+    uint8_t m[4];     // unpacked 6-bit mins for 4 sub-blocks
+    uint32_t pad;     // 0 (16-byte aligns qs[64])
+    uint8_t qs[64];   // verbatim half of block_q4_K::qs
+};
+static_assert(sizeof(block_q4_K_128) == 80, "block_q4_K_128 must be 80 bytes (16B-aligned)");
+
+struct block_q5_K_128 {
+    uint16_t d;       // FP16 superblock scale
+    uint16_t dmin;    // FP16 superblock min
+    uint8_t sc[4];    // unpacked 6-bit scales for 4 sub-blocks
+    uint8_t m[4];     // unpacked 6-bit mins for 4 sub-blocks
+    uint32_t pad;     // 0 (16-byte aligns qh[16] and qs[64])
+    uint8_t qh[16];   // byte l (0..15): low nibble = sub-blocks 0..3 high bits for elem l; high nibble = elem l+16
+    uint8_t qs[64];   // verbatim half of block_q5_K::qs
+};
+static_assert(sizeof(block_q5_K_128) == 96, "block_q5_K_128 must be 96 bytes (16B-aligned)");
+
+struct block_iq4_xs_128 {
+    uint16_t d;       // FP16 superblock scale
+    uint16_t pad;     // 0
+    int8_t sc[4];     // unpacked signed (ls - 32) in [-32, +31] for 4 sub-blocks
+    uint8_t qs[64];   // verbatim half of block_iq4_xs::qs
+};
+static_assert(sizeof(block_iq4_xs_128) == 72, "block_iq4_xs_128 must be 72 bytes (8B-aligned)");
+
+inline void slice_q4k_to_q4k_128(const uint8_t* src_row, int c0, int c1, uint8_t* dst) {
+    const int hb_start = c0 / 128, hb_end = c1 / 128;
+    for (int hb = hb_start; hb < hb_end; ++hb) {
+        const uint8_t* p = src_row + (size_t) (hb / 2) * 144;
+        const int half = hb & 1;
+        block_q4_K_128 blk{};
+        std::memcpy(&blk.d, p + 0, 2);
+        std::memcpy(&blk.dmin, p + 2, 2);
+        for (int i = 0; i < 4; ++i) scale_min_k4(half * 4 + i, p + 4, blk.sc[i], blk.m[i]);
+        blk.pad = 0;
+        std::memcpy(blk.qs, p + 16 + half * 64, 64);
+        std::memcpy(dst + (size_t) (hb - hb_start) * sizeof(block_q4_K_128), &blk, sizeof(block_q4_K_128));
+    }
+}
+
+inline void slice_q5k_to_q5k_128(const uint8_t* src_row, int c0, int c1, uint8_t* dst) {
+    const int hb_start = c0 / 128, hb_end = c1 / 128;
+    for (int hb = hb_start; hb < hb_end; ++hb) {
+        const uint8_t* p = src_row + (size_t) (hb / 2) * 176;
+        const int half = hb & 1;
+        block_q5_K_128 blk{};
+        std::memcpy(&blk.d, p + 0, 2);
+        std::memcpy(&blk.dmin, p + 2, 2);
+        for (int i = 0; i < 4; ++i) scale_min_k4(half * 4 + i, p + 4, blk.sc[i], blk.m[i]);
+        blk.pad = 0;
+        const uint8_t* src_qh = p + 16;
+        const int sh = half * 4;
+        for (int l = 0; l < 16; ++l) {
+            const uint8_t lo4 = (src_qh[l] >> sh) & 0x0Fu;
+            const uint8_t hi4 = (src_qh[l + 16] >> sh) & 0x0Fu;
+            blk.qh[l] = (uint8_t) (lo4 | (hi4 << 4));
+        }
+        std::memcpy(blk.qs, p + 48 + half * 64, 64);
+        std::memcpy(dst + (size_t) (hb - hb_start) * sizeof(block_q5_K_128), &blk, sizeof(block_q5_K_128));
+    }
+}
+
+inline void slice_iq4xs_to_iq4xs_128(const uint8_t* src_row, int c0, int c1, uint8_t* dst) {
+    const int hb_start = c0 / 128, hb_end = c1 / 128;
+    for (int hb = hb_start; hb < hb_end; ++hb) {
+        const uint8_t* p = src_row + (size_t) (hb / 2) * 136;
+        const int half = hb & 1;
+        uint16_t dh, sh;
+        std::memcpy(&dh, p + 0, 2);
+        std::memcpy(&sh, p + 2, 2);
+        const uint8_t* sl = p + 4;
+        block_iq4_xs_128 blk{};
+        blk.d = dh;
+        blk.pad = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int ib = half * 4 + i;
+            const int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+            blk.sc[i] = (int8_t) (ls - 32);
+        }
+        std::memcpy(blk.qs, p + 8 + half * 64, 64);
+        std::memcpy(dst + (size_t) (hb - hb_start) * sizeof(block_iq4_xs_128), &blk, sizeof(block_iq4_xs_128));
+    }
 }
 
 // Lossless 32-element sub-block slice repackers for unaligned super-block slices (e.g. TP4 ffs=128 on Qwen4):

@@ -105,6 +105,45 @@ template <> struct MmTile<GGML_TYPE_IQ4_XS> {
     }
 };
 
+template <> struct MmTile<T_IQ4_XS_128> {
+    uint32_t hd[2], q[4];
+    int ib;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        ib = (k0 % 128) / 32 + u;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 128) * 72;
+            hd[0] = mq_ld32(b);
+            hd[1] = mq_ld32(b + 4);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) q[l] = mq_ld32(b + 8 + 16 * ib + 4 * l);
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        if (!live) {
+            mq_zero32(sw + r * MM_LD + u * 32);
+            return;
+        }
+        const int ls_s = (int) (int8_t) ((hd[1] >> (8 * ib)) & 0xFFu);
+        const float d = mq_half(hd[0] & 0xFFFFu) * (float) ls_s;
+        float f[32];
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t byte = (q[l] >> (8 * k)) & 0xFFu;
+                f[4 * l + k] = d * (float) kvalues_iq4nl[byte & 0xFu];
+                f[16 + 4 * l + k] = d * (float) kvalues_iq4nl[byte >> 4];
+            }
+        mq_put32(sw + r * MM_LD + u * 32, f);
+    }
+};
+
 __device__ __forceinline__ void mq_signed4(float* y, uint32_t grid, float d, uint32_t signs, int s0) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) y[j] = d * (float) ((grid >> (8 * j)) & 0xFF) * ((signs & kmask_iq2xs[s0 + j]) ? -1.f : 1.f);

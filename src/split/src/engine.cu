@@ -894,10 +894,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
+        const size_t rtr_bytes = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
             b->ring.pk = try_pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
             if (!b->ring.pk) peer_alloc_ok = false;
+        }
+        if (rtr_bytes > 0) {
+            if (peer_on && peer_alloc_ok) {
+                b->ring.rtr_pk = try_pxalloc(rtr_bytes);
+                if (b->ring.rtr_pk) ck(cudaMemset(b->ring.rtr_pk, 0, rtr_bytes), "rtr_pk zero");
+            }
+            if (!b->ring.rtr_pk) b->ring.rtr_pk = hxalloc<uint8_t>(rtr_bytes, card_numa);
         }
         if (peer_on && peer_alloc_ok && (peer_parts & 2)) {
             b->att_ring.in = (unsigned long long*) try_pxalloc(att_ring_words() * sizeof(unsigned long long));
@@ -909,6 +917,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
         }
 #else
+        if (rtr_bytes > 0) b->ring.rtr_pk = hxalloc<uint8_t>(rtr_bytes, card_numa);
         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
 #endif
         b->att_ring.err = b->ring.err;
@@ -921,6 +930,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         pf_peer_ = false;
         for (int c = 0; c < NCARD; ++c) {
             cb_[c]->ring.pk = nullptr;
+            const size_t rtr_b = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
+            if (rtr_b > 0) cb_[c]->ring.rtr_pk = hxalloc<uint8_t>(rtr_b);
             if (peer_parts & 2) cb_[c]->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
         }
     }
@@ -945,6 +956,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         bool all_pk = peer_on;
         for (int d = 0; d < NCARD; ++d) {
             cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
+            cb_[c]->ring.peer_rtr_pk[d] = cb_[d]->ring.rtr_pk;
             if (!cb_[d]->ring.pk) all_pk = false;
         }
         cb_[c]->ring.peer = onehop && all_pk;
@@ -2178,8 +2190,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt && !router_lora;
-    router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16);
+    if (L.router_nr > 0 && lyr >= 0 && lyr < NL && b.ring.rtr_pk != nullptr) {
+        router_route_sharded(L.router, L.router_r0, L.router_nr, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs,
+                             b.ring, (const unsigned*) (ctl + 1), lyr, b.st, plan_in_router ? &w.ec : nullptr,
+                             lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
+    } else {
+        router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
+                     lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16);
+    }
     if (router_lora) {
         strata::kernels::lora_add_f32(b.mixed, *ll->router, b.logits, T, b.lora_h, N, NEXP + 1, b.st);
         route_from_logits(b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
@@ -2194,7 +2212,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             if (l > 0)
                 probe_score(b.topi, b.probe_guess + (size_t) l * MAXT * TOPK, T, w.ec.n_slots ? w.ec.slot_of + (size_t) l * NEXP : nullptr,
                             b.probe_cnt, b.st);
-            if (l + 1 < NL && w.L[(size_t) l + 1].router) {
+            if (l + 1 < NL && w.L[(size_t) l + 1].router && w.L[(size_t) l + 1].router_nr == 0) {
                 gemv_f32(w.L[(size_t) l + 1].router, b.mixed, b.probe_logits, NEXP, N, T, b.st);
                 probe_guess(b.probe_logits, T, b.probe_guess + (size_t) (l + 1) * MAXT * TOPK, b.st);
             }

@@ -70,77 +70,18 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
 }
 
-template <int T, bool BF16W = false>
-__global__ void __launch_bounds__(RR_THREADS) k_router_route(const void* __restrict__ W_raw, const float* __restrict__ x,
-                                                            float* __restrict__ logits, int* __restrict__ topi,
-                                                            float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
-                                                            int* __restrict__ njobs, unsigned* __restrict__ counter,
-                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su) {
-    static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
-    constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
-    const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
-    if ((int) blockIdx.x >= nrr) {
-        shexp_up_block<T>(su, blockIdx.x - nrr);
-        return;
-    }
-    const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp / RR_WPR, half = warp % RR_WPR;
-    const int row = blockIdx.x * RR_ROWS + rw;
-    __shared__ float rsum[T][RR_THREADS / 32];
-    if (row < L) {
-        float4 wv[NC];
-        if constexpr (BF16W) {
-            const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) row * N) + half * NC * 32;
-#pragma unroll
-            for (int i = 0; i < NC; ++i) {
-                const uint2 p = __ldg(w2 + i * 32 + lane);
-                wv[i] = make_float4(
-                    __uint_as_float((p.x & 0xffffu) << 16),
-                    __uint_as_float(p.x & 0xffff0000u),
-                    __uint_as_float((p.y & 0xffffu) << 16),
-                    __uint_as_float(p.y & 0xffff0000u));
-            }
-        } else {
-            const float4* w4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(W_raw) + (size_t) row * N) + half * NC * 32;
-#pragma unroll
-            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
-        }
-        // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
-        // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
-#pragma unroll
-        for (int t = 0; t < T; t += 2) {
-            const bool two = t + 1 < T;
-            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
-            const float4* y4 = two ? x4 + N / 4 : x4;
-            float a = 0.f, c = 0.f;
-#pragma unroll
-            for (int i = 0; i < NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
-                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
-                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
-            }
-            a = wsum(a);
-            c = wsum(c);
-            if (lane == 0) {
-                rsum[t][warp] = a;
-                if (two) rsum[t + 1][warp] = c;
-            }
-        }
-    }
-    __syncthreads();
-    for (int q = e; q < T * RR_ROWS; q += RR_THREADS) {
-        const int t = q / RR_ROWS, r = q % RR_ROWS, lrow = blockIdx.x * RR_ROWS + r;
-        if (lrow < L) logits[(size_t) t * L + lrow] = rsum[t][r * RR_WPR] + rsum[t][r * RR_WPR + 1];
-    }
-    __shared__ bool last;
-    __threadfence();
-    __syncthreads();
-    if (e == 0) last = atomicAdd(counter, 1u) == (unsigned) nrr - 1;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    // top 10 per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
+// Top-K expert selection + O(1) warp-ballot prefix-sum job builder (replaces O(P^2) serial loop),
+// shared by both k_router_route (unsharded) and k_router_route_sharded (row-sharded FP32 + P2P AllGather).
+template <int T>
+__device__ __forceinline__ void router_select_and_build_jobs(const float* __restrict__ logits, int* __restrict__ topi,
+                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
+                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
+                                                             const ExpertCache& ec, int layer, int* list) {
+    constexpr int L = NEXP + 1, P = T * TOPK;
+    const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
+    // top-TOPK per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
     __shared__ int ex[MAXT * TOPK];
-    static_assert(T * TOPK < RR_THREADS, "a thread per pick and one more (the job count) below");
+    static_assert(P < RR_THREADS, "a thread per pick and one more (the job count) below");
 #pragma unroll 1
     for (int t = warp; t < T; t += RR_THREADS / 32) {
         float v[NEXP / 32];
@@ -174,44 +115,124 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const void* __restr
         if (lane < TOPK) topw[t * TOPK + lane] = wk / z;
     }
     __syncthreads();
-    // jobs: one per distinct expert, numbered in the order of each expert's first pick; a pair takes the next slot of
-    // its expert's job (the order of a job's rows does not matter)
-    constexpr int P = T * TOPK;
+    // jobs: one per distinct expert, numbered in the order of each expert's first pick via O(1) warp-ballot prefix sum
     __shared__ int firstpair[NEXP], slots[NEXP], jobof[NEXP];
-    __shared__ unsigned char first[MAXT * TOPK];
+    __shared__ int warp_cnt[RR_THREADS / 32], warp_off[RR_THREADS / 32];
     for (int x2 = e; x2 < NEXP; x2 += RR_THREADS) {
         firstpair[x2] = P;
         slots[x2] = 0;
     }
     __syncthreads();
-    if (e < P) atomicMin(&firstpair[ex[e]], e);
+    const int my_ex = e < P ? ex[e] : 0;
+    if (e < P) atomicMin(&firstpair[my_ex], e);
     __syncthreads();
-    if (e < P) first[e] = firstpair[ex[e]] == e;
+    const bool is_first = (e < P) && (firstpair[my_ex] == e);
+    const unsigned bmask = __ballot_sync(0xffffffffu, is_first);
+    const int in_warp = __popc(bmask & ((1u << lane) - 1u));
+    if (lane == 0) warp_cnt[warp] = __popc(bmask);
     __syncthreads();
-    if (e < P && first[e]) {
-        int j = 0;
-        for (int q = 0; q < e; ++q) j += first[q];
-        jobof[ex[e]] = j;
-        gu[j].w = dn[j].w = ex[e];
+    __shared__ int nj;
+    if (warp == 0) {
+        constexpr int NW = RR_THREADS / 32;
+        int c_val = (lane < NW) ? warp_cnt[lane] : 0;
+        int inc = c_val;
+#pragma unroll
+        for (int o = 1; o < NW; o <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += prev;
+        }
+        if (lane < NW) warp_off[lane] = inc - c_val;
+        if (lane == NW - 1) {
+            njobs[0] = nj = inc;
+            *counter = 0u;
+        }
+    }
+    __syncthreads();
+    if (is_first) {
+        const int j = warp_off[warp] + in_warp;
+        jobof[my_ex] = j;
+        gu[j].w = dn[j].w = my_ex;
     }
     __syncthreads();
     if (e < P) {
-        const int j = jobof[ex[e]], s = atomicAdd(&slots[ex[e]], 1);
+        const int j = jobof[my_ex], s = atomicAdd(&slots[my_ex], 1);
         gu[j].y[s] = e / TOPK;
         gu[j].out[s] = dn[j].y[s] = dn[j].out[s] = e;
     }
     __syncthreads();
-    if (e < P && first[e]) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
-    __shared__ int nj;
-    if (e == P) {
-        int n = 0;
-        for (int q = 0; q < P; ++q) n += first[q];
-        njobs[0] = nj = n;
-        *counter = 0u;
-    }
+    if (is_first) gu[jobof[my_ex]].n = dn[jobof[my_ex]].n = slots[my_ex];
     if (!ec.n_slots) return;
     __syncthreads();
     if (warp == 0) cache_plan(gu, nj, layer, ec, list);
+}
+
+template <int T, bool BF16W = false>
+__global__ void __launch_bounds__(RR_THREADS, 2) k_router_route(const void* __restrict__ W_raw, const float* __restrict__ x,
+                                                            float* __restrict__ logits, int* __restrict__ topi,
+                                                            float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
+                                                            int* __restrict__ njobs, unsigned* __restrict__ counter,
+                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su) {
+    static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
+    constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
+    const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
+    if ((int) blockIdx.x >= nrr) {
+        shexp_up_block<T>(su, blockIdx.x - nrr);
+        return;
+    }
+    const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp / RR_WPR, half = warp % RR_WPR;
+    const int row = blockIdx.x * RR_ROWS + rw;
+    __shared__ float rsum[T][RR_THREADS / 32];
+    if (row < L) {
+        float4 wv[NC];
+        if constexpr (BF16W) {
+            const uint2* w2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) row * N) + half * NC * 32;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                const uint2 p = __ldg(w2 + i * 32 + lane);
+                wv[i] = make_float4(
+                    __uint_as_float((p.x & 0xffffu) << 16),
+                    __uint_as_float(p.x & 0xffff0000u),
+                    __uint_as_float((p.y & 0xffffu) << 16),
+                    __uint_as_float(p.y & 0xffff0000u));
+            }
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(W_raw) + (size_t) row * N) + half * NC * 32;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        }
+#pragma unroll 1
+        for (int t = 0; t < T; t += 2) {
+            const bool two = t + 1 < T;
+            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
+            const float4* y4 = two ? x4 + N / 4 : x4;
+            float a = 0.f, c = 0.f;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+            }
+            a = wsum(a);
+            c = wsum(c);
+            if (lane == 0) {
+                rsum[t][warp] = a;
+                if (two) rsum[t + 1][warp] = c;
+            }
+        }
+    }
+    __syncthreads();
+    for (int q = e; q < T * RR_ROWS; q += RR_THREADS) {
+        const int t = q / RR_ROWS, r = q % RR_ROWS, lrow = blockIdx.x * RR_ROWS + r;
+        if (lrow < L) logits[(size_t) t * L + lrow] = rsum[t][r * RR_WPR] + rsum[t][r * RR_WPR + 1];
+    }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (e == 0) last = atomicAdd(counter, 1u) == (unsigned) nrr - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    router_select_and_build_jobs<T>(logits, topi, topw, gu, dn, njobs, counter, ec, layer, list);
 }
 
 // Branchless 6-bit scale and min extraction for Q4_K sub-block pair (2*jg, 2*jg+1) from the 16-byte header.
@@ -228,8 +249,8 @@ __device__ __forceinline__ void dn_q4k_scale_min_pair(const uint4& hdr, int jg, 
     m1  = (float) (m_pair >> 8);
 }
 
-// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
-template <ggml_type type, int G, int TT>
+// rows of one job: tmp[j] = W row . y[ID_YS ? j : ys[j]] for j < n <= TT, G lanes per row
+template <ggml_type type, int G, int TT, bool ID_YS = false>
 __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
                                          int y_stride, float* tmp) {
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
@@ -248,10 +269,11 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
         const int q_half = sub & 1;         // 0 or 1 (16-byte half of the 32-byte chunk)
         const int q8_off = q_half * 4;      // 4 int32s (16 int8s) per half
         if (live) {
+#pragma unroll 1
             for (int kbx = gl / per_blk; kbx < bpr; kbx += bpi) {
                 const char* blk = wr + (size_t) kbx * blk_bytes;
-                const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-                const uint4 qv  = __ldg(reinterpret_cast<const uint4*>(blk + qs_off + sub * 16));
+                const uint4 hdr = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk));
+                const uint4 qv  = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk + qs_off + sub * 16));
                 const float d    = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
                 const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
                 float sc0, m0, sc1, m1;
@@ -263,7 +285,7 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
                 uint32_t u2_lo = qv.z & 0x0F0F0F0Fu, u2_hi = (qv.z >> 4) & 0x0F0F0F0Fu;
                 uint32_t u3_lo = qv.w & 0x0F0F0F0Fu, u3_hi = (qv.w >> 4) & 0x0F0F0F0Fu;
                 if constexpr (IS_Q5) {
-                    const uint4 hv = __ldg(reinterpret_cast<const uint4*>(blk + 16 + q_half * 16));
+                    const uint4 hv = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk + 16 + q_half * 16));
                     const int sh_lo = 2 * jg, sh_hi = 2 * jg + 1;
                     u0_lo |= ((hv.x >> sh_lo) & 0x01010101u) << 4;
                     u0_hi |= ((hv.x >> sh_hi) & 0x01010101u) << 4;
@@ -281,8 +303,9 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
                 const int kby = kbx * 8 + jg * 2;
 #pragma unroll
                 for (int j = 0; j < TT; ++j) {
-                    if (j >= n) break;
-                    const block_q8_1* yb = y + (size_t) ys[j] * y_stride + kby;
+                    if constexpr (TT > 1) { if (j >= n) break; }
+                    const int yrow = ID_YS ? j : ys[j];
+                    const block_q8_1* yb = y + (size_t) yrow * y_stride + kby;
                     const int* a0 = reinterpret_cast<const int*>(yb[0].qs) + q8_off;
                     const int* a1 = reinterpret_cast<const int*>(yb[1].qs) + q8_off;
                     const int al0 = a0[0], al1 = a0[1], al2 = a0[2], al3 = a0[3];
@@ -319,7 +342,7 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
         if (live) {
             if constexpr (type == GGML_TYPE_Q8_0) {
                 // Hoist block_q8_0 weight loads (scale + 2x int32 packed int8) once across all j < n rows of the job (0-ULP bit-exact).
-#pragma unroll 2
+#pragma unroll 1
                 for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
                     const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
                     const block_q8_0* bx = reinterpret_cast<const block_q8_0*>(wr) + kbx;
@@ -329,7 +352,8 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
 #pragma unroll
                     for (int j = 0; j < TT; ++j)
                         if (j < n) {
-                            const block_q8_1* by = y + (size_t) ys[j] * y_stride + kby;
+                            const int yrow = ID_YS ? j : ys[j];
+                            const block_q8_1* by = y + (size_t) yrow * y_stride + kby;
                             const int u0 = get_int_b4(by->qs, kqs + 0);
                             const int u1 = get_int_b4(by->qs, kqs + 1);
                             int sumi = ggml_cuda_dp4a(v0, u0, 0);
@@ -338,12 +362,15 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
                         }
                 }
             } else {
-#pragma unroll 8
+#pragma unroll 1
                 for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
                     const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
 #pragma unroll
                     for (int j = 0; j < TT; ++j)
-                        if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+                        if (j < n) {
+                            const int yrow = ID_YS ? j : ys[j];
+                            tmp[j] += vdot<type>(wr, y + (size_t) yrow * y_stride + kby, kbx, kqs);
+                        }
                 }
             }
         }
@@ -386,7 +413,7 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
 
 // gate|up: rows [0, 2 * ffs) of each job [0, *njobs)
 template <ggml_type TA, int G, int TT>
-__global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_moe_gu(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                        const block_q8_1* __restrict__ y, float* __restrict__ out) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
@@ -396,9 +423,21 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
     const int row = blockIdx.x * (MMVQ_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    constexpr bool HOISTED = (TA == GGML_TYPE_Q4_K || TA == GGML_TYPE_Q5_K || TA == GGML_TYPE_Q8_0);
+    if constexpr (!HOISTED && TT > 4) {
+#pragma unroll 1
+        for (int b0 = 0; b0 < jb.n; b0 += 4) {
+            const int nb = min(4, jb.n - b0);
+            float tmp[4] = {};
+            job_rows<TA, G, 4>(wr, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
+            job_store<G, 4>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
+        }
+    } else {
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    }
 }
 
 // down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
@@ -424,27 +463,28 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
 
-// PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
-// extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
+// PRE: the pairs' h made by k_moe_h or fused gu (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own.
+// Uses dynamic SMEM for hq (T * nb * 36 B = 144 B at T=1, ffs=128 vs 8,080 B static) + optional dn_part when nb != 4.
 template <ggml_type TA, bool PRE>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const float* __restrict__ gu, float* __restrict__ out,
-                                                        const block_q8_1* __restrict__ hq_in = nullptr) {
+                                                        int T_cap, const block_q8_1* __restrict__ hq_in = nullptr) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
-    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
+    extern __shared__ char dn_smem[];
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
+    block_q8_1* hq = reinterpret_cast<block_q8_1*>(dn_smem);
+    const size_t hq_bytes = ((size_t) T_cap * nb * sizeof(block_q8_1) + 15u) & ~15u;
+    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_smem + hq_bytes);
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
         for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
             const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
             const block_q8_1* src = hq_in ? (hq_in + (size_t) jb.y[j] * nb + b) : &g_moe_hq[jb.y[j]][b];
-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(src)[q % 9];
+            reinterpret_cast<int*>(&hq[j * nb + b])[q % 9] = reinterpret_cast<const int*>(src)[q % 9];
         }
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -454,8 +494,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
-            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            hq[j * nb + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq[j * nb + b].ds = make_half2(__float2half(d), __float2half(sm));
         }
     }
     __syncthreads();
@@ -467,9 +507,6 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         // Zero dn_part smem, zero second __syncthreads(), exact ((p0+p1)+p2)+p3 summation order (0-ULP bit-exact).
         const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
         if constexpr (TA == GGML_TYPE_Q4_1) {
-            // Hoist the 20-byte block_q4_1 (half2 dm + 4 int32 nibble words = 5 regs) once across all j < n rows.
-            // Eliminates n x weight reloads, 2x dm loads, 2x __hmul2, and 16 dead Q5_1 bit-shifts/block, while keeping
-            // the exact 2-half FP32 accumulation of vec_dot_q4_1_q8_1 (0-ULP bit-exact with unit_dot<Q4_1/Q5_1>).
             half2 dm4 = make_half2(__ushort_as_half(0), __ushort_as_half(0));
             int w0 = 0, w1 = 0, w2 = 0, w3 = 0;
             if (live) {
@@ -483,7 +520,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             for (int j = 0; j < n; ++j) {
                 float p = 0.f;
                 if (live) {
-                    const block_q8_1* by = &hq[j][u];
+                    const block_q8_1* by = &hq[j * 4 + u];
                     int sumi0 = 0;
                     sumi0 = ggml_cuda_dp4a((w0 >> 0) & 0x0F0F0F0F, get_int_b4(by->qs, 0), sumi0);
                     sumi0 = ggml_cuda_dp4a((w0 >> 4) & 0x0F0F0F0F, get_int_b4(by->qs, 4), sumi0);
@@ -513,9 +550,6 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
                 if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
             }
         } else if constexpr (TA == GGML_TYPE_Q5_1) {
-            // Hoist and pre-unpack the 24-byte block_q5_1 (half2 dm + 8 unpacked 5-bit int32 words) once across all j < n rows.
-            // Eliminates n x weight reloads, 2x dm loads, 2x __hmul2, and 40 bit-shifts/masks per row, while keeping
-            // the exact 2-half FP32 accumulation of vec_dot_q5_1_q8_1 (0-ULP bit-exact with unit_dot<Q5_1>).
             half2 dm5 = make_half2(__ushort_as_half(0), __ushort_as_half(0));
             int v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0;
             if (live) {
@@ -542,7 +576,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             for (int j = 0; j < n; ++j) {
                 float p = 0.f;
                 if (live) {
-                    const block_q8_1* by = &hq[j][u];
+                    const block_q8_1* by = &hq[j * 4 + u];
                     int sumi0 = 0;
                     sumi0 = ggml_cuda_dp4a(v0, get_int_b4(by->qs, 0), sumi0);
                     sumi0 = ggml_cuda_dp4a(v1, get_int_b4(by->qs, 4), sumi0);
@@ -573,7 +607,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             }
         } else {
             for (int j = 0; j < n; ++j) {
-                const float p = live ? unit_dot<TA, DN_U>(wr, u, hq[j]) : 0.f;
+                const float p = live ? unit_dot<TA, DN_U>(wr, u, &hq[j * 4]) : 0.f;
                 const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
                 const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
                 const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
@@ -583,7 +617,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     } else {
         if (live) {
             const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
-            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, &hq[j * nb]);
         }
         __syncthreads();
         for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
@@ -594,6 +628,323 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             out[(size_t) jb.out[j] * w.nrows + orow] = s;
         }
     }
+}
+
+// 0-ULP bit-exact 128-element half-superblock dot helper (4 lanes per row: u = 0..3):
+// Exact FP32 d * sc * d8 math (zero FP16 sub-block rounding or subnormal flush; 0-ULP identical to unsplit Q4_K/Q5_K/IQ4_XS).
+template <int TYPE128>
+__device__ __forceinline__ float dot_blk128_lane(const char* blk, int u, const block_q8_1* hq_row) {
+    if constexpr (TYPE128 == T_Q4_K_128 || TYPE128 == T_Q5_K_128) {
+        constexpr bool IS_Q5 = (TYPE128 == T_Q5_K_128);
+        constexpr size_t qs_off = IS_Q5 ? 32u : 16u;
+        const int jg = u >> 1, q_half = u & 1, q8_off = q_half * 4;
+        const uint4 hdr = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk));
+        const uint4 qv  = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk + qs_off + u * 16));
+        const float d    = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+        const float sc0 = (float) ((hdr.y >> (16 * jg)) & 0xFFu);
+        const float sc1 = (float) ((hdr.y >> (16 * jg + 8)) & 0xFFu);
+        const float m0  = (float) ((hdr.z >> (16 * jg)) & 0xFFu);
+        const float m1  = (float) ((hdr.z >> (16 * jg + 8)) & 0xFFu);
+        const float d_sc0 = d * sc0, d_sc1 = d * sc1;
+        const float dm_m0 = dmin * m0, dm_m1 = dmin * m1;
+        uint32_t u0_lo = qv.x & 0x0F0F0F0Fu, u0_hi = (qv.x >> 4) & 0x0F0F0F0Fu;
+        uint32_t u1_lo = qv.y & 0x0F0F0F0Fu, u1_hi = (qv.y >> 4) & 0x0F0F0F0Fu;
+        uint32_t u2_lo = qv.z & 0x0F0F0F0Fu, u2_hi = (qv.z >> 4) & 0x0F0F0F0Fu;
+        uint32_t u3_lo = qv.w & 0x0F0F0F0Fu, u3_hi = (qv.w >> 4) & 0x0F0F0F0Fu;
+        if constexpr (IS_Q5) {
+            const uint4 hv = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(blk + 16));
+            const int sh_lo = q_half * 4 + 2 * jg, sh_hi = sh_lo + 1;
+            u0_lo |= ((hv.x >> sh_lo) & 0x01010101u) << 4;
+            u0_hi |= ((hv.x >> sh_hi) & 0x01010101u) << 4;
+            u1_lo |= ((hv.y >> sh_lo) & 0x01010101u) << 4;
+            u1_hi |= ((hv.y >> sh_hi) & 0x01010101u) << 4;
+            u2_lo |= ((hv.z >> sh_lo) & 0x01010101u) << 4;
+            u2_hi |= ((hv.z >> sh_hi) & 0x01010101u) << 4;
+            u3_lo |= ((hv.w >> sh_lo) & 0x01010101u) << 4;
+            u3_hi |= ((hv.w >> sh_hi) & 0x01010101u) << 4;
+        }
+        const block_q8_1* yb = hq_row + 2 * jg;
+        const int* a0 = reinterpret_cast<const int*>(yb[0].qs) + q8_off;
+        const int* a1 = reinterpret_cast<const int*>(yb[1].qs) + q8_off;
+        const int al0 = a0[0], al1 = a0[1], al2 = a0[2], al3 = a0[3];
+        const int ah0 = a1[0], ah1 = a1[1], ah2 = a1[2], ah3 = a1[3];
+        int dl = ggml_cuda_dp4a((int) u0_lo, al0, 0);
+        dl = ggml_cuda_dp4a((int) u1_lo, al1, dl);
+        dl = ggml_cuda_dp4a((int) u2_lo, al2, dl);
+        dl = ggml_cuda_dp4a((int) u3_lo, al3, dl);
+        int dh = ggml_cuda_dp4a((int) u0_hi, ah0, 0);
+        dh = ggml_cuda_dp4a((int) u1_hi, ah1, dh);
+        dh = ggml_cuda_dp4a((int) u2_hi, ah2, dh);
+        dh = ggml_cuda_dp4a((int) u3_hi, ah3, dh);
+        int sl = ggml_cuda_dp4a(0x01010101, al0, 0);
+        sl = ggml_cuda_dp4a(0x01010101, al1, sl);
+        sl = ggml_cuda_dp4a(0x01010101, al2, sl);
+        sl = ggml_cuda_dp4a(0x01010101, al3, sl);
+        int sh = ggml_cuda_dp4a(0x01010101, ah0, 0);
+        sh = ggml_cuda_dp4a(0x01010101, ah1, sh);
+        sh = ggml_cuda_dp4a(0x01010101, ah2, sh);
+        sh = ggml_cuda_dp4a(0x01010101, ah3, sh);
+        const float d8l = __low2float(yb[0].ds), d8h = __low2float(yb[1].ds);
+        return d8l * (d_sc0 * (float) dl - dm_m0 * (float) sl) + d8h * (d_sc1 * (float) dh - dm_m1 * (float) sh);
+    } else {
+        // T_IQ4_XS_128: 72 B (8-byte aligned) = {uint16_t d, uint16_t pad, int8_t sc[4], uint8_t qs[64]}
+        const uint2 hdr = __ldg(reinterpret_cast<const uint2*>(blk));
+        const float d = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
+        const int ls_s = (int) (int8_t) ((hdr.y >> (8 * u)) & 0xFFu);
+        const float dl = d * (float) ls_s;
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(blk + 8 + u * 16);
+        const block_q8_1* by = hq_row + u;
+        int sumi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v = get_int_from_table_16((int) __ldg(qp + k), kvalues_iq4nl);
+            sumi = ggml_cuda_dp4a(v.x, get_int_b4(by->qs, k + 0), sumi);
+            sumi = ggml_cuda_dp4a(v.y, get_int_b4(by->qs, k + 4), sumi);
+        }
+        return (dl * __low2float(by->ds)) * (float) sumi;
+    }
+}
+
+// 0-ULP down kernel for 128-element half-superblocks (T_Q4_K_128, T_Q5_K_128, T_IQ4_XS_128).
+// Uses dynamic SMEM for hq (144 B at T=1, ffs=128!), hoists weights across all j < n tokens when ffs == 128, 0 B STACK.
+template <int TYPE128, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                             const float* __restrict__ gu, float* __restrict__ out,
+                                                             const block_q8_1* __restrict__ hq_in = nullptr) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
+    if constexpr (PRE) {
+        static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
+        for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
+            const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
+            const block_q8_1* src = hq_in ? (hq_in + (size_t) jb.y[j] * nb + b) : &g_moe_hq[jb.y[j]][b];
+            reinterpret_cast<int*>(&hq_dyn[j * nb + b])[q % 9] = reinterpret_cast<const int*>(src)[q % 9];
+        }
+    } else {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+            const int j = q / nb, b = q % nb;
+            const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
+            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float d = amax / 127.0f;
+            hq_dyn[j * nb + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq_dyn[j * nb + b].ds = make_half2(__float2half(d), __float2half(sm));
+        }
+    }
+    __syncthreads();
+    constexpr int RPB = DN_THREADS / 4;   // 64 rows per CTA, 4 adjacent lanes per row
+    const int r = threadIdx.x >> 2, u = threadIdx.x & 3;
+    const int row = (int) blockIdx.x * RPB + r;
+    const bool live = row < w.nrows;
+    const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
+    constexpr size_t blk_bytes = (TYPE128 == T_Q4_K_128) ? 80u : (TYPE128 == T_Q5_K_128 ? 96u : 72u);
+
+    if (nb == 4) {
+        // Hot TP4 ffs == 128 path: hoist the entire 128-element half-superblock once across all j < n tokens!
+        if constexpr (TYPE128 == T_Q4_K_128 || TYPE128 == T_Q5_K_128) {
+            constexpr bool IS_Q5 = (TYPE128 == T_Q5_K_128);
+            constexpr size_t qs_off = IS_Q5 ? 32u : 16u;
+            const int jg = u >> 1, q_half = u & 1, q8_off = q_half * 4;
+            float d_sc0 = 0.f, d_sc1 = 0.f, dm_m0 = 0.f, dm_m1 = 0.f;
+            int q0_lo = 0, q0_hi = 0, q1_lo = 0, q1_hi = 0, q2_lo = 0, q2_hi = 0, q3_lo = 0, q3_hi = 0;
+            if (live) {
+                const uint4 hdr = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(wr));
+                const uint4 qv  = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(wr + qs_off + u * 16));
+                const float d    = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
+                const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+                d_sc0 = d    * (float) ((hdr.y >> (16 * jg)) & 0xFFu);
+                d_sc1 = d    * (float) ((hdr.y >> (16 * jg + 8)) & 0xFFu);
+                dm_m0 = dmin * (float) ((hdr.z >> (16 * jg)) & 0xFFu);
+                dm_m1 = dmin * (float) ((hdr.z >> (16 * jg + 8)) & 0xFFu);
+                uint32_t u0_lo = qv.x & 0x0F0F0F0Fu, u0_hi = (qv.x >> 4) & 0x0F0F0F0Fu;
+                uint32_t u1_lo = qv.y & 0x0F0F0F0Fu, u1_hi = (qv.y >> 4) & 0x0F0F0F0Fu;
+                uint32_t u2_lo = qv.z & 0x0F0F0F0Fu, u2_hi = (qv.z >> 4) & 0x0F0F0F0Fu;
+                uint32_t u3_lo = qv.w & 0x0F0F0F0Fu, u3_hi = (qv.w >> 4) & 0x0F0F0F0Fu;
+                if constexpr (IS_Q5) {
+                    const uint4 hv = fnx_ldg_evict_u4(reinterpret_cast<const uint4*>(wr + 16));
+                    const int sh_lo = q_half * 4 + 2 * jg, sh_hi = sh_lo + 1;
+                    u0_lo |= ((hv.x >> sh_lo) & 0x01010101u) << 4;
+                    u0_hi |= ((hv.x >> sh_hi) & 0x01010101u) << 4;
+                    u1_lo |= ((hv.y >> sh_lo) & 0x01010101u) << 4;
+                    u1_hi |= ((hv.y >> sh_hi) & 0x01010101u) << 4;
+                    u2_lo |= ((hv.z >> sh_lo) & 0x01010101u) << 4;
+                    u2_hi |= ((hv.z >> sh_hi) & 0x01010101u) << 4;
+                    u3_lo |= ((hv.w >> sh_lo) & 0x01010101u) << 4;
+                    u3_hi |= ((hv.w >> sh_hi) & 0x01010101u) << 4;
+                }
+                q0_lo = (int) u0_lo; q0_hi = (int) u0_hi;
+                q1_lo = (int) u1_lo; q1_hi = (int) u1_hi;
+                q2_lo = (int) u2_lo; q2_hi = (int) u2_hi;
+                q3_lo = (int) u3_lo; q3_hi = (int) u3_hi;
+            }
+            for (int j = 0; j < n; ++j) {
+                float p = 0.f;
+                if (live) {
+                    const block_q8_1* yb = &hq_dyn[j * 4 + 2 * jg];
+                    const int* a0 = reinterpret_cast<const int*>(yb[0].qs) + q8_off;
+                    const int* a1 = reinterpret_cast<const int*>(yb[1].qs) + q8_off;
+                    const int al0 = a0[0], al1 = a0[1], al2 = a0[2], al3 = a0[3];
+                    const int ah0 = a1[0], ah1 = a1[1], ah2 = a1[2], ah3 = a1[3];
+                    int dl = ggml_cuda_dp4a(q0_lo, al0, 0);
+                    dl = ggml_cuda_dp4a(q1_lo, al1, dl);
+                    dl = ggml_cuda_dp4a(q2_lo, al2, dl);
+                    dl = ggml_cuda_dp4a(q3_lo, al3, dl);
+                    int dh = ggml_cuda_dp4a(q0_hi, ah0, 0);
+                    dh = ggml_cuda_dp4a(q1_hi, ah1, dh);
+                    dh = ggml_cuda_dp4a(q2_hi, ah2, dh);
+                    dh = ggml_cuda_dp4a(q3_hi, ah3, dh);
+                    int sl = ggml_cuda_dp4a(0x01010101, al0, 0);
+                    sl = ggml_cuda_dp4a(0x01010101, al1, sl);
+                    sl = ggml_cuda_dp4a(0x01010101, al2, sl);
+                    sl = ggml_cuda_dp4a(0x01010101, al3, sl);
+                    int sh = ggml_cuda_dp4a(0x01010101, ah0, 0);
+                    sh = ggml_cuda_dp4a(0x01010101, ah1, sh);
+                    sh = ggml_cuda_dp4a(0x01010101, ah2, sh);
+                    sh = ggml_cuda_dp4a(0x01010101, ah3, sh);
+                    const float d8l = __low2float(yb[0].ds), d8h = __low2float(yb[1].ds);
+                    p = d8l * (d_sc0 * (float) dl - dm_m0 * (float) sl) + d8h * (d_sc1 * (float) dh - dm_m1 * (float) sh);
+                }
+                const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+                const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+                const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+                if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+            }
+        } else {
+            // T_IQ4_XS_128 hoisted path: unpack 4x uint32 via kvalues_iq4nl once across all j < n tokens
+            float dl = 0.f;
+            int v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0;
+            if (live) {
+                const uint2 hdr = __ldg(reinterpret_cast<const uint2*>(wr));
+                dl = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu))) * (float) (int8_t) ((hdr.y >> (8 * u)) & 0xFFu);
+                const uint32_t* qp = reinterpret_cast<const uint32_t*>(wr + 8 + u * 16);
+                const int2 t0 = get_int_from_table_16((int) __ldg(qp + 0), kvalues_iq4nl);
+                const int2 t1 = get_int_from_table_16((int) __ldg(qp + 1), kvalues_iq4nl);
+                const int2 t2 = get_int_from_table_16((int) __ldg(qp + 2), kvalues_iq4nl);
+                const int2 t3 = get_int_from_table_16((int) __ldg(qp + 3), kvalues_iq4nl);
+                v0 = t0.x; v4 = t0.y;
+                v1 = t1.x; v5 = t1.y;
+                v2 = t2.x; v6 = t2.y;
+                v3 = t3.x; v7 = t3.y;
+            }
+            for (int j = 0; j < n; ++j) {
+                float p = 0.f;
+                if (live) {
+                    const block_q8_1* by = &hq_dyn[j * 4 + u];
+                    int sumi = ggml_cuda_dp4a(v0, get_int_b4(by->qs, 0), 0);
+                    sumi = ggml_cuda_dp4a(v4, get_int_b4(by->qs, 4), sumi);
+                    sumi = ggml_cuda_dp4a(v1, get_int_b4(by->qs, 1), sumi);
+                    sumi = ggml_cuda_dp4a(v5, get_int_b4(by->qs, 5), sumi);
+                    sumi = ggml_cuda_dp4a(v2, get_int_b4(by->qs, 2), sumi);
+                    sumi = ggml_cuda_dp4a(v6, get_int_b4(by->qs, 6), sumi);
+                    sumi = ggml_cuda_dp4a(v3, get_int_b4(by->qs, 3), sumi);
+                    sumi = ggml_cuda_dp4a(v7, get_int_b4(by->qs, 7), sumi);
+                    p = (dl * __low2float(by->ds)) * (float) sumi;
+                }
+                const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+                const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+                const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+                if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+            }
+        }
+        return;
+    }
+    // Multi-block (ffs = 256, 384, ...): loop over 128-element half-superblocks cleanly with 0 B STACK
+    const int nb128 = ffs / 128;
+    for (int j = 0; j < n; ++j) {
+        float p = 0.f;
+        if (live) {
+            for (int b128 = 0; b128 < nb128; ++b128)
+                p += dot_blk128_lane<TYPE128>(wr + (size_t) b128 * blk_bytes, u, &hq_dyn[j * nb + b128 * 4]);
+        }
+        const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+        const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+        const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+        if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+    }
+}
+
+template <int TYPE128>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_big_128(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
+                                                                 const float* __restrict__ gu, float* __restrict__ out) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ BigJob jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    load_bigjob(jb, jobs + ji);
+    const int ffs = w.ncols, nb = ffs / DN_U, nb128 = ffs / 128;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    constexpr int RPB = DN_THREADS / 4, BIG_TC = 4;
+    const int r = threadIdx.x >> 2, u = threadIdx.x & 3;
+    const int row = (int) blockIdx.x * RPB + r;
+    const bool live = row < w.nrows;
+    const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
+    constexpr size_t blk_bytes = (TYPE128 == T_Q4_K_128) ? 80u : (TYPE128 == T_Q5_K_128 ? 96u : 72u);
+#pragma unroll 1
+    for (int b0 = 0; b0 < jb.n; b0 += BIG_TC) {
+        const int n = min(BIG_TC, jb.n - b0);
+        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+            const int j = q / nb, b = q % nb;
+            const float* g = gu + (size_t) jb.y[b0 + j] * 2 * ffs;
+            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float d = amax / 127.0f;
+            hq_dyn[j * nb + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq_dyn[j * nb + b].ds = make_half2(__float2half(d), __float2half(sm));
+        }
+        __syncthreads();
+        for (int j = 0; j < n; ++j) {
+            float p = 0.f;
+            if (live) {
+                for (int b128 = 0; b128 < nb128; ++b128)
+                    p += dot_blk128_lane<TYPE128>(wr + (size_t) b128 * blk_bytes, u, &hq_dyn[j * nb + b128 * 4]);
+            }
+            const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+            const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+            const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+            if (live && u == 0) out[(size_t) jb.out[b0 + j] * w.nrows + row] = ((p + p1) + p2) + p3;
+        }
+        __syncthreads();
+    }
+}
+
+template <int TYPE128>
+void moe_down_128_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
+                         cudaStream_t s, int T, bool pre_hq) {
+    if (w.ncols % 128 != 0 || w.ncols / DN_U > DN_MAXB)
+        throw std::runtime_error("moe_down_128: shape must be a multiple of 128");
+    const int nb = w.ncols / DN_U;
+    constexpr int RPB = DN_THREADS / 4;
+    const dim3 grid((w.nrows + RPB - 1) / RPB, njobs_max);
+    const size_t smem = (size_t) T * nb * sizeof(block_q8_1);
+    if (pre_hq) {
+        if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down_128: more pairs than g_moe_hq holds");
+        k_moe_down_128<TYPE128, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, (const block_q8_1*) in);
+    } else if (T >= 8) {
+        if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down_128: more pairs than g_moe_hq holds");
+        k_moe_h<<<(njobs_max * nb + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+        k_moe_down_128<TYPE128, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+    } else {
+        k_moe_down_128<TYPE128, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+    }
+}
+
+template <int TYPE128>
+void moe_down_big_128_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, float* out,
+                             cudaStream_t s) {
+    if (w.ncols % 128 != 0 || w.ncols / DN_U > DN_MAXB)
+        throw std::runtime_error("moe_down_big_128: shape must be a multiple of 128");
+    const int nb = w.ncols / DN_U;
+    constexpr int RPB = DN_THREADS / 4;
+    const dim3 grid((w.nrows + RPB - 1) / RPB, njobs_cap);
+    const size_t smem = (size_t) 4 * nb * sizeof(block_q8_1);
+    k_moe_down_big_128<TYPE128><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
 }
 
 template <ggml_type type> constexpr int per_block_of() { return ggml_cuda_type_traits<type>::qi / vdr_of<type>(); }
@@ -612,9 +963,9 @@ template <ggml_type TA> int moe_g(int ncols) {
     return G;
 }
 
-// k_moe_gu for BigJobs: the job's pairs MAXT at a time through the row
+// k_moe_gu for BigJobs: processes 4 pairs per pass so tmp[4] stays 100% in registers (0 B STACK across all types).
 template <ggml_type TA, int G>
-__global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu_big(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
+__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_moe_gu_big(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                            const block_q8_1* __restrict__ y, float* __restrict__ out) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
@@ -623,12 +974,14 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu_big(MoeW w, const BigJo
     const int row = blockIdx.x * (MMVQ_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    constexpr int BIG_TC = 4;
 #pragma unroll 1
-    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
-        const int nb = min(MAXT, jb.n - b0);
-        float tmp[MAXT] = {};
-        job_rows<TA, G, MAXT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
-        job_store<G>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
+    for (int b0 = 0; b0 < jb.n; b0 += BIG_TC) {
+        const int nb = min(BIG_TC, jb.n - b0);
+        float tmp[BIG_TC] = {};
+        job_rows<TA, G, BIG_TC>(wr, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
+        job_store<G, BIG_TC>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
     }
 }
 
@@ -675,15 +1028,14 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
 }
 
 // down for 256-value super-block types (Q4_K, Q5_K, IQ4_XS, etc., e.g. Qwen4 TP2 ffs=256):
-// quantizes each job's silu(gate)*up into shared memory hq (or loads pre-quantized g_moe_hq when PRE),
-// then runs G = per_block_of<TA>() lanes per row via job_rows.
+// uses dynamic SMEM for hq (T * nb * 36 B = 288 B at T=1 vs 6,912 B static) and ID_YS=true (0 B STACK).
 template <ggml_type TA, int G, int TT, bool PRE = false>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                               const float* __restrict__ gu, float* __restrict__ out) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    extern __shared__ block_q8_1 hq_dyn[];
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
@@ -692,7 +1044,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job*
         const block_q8_1* hq_in = reinterpret_cast<const block_q8_1*>(gu);
         for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
             const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(hq_in + (size_t) jb.y[j] * nb + b)[q % 9];
+            reinterpret_cast<int*>(&hq_dyn[j * nb + b])[q % 9] = reinterpret_cast<const int*>(hq_in + (size_t) jb.y[j] * nb + b)[q % 9];
         }
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -702,20 +1054,29 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job*
             const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
-            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            hq_dyn[j * nb + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq_dyn[j * nb + b].ds = make_half2(__float2half(d), __float2half(sm));
         }
     }
     __syncthreads();
     const int row = blockIdx.x * (DN_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
-    int id_ys[TT];
-#pragma unroll
-    for (int j = 0; j < TT; ++j) id_ys[j] = j;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, ffs, n, &hq[0][0], id_ys, DN_MAXB, tmp);
-    job_store<G, TT>(tmp, n, live, row, jb.out, out, w.nrows);
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    constexpr bool HOISTED = (TA == GGML_TYPE_Q4_K || TA == GGML_TYPE_Q5_K || TA == GGML_TYPE_Q8_0);
+    if constexpr (!HOISTED && TT > 4) {
+#pragma unroll 1
+        for (int b0 = 0; b0 < n; b0 += 4) {
+            const int cnt = min(4, n - b0);
+            float tmp[4] = {};
+            job_rows<TA, G, 4, true>(wr, live, ffs, cnt, &hq_dyn[b0 * nb], nullptr, nb, tmp);
+            job_store<G, 4>(tmp, cnt, live, row, jb.out + b0, out, w.nrows);
+        }
+    } else {
+        float tmp[TT] = {};
+        job_rows<TA, G, TT, true>(wr, live, ffs, n, hq_dyn, nullptr, nb, tmp);
+        job_store<G, TT>(tmp, n, live, row, jb.out, out, w.nrows);
+    }
 }
 
 template <ggml_type TA, int G>
@@ -724,31 +1085,29 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big_q256(MoeW w, const 
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ BigJob jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    extern __shared__ block_q8_1 hq_dyn[];
     load_bigjob(jb, jobs + ji);
     const int ffs = w.ncols, nb = ffs / DN_U, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * (DN_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
-    int id_ys[MAXT];
-#pragma unroll
-    for (int j = 0; j < MAXT; ++j) id_ys[j] = j;
+    constexpr int BIG_TC = 4;
 #pragma unroll 1
-    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
-        const int n = min(MAXT, jb.n - b0);
+    for (int b0 = 0; b0 < jb.n; b0 += BIG_TC) {
+        const int n = min(BIG_TC, jb.n - b0);
         for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
             const int j = q / nb, b = q % nb;
             const float* g = gu + (size_t) jb.y[b0 + j] * 2 * ffs;
             const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
-            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            hq_dyn[j * nb + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq_dyn[j * nb + b].ds = make_half2(__float2half(d), __float2half(sm));
         }
         __syncthreads();
-        float tmp[MAXT] = {};
-        job_rows<TA, G, MAXT>(wr, live, ffs, n, &hq[0][0], id_ys, DN_MAXB, tmp);
-        job_store<G>(tmp, n, live, row, jb.out + b0, out, w.nrows);
+        float tmp[BIG_TC] = {};
+        job_rows<TA, G, BIG_TC, true>(wr, live, ffs, n, hq_dyn, nullptr, nb, tmp);
+        job_store<G, BIG_TC>(tmp, n, live, row, jb.out + b0, out, w.nrows);
         __syncthreads();
     }
 }
@@ -766,8 +1125,10 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
             constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = down_q256_g<TA>();
             if (w.ncols % qk != 0 || w.ncols / DN_U > DN_MAXB)
                 throw std::runtime_error("moe_down: 256-block shape does not fit");
+            const int nb = w.ncols / DN_U;
+            const size_t smem = (size_t) 4 * nb * sizeof(block_q8_1);
             const dim3 grid((w.nrows + DN_THREADS / G - 1) / (DN_THREADS / G), njobs_cap);
-            k_moe_down_big_q256<TA, G><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+            k_moe_down_big_q256<TA, G><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         }
         return;
     }
@@ -809,21 +1170,18 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
     }
 }
 
-// gate|up with the shared expert's swiglu and down as extra rows of blocks (the other expert types' version of k_moe_gu_q4k's sd rows): 256-thread blocks (the shared
-// expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so every row sums its terms in the same order and the answers are the same bits.
-// FUSE_ACT: each CTA computes 32 paired gate+up rows (one Q8_1 block b = blockIdx.x), applies silu(gate)*up, and writes g_moe_hq[jb.out[j]][b] directly (0-ULP bit-exact).
+// Decoupled gate|up for non-Q4_K types (shexp_down runs in its own zero-spill standalone launch: zero ABI stack spills,
+// zero ~10 KB dead SMEM). FUSE_ACT: each CTA computes 32 paired gate+up rows, applies silu(gate)*up, and writes block_q8_1.
 template <ggml_type TA, int G, int TT, bool FUSE_ACT = false>
-__global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
-    if ((int) blockIdx.y < sd_rows) {
-        shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
-        return;
-    }
-    const int ji = blockIdx.y - sd_rows;
+__global__ void __launch_bounds__(Q8S_THREADS, 2) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                            const block_q8_1* __restrict__ y, float* __restrict__ out) {
+    const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
+    constexpr bool HOISTED = (TA == GGML_TYPE_Q4_K || TA == GGML_TYPE_Q5_K || TA == GGML_TYPE_Q8_0);
+    constexpr int CHUNK = HOISTED ? 8 : 4;
     if constexpr (FUSE_ACT) {
         static_assert(Q8S_THREADS / G == 8 && G == 32, "fused gu_sd expects 8 warps x 32 lanes per block");
         __shared__ float h_sh[TT][32];
@@ -837,15 +1195,33 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
 #pragma unroll 1
             for (int pass = 0; pass < 2; ++pass) {
                 const int row = pass * ffs + b * 32 + r32;
-                float tmp[TT] = {};
-                job_rows<TA, G, TT>(exp_base + (size_t) row * w.row_a, true, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+                const char* wr = exp_base + (size_t) row * w.row_a;
+                if constexpr (TT > CHUNK) {
+#pragma unroll 1
+                    for (int b0 = 0; b0 < jb.n; b0 += CHUNK) {
+                        const int nb = min(CHUNK, jb.n - b0);
+                        float tmp[CHUNK] = {};
+                        job_rows<TA, G, CHUNK>(wr, true, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
 #pragma unroll
-                for (int j = 0; j < TT; ++j) {
-                    if (j >= jb.n) break;
-                    float v = tmp[j];
+                        for (int j = 0; j < CHUNK; ++j) {
+                            if (j >= nb) break;
+                            float v = tmp[j];
 #pragma unroll
-                    for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                    if (lane == 0) h_sh[j][r32] = pass == 0 ? v : (silu_(h_sh[j][r32]) * v);
+                            for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                            if (lane == 0) h_sh[b0 + j][r32] = pass == 0 ? v : (silu_(h_sh[b0 + j][r32]) * v);
+                        }
+                    }
+                } else {
+                    float tmp[TT] = {};
+                    job_rows<TA, G, TT>(wr, true, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+#pragma unroll
+                    for (int j = 0; j < TT; ++j) {
+                        if constexpr (TT > 1) { if (j >= jb.n) break; }
+                        float v = tmp[j];
+#pragma unroll
+                        for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        if (lane == 0) h_sh[j][r32] = pass == 0 ? v : (silu_(h_sh[j][r32]) * v);
+                    }
                 }
             }
         }
@@ -865,25 +1241,33 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
     const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    if constexpr (TT > CHUNK) {
+#pragma unroll 1
+        for (int b0 = 0; b0 < jb.n; b0 += CHUNK) {
+            const int nb = min(CHUNK, jb.n - b0);
+            float tmp[CHUNK] = {};
+            job_rows<TA, G, CHUNK>(wr, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
+            job_store<G, CHUNK>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
+        }
+    } else {
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    }
 }
 
 template <ggml_type TA>
-void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd,
+void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s,
                   bool fuse_act = false) {
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
-    const int sd_rpb = sd.ffs == 128 ? (Q8S_THREADS / 8) : (Q8S_THREADS / 32);
-    const int sd_blocks = sd.rows ? (sd.rows + sd_rpb - 1) / sd_rpb : 0;
     if (fuse_act) {
         const int ffs = w.nrows / 2;
         if (w.nrows % 64 != 0 || ffs / 32 > DN_MAXB || njobs_max > MAXT * TOPK)
             throw std::runtime_error("moe gate|up (fused): shape does not fit g_moe_hq");
         const int gx = ffs / 32;
-        const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
-        const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GSF(t) case t: k_moe_gu_sd<TA, 32, t, true><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        const dim3 grid(gx, njobs_max);
+#define FNX_GSF(t) case t: k_moe_gu_sd<TA, 32, t, true><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
         switch (T) {
             FNX_GSF(1) FNX_GSF(2) FNX_GSF(3) FNX_GSF(4) FNX_GSF(5) FNX_GSF(6) FNX_GSF(7) FNX_GSF(8)
             FNX_GSF(9) FNX_GSF(10) FNX_GSF(11) FNX_GSF(12) FNX_GSF(13) FNX_GSF(14) FNX_GSF(15) FNX_GSF(16)
@@ -893,9 +1277,8 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
         return;
     }
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
-    const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t, false><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+    const dim3 grid(gx, njobs_max);
+#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t, false><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
     switch (T) {
         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
         FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
@@ -914,25 +1297,28 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
             const int nb = w.ncols / DN_U;
             const int rpb = DN_THREADS / nb, nh = njobs_max * nb;   // njobs_max: the window's pairs
             const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
-            const size_t smem = (nb == 4) ? 0u : (sizeof(float) * T * DN_THREADS);
+            const size_t hq_bytes = (size_t) T * nb * sizeof(block_q8_1);
+            const size_t smem = (nb == 4) ? hq_bytes : (((hq_bytes + 15u) & ~15u) + sizeof(float) * T * DN_THREADS);
             if (pre_hq) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
-                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, (const block_q8_1*) in);
+                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, (const block_q8_1*) in);
             } else if (T >= 8) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
                 k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
-                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
             } else {
-                k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+                k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
             }
         } else {
             constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = down_q256_g<TA>();
             if (w.ncols % qk != 0 || w.ncols / DN_U > DN_MAXB)
                 throw std::runtime_error("moe_down: 256-block shape does not fit");
+            const int nb = w.ncols / DN_U;
+            const size_t smem = (size_t) T * nb * sizeof(block_q8_1);
             const dim3 grid((w.nrows + DN_THREADS / G - 1) / (DN_THREADS / G), njobs_max);
             if (pre_hq) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down (q256): more pairs than g_moe_hq holds");
-#define FNX_DQ256P(t) case t: k_moe_down_q256<TA, G, t, true><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out); break;
+#define FNX_DQ256P(t) case t: k_moe_down_q256<TA, G, t, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out); break;
                 switch (T) {
                     FNX_DQ256P(1) FNX_DQ256P(2) FNX_DQ256P(3) FNX_DQ256P(4) FNX_DQ256P(5) FNX_DQ256P(6) FNX_DQ256P(7) FNX_DQ256P(8)
                     FNX_DQ256P(9) FNX_DQ256P(10) FNX_DQ256P(11) FNX_DQ256P(12) FNX_DQ256P(13) FNX_DQ256P(14) FNX_DQ256P(15) FNX_DQ256P(16)
@@ -940,7 +1326,7 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
                 }
 #undef FNX_DQ256P
             } else {
-#define FNX_DQ256(t) case t: k_moe_down_q256<TA, G, t, false><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out); break;
+#define FNX_DQ256(t) case t: k_moe_down_q256<TA, G, t, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out); break;
                 switch (T) {
                     FNX_DQ256(1) FNX_DQ256(2) FNX_DQ256(3) FNX_DQ256(4) FNX_DQ256(5) FNX_DQ256(6) FNX_DQ256(7) FNX_DQ256(8)
                     FNX_DQ256(9) FNX_DQ256(10) FNX_DQ256(11) FNX_DQ256(12) FNX_DQ256(13) FNX_DQ256(14) FNX_DQ256(15) FNX_DQ256(16)

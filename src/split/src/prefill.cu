@@ -606,6 +606,8 @@ struct Engine::Pf {
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
+    float* rtr_all = nullptr;         // [NCARD][pf_c_][NEXP/NCARD] sharded FP32 router prefill AllGather buffer
+    cudaEvent_t rtr_ev = nullptr;     // signals local sharded router GEMM completion before peer gather
     __half* shh;
     uint16_t* lora_h = nullptr;       // [pf_c_][max_rank] F16 LoRA scratch (allocated only when lora_ != nullptr)
     int *topi, *cnt, *jbase, *njobs;
@@ -781,6 +783,16 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
+// Scatter contiguous [NCARD][C][nr] sharded router logits into p.logits[C][NEXP + 1] columns [0..NEXP-1].
+static __global__ void k_pf_rtr_gather(const float* __restrict__ rtr_all, float* __restrict__ logits, int C, int nr) {
+    const size_t total = (size_t) C * NEXP;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const int t = (int) (idx / NEXP), e = (int) (idx % NEXP);
+        const int src = e / nr, le = e % nr;
+        logits[(size_t) t * (NEXP + 1) + e] = rtr_all[((size_t) src * C + t) * nr + le];
+    }
+}
+
 // out = W . x, f32 weights [rows][cols] and activations (TF32 Tensor Core on sm_80+ CUDA unless FNX_PF_TF32=0)
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
     const float one = 1.0f, zero = 0.0f;
@@ -1392,6 +1404,11 @@ void Engine::prefill_alloc() {
             own([q] { q8_untwin(q); });
         }
         p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
+        if (!m_.cards.empty() && !m_.cards[0].L.empty() && m_.cards[0].L[0].router_nr > 0) {
+            p->rtr_all = palloc<float>((size_t) NCARD * pf_c_ * (size_t) (NEXP / NCARD));
+            ckc(cudaEventCreateWithFlags(&p->rtr_ev, cudaEventDisableTiming), "rtr_ev");
+            own_event(p->rtr_ev);
+        }
         p->topw = palloc<float>((size_t) pf_c_ * TOPK);
         p->topi = palloc<int>((size_t) pf_c_ * TOPK);
         p->cnt = palloc<int>(NEXP);
@@ -2432,16 +2449,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 continue;
             }
             // ---- FFN half
+            const bool sharded_rtr = (m_.cards[0].L[l].router_nr > 0);
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
-                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                 cudaStream_t s = b.st;
-                const int P = C * TOPK, ffs = w.ff1 - w.ff0;
-                DW gu_e = L.gu_e, down_e = L.down_e;
-                if (staging) {
-                    gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                    if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
-                }
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
@@ -2454,8 +2465,41 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_bf16_f32<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf16, (size_t) (NEXP + 1) * N, p.widx);
                     pf_sgemm(p, p.widx, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
 #endif
+                } else if (sharded_rtr) {
+                    const int nr = L.router_nr;
+                    pf_sgemm(p, L.router, nr, N, p.mixed, C, p.rtr_all + (size_t) c * C * nr, nr);
+                    pf_sgemm(p, L.router + (size_t) nr * N, 1, N, p.mixed, C, p.logits + NEXP, NEXP + 1);
+                    ckc(cudaEventRecord(p.rtr_ev, s), "rtr_ev rec");
                 } else {
                     pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                }
+            });
+            each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                const LayerW& L = w.L[l];
+                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+                cudaStream_t s = b.st;
+                const int P = C * TOPK, ffs = w.ff1 - w.ff0;
+                if (sharded_rtr) {
+                    const int nr = L.router_nr;
+                    const size_t chunk_b = (size_t) C * nr * sizeof(float);
+                    for (int src = 0; src < NCARD; ++src) {
+                        if (src == c) continue;
+                        ckc(cudaStreamWaitEvent(s, pf_[src]->rtr_ev, 0), "rtr_ev wait");
+                        const float* src_p = pf_[src]->rtr_all + (size_t) src * C * nr;
+                        float* dst_p = p.rtr_all + (size_t) src * C * nr;
+#if !FNX_HIP
+                        if (pf_peer_) ckc(cudaMemcpyPeerAsync(dst_p, p.dev, src_p, pf_[src]->dev, chunk_b, s), "rtr peer");
+                        else ckc(cudaMemcpyAsync(dst_p, src_p, chunk_b, cudaMemcpyDeviceToDevice, s), "rtr d2d");
+#else
+                        ckc(cudaMemcpyAsync(dst_p, src_p, chunk_b, cudaMemcpyDeviceToDevice, s), "rtr d2d");
+#endif
+                    }
+                    k_pf_rtr_gather<<<grid_for((size_t) C * NEXP), 256, 0, s>>>(p.rtr_all, p.logits, C, nr);
+                }
+                DW gu_e = L.gu_e, down_e = L.down_e;
+                if (staging) {
+                    gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
+                    if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
                 if (ll && ll->router)
                     strata::kernels::lora_prefill_add_f16(p.xh, *ll->router, p.logits, C, p.lora_h, N, NEXP + 1, p.blas, s);

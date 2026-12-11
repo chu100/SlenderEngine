@@ -134,6 +134,75 @@ template <> struct MmTile<GGML_TYPE_Q5_K> {
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
 };
+template <bool Q5>
+__device__ __forceinline__ void mm_put_k128(const uint4& hd, const uint4& qv, const uint4& hv, bool live, int k0, __half* sw) {
+    const int r = mm_kq_row(), i = mm_kq_part();
+    const int j = (k0 % 128) / 64 + i / 2, l0 = 16 * (i % 2);
+    __half2 lo[8], hi[8];
+    if (live) {
+        const float d = __half2float(__ushort_as_half((uint16_t) (hd.x & 0xFFFF))), dmin = __half2float(__ushort_as_half((uint16_t) (hd.x >> 16)));
+        const int sc0 = (int) ((hd.y >> (16 * j)) & 0xFFu), m0 = (int) ((hd.z >> (16 * j)) & 0xFFu);
+        const int sc1 = (int) ((hd.y >> (16 * j + 8)) & 0xFFu), m1 = (int) ((hd.z >> (16 * j + 8)) & 0xFFu);
+        const __half2 d1 = __float2half2_rn(d * sc0), nm1 = __float2half2_rn(-(dmin * m0));
+        const __half2 d2 = __float2half2_rn(d * sc1), nm2 = __float2half2_rn(-(dmin * m1));
+        const uint32_t q[4] = {qv.x, qv.y, qv.z, qv.w};
+        const uint32_t h[4] = {hv.x, hv.y, hv.z, hv.w};
+        const int sh_lo = (i & 1) * 4 + 2 * j, sh_hi = sh_lo + 1;
+        const __half2 k = mm_k1024();
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint32_t a = q[w] & 0x0F0F0F0Fu, b = (q[w] >> 4) & 0x0F0F0F0Fu;
+            if (Q5) {
+                a |= ((h[w] >> sh_lo) & 0x01010101u) << 4;
+                b |= ((h[w] >> sh_hi) & 0x01010101u) << 4;
+            }
+            __half2 x0, x1;
+            mm_bytes_h2(a, k, x0, x1);
+            lo[2 * w] = __hfma2(x0, d1, nm1);
+            lo[2 * w + 1] = __hfma2(x1, d1, nm1);
+            mm_bytes_h2(b, k, x0, x1);
+            hi[2 * w] = __hfma2(x0, d2, nm2);
+            hi[2 * w + 1] = __hfma2(x1, d2, nm2);
+        }
+    } else {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+    }
+    __half* dst = sw + r * MM_LD + (i / 2) * 64 + l0;
+    mm_store8(dst, lo);
+    mm_store8(dst + 32, hi);
+}
+template <> struct MmTile<T_Q4_K_128> {
+    uint4 hd, qv;
+    bool live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
+        const int j = (k0 % 128) / 64 + i / 2, l0 = 16 * (i % 2);
+        live = row < nrows;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 128) * 80;
+            hd = *reinterpret_cast<const uint4*>(b);
+            qv = *reinterpret_cast<const uint4*>(b + 16 + 32 * j + l0);
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k128<false>(hd, qv, qv, live, k0, sw); }
+};
+template <> struct MmTile<T_Q5_K_128> {
+    uint4 hd, hv, qv;
+    bool live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
+        const int j = (k0 % 128) / 64 + i / 2, l0 = 16 * (i % 2);
+        live = row < nrows;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 128) * 96;
+            hd = *reinterpret_cast<const uint4*>(b);
+            hv = *reinterpret_cast<const uint4*>(b + 16);
+            qv = *reinterpret_cast<const uint4*>(b + 32 + 32 * j + l0);
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k128<true>(hd, qv, hv, live, k0, sw); }
+};
 template <> struct MmTile<GGML_TYPE_Q4_1> {
     uint32_t v[5];
     bool live, item;
