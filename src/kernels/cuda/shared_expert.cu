@@ -28,6 +28,7 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "exl3_sh9.cuh"
 #if defined(STRATA_HAVE_LORA)
 #include "strata/kernels/lora.hpp"
 #endif
@@ -868,6 +869,38 @@ bool in_proj_ba_launch_aux(void* main_stream, AuxStreamOverlap& aux,
     }
     if (forked) aux.mark_aux_done();
     return forked;
+}
+
+bool shared_expert_q8_0_inline_supported() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            return false;
+        per_dev[dev] = (major > 7 || (major == 7 && minor >= 5)) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#else
+    return false;
+#endif
+}
+
+bool shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1,
+                               const void* w_gate, const void* w_up, const void* w_down,
+                               void* sh_hq, float* sh_out, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (!shared_expert_q8_0_inline_supported()) return false;
+    return detail_sh_inline::launch_shared_expert_q8_0_inline(n_tok, x_f32, x_q8_1, w_gate, w_up, w_down,
+                                                              sh_hq, sh_out, stream);
+#else
+    (void) n_tok; (void) x_f32; (void) x_q8_1; (void) w_gate; (void) w_up; (void) w_down;
+    (void) sh_hq; (void) sh_out; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace strata::kernels

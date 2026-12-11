@@ -1790,11 +1790,16 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  void* stream, const unsigned long long* dst2, const uint32_t* bytes_per) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+#if defined(__HIPCC__)
+    constexpr int kFetchBlocks = 32;
+#else
+    constexpr int kFetchBlocks = 64;
+#endif
     if (bytes_per != nullptr) {
-        fetch_blobs_sized_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(
+        fetch_blobs_sized_kernel<<<kFetchBlocks, 256, 0, (cudaStream_t) stream>>>(
             src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per);
     } else {
-        fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+        fetch_blobs_kernel<<<kFetchBlocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     }
     check("fetch_blobs");
 }
@@ -4485,11 +4490,93 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
+
+__global__ void write_u32_max_kernel(uint32_t* d_flag, uint32_t value) {
+    __threadfence_system();
+    atomicMax(d_flag, value);
+    __threadfence();
+}
+
+__global__ void wait_flag_ge_dual_kernel(const volatile uint32_t* d_flag, const volatile uint32_t* m_flag,
+                                         uint32_t value, const volatile uint32_t* skip,
+                                         volatile unsigned long long* t_in,
+                                         volatile unsigned long long* t_out) {
+    if (t_in != nullptr) *t_in = strata_now_ns();
+    if (skip != nullptr && *skip == value) {
+        if (t_out != nullptr) *t_out = strata_now_ns();
+        return;
+    }
+    uint32_t spins = 0;
+    while (*d_flag < value) {
+        if ((spins++ & 15u) == 0u && *m_flag >= value) break;
+        strata_spin_pause();
+    }
+    __threadfence_system();
+    if (t_out != nullptr) *t_out = strata_now_ns();
+}
+
+__global__ void wait_copy_i32_unless_cond_kernel(const volatile uint32_t* flag, uint32_t value,
+                                                 int32_t* __restrict__ dst, const volatile int32_t* src,
+                                                 int n, const volatile uint32_t* skip,
+                                                 volatile unsigned long long* t_out,
+                                                 unsigned long long cond_fetch,
+                                                 unsigned long long cond_run) {
+    __shared__ int s_skipped;
+    __shared__ int s_has_pcie;
+    if (threadIdx.x == 0) {
+        const bool sk = (skip != nullptr && *skip == value);
+        s_skipped = sk ? 1 : 0;
+        s_has_pcie = 0;
+        if (!sk) {
+            while (*flag < value) strata_spin_pause();
+            __threadfence_system();
+        }
+        if (t_out != nullptr) *t_out = strata_now_ns();
+    }
+    __syncthreads();
+    if (!s_skipped) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const int32_t val = src[i];
+            dst[i] = val;
+            if (i == 2) s_has_pcie = (val > 0 ? 1 : 0);
+        }
+        __syncthreads();
+    }
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (threadIdx.x == 0) {
+        const unsigned int hp = (!s_skipped && s_has_pcie != 0) ? 1u : 0u;
+        if (cond_fetch != 0ull) cudaGraphSetConditional((cudaGraphConditionalHandle) cond_fetch, hp);
+        if (cond_run != 0ull) cudaGraphSetConditional((cudaGraphConditionalHandle) cond_run, hp);
+    }
+#else
+    (void) cond_fetch;
+    (void) cond_run;
+#endif
+}
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream, unsigned long long* t_out) {
     wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n, t_out);
     check("wait_copy_i32_from_mapped");
+}
+
+void write_u32_max(uint32_t* d_flag, uint32_t value, void* stream) {
+    write_u32_max_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, value);
+    check("write_u32_max");
+}
+
+void wait_flag_ge_dual(const uint32_t* d_flag, const uint32_t* m_flag, uint32_t value, const uint32_t* skip,
+                       unsigned long long* t_in, unsigned long long* t_out, void* stream) {
+    wait_flag_ge_dual_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, m_flag, value, skip, t_in, t_out);
+    check("wait_flag_ge_dual");
+}
+
+void wait_copy_i32_unless_cond(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
+                               const uint32_t* skip, unsigned long long* t_out,
+                               unsigned long long cond_fetch, unsigned long long cond_run, void* stream) {
+    wait_copy_i32_unless_cond_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(
+        flag, value, dst, src, (int) n, skip, t_out, cond_fetch, cond_run);
+    check("wait_copy_i32_unless_cond");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
