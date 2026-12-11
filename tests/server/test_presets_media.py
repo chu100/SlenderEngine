@@ -233,12 +233,27 @@ def test_kv_resident_bool_guard_and_spec_zero_omitted():
     assert "--kv-resident" in argv_pos
     assert argv_pos[argv_pos.index("--kv-resident") + 1] == "4096"
 
-    # --spec 0 / None / "" MUST be omitted so engine auto-spec stays enabled
-    for spec_off in (0, "0", None, "", -1, False):
-        argv_se, _ = build_engine_argv({"model": "/m/q.gguf", "spec": spec_off})
-        assert "--spec" not in argv_se, f"unexpected --spec for {spec_off!r}: {argv_se}"
-        argv_sp, _ = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "spec": spec_off})
-        assert "--spec" not in argv_sp, f"unexpected --spec for sfnx {spec_off!r}: {argv_sp}"
+    # None / "" / -1 / False MUST omit --spec so engine auto-spec stays enabled
+    for spec_auto in (None, "", -1, False):
+        argv_se, _ = build_engine_argv({"model": "/m/q.gguf", "spec": spec_auto})
+        assert "--spec" not in argv_se, f"unexpected --spec for {spec_auto!r}: {argv_se}"
+        argv_sp, _ = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "spec": spec_auto})
+        assert "--spec" not in argv_sp, f"unexpected --spec for sfnx {spec_auto!r}: {argv_sp}"
+
+    # Explicit --spec 0 / --spec 1 MUST emit --spec and suppress preset --draft / --mtp / --batch-mtp
+    for spec_zero in (0, "0", 1):
+        argv_z, _ = build_engine_argv({
+            "model": "/m/q.gguf",
+            "draft": "/m/dflash2.pack",
+            "mtp": "/m/mtp.gguf",
+            "draft_fallback": "mtp",
+            "batch_mtp": True,
+            "spec": spec_zero,
+            "extra_args": "--draft /m/extra.pack --batch-mtp",
+        })
+        assert "--spec" in argv_z and argv_z[argv_z.index("--spec") + 1] == str(int(spec_zero))
+        for banned in ("--draft", "--mtp", "--draft-fallback", "--batch-mtp"):
+            assert banned not in argv_z, f"{banned} leaked with spec={spec_zero!r}: {argv_z}"
 
     # Positive --spec N MUST be emitted
     argv_spec, _ = build_engine_argv({"model": "/m/q.gguf", "spec": 4})

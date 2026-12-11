@@ -105,6 +105,7 @@ struct LoraLayer {
     MoeExpertLora moe;
 
     bool has_moe() const { return moe.any(); }
+    bool has_moe_gu() const { return moe.gate != nullptr || moe.up != nullptr; }
     bool has_shexp() const { return shexp.any(); }
     bool any() const {
         return attn_qkv || attn_gate || ssm_alpha || ssm_beta || ssm_out ||
@@ -152,6 +153,12 @@ public:
     bool empty() const { return tensors_.empty() && moe_tensors_.empty(); }
     bool has_output() const { return output_weight_ != nullptr; }
     bool has_any_moe() const { return !moe_tensors_.empty(); }
+    bool has_any_moe_gu() const {
+        for (const auto& ly : layers_) {
+            if (ly.has_moe_gu()) return true;
+        }
+        return false;
+    }
     int32_t max_rank() const { return max_rank_; }
     size_t vram_bytes() const { return vram_bytes_; }
     std::string summary() const;

@@ -3699,14 +3699,17 @@ static void apply_fork_defaults(int argc, char** argv) {
         // read while a prompt is read - for its chunk buffers, so it reads in larger chunks (fewer passes over the experts): DFlash2 50K
         // +11%, MTP +19.5% on a 12 GB card; everything is back, byte for byte, before the first token.  The drafter is the one on the
         // command line: DFlash2 (--draft dflash2|auto|<path>) or the MTP layer (--mtp); with --batch the MTP room cannot apply and is left out.
-        bool df2 = false, mtp = false, batch = false;
+        bool df2 = false, mtp = false, batch = false, spec_off = false;
         for (int i = 1; i < argc; ++i) {
             if (i + 1 < argc && std::strcmp(argv[i], "--draft") == 0 && std::strcmp(argv[i + 1], "mtp") != 0) df2 = true;
             if (i + 1 < argc && (std::strcmp(argv[i], "--draft-model") == 0 || std::strcmp(argv[i], "--draft-pack") == 0)) df2 = true;
             if (i + 1 < argc && std::strcmp(argv[i], "--mtp") == 0) mtp = true;
             if (i + 1 < argc && (std::strcmp(argv[i], "--batch") == 0 || std::strcmp(argv[i], "--slots") == 0))
                 batch = std::atoi(argv[i + 1]) > 0;
+            if (i + 1 < argc && std::strcmp(argv[i], "--spec") == 0)
+                spec_off = std::atoi(argv[i + 1]) <= 1;
         }
+        if (spec_off) { df2 = false; mtp = false; }
         if (df2) {
             def("STRATA_DF2_ROOM_MIN", "4096");
             def("STRATA_DF2_ROOM_CHUNK", "1");
@@ -5618,9 +5621,13 @@ int main(int argc, char** argv) {
         o.lookup_max_t = 0;
         // Explicit --spec 0 / --spec 1 must be genuinely drafter-free even when a preset supplies --draft / --mtp.
         o.draft.clear();
+        o.draft_auto = false;
         o.draft_model.clear();
         o.draft_tap.clear();
+        o.draft_fallback = "none";
         o.mtp.clear();
+        o.mtp_draft_vocab.clear();
+        o.batch_mtp = false;
     }
     // Single-turn CLI never replays multi-turn KV history: disable DFlash2 host ring log unless explicitly set
     // (avoids 2 dead D2H cudaMemcpyAsync copies per draft round; kept ON in --serve for multi-turn KV replay).
@@ -7284,9 +7291,13 @@ int main(int argc, char** argv) {
                 o.lookup_chain_given = true;
                 o.lookup_max_t = 0;
                 o.draft.clear();
+                o.draft_auto = false;
                 o.draft_model.clear();
                 o.draft_tap.clear();
+                o.draft_fallback = "none";
                 o.mtp.clear();
+                o.mtp_draft_vocab.clear();
+                o.batch_mtp = false;
             }
             if (!o.spec_given && o.spec < 2) {
                 o.spec = 2;
@@ -7970,7 +7981,15 @@ int main(int argc, char** argv) {
             if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
 #endif
             const uint64_t need = ple_table.table_bytes();
-            const auto available = strata::core::available_host_bytes();
+            const auto hm_ple = strata::core::sample_host_memory();
+            const auto available = hm_ple ? std::optional<uint64_t>(hm_ple->available) : strata::core::available_host_bytes();
+            // Do not auto-lock the multi-GiB PLE table in RAM on <= 36 GiB hosts (e.g. 32 GB Win11) unless explicitly
+            // requested via STRATA_PLE_AUTO_RAM=1: stealing 2.5+ GiB from the ranked host expert complement costs far
+            // more in decode/prefill than direct/mmap PLE reads.
+            if (!(auto_ram && std::string(auto_ram) == "1") && hm_ple && hm_ple->limit > 0 && hm_ple->limit <= (36ull << 30)) {
+                allowed = false;
+            }
+            const uint64_t ple_headroom = (std::max)(8ull << 30, strata::core::ram_keep_from_gib(o.ram_keep) + (4ull << 30));
             uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
             {
                 const auto& elay = strata::kernels::cpu::expert_layout();
@@ -7979,7 +7998,7 @@ int main(int argc, char** argv) {
             }
             const uint64_t est_vram_exp = (init_vram_total > (5ull << 30)) ? (init_vram_total - (5ull << 30)) : 0;
             const uint64_t experts_ram_eff = experts_ram > est_vram_exp ? (experts_ram - est_vram_exp) : 0;
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram_eff, 8ull << 30)) {
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram_eff, ple_headroom)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;

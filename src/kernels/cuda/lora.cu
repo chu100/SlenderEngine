@@ -530,16 +530,22 @@ __global__ void __launch_bounds__(256) lora_a_bf16_to_f16_kernel(
 
 // ================================ 5. Grouped Tiled 3D MoE Prefill LoRA ================================
 
-template <bool X_F16>
-__device__ __forceinline__ float read_x_elem(const void* x, size_t idx) {
-    if constexpr (X_F16) {
-        return __half2float(static_cast<const __half*>(x)[idx]);
+template <int X_KIND>
+__device__ __forceinline__ float read_x_row_elem(const void* x, int row, int ldx, int col) {
+    if constexpr (X_KIND == static_cast<int>(LoraXKind::F16)) {
+        return __half2float(static_cast<const __half*>(x)[static_cast<size_t>(row) * static_cast<size_t>(ldx) + static_cast<size_t>(col)]);
+    } else if constexpr (X_KIND == static_cast<int>(LoraXKind::FusedI8_80B)) {
+        const size_t row_bytes = static_cast<size_t>(ldx >> 6) * 80u;
+        const uint8_t* blk = static_cast<const uint8_t*>(x) + static_cast<size_t>(row) * row_bytes + static_cast<size_t>(col >> 6) * 80u;
+        const int off = col & 63;
+        const float sc = reinterpret_cast<const float*>(blk + 64)[off >> 5];
+        return static_cast<float>(static_cast<int8_t>(blk[off])) * sc;
     } else {
-        return static_cast<const float*>(x)[idx];
+        return static_cast<const float*>(x)[static_cast<size_t>(row) * static_cast<size_t>(ldx) + static_cast<size_t>(col)];
     }
 }
 
-template <bool X_F16>
+template <int X_KIND>
 __global__ void __launch_bounds__(256) lora_moe_prefill_add_kernel(
     const void* __restrict__ x, const int32_t* __restrict__ expert_ids,
     const int32_t* __restrict__ row_bounds, int n_groups,
@@ -588,17 +594,17 @@ __global__ void __launch_bounds__(256) lora_moe_prefill_add_kernel(
                 const int mc = (nm - mb) < 4 ? (nm - mb) : 4;
                 const __half* ak = A_e + static_cast<size_t>(k0 + kl) * static_cast<size_t>(in_dim);
                 const float sc = scales[k0 + kl];
-                const size_t xoff0 = static_cast<size_t>(sh_xrow[mb + 0]) * static_cast<size_t>(ldx);
-                const size_t xoff1 = mc > 1 ? static_cast<size_t>(sh_xrow[mb + 1]) * static_cast<size_t>(ldx) : xoff0;
-                const size_t xoff2 = mc > 2 ? static_cast<size_t>(sh_xrow[mb + 2]) * static_cast<size_t>(ldx) : xoff0;
-                const size_t xoff3 = mc > 3 ? static_cast<size_t>(sh_xrow[mb + 3]) * static_cast<size_t>(ldx) : xoff0;
+                const int xrow0 = sh_xrow[mb + 0];
+                const int xrow1 = mc > 1 ? sh_xrow[mb + 1] : xrow0;
+                const int xrow2 = mc > 2 ? sh_xrow[mb + 2] : xrow0;
+                const int xrow3 = mc > 3 ? sh_xrow[mb + 3] : xrow0;
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
                 for (int i = lane; i < in_dim; i += 32) {
                     const float av = __half2float(ak[i]);
-                    s0 = fmaf(read_x_elem<X_F16>(x, xoff0 + static_cast<size_t>(i)), av, s0);
-                    if (mc > 1) s1 = fmaf(read_x_elem<X_F16>(x, xoff1 + static_cast<size_t>(i)), av, s1);
-                    if (mc > 2) s2 = fmaf(read_x_elem<X_F16>(x, xoff2 + static_cast<size_t>(i)), av, s2);
-                    if (mc > 3) s3 = fmaf(read_x_elem<X_F16>(x, xoff3 + static_cast<size_t>(i)), av, s3);
+                    s0 = fmaf(read_x_row_elem<X_KIND>(x, xrow0, ldx, i), av, s0);
+                    if (mc > 1) s1 = fmaf(read_x_row_elem<X_KIND>(x, xrow1, ldx, i), av, s1);
+                    if (mc > 2) s2 = fmaf(read_x_row_elem<X_KIND>(x, xrow2, ldx, i), av, s2);
+                    if (mc > 3) s3 = fmaf(read_x_row_elem<X_KIND>(x, xrow3, ldx, i), av, s3);
                 }
                 s0 = warp_sum_f32(s0);
                 if (mc > 1) s1 = warp_sum_f32(s1);
@@ -804,10 +810,10 @@ void lora_prefill_add_bf16(const void* x_bf16, const strata::core::LoraTensor& l
                "lora_prefill_add_bf16 stage2");
 }
 
-void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_ids, const int32_t* row_bounds,
-                          int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
-                          void* stream, const int32_t* src_idx, int out_col_stride,
-                          int x_row_base, int y_row_base) {
+void lora_moe_prefill_add_kind(const void* x, LoraXKind x_kind, const int32_t* expert_ids, const int32_t* row_bounds,
+                               int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
+                               void* stream, const int32_t* src_idx, int out_col_stride,
+                               int x_row_base, int y_row_base) {
     if (n_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !x || !row_bounds || !y) {
         return;
@@ -819,20 +825,34 @@ void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_id
     const dim3 grid(static_cast<unsigned>(n_groups), gy);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
 
-    if (x_is_f16) {
-        lora_moe_prefill_add_kernel<true><<<grid, 256, 0, cs>>>(
+    if (x_kind == LoraXKind::F16) {
+        lora_moe_prefill_add_kernel<static_cast<int>(LoraXKind::F16)><<<grid, 256, 0, cs>>>(
+            x, expert_ids, row_bounds, n_groups,
+            static_cast<const __half*>(lt.d_a), static_cast<const __half*>(lt.d_b_t), lt.d_scales,
+            lt.in_dim, lt.out_dim, lt.rank, lt.n_expert,
+            y, sx, sy, src_idx, col_st, x_row_base, y_row_base);
+    } else if (x_kind == LoraXKind::FusedI8_80B) {
+        lora_moe_prefill_add_kernel<static_cast<int>(LoraXKind::FusedI8_80B)><<<grid, 256, 0, cs>>>(
             x, expert_ids, row_bounds, n_groups,
             static_cast<const __half*>(lt.d_a), static_cast<const __half*>(lt.d_b_t), lt.d_scales,
             lt.in_dim, lt.out_dim, lt.rank, lt.n_expert,
             y, sx, sy, src_idx, col_st, x_row_base, y_row_base);
     } else {
-        lora_moe_prefill_add_kernel<false><<<grid, 256, 0, cs>>>(
+        lora_moe_prefill_add_kernel<static_cast<int>(LoraXKind::F32)><<<grid, 256, 0, cs>>>(
             x, expert_ids, row_bounds, n_groups,
             static_cast<const __half*>(lt.d_a), static_cast<const __half*>(lt.d_b_t), lt.d_scales,
             lt.in_dim, lt.out_dim, lt.rank, lt.n_expert,
             y, sx, sy, src_idx, col_st, x_row_base, y_row_base);
     }
     check_cuda_launch("lora_moe_prefill_add");
+}
+
+void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_ids, const int32_t* row_bounds,
+                          int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
+                          void* stream, const int32_t* src_idx, int out_col_stride,
+                          int x_row_base, int y_row_base) {
+    lora_moe_prefill_add_kind(x, x_is_f16 ? LoraXKind::F16 : LoraXKind::F32, expert_ids, row_bounds,
+                              n_groups, lt, y, ldx, ldy, stream, src_idx, out_col_stride, x_row_base, y_row_base);
 }
 
 }  // namespace strata::kernels

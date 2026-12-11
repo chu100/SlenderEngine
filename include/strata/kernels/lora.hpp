@@ -64,10 +64,21 @@ void lora_prefill_add_bf16(const void* x_bf16, const strata::core::LoraTensor& l
 /// - If `src_idx != nullptr`, row `r` reads `x` at row `src_idx[r]`; else reads `x` at row `r - x_row_base`.
 /// - Output row `r` writes `y[(r - y_row_base) * ldy + o * out_col_stride] += delta` (`ldy <= 0` defaults to `lt.out_dim`).
 ///   (`out_col_stride = 2` directly supports interleaved gate/up `GU` buffers; `1` supports split `GU` and `Dm`.)
+/// Input activation encoding for `lora_moe_prefill_add_kind`:
+/// - `F32`: dense float32 rows (`ldx` elements per row)
+/// - `F16`: dense float16 rows (`ldx` elements per row)
+/// - `FusedI8_80B`: moe_fused / moe_fused_iq int8 SwiGLU rows (80 bytes per 64 elements: 64 int8 + `{float d0, float d1, s0, s1}`)
+enum class LoraXKind : int { F32 = 0, F16 = 1, FusedI8_80B = 2 };
+
 void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_ids, const int32_t* row_bounds,
                           int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
                           void* stream, const int32_t* src_idx = nullptr, int out_col_stride = 1,
                           int x_row_base = 0, int y_row_base = 0);
+
+void lora_moe_prefill_add_kind(const void* x, LoraXKind x_kind, const int32_t* expert_ids, const int32_t* row_bounds,
+                               int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
+                               void* stream, const int32_t* src_idx = nullptr, int out_col_stride = 1,
+                               int x_row_base = 0, int y_row_base = 0);
 
 #else
 
@@ -80,9 +91,13 @@ inline void lora_prefill_add_f16(const void*, const strata::core::LoraTensor&, f
                                  void*, void*) {}
 inline void lora_prefill_add_bf16(const void*, const strata::core::LoraTensor&, float*, int, void*, int, int,
                                   void*, void*) {}
+enum class LoraXKind : int { F32 = 0, F16 = 1, FusedI8_80B = 2 };
 inline void lora_moe_prefill_add(const void*, bool, const int32_t*, const int32_t*, int,
                                  const strata::core::LoraMoeTensor&, float*, int, int, void*,
                                  const int32_t* = nullptr, int = 1, int = 0, int = 0) {}
+inline void lora_moe_prefill_add_kind(const void*, LoraXKind, const int32_t*, const int32_t*, int,
+                                      const strata::core::LoraMoeTensor&, float*, int, int, void*,
+                                      const int32_t* = nullptr, int = 1, int = 0, int = 0) {}
 
 #endif
 

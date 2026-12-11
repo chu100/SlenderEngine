@@ -65,14 +65,24 @@ def _resolve_spec_label(status_dict: dict[str, Any]) -> str:
         return direct.strip()
     lcfg = status_dict.get("launch_config") if isinstance(status_dict.get("launch_config"), dict) else {}
     einfo = status_dict.get("engine_info") if isinstance(status_dict.get("engine_info"), dict) else {}
+    # Explicit --spec 0 / --spec 1 disables speculative decoding even when the preset carries draft/mtp paths.
+    lcfg_spec = lcfg.get("spec")
+    if lcfg_spec is not None and not isinstance(lcfg_spec, bool):
+        try:
+            if int(lcfg_spec) <= 1:
+                return ""
+        except (TypeError, ValueError):
+            pass
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and int(direct) <= 1:
+        return ""
     draft = lcfg.get("draft")
     if draft:
         ds = str(draft)
         return "dflash2" if "dflash" in ds.lower() else Path(ds).stem
     if lcfg.get("mtp"):
         return "mtp"
-    spec_n = lcfg.get("spec") or einfo.get("spec") or (direct if isinstance(direct, int) else 0)
-    if isinstance(spec_n, (int, float)) and int(spec_n) > 0:
+    spec_n = lcfg_spec if lcfg_spec is not None else (einfo.get("spec") if einfo.get("spec") is not None else (direct if isinstance(direct, int) else 0))
+    if isinstance(spec_n, (int, float)) and int(spec_n) > 1:
         if int(einfo.get("mtp_max") or 0) > 0:
             return "mtp"
         return str(int(spec_n))
@@ -213,13 +223,20 @@ class ConsoleLog:
             details.append(f"tp={cfg['tp']}")
         if cfg.get("tp_weights"):
             details.append(f"tp_weights={cfg['tp_weights']}")
-        if cfg.get("draft"):
+        spec_raw = cfg.get("spec")
+        spec_off = False
+        if spec_raw is not None and not isinstance(spec_raw, bool) and str(spec_raw).strip() != "":
+            try:
+                spec_off = int(spec_raw) <= 1
+            except (TypeError, ValueError):
+                spec_off = False
+        if not spec_off and cfg.get("draft"):
             details.append(f"draft={Path(str(cfg['draft'])).name}")
-        if cfg.get("mtp"):
+        if not spec_off and cfg.get("mtp"):
             ms = str(cfg["mtp"])
             details.append(f"mtp={Path(ms).name if ('/' in ms or chr(92) in ms) else ms}")
-        if cfg.get("spec"):
-            details.append(f"spec={cfg['spec']}")
+        if spec_raw is not None and not isinstance(spec_raw, bool) and str(spec_raw).strip() != "":
+            details.append(f"spec={spec_raw}")
         if cfg.get("lora"):
             if lora_s := _fmt_lora(cfg["lora"]):
                 details.append(f"lora={lora_s}")

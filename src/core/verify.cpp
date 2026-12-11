@@ -2434,7 +2434,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
     }
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    {
+        const char* pe = std::getenv("STRATA_VERIFY_PROFILE");
+        prof_on_ = (pe != nullptr && pe[0] != '\0' && std::atoi(pe) != 0);
+    }
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 9 * (size_t) g.n_layers * 8;
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
@@ -2448,7 +2451,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (prof_on_) {
         const size_t np = (size_t) g.n_layers * kProfPer + 4;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
-        else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
+        else { cudaMemsetAsync(prof_, 0, np * 8, cs_); prof_h_.assign(np, 0); }
     }
     Bump real;
     real.base = (uint8_t*) arena_;
@@ -5863,7 +5866,7 @@ bool Verifier::capture(int T, std::string& err, bool force_full_logits) {
 #endif
     unsigned long long iflags = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
+    if (graph_prio_on() && !prof_on_) {   // STRATA_GRAPH_PRIO: skip under STRATA_VERIFY_PROFILE (single linear stream on WDDM)
         apply_node_priorities(graph, T);
         iflags = cudaGraphInstantiateFlagUseNodePriority;
     }
@@ -6088,7 +6091,9 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
 }
 
 void Verifier::collect_profile() {
-    cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
+    if (prof_ == nullptr || prof_h_.empty()) return;
+    cudaMemcpyAsync(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
+    cudaStreamSynchronize(cs_);
     accumulate_profile(prof_h_.data());
 }
 

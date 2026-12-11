@@ -666,7 +666,7 @@ inline bool all_exl3_fused(int device = -1) {
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;
     if (core::peer_portable()) return false;
 #if defined(STRATA_HAVE_LORA)
-    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe()) return false;
+    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) return false;
 #endif
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || !lay.has_exl3 || lay.fmt.empty()) return false;
@@ -2484,7 +2484,7 @@ uint64_t hc_set_bytes(size_t T, bool f16_io) {
 // (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
 bool fused_layout(size_t T, bool src, int device = -1) {
 #if defined(STRATA_HAVE_LORA)
-    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe()) return false;
+    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) return false;
 #endif
     if (all_exl3_fused(device)) return true;
     return src && fused_ring() && mmq_plan(device).any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
@@ -6421,7 +6421,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool allow_fused = (m.group_cap == 0);
                     const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
-                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_gu && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                            fused_nat_geom(N, FF) && layer_fused_native_ok(lay, l, (int) N, (int) FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                     const bool nvfp4_tc_l = allow_fused && !mixed_gu && !lay.has_cold(l) && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
@@ -6438,7 +6438,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                               strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                               m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
                                               m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert);
-                    const bool fused_l = allow_fused && ((!moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l)) || exl3_fused_l);
+                    const bool fused_l = allow_fused && (((!moe_lora_gu && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat)) || nvfp4_tc_l) || exl3_fused_l);
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -6629,11 +6629,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
 #if defined(STRATA_HAVE_LORA)
-                        if (exl3_fused_l && moe_lora_down) {
-                            strata::kernels::lora_moe_prefill_add(
-                                m.Hh, true, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
-                                (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
-                                nullptr, 1, 0, 0);
+                        if (moe_lora_down) {
+                            if (exl3_fused_l) {
+                                strata::kernels::lora_moe_prefill_add(
+                                    m.Hh, true, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
+                                    (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                    nullptr, 1, 0, 0);
+                            } else if (!nvfp4_tc_l) {
+                                const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
+                                                    ? strata::kernels::LoraXKind::F16
+                                                    : strata::kernels::LoraXKind::FusedI8_80B;
+                                strata::kernels::lora_moe_prefill_add_kind(
+                                    m.H, hk, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
+                                    (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                    nullptr, 1, 0, 0);
+                            }
                         }
 #endif
                     } else {
@@ -7054,7 +7064,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // P4-SMALL (fz_staged): a staged chunk's (< stream_all_min()) routed experts of a native layer the fused
                         // int8 kernels cover run directly where they sit (VRAM slot or staging ring slot) via group_bounds +
                         // experts_native, simultaneously with the CPU ExpertPool hybrid share (share_keeps_own_kernels).
-                        const bool fz_staged = !moe_lora_l && !mixed_gu && !stream_all &&
+                        const bool fz_staged = !moe_lora_gu && !mixed_gu && !stream_all &&
                                                strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
                                                lay.native && !fused_l && !wmma_l && !had_gu && !had_d &&
                                                share_keeps_own_kernels(rows_cpu) &&
@@ -7777,6 +7787,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else {
                                     fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 }
+#if defined(STRATA_HAVE_LORA)
+                                if (!exl3_staged && moe_lora_down) {
+                                    const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
+                                                        ? strata::kernels::LoraXKind::F16
+                                                        : strata::kernels::LoraXKind::FusedI8_80B;
+                                    const int32_t* fz_bnd = use_mmq ? (m.bounds_dev + fz_b.e0)
+                                                                    : (m.pf_lora_eids + order.size() + fz_b.e0);
+                                    strata::kernels::lora_moe_prefill_add_kind(
+                                        m.H, hk, m.pf_lora_eids + fz_b.e0, fz_bnd,
+                                        fz_b.e1 - fz_b.e0, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                        nullptr, 1, 0, 0);
+                                }
+#endif
                                 if (gg_nslots > 0) {   // staged blobs read: one event releases all ring slots of this batch
                                     const int rel = gg_slots[gg_nslots - 1];
                                     cudaEventRecord(m.used[rel], m.cs);
@@ -9129,11 +9152,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (mp.layer[(size_t) l]) ++n_mmq;
             all_lm_exl3_fused = false;
 #if defined(STRATA_HAVE_LORA)
-            const bool lora_moe_l = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe());
+            const bool lora_moe_gu_mmq = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
 #else
-            const bool lora_moe_l = false;
+            const bool lora_moe_gu_mmq = false;
 #endif
-            const bool fz_l = !lora_moe_l && !wmma_only_l && lay.native && fused_nat_geom(N, FF) &&
+            const bool fz_l = !lora_moe_gu_mmq && !wmma_only_l && lay.native && fused_nat_geom(N, FF) &&
                               layer_fused_native_ok(lay, l, (int) N, (int) FF);
             const bool wmma_l = !fz_l && pf_wmma_on(m.device) && lay.native &&
                                 wmma_layer_fits(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, N, FF, lay.fmt[(size_t) l].tail_off);
@@ -10283,7 +10306,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     auto lm_layer_fused = [&](int64_t l, int64_t Sn) -> bool {
         if (m.group_cap > 0) return false;
 #if defined(STRATA_HAVE_LORA)
-        if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe()) return false;
+        if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe_gu()) return false;
 #endif
         const auto& mp_lm = mmq_plan(m.device);
         if ((!mp_lm.layer[(size_t) l] && !mp_lm.fo[(size_t) l]) || !lay.native) return false;
@@ -11174,12 +11197,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 }
 #if defined(STRATA_HAVE_LORA)
-                if (lm_exl3_fused && moe_lora_down) {
+                if (moe_lora_down) {
                     const int ngx = (int) (gp.j1 - gp.j0);
-                    strata::kernels::lora_moe_prefill_add(
-                        m.Hh, true, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
-                        ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
-                        nullptr, 1, 0, 0);
+                    if (lm_exl3_fused) {
+                        strata::kernels::lora_moe_prefill_add(
+                            m.Hh, true, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
+                            ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
+                            nullptr, 1, 0, 0);
+                    } else {
+                        const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
+                                            ? strata::kernels::LoraXKind::F16
+                                            : strata::kernels::LoraXKind::FusedI8_80B;
+                        strata::kernels::lora_moe_prefill_add_kind(
+                            m.H, hk, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
+                            ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
+                            nullptr, 1, 0, 0);
+                    }
                 }
 #endif
                 lm_scatter_group(gp);

@@ -568,7 +568,10 @@ class OutputParser:
                     self._buf, self._state = "", "content"
                 break
 
-            watch = (self.think_close,) if self._state == "thinking" else ((self.think_open, self.tool_open) if self.thinking_enabled else (self.tool_open,))
+            if self._state == "thinking":
+                watch = (self.think_close, self.tool_open) if self.thinking_enabled else (self.tool_open,)
+            else:
+                watch = (self.think_open, self.tool_open) if self.thinking_enabled else (self.tool_open,)
             kind: Literal["thinking", "content"] = "thinking" if self._state == "thinking" else "content"
             idx, tag = self._find_unquoted(self._buf, watch)
             if idx != -1 and tag is not None:

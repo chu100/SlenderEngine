@@ -648,21 +648,30 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
         override_val_flags.add("--tp-weights")
-    for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
-                      ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft")):
-        if cfg.get(key) is not None and str(cfg[key]).strip() != "":
-            argv += [flag, str(cfg[key]).strip()]
-            override_val_flags.add(flag)
     spec_val = cfg.get("spec")
+    spec_n: int | None = None
     if spec_val is not None and not isinstance(spec_val, bool) and str(spec_val).strip() != "":
         try:
             spec_n = int(spec_val)
         except (TypeError, ValueError):
-            spec_n = 0
-        if spec_n > 0:
-            argv += ["--spec", str(spec_n)]
-            override_val_flags.add("--spec")
-    if cfg.get("draft_vocab"):
+            spec_n = None
+    spec_disabled = spec_n is not None and spec_n <= 1
+    for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
+                      ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft")):
+        if spec_disabled and key in ("mtp", "draft"):
+            override_val_flags.add(flag)
+            continue
+        if cfg.get(key) is not None and str(cfg[key]).strip() != "":
+            argv += [flag, str(cfg[key]).strip()]
+            override_val_flags.add(flag)
+    if spec_n is not None and spec_n >= 0:
+        argv += ["--spec", str(spec_n)]
+        override_val_flags.add("--spec")
+    if spec_disabled:
+        override_val_flags.update({"--draft", "--draft-model", "--draft-pack", "--mtp",
+                                   "--draft-vocab", "--mtp-draft-vocab", "--draft-fallback"})
+        override_bool_flags.add("--batch-mtp")
+    elif cfg.get("draft_vocab"):
         dv_flag = "--draft-vocab" if is_split else "--mtp-draft-vocab"
         argv += [dv_flag, str(cfg["draft_vocab"])]
         override_val_flags.update({"--draft-vocab", "--mtp-draft-vocab"})
@@ -769,14 +778,14 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                 elif has_peer_dev and not has_cfg_ppr and not has_extra_ppr:
                     argv += ["--peer-prefill-rows", "0"]
         df = cfg.get("draft_fallback")
-        if df is not None and str(df).strip() != "":
+        if not spec_disabled and df is not None and str(df).strip() != "":
             df_val = ("mtp" if df else "none") if isinstance(df, bool) else str(df).strip()
             argv += ["--draft-fallback", df_val]
             override_val_flags.add("--draft-fallback")
         if cfg.get("resident_experts"):
             argv.append("--resident-experts")
             override_bool_flags.add("--resident-experts")
-        if cfg.get("batch_mtp"):
+        if not spec_disabled and cfg.get("batch_mtp"):
             argv.append("--batch-mtp")
             override_bool_flags.add("--batch-mtp")
     loras = cfg.get("lora")

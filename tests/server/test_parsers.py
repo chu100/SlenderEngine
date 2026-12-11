@@ -189,3 +189,27 @@ def test_inkling2_tool_calls_and_end_sampling_cutoff():
     assert calls2[0].name == "calc"
     assert calls2[0].arguments == {"expr": "17*4"}
     assert "".join(e.text for e in ev2 if e.kind == "content") == ""
+
+
+def test_qwen_tool_call_emitted_before_think_close_still_surfaces():
+    sample = (
+        "Let me edit that file now."
+        "<tool_call><function=edit_file><parameter=path>/tmp/a.py</parameter></function></tool_call>"
+    )
+    # One-shot (thinking prefilled, i.e. generation prompt already opened <think>)
+    p1 = OutputParser(thinking=True, think_prefilled=True)
+    ev1 = p1.feed(sample) + p1.finish()
+    assert "".join(e.text for e in ev1 if e.kind == "thinking") == "Let me edit that file now."
+    calls1 = [e.tool_call for e in ev1 if e.kind == "tool_call" and e.tool_call]
+    assert len(calls1) == 1
+    assert calls1[0].name == "edit_file"
+    assert calls1[0].arguments == {"path": "/tmp/a.py"}
+
+    # Character-by-character streaming
+    p2 = OutputParser(thinking=True, think_prefilled=True)
+    ev2 = _run_char_by_char(p2, sample)
+    assert "".join(e.text for e in ev2 if e.kind == "thinking") == "Let me edit that file now."
+    calls2 = [e.tool_call for e in ev2 if e.kind == "tool_call" and e.tool_call]
+    assert len(calls2) == 1
+    assert calls2[0].name == "edit_file"
+    assert calls2[0].arguments == {"path": "/tmp/a.py"}
