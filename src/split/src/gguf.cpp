@@ -1,14 +1,18 @@
 #include "gguf.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <regex>
 #include <stdexcept>
+#include <thread>
 
+#include "env.hpp"
 #include "tensor_convert.hpp"
 
 #include "fnx_ns.hpp"
@@ -121,67 +125,168 @@ Gguf::Gguf(const std::string& first, OpenMode mode) {
 // (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
 void Gguf::convert_small_tensors() {
     bool mixed = false;
-    for (const auto& kv : tensors_)
+    bool has_q6k_exps = false;
+    for (const auto& kv : tensors_) {
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S ||
                  (kv.second.type == T_Q2_0 && kv.second.name != "per_layer_token_embd.weight");
-    iq_experts_ = mixed;
-#if defined(FNX_QWEN4) && FNX_QWEN4
-    int q6k_exps = 0;
-    for (auto& kv : tensors_) {
-        Tensor& t = kv.second;
-        if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {   // the routed down experts of some layers: the same values as Q4_0 blocks
-            owned_.emplace_back();
-            conv::repack_q2_0_to_q4_0(t, owned_.back());
-            ++converted_;
-            continue;
-        }
-        if (t.type == T_Q6_K && t.name.find("_exps.weight") != std::string::npos && t.name.find("shexp") == std::string::npos) {
-            // Qwen4 UD-Q4_K_M keeps a few routed expert tensors in Q6_K; requantize losslessly to Q8_0 at load.
-            owned_.emplace_back();
-            conv::convert(t, T_Q8_0, owned_.back());
-            ++converted_;
-            ++q6k_exps;
-            continue;
-        }
-        const uint32_t want = conv::wanted_type(t.name);
-        if (want == 0xFFFFFFFFu || want == t.type) continue;
-        owned_.emplace_back();
-        conv::convert(t, want, owned_.back());
-        ++converted_;
-    }
-    if (converted_ > 0)
-        std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 at load (%d Q6_K routed expert tensors -> Q8_0)\n", converted_, q6k_exps);
-#else
-    bool has_q6k_exps = false;
-    for (const auto& kv : tensors_)
         has_q6k_exps |= (kv.second.type == T_Q6_K && kv.second.name.find("_exps.weight") != std::string::npos &&
                          kv.second.name.find("shexp") == std::string::npos);
+    }
+    iq_experts_ = mixed;
+#if !(defined(FNX_QWEN4) && FNX_QWEN4)
     if (!mixed && !has_q6k_exps) return;
+#endif
+    struct ConvTask {
+        Tensor* t = nullptr;
+        uint32_t target = 0;
+        bool repack_q2 = false;
+        size_t out_idx = 0;
+        size_t src_row_bytes = 0;
+        size_t dst_row_bytes = 0;
+        int64_t nrows = 0;
+        int64_t row_elems = 0;
+        bool chunked = false;
+    };
+    std::vector<ConvTask> tasks;
     int q6k_exps = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {
+            ConvTask tk;
+            tk.t = &t;
+            tk.target = T_Q4_0;
+            tk.repack_q2 = true;
+            tk.out_idx = owned_.size();
             owned_.emplace_back();
-            conv::repack_q2_0_to_q4_0(t, owned_.back());
-            ++converted_;
+            tasks.push_back(tk);
             continue;
         }
         if (t.type == T_Q6_K && t.name.find("_exps.weight") != std::string::npos && t.name.find("shexp") == std::string::npos) {
+            ConvTask tk;
+            tk.t = &t;
+            tk.target = T_Q8_0;
+            tk.out_idx = owned_.size();
             owned_.emplace_back();
-            conv::convert(t, T_Q8_0, owned_.back());
-            ++converted_;
+            tasks.push_back(tk);
             ++q6k_exps;
             continue;
         }
+#if !(defined(FNX_QWEN4) && FNX_QWEN4)
         if (!mixed) continue;
+#endif
         const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
+        ConvTask tk;
+        tk.t = &t;
+        tk.target = want;
+        tk.out_idx = owned_.size();
         owned_.emplace_back();
-        conv::convert(t, want, owned_.back());
-        ++converted_;
+        tasks.push_back(tk);
     }
-    std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 at load (%d Q6_K routed expert tensors -> Q8_0)\n", converted_, q6k_exps);
-#endif
+    if (tasks.empty()) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Split large tensors by rows into ~2M-element chunks so all 16 threads saturate even a single
+    // large matrix (e.g. output.weight or Q6_K routed experts) with bounded per-thread float scratch.
+    struct ChunkJob {
+        size_t task_idx = 0;
+        int64_t r0 = -1;
+        int64_t r1 = -1;
+    };
+    std::vector<ChunkJob> jobs;
+    for (size_t ti = 0; ti < tasks.size(); ++ti) {
+        ConvTask& tk = tasks[ti];
+        Tensor& t = *tk.t;
+        if (tk.repack_q2) {
+            jobs.push_back(ChunkJob{ti, -1, -1});
+            continue;
+        }
+        const TypeInfo from = type_info(t.type);
+        size_t total_el = 1;
+        for (int d = 0; d < 4; ++d) total_el *= (size_t) t.ne[d];
+        if (total_el % (size_t) from.block != 0)
+            throw std::runtime_error(t.name + ": not a whole number of blocks");
+        if (tk.target == T_Q8_0 && t.ne[0] % 32 != 0)
+            throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
+        if (t.ne[0] % from.block == 0 && (tk.target == T_Q8_0 || tk.target == T_F32)) {
+            tk.chunked = true;
+            tk.row_elems = t.ne[0];
+            tk.nrows = t.nrows();
+            tk.src_row_bytes = t.row_bytes();
+            tk.dst_row_bytes = (tk.target == T_F32) ? ((size_t) t.ne[0] * 4u) : ((size_t) (t.ne[0] / 32) * 34u);
+            owned_[tk.out_idx].resize((size_t) tk.nrows * tk.dst_row_bytes);
+            const int64_t rows_per_chunk = (std::max)(int64_t{1}, (int64_t) (2u << 20) / tk.row_elems);
+            for (int64_t r = 0; r < tk.nrows; r += rows_per_chunk) {
+                jobs.push_back(ChunkJob{ti, r, (std::min)(tk.nrows, r + rows_per_chunk)});
+            }
+        } else {
+            jobs.push_back(ChunkJob{ti, -1, -1});
+        }
+    }
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = (std::min)(size_t{16}, (std::min)(jobs.size(), (std::max)(size_t{1}, (size_t) hw)));
+    std::atomic<size_t> next_job{0};
+    std::vector<std::exception_ptr> errs(n_threads);
+    auto worker = [&](size_t tid) {
+        std::vector<float> scratch;
+        try {
+            for (size_t ji; (ji = next_job.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
+                const ChunkJob& j = jobs[ji];
+                ConvTask& tk = tasks[j.task_idx];
+                std::vector<uint8_t>& out = owned_[tk.out_idx];
+                if (tk.repack_q2) {
+                    conv::repack_q2_0_to_q4_0(*tk.t, out);
+                } else if (!tk.chunked) {
+                    conv::convert(*tk.t, tk.target, out);
+                } else {
+                    const size_t nr = (size_t) (j.r1 - j.r0);
+                    const size_t n_el = nr * (size_t) tk.row_elems;
+                    if (scratch.size() < n_el) scratch.resize(n_el);
+                    const uint8_t* src = tk.t->data + (size_t) j.r0 * tk.src_row_bytes;
+                    uint8_t* dst = out.data() + (size_t) j.r0 * tk.dst_row_bytes;
+                    conv::dequantize(tk.t->type, src, n_el, scratch.data());
+                    if (tk.target == T_F32) {
+                        std::memcpy(dst, scratch.data(), n_el * 4u);
+                    } else {
+                        conv::quantize_q8_0(scratch.data(), n_el, dst);
+                    }
+                }
+            }
+        } catch (...) {
+            errs[tid] = std::current_exception();
+            next_job.store(jobs.size(), std::memory_order_relaxed);
+        }
+    };
+
+    if (n_threads <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(n_threads);
+        for (size_t tid = 0; tid < n_threads; ++tid) th.emplace_back(worker, tid);
+        for (auto& t : th) t.join();
+    }
+    for (const auto& ep : errs)
+        if (ep) std::rethrow_exception(ep);
+
+    for (ConvTask& tk : tasks) {
+        if (tk.chunked) {
+            Tensor& t = *tk.t;
+            std::vector<uint8_t>& out = owned_[tk.out_idx];
+            t.type = tk.target;
+            t.data = out.data();
+            t.nbytes = out.size();
+            t.shard = -1;
+            t.offset = 0;
+        }
+    }
+    converted_ += (int) tasks.size();
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (converted_ > 0)
+        std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 in %.2f s (%zu threads, %d Q6_K routed expert tensors -> Q8_0)\n",
+                     converted_, dt_s, n_threads, q6k_exps);
 }
 
 Gguf::~Gguf() = default;
@@ -387,6 +492,47 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         }
         buf_bytes_ = std::max(buf_bytes_, gr.bytes);
     }
+#if !defined(_WIN32)
+    // Smart page-cache read policy (SLENDER_READ_CACHED / FNX_READ_CACHED: auto | 1 | 0):
+    // When sufficient RAM is available, read through plain_fd_ so Linux populates & serves
+    // subsequent loads from the page cache at ~15-30 GB/s instead of repeated O_DIRECT disk reads.
+    {
+        size_t staged_bytes = 0, model_bytes = 0;
+        for (const G& gr : groups_) staged_bytes += gr.bytes;
+        for (int s = 0; s < g.shards(); ++s) model_bytes += g.shard_size(s);
+        const char* rc_env = env_raw("FNX_READ_CACHED");
+        bool read_cached = false;
+        const int64_t avail_ram = fnx_avail_ram_bytes();
+        if (rc_env && (std::strcmp(rc_env, "0") == 0 || std::strcmp(rc_env, "off") == 0 || std::strcmp(rc_env, "false") == 0)) {
+            read_cached = false;
+        } else if (rc_env && (std::strcmp(rc_env, "1") == 0 || std::strcmp(rc_env, "on") == 0 || std::strcmp(rc_env, "true") == 0)) {
+            read_cached = true;
+        } else {
+            // auto: enable page-cache reading when available RAM comfortably fits the file(s).
+            // For all-VRAM Qwen4 (no host expert copies), 1.15x staged + 2 GiB headroom suffices;
+            // otherwise require >= 2.2x model_bytes so page cache + host expert copies never thrash.
+            const bool full_fit = (avail_ram > 0 && (double) avail_ram >= 2.2 * (double) model_bytes);
+#if defined(FNX_QWEN4) && FNX_QWEN4
+            const char* ram_s = env_raw("FNX_EXPERT_RAM_GIB");
+            const bool no_host_experts = (ram_s == nullptr || std::strcmp(ram_s, "off") == 0);
+            const bool all_vram_fit = no_host_experts && avail_ram > 0 &&
+                                      (double) avail_ram >= 1.15 * (double) staged_bytes + (double) (2ull << 30);
+            read_cached = full_fit || all_vram_fit;
+#else
+            read_cached = full_fit;
+#endif
+        }
+        if (read_cached) {
+            for (G& gr : groups_) gr.spec.cached = true;
+            for (int pf : plain_fd_) ::posix_fadvise(pf, 0, 0, POSIX_FADV_SEQUENTIAL);
+            std::fprintf(stderr,
+                         "gguf: smart page-cache read ON (avail %.1f GiB, staged %.1f GiB, model %.1f GiB; set SLENDER_READ_CACHED=0 for O_DIRECT)\n",
+                         avail_ram > 0 ? (double) avail_ram / (double) (1ull << 30) : -1.0,
+                         (double) staged_bytes / (double) (1ull << 30),
+                         (double) model_bytes / (double) (1ull << 30));
+        }
+    }
+#endif
     reader_ = std::thread([this] { run(); });
 }
 
@@ -447,9 +593,10 @@ void Stager::read_group(G& gr) {
     for (const Span& s : gr.spans)
         for (uint64_t k = 0; k < s.len; k += PIECE) pieces.push_back(Piece{&s, k});
     std::atomic<size_t> next{0};
-    std::vector<std::string> errs(READERS);
+    const int n_readers = gr.spec.cached ? (std::min)(8, (int) (std::max)(size_t{1}, pieces.size())) : READERS;
+    std::vector<std::string> errs((size_t) n_readers);
     std::vector<std::thread> th;
-    for (int r = 0; r < READERS; ++r)
+    for (int r = 0; r < n_readers; ++r)
         th.emplace_back([&, r] {
 #if !defined(_WIN32)
             std::vector<unsigned char> inc(PIECE / PAGE);
@@ -466,23 +613,28 @@ void Stager::read_group(G& gr) {
 #else
                     if (mincore((void*) (g_.shard_base(s.shard) + fo), valid, inc.data()) != 0)
                         throw std::runtime_error(std::string("stager: mincore: ") + std::strerror(errno));
-                    bool cached = gr.spec.cached;
-                    if (!cached) {
-                        cached = true;
-                        for (uint64_t p = 0; p < (valid + PAGE - 1) / PAGE; ++p) cached &= inc[p] & 1;
+                    bool in_core = true;
+                    for (uint64_t p = 0; p < (valid + PAGE - 1) / PAGE; ++p) in_core &= (inc[p] & 1);
+                    if (in_core) {
+                        // Already resident in Linux page cache: zero-syscall direct memcpy at full DDR bandwidth.
+                        std::memcpy(dst, g_.shard_base(s.shard) + fo, (size_t) valid);
+                        cache_bytes_ += valid;
+                        continue;
                     }
-                    const int fd = cached || direct_fd_[(size_t) s.shard] < 0 ? plain_fd_[(size_t) s.shard] : direct_fd_[(size_t) s.shard];
+                    const bool use_plain = gr.spec.cached || direct_fd_[(size_t) s.shard] < 0;
+                    const int fd = use_plain ? plain_fd_[(size_t) s.shard] : direct_fd_[(size_t) s.shard];
+                    const uint64_t want = use_plain ? valid : n;
                     uint64_t got = 0;
                     while (got < valid) {
                         // O_DIRECT reads whole pages: the last piece of a file asks past its end and gets what is there
-                        const ssize_t k = ::pread(fd, dst + got, (size_t) (n - got), (off_t) (fo + got));
+                        const ssize_t k = ::pread(fd, dst + got, (size_t) (want - got), (off_t) (fo + got));
                         if (k < 0 && errno == EINTR) continue;
                         if (k <= 0)
                             throw std::runtime_error("stager: read of " + g_.shard_path(s.shard) + " at " + std::to_string(fo + got) + ": " +
                                                      (k < 0 ? std::strerror(errno) : "end of file"));
                         got += (uint64_t) k;
                     }
-                    (cached ? cache_bytes_ : disk_bytes_) += valid;
+                    disk_bytes_ += valid;
 #endif
                 }
             } catch (const std::exception& e) {

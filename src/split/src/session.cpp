@@ -153,6 +153,39 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");
+    if (!e_.on_vram_park_short) {
+        std::weak_ptr<ConvCache> wc = cache_;
+        Engine* ep = &e_;
+        e_.on_vram_park_short = [wc, ep](int need_pages) -> bool {
+            auto c = wc.lock();
+            if (!c) return false;
+            bool spilled = false;
+            while (ep->free_pages() < need_pages) {
+                int oldest = -1;
+                for (size_t i = 0; i < c->parked.size(); ++i) {
+                    if (!c->parked[i].vram) continue;
+                    if (oldest < 0 || c->parked[i].used < c->parked[(size_t) oldest].used) oldest = (int) i;
+                }
+                if (oldest < 0) break;
+                Conv& victim = c->parked[(size_t) oldest];
+                const auto t_sp = std::chrono::steady_clock::now();
+                const size_t ntok = victim.vram->tokens.size();
+                if (c->budget > 0) {
+                    victim.kv = ep->spill_vram_to_host(*victim.vram);
+                    victim.vram.reset();
+                    std::fprintf(stderr, "conversation cache: spilled %zu tokens from Tier-1 VRAM to host RAM in %.1f ms (free_pages=%d)\n",
+                                 ntok, ms_since(t_sp), ep->free_pages());
+                } else {
+                    c->parked.erase(c->parked.begin() + oldest);
+                    ++c->evictions;
+                    std::fprintf(stderr, "conversation cache: evicted %zu tokens from Tier-1 VRAM (free_pages=%d)\n",
+                                 ntok, ep->free_pages());
+                }
+                spilled = true;
+            }
+            return spilled;
+        };
+    }
 }
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, size_t cache_bytes, int lane)
@@ -195,35 +228,53 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].lora_digest, ck);
+        const std::vector<int>& ptoks = cache_->parked[i].vram ? cache_->parked[i].vram->tokens : cache_->parked[i].kv->tokens;
+        const size_t u = usable(ptoks, cache_->parked[i].ckpts, cache_->parked[i].lora_digest, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
             ck_parked = ck;
         }
     }
-    // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
-    auto park_live = [&] {
-        if (caching) park_live_();
+    // the live sequence goes to Tier-1 VRAM (0-copy KV) or host memory when the prompt leaves most of it
+    auto park_live = [&](bool allow_vram, int next_need_pages) {
+        if (caching) park_live_(allow_vram, next_need_pages);
     };
     if (from_parked > from_live) {
-        park_live();
+        // Touch target conversation before park_live() so spill_lru_vram_ never picks it as LRU victim.
+        cache_->parked[(size_t) best_parked].used = ++cache_->clock;
+        const bool target_in_vram = (cache_->parked[(size_t) best_parked].vram != nullptr);
+        const int need_for_target = target_in_vram
+            ? (int) ((body > from_parked ? (body - from_parked) : 0) / KVP_POS + 2)
+            : (int) (body / KVP_POS + 2);
+        park_live(true, need_for_target);
         Conv c = std::move(cache_->parked[(size_t) best_parked]);
         cache_->parked.erase(cache_->parked.begin() + best_parked);
         const auto t_load = std::chrono::steady_clock::now();
+        const bool from_vram = (c.vram != nullptr);
         try {
-            e_.load_state(*c.kv);
+            if (from_vram) {
+                e_.restore_vram(*c.vram);
+            } else {
+                e_.load_state(*c.kv);
+            }
         } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
             cache_->parked.push_back(std::move(c));
             throw;
         }
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         c.kv.reset();
+        c.vram.reset();
         live_ = std::move(c);
-        std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
+        std::fprintf(stderr, "conversation cache: restored %zu tokens%s in %.2f ms, parked=%zu bytes=%zu\n",
+                     from_parked, from_vram ? " from Tier-1 VRAM" : "", ms_since(t_load),
                      cache_->parked.size(), bytes_held());
     } else if (from_live < hist.size()) {
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
+        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) {
+            // Only detach live KV pages into Tier-1 VRAM when ck_live < 0 (followed by reset());
+            // when rewinding to a live checkpoint (ck_live >= 0), the live lane still needs its KV pages.
+            park_live(ck_live < 0, (int) (body / KVP_POS + 2));
+        }
         if (ck_live >= 0) {
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
         } else {
@@ -284,9 +335,11 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end == body) break;
         if (end == root) {
             bool have = false;
-            for (const Conv& p : cache_->parked)
-                have = have || (p.lora_digest == cur_lora && p.kv->tokens.size() == root &&
-                                std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
+            for (const Conv& p : cache_->parked) {
+                const std::vector<int>& ptoks = p.vram ? p.vram->tokens : p.kv->tokens;
+                have = have || (p.lora_digest == cur_lora && ptoks.size() == root &&
+                                std::equal(ptoks.begin(), ptoks.end(), prompt.begin()));
+            }
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
@@ -318,22 +371,66 @@ size_t Session::bytes_held() const {
     size_t t = 0;
     for (const State& s : live_.ckpts) t += s->total();
     for (const Conv& c : cache_->parked) {
-        t += c.kv->total();
+        if (c.kv) t += c.kv->total();
         for (const State& s : c.ckpts) t += s->total();
     }
     return t;
 }
 
-// the live sequence to host memory, if it is long enough to be worth the copy
-void Session::park_live_() {
+bool Session::spill_lru_vram_(int need_pages) {
+    bool spilled = false;
+    while (e_.free_pages() < need_pages) {
+        int oldest = -1;
+        for (size_t i = 0; i < cache_->parked.size(); ++i) {
+            if (!cache_->parked[i].vram) continue;
+            if (oldest < 0 || cache_->parked[i].used < cache_->parked[(size_t) oldest].used) oldest = (int) i;
+        }
+        if (oldest < 0) break;
+        Conv& victim = cache_->parked[(size_t) oldest];
+        const auto t_sp = std::chrono::steady_clock::now();
+        const size_t ntok = victim.vram->tokens.size();
+        victim.kv = e_.spill_vram_to_host(*victim.vram);
+        victim.vram.reset();
+        std::fprintf(stderr, "conversation cache: spilled %zu tokens from Tier-1 VRAM to host RAM in %.1f ms (free_pages=%d)\n",
+                     ntok, ms_since(t_sp), e_.free_pages());
+        spilled = true;
+    }
+    return spilled;
+}
+
+// Park the live sequence to Tier-1 zero-copy VRAM (when spare pages exist and allow_vram is true) or Tier-2 host RAM.
+void Session::park_live_(bool allow_vram, int next_need_pages) {
     const std::vector<int>& hist = e_.history();
     const uint64_t cur_lora = e_.lora_digest();
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
     if (live_.lora_digest != cur_lora) return;
-    for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
-        if (p.lora_digest == cur_lora && p.kv->tokens == hist) return;
+    for (const Conv& p : cache_->parked) {   // already parked as it is (a conversation brought back and left unchanged)
+        const std::vector<int>& ptoks = p.vram ? p.vram->tokens : p.kv->tokens;
+        if (p.lora_digest == cur_lora && ptoks == hist) return;
+    }
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
+    if (allow_vram && e_.vram_park_enabled()) {
+        if (next_need_pages > 0 && e_.free_pages() < next_need_pages) {
+            spill_lru_vram_(next_need_pages);
+        }
+        if (e_.free_pages() >= next_need_pages) {
+            c.vram = e_.park_vram();
+        }
+    }
+    if (c.vram) {
+        const size_t ntok = c.vram->tokens.size();
+        c.ckpts = live_.ckpts;
+        c.len = ntok;
+        c.used = live_.used;
+        c.lora_digest = cur_lora;
+        const size_t npages = c.vram->pages.size();
+        const double rec_mib = c.vram->rec_bytes.empty() ? 0.0 : ((double) c.vram->rec_bytes[0] / 1048576.0);
+        cache_->parked.push_back(std::move(c));
+        std::fprintf(stderr, "conversation cache: parked %zu tokens in Tier-1 VRAM in %.2f ms (0-copy KV: %zu pages, %.1f MiB/card rec), parked=%zu bytes=%zu\n",
+                     ntok, ms_since(t_park), npages, rec_mib, cache_->parked.size(), bytes_held());
+        return;
+    }
     c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
     c.len = hist.size();
@@ -346,7 +443,7 @@ void Session::park_live_() {
 
 void Session::park() {
     e_.use_lane(lane_);
-    park_live_();
+    park_live_(false, 0);   // explicit park() must release VRAM KV pages back to the pool
     e_.reset();
     live_ = Conv{};
     evict(0);
@@ -373,10 +470,14 @@ void Session::reload(const Engine::SeqState& s) {
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
-        size_t old = 0;
-        for (size_t i = 1; i < cache_->parked.size(); ++i)
-            if (cache_->parked[i].used < cache_->parked[old].used) old = i;
-        std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[old].len);
+        int old = -1;
+        for (size_t i = 0; i < cache_->parked.size(); ++i) {
+            const Conv& c = cache_->parked[i];
+            if (!c.kv && c.ckpts.empty()) continue;   // pure Tier-1 VRAM entry uses 0 host RAM bytes
+            if (old < 0 || c.used < cache_->parked[(size_t) old].used) old = (int) i;
+        }
+        if (old < 0) break;
+        std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[(size_t) old].len);
         cache_->parked.erase(cache_->parked.begin() + old);
         ++cache_->evictions;
     }

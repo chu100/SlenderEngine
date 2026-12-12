@@ -14,14 +14,20 @@
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
 #include "strata/kernels/q80_screen.hpp"
 #endif
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "strata/kernels/split_cuda_peer.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <type_traits>
 #include <cmath>
@@ -47,6 +53,12 @@ bool qsa_kv_hshard() {
 }
 
 bool qsa_hshard_eff() { return qsa_kv_hshard() || qsa_hshard(); }
+
+namespace {
+std::atomic<int> g_mtp_live{0};
+}  // namespace
+
+int fnx_mtp_live_count() { return g_mtp_live.load(std::memory_order_acquire); }
 
 namespace {
 
@@ -301,16 +313,95 @@ TypeInfo block32(const Tensor& t) {
 }
 
 struct Up {
+    static constexpr size_t PIN_BYTES = 16u << 20;   // 16 MiB double-buffered pinned host staging per card
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
-    template <typename T> T* put(const void* host, size_t bytes) {
+    cudaStream_t st_ = nullptr;
+    uint8_t* pin_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_[2] = {nullptr, nullptr};
+    int slot_ = 0;
+    bool pin_ready_ = false;
+    bool pin_failed_ = false;
+
+    Up(CardW& cw, Store* st = nullptr, std::vector<void*>* tr = nullptr) : c(cw), store(st), track(tr) {}
+    Up(const Up&) = delete;
+    Up& operator=(const Up&) = delete;
+    ~Up() {
+        if (st_) {
+            (void) cudaSetDevice(c.dev);
+            (void) cudaStreamSynchronize(st_);
+            for (int k = 0; k < 2; ++k) {
+                if (ev_[k]) (void) cudaEventDestroy(ev_[k]);
+                if (pin_[k]) (void) cudaFreeHost(pin_[k]);
+            }
+            (void) cudaStreamDestroy(st_);
+        }
+    }
+    void sync() {
+        if (st_) ck(cudaStreamSynchronize(st_), "upload stream sync");
+    }
+    bool ensure_pin() {
+        if (store) return false;
+        if (pin_ready_) return true;
+        if (pin_failed_) return false;
+        if (cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            st_ = nullptr;
+            pin_failed_ = true;
+            return false;
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (cudaHostAlloc((void**) &pin_[k], PIN_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_[k], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                for (int j = 0; j < 2; ++j) {
+                    if (ev_[j]) { (void) cudaEventDestroy(ev_[j]); ev_[j] = nullptr; }
+                    if (pin_[j]) { (void) cudaFreeHost(pin_[j]); pin_[j] = nullptr; }
+                }
+                (void) cudaStreamDestroy(st_);
+                st_ = nullptr;
+                pin_failed_ = true;
+                return false;
+            }
+        }
+        pin_ready_ = true;
+        return true;
+    }
+    uint8_t* next_pin() {
+        slot_ ^= 1;
+        ck(cudaEventSynchronize(ev_[slot_]), "upload pin wait");
+        return pin_[slot_];
+    }
+    void* alloc_dev(size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
         else ck(cudaMalloc(&d, bytes), "cudaMalloc");
         if (track) track->push_back(d);
-        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
         c.bytes += bytes;
+        return d;
+    }
+    void upload_bytes(void* d, const void* host, size_t bytes) {
+        if (bytes == 0) return;
+        if (store || !ensure_pin()) {
+            ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
+            return;
+        }
+        const uint8_t* src = static_cast<const uint8_t*>(host);
+        uint8_t* dst = static_cast<uint8_t*>(d);
+        size_t off = 0;
+        while (off < bytes) {
+            const size_t chunk = (std::min)(PIN_BYTES, bytes - off);
+            uint8_t* pb = next_pin();
+            std::memcpy(pb, src + off, chunk);
+            ck(cudaMemcpyAsync(dst + off, pb, chunk, cudaMemcpyHostToDevice, st_), "upload async");
+            ck(cudaEventRecord(ev_[slot_], st_), "upload event");
+            off += chunk;
+        }
+    }
+    template <typename T> T* put(const void* host, size_t bytes) {
+        void* d = alloc_dev(bytes);
+        upload_bytes(d, host, bytes);
         return (T*) d;
     }
     // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
@@ -534,11 +625,14 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
+    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are).
+    // Note: rows()/rows2()/rows3()/cols() already upload T_Q8_0 directly into w.s.q/w.s.d via pinned DMA,
+    // eliminating the legacy H2D -> D2H -> cudaFree -> H2D round-trip completely.
     DW dense(DW w) {
-        if (w.type != T_Q8_0) return w;
+        if (w.type != T_Q8_0 || w.s.q != nullptr) return w;
         const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
         std::vector<uint8_t> h(bytes);
+        sync();
         ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "dense: download");
         if (store) store->free_dev(c.dev, w.p, bytes);   // the upload just before: its room is used again
         else ck(cudaFree(w.p), "dense: free");
@@ -554,6 +648,49 @@ struct Up {
         w.s.q = put<int8_t>(q.data(), q.size());
         w.s.d = put<uint16_t>(d.data(), d.size() * 2);
         return w;
+    }
+    // Stream Q8_0 rows directly into split device buffers (dq, dd) through double-buffered pinned host staging.
+    void stream_q8s_rows(const Tensor& t, const std::vector<int>& rs, size_t& blk_off, int8_t* dq, uint16_t* dd) {
+        const size_t rb = t.row_bytes();
+        const size_t blks_per_row = rb / 34u;
+        if (rs.empty() || blks_per_row == 0) return;
+        if (store || !ensure_pin()) {
+            const size_t nblk = rs.size() * blks_per_row;
+            std::vector<int8_t> q(nblk * 32u);
+            std::vector<uint16_t> d(nblk);
+            size_t bi = 0;
+            for (int r : rs) {
+                const uint8_t* src = row_of(t, r, rb);
+                for (size_t b = 0; b < blks_per_row; ++b, ++bi) {
+                    std::memcpy(&d[bi], src + b * 34u, 2u);
+                    std::memcpy(&q[bi * 32u], src + b * 34u + 2u, 32u);
+                }
+            }
+            upload_bytes(dq + blk_off * 32u, q.data(), q.size());
+            upload_bytes(dd + blk_off, d.data(), d.size() * 2u);
+            blk_off += nblk;
+            return;
+        }
+        const size_t max_rows = (std::max)(size_t{1}, (PIN_BYTES / 34u) / blks_per_row);
+        for (size_t i0 = 0; i0 < rs.size(); i0 += max_rows) {
+            const size_t nr = (std::min)(max_rows, rs.size() - i0);
+            const size_t cblks = nr * blks_per_row;
+            uint8_t* pb = next_pin();
+            int8_t* pq = reinterpret_cast<int8_t*>(pb);
+            uint16_t* pd = reinterpret_cast<uint16_t*>(pb + cblks * 32u);
+            size_t bi = 0;
+            for (size_t k = 0; k < nr; ++k) {
+                const uint8_t* src = row_of(t, rs[i0 + k], rb);
+                for (size_t b = 0; b < blks_per_row; ++b, ++bi) {
+                    std::memcpy(&pd[bi], src + b * 34u, 2u);
+                    std::memcpy(&pq[bi * 32u], src + b * 34u + 2u, 32u);
+                }
+            }
+            ck(cudaMemcpyAsync(dq + blk_off * 32u, pq, cblks * 32u, cudaMemcpyHostToDevice, st_), "q8s rows q");
+            ck(cudaMemcpyAsync(dd + blk_off, pd, cblks * 2u, cudaMemcpyHostToDevice, st_), "q8s rows d");
+            ck(cudaEventRecord(ev_[slot_], st_), "q8s rows ev");
+            blk_off += cblks;
+        }
     }
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
     Q8S q8split_bf16(const uint16_t* v, size_t n) {
@@ -591,13 +728,22 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
+    // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one).
+    // For T_Q8_0, splits directly into pinned staging -> w.s.q / w.s.d with zero H2D->D2H->H2D round-trip.
     DW rows(const Tensor& t, const std::vector<int>& rows) {
         DW w;
         w.type = t.type;
         w.n_in = (int) t.ne[0];
         w.n_out = (int) rows.size();
         w.row_bytes = t.row_bytes();
+        if (t.type == T_Q8_0) {
+            const size_t nblk = rows.size() * (w.row_bytes / 34u);
+            w.s.q = static_cast<int8_t*>(alloc_dev(nblk * 32u));
+            w.s.d = static_cast<uint16_t*>(alloc_dev(nblk * 2u));
+            size_t off = 0;
+            stream_q8s_rows(t, rows, off, w.s.q, w.s.d);
+            return w;
+        }
         std::vector<uint8_t> h(rows.size() * w.row_bytes);
         for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
         w.p = put<uint8_t>(h.data(), h.size());
@@ -611,6 +757,15 @@ struct Up {
         w.n_in = (int) t1.ne[0];
         w.n_out = (int) (r1.size() + r2.size());
         w.row_bytes = t1.row_bytes();
+        if (t1.type == T_Q8_0) {
+            const size_t nblk = (size_t) w.n_out * (w.row_bytes / 34u);
+            w.s.q = static_cast<int8_t*>(alloc_dev(nblk * 32u));
+            w.s.d = static_cast<uint16_t*>(alloc_dev(nblk * 2u));
+            size_t off = 0;
+            stream_q8s_rows(t1, r1, off, w.s.q, w.s.d);
+            stream_q8s_rows(t2, r2, off, w.s.q, w.s.d);
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         size_t o = 0;
         for (int r : r1) { std::memcpy(&h[o], row_of(t1, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
@@ -629,6 +784,16 @@ struct Up {
         w.n_in = (int) t1.ne[0];
         w.n_out = (int) (r1.size() + r2.size() + r3.size());
         w.row_bytes = t1.row_bytes();
+        if (t1.type == T_Q8_0) {
+            const size_t nblk = (size_t) w.n_out * (w.row_bytes / 34u);
+            w.s.q = static_cast<int8_t*>(alloc_dev(nblk * 32u));
+            w.s.d = static_cast<uint16_t*>(alloc_dev(nblk * 2u));
+            size_t off = 0;
+            stream_q8s_rows(t1, r1, off, w.s.q, w.s.d);
+            stream_q8s_rows(t2, r2, off, w.s.q, w.s.d);
+            stream_q8s_rows(t3, r3, off, w.s.q, w.s.d);
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         size_t o = 0;
         for (const auto& [t, rs] : {std::pair{&t1, &r1}, std::pair{&t2, &r2}, std::pair{&t3, &r3}})
@@ -678,7 +843,8 @@ struct Up {
         }
         return put<float>(h.data(), h.size() * 4);
     }
-    // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
+    // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice.
+    // For T_Q8_0, splits directly into pinned staging -> w.s.q / w.s.d with zero H2D->D2H->H2D round-trip.
     DW cols(const Tensor& t, const std::vector<int>& blocks) {
         const TypeInfo ti = block32(t);
         DW w;
@@ -690,6 +856,51 @@ struct Up {
         for (int b : blocks)
             if (b < 0 || (size_t) (b + 1) * ti.bytes > src_row)
                 throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / ti.bytes));
+        if (t.type == T_Q8_0) {
+            const size_t blks_per_row = blocks.size();
+            const size_t nblk = (size_t) w.n_out * blks_per_row;
+            w.s.q = static_cast<int8_t*>(alloc_dev(nblk * 32u));
+            w.s.d = static_cast<uint16_t*>(alloc_dev(nblk * 2u));
+            if (store || !ensure_pin()) {
+                std::vector<int8_t> q(nblk * 32u);
+                std::vector<uint16_t> d(nblk);
+                size_t bi = 0;
+                for (int r = 0; r < w.n_out; ++r) {
+                    const uint8_t* sr = t.data + (size_t) r * src_row;
+                    for (size_t b = 0; b < blks_per_row; ++b, ++bi) {
+                        const uint8_t* sb = sr + (size_t) blocks[b] * 34u;
+                        std::memcpy(&d[bi], sb, 2u);
+                        std::memcpy(&q[bi * 32u], sb + 2u, 32u);
+                    }
+                }
+                upload_bytes(w.s.q, q.data(), q.size());
+                upload_bytes(w.s.d, d.data(), d.size() * 2u);
+                return w;
+            }
+            const size_t max_rows = (std::max)(size_t{1}, (PIN_BYTES / 34u) / (std::max)(size_t{1}, blks_per_row));
+            size_t blk_off = 0;
+            for (int r0 = 0; r0 < w.n_out; r0 += (int) max_rows) {
+                const int nr = (std::min)((int) max_rows, w.n_out - r0);
+                const size_t cblks = (size_t) nr * blks_per_row;
+                uint8_t* pb = next_pin();
+                int8_t* pq = reinterpret_cast<int8_t*>(pb);
+                uint16_t* pd = reinterpret_cast<uint16_t*>(pb + cblks * 32u);
+                size_t bi = 0;
+                for (int k = 0; k < nr; ++k) {
+                    const uint8_t* sr = t.data + (size_t) (r0 + k) * src_row;
+                    for (size_t b = 0; b < blks_per_row; ++b, ++bi) {
+                        const uint8_t* sb = sr + (size_t) blocks[b] * 34u;
+                        std::memcpy(&pd[bi], sb, 2u);
+                        std::memcpy(&pq[bi * 32u], sb + 2u, 32u);
+                    }
+                }
+                ck(cudaMemcpyAsync(w.s.q + blk_off * 32u, pq, cblks * 32u, cudaMemcpyHostToDevice, st_), "q8s cols q");
+                ck(cudaMemcpyAsync(w.s.d + blk_off, pd, cblks * 2u, cudaMemcpyHostToDevice, st_), "q8s cols d");
+                ck(cudaEventRecord(ev_[slot_], st_), "q8s cols ev");
+                blk_off += cblks;
+            }
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         for (int r = 0; r < w.n_out; ++r)
             for (size_t b = 0; b < blocks.size(); ++b)
@@ -989,11 +1200,251 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 }
 #endif
 
+// Replicated-weight staging & PLX P2P broadcast coordinator:
+// Card 0 packs all replicated tensors once into a single contiguous 256B-aligned host slab,
+// uploads once to GPU 0 via double-buffered pinned DMA, and broadcasts across all cards via
+// the PLX 2-hop P2P tree (GPU0 -> GPU2, then GPU0 -> GPU1 || GPU2 -> GPU3).
+struct RepStage {
+    std::vector<uint8_t> host;
+    std::vector<std::function<void(CardW&, uint8_t*)>> binds;
+
+    static size_t align256(size_t n) { return (n + 255u) & ~size_t{255u}; }
+
+    size_t append_raw(const void* src, size_t bytes) {
+        const size_t off = align256(host.size());
+        host.resize(off + bytes);
+        if (bytes > 0) std::memcpy(host.data() + off, src, bytes);
+        return off;
+    }
+
+    size_t pack_f32(const Tensor& t, size_t n) {
+        if (t.type == T_F32) {
+            if (t.nbytes != n * 4)
+                throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
+                                         " the window reads it at");
+            return append_raw(t.data, t.nbytes);
+        }
+        size_t total = 1;
+        for (int d = 0; d < 4; ++d) total *= (size_t) t.ne[d];
+        if (total != n)
+            throw std::runtime_error(t.name + " holds " + std::to_string(total) + " values, not the " + std::to_string(n) +
+                                     " the window reads it at");
+        std::vector<float> h(n);
+        conv::dequantize(t.type, t.data, n, h.data());
+        return append_raw(h.data(), h.size() * 4u);
+    }
+
+    size_t pack_bf16(const Tensor& t) {
+        const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        const size_t off = align256(host.size());
+        host.resize(off + n * 2u);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(host.data() + off);
+        if (t.type == T_F32) {
+            const float* f = reinterpret_cast<const float*>(t.data);
+            for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(f[i]);
+        } else if (t.type == T_Q8_0) {
+            for (size_t b = 0; b < n / 32; ++b) {
+                const uint8_t* blk = t.data + b * 34;
+                uint16_t dh;
+                std::memcpy(&dh, blk, 2);
+                const float d = f16_to_f32(dh);
+                for (int j = 0; j < 32; ++j) dst[b * 32 + j] = f32_to_bf16(d * (float) (int8_t) blk[2 + j]);
+            }
+        } else if (t.type == T_BF16) {
+            std::memcpy(dst, t.data, n * 2u);
+        } else {
+            std::vector<float> f(n);
+            conv::dequantize(t.type, t.data, n, f.data());
+            for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(f[i]);
+        }
+        return off;
+    }
+
+    size_t pack_bf16_rows(const Tensor& t, int r0, int r1) {
+        Up::row_range(t, r0, r1);
+        const size_t cols = (size_t) t.ne[0], nr = (size_t) (r1 - r0), n = nr * cols;
+        const size_t rb = t.row_bytes();
+        const size_t off = align256(host.size());
+        host.resize(off + n * 2u);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(host.data() + off);
+        if (t.type == T_BF16) {
+            std::memcpy(dst, t.data + (size_t) r0 * rb, n * 2u);
+        } else {
+            std::vector<float> f(n);
+            conv::dequantize(t.type, t.data + (size_t) r0 * rb, n, f.data());
+            for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(f[i]);
+        }
+        return off;
+    }
+
+    std::pair<size_t, size_t> pack_q8split_raw(const uint8_t* src, size_t n) {
+        const size_t nblk = n / 32u;
+        const size_t off_q = align256(host.size());
+        host.resize(off_q + n);
+        const size_t off_d = align256(host.size());
+        host.resize(off_d + nblk * 2u);
+        int8_t* pq = reinterpret_cast<int8_t*>(host.data() + off_q);
+        uint16_t* pd = reinterpret_cast<uint16_t*>(host.data() + off_d);
+        for (size_t b = 0; b < nblk; ++b) {
+            const uint8_t* blk = src + b * 34u;
+            std::memcpy(&pd[b], blk, 2u);
+            std::memcpy(&pq[b * 32u], blk + 2u, 32u);
+        }
+        return {off_q, off_d};
+    }
+
+    std::pair<size_t, size_t> pack_q8split(const Tensor& t) {
+        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
+        const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        return pack_q8split_raw(t.data, n);
+    }
+
+    std::pair<size_t, size_t> pack_q8split_rows(const Tensor& t, int r0, int r1) {
+        Up::row_range(t, r0, r1);
+        const size_t cols = (size_t) t.ne[0], nr = (size_t) (r1 - r0), n = nr * cols;
+        if (cols % 32) throw std::runtime_error(t.name + ": q8split_rows needs row width multiple of 32");
+        const uint8_t* src = t.data + (size_t) r0 * t.row_bytes();
+        if (t.type == T_Q8_0) return pack_q8split_raw(src, n);
+        if (t.type == T_BF16) {
+            const uint16_t* v = reinterpret_cast<const uint16_t*>(src);
+            const size_t nblk = n / 32u;
+            const size_t off_q = align256(host.size());
+            host.resize(off_q + n);
+            const size_t off_d = align256(host.size());
+            host.resize(off_d + nblk * 2u);
+            int8_t* pq = reinterpret_cast<int8_t*>(host.data() + off_q);
+            uint16_t* pd = reinterpret_cast<uint16_t*>(host.data() + off_d);
+            for (size_t b = 0; b < nblk; ++b) {
+                float x[32], amax = 0.f;
+                for (int j = 0; j < 32; ++j) {
+                    const uint32_t u = (uint32_t) v[b * 32 + j] << 16;
+                    std::memcpy(&x[j], &u, 4);
+                    amax = std::max(amax, std::fabs(x[j]));
+                }
+                const float dd = amax / 127.0f, id = dd > 0.f ? 1.0f / dd : 0.f;
+                for (int j = 0; j < 32; ++j) pq[b * 32 + j] = (int8_t) std::lround(x[j] * id);
+                pd[b] = f32_to_f16(dd);
+            }
+            return {off_q, off_d};
+        }
+        std::vector<float> f(n);
+        conv::dequantize(t.type, src, n, f.data());
+        std::vector<uint8_t> q8(n / 32u * 34u);
+        conv::quantize_q8_0(f.data(), n, q8.data());
+        return pack_q8split_raw(q8.data(), n);
+    }
+
+    size_t pack_bf16_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
+        if (t1.ne[0] != t2.ne[0] || (size_t) t1.ne[0] != row_floats)
+            throw std::runtime_error(t1.name + " and " + t2.name + " do not stack as bf16");
+        const size_t n1 = (size_t) (t1.ne[0] * t1.ne[1]), n2 = (size_t) (t2.ne[0] * t2.ne[1]);
+        const size_t off = align256(host.size());
+        host.resize(off + (n1 + n2) * 2u);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(host.data() + off);
+        auto fill = [&](const Tensor& t, size_t dst_off, size_t cnt) {
+            if (t.type == T_BF16) {
+                std::memcpy(dst + dst_off, t.data, cnt * 2u);
+            } else if (t.type == T_F32) {
+                const float* f = reinterpret_cast<const float*>(t.data);
+                for (size_t i = 0; i < cnt; ++i) dst[dst_off + i] = f32_to_bf16(f[i]);
+            } else {
+                std::vector<float> f(cnt);
+                conv::dequantize(t.type, t.data, cnt, f.data());
+                for (size_t i = 0; i < cnt; ++i) dst[dst_off + i] = f32_to_bf16(f[i]);
+            }
+        };
+        fill(t1, 0, n1);
+        fill(t2, n1, n2);
+        return off;
+    }
+
+    size_t pack_f32_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
+        if (t1.type != T_F32 || t2.type != T_F32 || t1.ne[0] != t2.ne[0])
+            throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if ((size_t) t1.ne[0] != row_floats)
+            throw std::runtime_error(t1.name + " is " + std::to_string(t1.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
+                                     " its reader takes");
+        const size_t b1 = (size_t) (t1.ne[0] * t1.ne[1]) * 4u, b2 = (size_t) (t2.ne[0] * t2.ne[1]) * 4u;
+        const size_t off = align256(host.size());
+        host.resize(off + b1 + b2);
+        std::memcpy(host.data() + off, t1.data, b1);
+        std::memcpy(host.data() + off + b1, t2.data, b2);
+        return off;
+    }
+
+    void broadcast(std::vector<CardW>& cards, bool is_2x2_pix, const int pix_peer[4], const int pxb_peer[4]) {
+        if (host.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t total = align256(host.size());
+        host.resize(total, 0);
+        std::vector<uint8_t*> slabs((size_t) NCARD, nullptr);
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cards[c].dev), "rep slab set device");
+            void* p = nullptr;
+            ck(cudaMalloc(&p, total), "rep slab cudaMalloc");
+            slabs[(size_t) c] = static_cast<uint8_t*>(p);
+            cards[c].bytes += total;
+        }
+        // Upload ONCE from CPU to Card 0 using double-buffered pinned DMA.
+        {
+            ck(cudaSetDevice(cards[0].dev), "rep upload set device");
+            Up up0{cards[0], nullptr, nullptr};
+            up0.upload_bytes(slabs[0], host.data(), total);
+            up0.sync();
+        }
+        // Broadcast Card 0 -> Cards 1..NCARD-1 over PLX P2P tree.
+        if (NCARD == 4) {
+            const int p1 = is_2x2_pix ? pix_peer[0] : 1;
+            const int q0 = is_2x2_pix ? pxb_peer[0] : 2;
+            const int q1 = is_2x2_pix ? pix_peer[q0] : 3;
+            cudaStream_t st0 = nullptr, stq0 = nullptr;
+            cudaEvent_t ev02 = nullptr;
+            ck(cudaSetDevice(cards[0].dev), "rep p2p set dev0");
+            ck(cudaStreamCreateWithFlags(&st0, cudaStreamNonBlocking), "rep p2p st0");
+            ck(cudaEventCreateWithFlags(&ev02, cudaEventDisableTiming), "rep p2p ev02");
+            ck(cudaSetDevice(cards[q0].dev), "rep p2p set devq0");
+            ck(cudaStreamCreateWithFlags(&stq0, cudaStreamNonBlocking), "rep p2p stq0");
+            // Hop 1: GPU0 -> GPU[q0] (PXB)
+            ck(cudaSetDevice(cards[0].dev), "rep p2p set dev0");
+            ck(cudaMemcpyPeerAsync(slabs[(size_t) q0], cards[q0].dev, slabs[0], cards[0].dev, total, st0), "rep p2p hop1");
+            ck(cudaEventRecord(ev02, st0), "rep p2p ev02 record");
+            // Hop 2 (parallel PIX): GPU0 -> GPU[p1] || GPU[q0] -> GPU[q1]
+            ck(cudaMemcpyPeerAsync(slabs[(size_t) p1], cards[p1].dev, slabs[0], cards[0].dev, total, st0), "rep p2p hop2a");
+            ck(cudaSetDevice(cards[q0].dev), "rep p2p set devq0");
+            ck(cudaStreamWaitEvent(stq0, ev02, 0), "rep p2p wait ev02");
+            ck(cudaMemcpyPeerAsync(slabs[(size_t) q1], cards[q1].dev, slabs[(size_t) q0], cards[q0].dev, total, stq0), "rep p2p hop2b");
+            ck(cudaSetDevice(cards[0].dev), "rep p2p sync dev0");
+            ck(cudaStreamSynchronize(st0), "rep p2p sync st0");
+            ck(cudaSetDevice(cards[q0].dev), "rep p2p sync devq0");
+            ck(cudaStreamSynchronize(stq0), "rep p2p sync stq0");
+            (void) cudaStreamDestroy(stq0);
+            ck(cudaSetDevice(cards[0].dev), "rep p2p clean dev0");
+            (void) cudaEventDestroy(ev02);
+            (void) cudaStreamDestroy(st0);
+        } else if (NCARD >= 2) {
+            cudaStream_t st0 = nullptr;
+            ck(cudaSetDevice(cards[0].dev), "rep p2p set dev0");
+            ck(cudaStreamCreateWithFlags(&st0, cudaStreamNonBlocking), "rep p2p st0");
+            for (int c = 1; c < NCARD; ++c) {
+                ck(cudaMemcpyPeerAsync(slabs[(size_t) c], cards[c].dev, slabs[0], cards[0].dev, total, st0), "rep p2p copy");
+            }
+            ck(cudaStreamSynchronize(st0), "rep p2p sync");
+            (void) cudaStreamDestroy(st0);
+        }
+        for (int c = 0; c < NCARD; ++c) {
+            for (const auto& fn : binds) fn(cards[c], slabs[(size_t) c]);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "slenderengine: PLX P2P broadcast %.1f MiB replicated weights across %d cards in %.1f ms\n",
+                     (double) total / 1048576.0, NCARD, ms);
+    }
+};
+
 // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts, RepStage* rep_src = nullptr, bool rep_skip = false) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1047,31 +1498,72 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
-        for (int h = 0; h < 2; ++h) {
-            w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
-            if (const Tensor* dn = L_opt(l, (std::string(hp[h]) + "down.weight").c_str())) {
-                w.hc_down[h] = up.q8split(*dn);
-                w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
-            } else {
-                const Tensor& di = L(l, (std::string(hp[h]) + "down_inject.weight").c_str());
-                if (di.ne[0] != D || di.ne[1] != LR + HC)
-                    throw std::runtime_error("slenderengine: " + di.name + " is [" + std::to_string(di.ne[0]) + ", " +
-                                             std::to_string(di.ne[1]) + "], expected [" + std::to_string(D) + ", " +
-                                             std::to_string(LR + HC) + "]");
-                w.hc_down[h] = up.q8split_rows(di, 0, LR);
-                w.hc_inj[h] = up.bf16_rows(di, LR, LR + HC);
+        if (rep_src) {
+            for (int h = 0; h < 2; ++h) {
+                const size_t on = rep_src->pack_f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
+                rep_src->binds.push_back([l, h, on](CardW& cw, uint8_t* base) { cw.L[l].hc_norm[h] = reinterpret_cast<const float*>(base + on); });
+                std::pair<size_t, size_t> od;
+                size_t oi = 0;
+                if (const Tensor* dn = L_opt(l, (std::string(hp[h]) + "down.weight").c_str())) {
+                    od = rep_src->pack_q8split(*dn);
+                    oi = rep_src->pack_bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+                } else {
+                    const Tensor& di = L(l, (std::string(hp[h]) + "down_inject.weight").c_str());
+                    if (di.ne[0] != D || di.ne[1] != LR + HC)
+                        throw std::runtime_error("slenderengine: " + di.name + " is [" + std::to_string(di.ne[0]) + ", " +
+                                                 std::to_string(di.ne[1]) + "], expected [" + std::to_string(D) + ", " +
+                                                 std::to_string(LR + HC) + "]");
+                    od = rep_src->pack_q8split_rows(di, 0, LR);
+                    oi = rep_src->pack_bf16_rows(di, LR, LR + HC);
+                }
+                const auto ou = rep_src->pack_q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+                rep_src->binds.push_back([l, h, od, oi, ou](CardW& cw, uint8_t* base) {
+                    cw.L[l].hc_down[h] = Q8S{reinterpret_cast<int8_t*>(base + od.first), reinterpret_cast<uint16_t*>(base + od.second)};
+                    cw.L[l].hc_inj[h] = reinterpret_cast<uint16_t*>(base + oi);
+                    cw.L[l].hc_up[h] = Q8S{reinterpret_cast<int8_t*>(base + ou.first), reinterpret_cast<uint16_t*>(base + ou.second)};
+                });
             }
-            w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+            const Tensor& gi = L(l, "ffn_gate_inp.weight");
+            const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
+            if (gi.ne[1] != NEXP || gs.ne[1] != 1)
+                throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
+                                         std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
+                                         " gate rows and 1 shared row k_router_route reads");
+            const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
+            if (router_bf16) {
+                const size_t orot = rep_src->pack_bf16_cat(gi, gs, N);
+                rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router_bf16 = reinterpret_cast<uint16_t*>(base + orot); });
+            } else {
+                const size_t orot = rep_src->pack_f32_cat(gi, gs, N);
+                rep_src->binds.push_back([l, orot](CardW& cw, uint8_t* base) { cw.L[l].router = reinterpret_cast<float*>(base + orot); });
+            }
+        } else if (!rep_skip) {
+            for (int h = 0; h < 2; ++h) {
+                w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
+                if (const Tensor* dn = L_opt(l, (std::string(hp[h]) + "down.weight").c_str())) {
+                    w.hc_down[h] = up.q8split(*dn);
+                    w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+                } else {
+                    const Tensor& di = L(l, (std::string(hp[h]) + "down_inject.weight").c_str());
+                    if (di.ne[0] != D || di.ne[1] != LR + HC)
+                        throw std::runtime_error("slenderengine: " + di.name + " is [" + std::to_string(di.ne[0]) + ", " +
+                                                 std::to_string(di.ne[1]) + "], expected [" + std::to_string(D) + ", " +
+                                                 std::to_string(LR + HC) + "]");
+                    w.hc_down[h] = up.q8split_rows(di, 0, LR);
+                    w.hc_inj[h] = up.bf16_rows(di, LR, LR + HC);
+                }
+                w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+            }
+            const Tensor& gi = L(l, "ffn_gate_inp.weight");
+            const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
+            if (gi.ne[1] != NEXP || gs.ne[1] != 1)
+                throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
+                                         std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
+                                         " gate rows and 1 shared row k_router_route reads");
+            const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
+            if (router_bf16) w.router_bf16 = up.bf16_cat(gi, gs, N);
+            else w.router = up.f32_cat(gi, gs, N);
         }
-        const Tensor& gi = L(l, "ffn_gate_inp.weight");
-        const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
-        if (gi.ne[1] != NEXP || gs.ne[1] != 1)
-            throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
-                                     std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
-                                     " gate rows and 1 shared row k_router_route reads");
-        const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
-        if (router_bf16) w.router_bf16 = up.bf16_cat(gi, gs, N);
-        else w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
             if (const Tensor* t_qkv = L_opt(l, "attn_qkv.weight")) {
                 w.qkvz = up.dense(up.rows2(*t_qkv, conv_rows, L(l, "attn_gate.weight"), zrows));
@@ -1134,19 +1626,43 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 w.wv = up.dense(up.rows(tqkv, v_rows));
             }
             w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
-            w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
-            w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
-            const Tensor& iq = L(l, "indexer.q_proj.weight");
-            const Tensor& ik = L(l, "indexer.k_proj.weight");
-            if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
-                throw std::runtime_error("slenderengine: " + iq.name + " is " + std::to_string(iq.ne[0]) + " by " + std::to_string(iq.ne[1]) +
-                                         " and " + ik.name + " is " + std::to_string(ik.ne[0]) + " by " + std::to_string(ik.ne[1]) +
-                                         ", not the " + std::to_string(N) + " by " + std::to_string(QSA_HEADS * QSA_KEY) + " and " +
-                                         std::to_string(N) + " by " + std::to_string(QSA_KEY) + " k_idx_proj reads");
-            w.idx_wq = up.bf16(iq);
-            w.idx_wk = up.bf16(ik);
-            w.idx_qn = up.f32(L(l, "indexer.q_norm.weight"), QSA_KEY);
-            w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
+            if (rep_src) {
+                const size_t oqn = rep_src->pack_f32(L(l, "attn_q_norm.weight"), HD);
+                const size_t okn = rep_src->pack_f32(L(l, "attn_k_norm.weight"), HD);
+                const Tensor& iq = L(l, "indexer.q_proj.weight");
+                const Tensor& ik = L(l, "indexer.k_proj.weight");
+                if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
+                    throw std::runtime_error("slenderengine: " + iq.name + " is " + std::to_string(iq.ne[0]) + " by " + std::to_string(iq.ne[1]) +
+                                             " and " + ik.name + " is " + std::to_string(ik.ne[0]) + " by " + std::to_string(ik.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(QSA_HEADS * QSA_KEY) + " and " +
+                                             std::to_string(N) + " by " + std::to_string(QSA_KEY) + " k_idx_proj reads");
+                const size_t oiq = rep_src->pack_bf16(iq);
+                const size_t oik = rep_src->pack_bf16(ik);
+                const size_t oiqn = rep_src->pack_f32(L(l, "indexer.q_norm.weight"), QSA_KEY);
+                const size_t oikn = rep_src->pack_f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
+                rep_src->binds.push_back([l, oqn, okn, oiq, oik, oiqn, oikn](CardW& cw, uint8_t* base) {
+                    cw.L[l].q_norm = reinterpret_cast<float*>(base + oqn);
+                    cw.L[l].k_norm = reinterpret_cast<float*>(base + okn);
+                    cw.L[l].idx_wq = reinterpret_cast<uint16_t*>(base + oiq);
+                    cw.L[l].idx_wk = reinterpret_cast<uint16_t*>(base + oik);
+                    cw.L[l].idx_qn = reinterpret_cast<float*>(base + oiqn);
+                    cw.L[l].idx_kn = reinterpret_cast<float*>(base + oikn);
+                });
+            } else if (!rep_skip) {
+                w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
+                w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
+                const Tensor& iq = L(l, "indexer.q_proj.weight");
+                const Tensor& ik = L(l, "indexer.k_proj.weight");
+                if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
+                    throw std::runtime_error("slenderengine: " + iq.name + " is " + std::to_string(iq.ne[0]) + " by " + std::to_string(iq.ne[1]) +
+                                             " and " + ik.name + " is " + std::to_string(ik.ne[0]) + " by " + std::to_string(ik.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(QSA_HEADS * QSA_KEY) + " and " +
+                                             std::to_string(N) + " by " + std::to_string(QSA_KEY) + " k_idx_proj reads");
+                w.idx_wq = up.bf16(iq);
+                w.idx_wk = up.bf16(ik);
+                w.idx_qn = up.f32(L(l, "indexer.q_norm.weight"), QSA_KEY);
+                w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
+            }
         }
         if (const Tensor* t_ge = L_opt(l, "ffn_gate_exps.weight")) {
             w.gu_e = up.expert_rows2(*t_ge, L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
@@ -1158,35 +1674,85 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("slenderengine: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
-            const Tensor& pk = L(l, "ple_key.weight");
-            const Tensor& pv = L(l, "ple_value.weight");
-            // dense() reads N-wide xq rows and writes D-float rows into b->ple_key, N-float into b->ple_val
-            if (pk.ne[0] != N || pk.ne[1] != D)
-                throw std::runtime_error("slenderengine: " + pk.name + " is " + std::to_string(pk.ne[0]) + " by " + std::to_string(pk.ne[1]) +
-                                         ", not the " + std::to_string(N) + " by " + std::to_string(D) + " its dense into the ple_key rows reads");
-            if (pv.ne[0] != N || pv.ne[1] != N)
-                throw std::runtime_error("slenderengine: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
-                                         ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
-            c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
-            c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
-            c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
-            c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
-            c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
-            const Tensor& pc = L(l, "ple_conv1d.weight");   // k_ple_conv reads w[ch * 4 + k]: 4 a row, D of them
-            if (pc.ne[0] != 4 || pc.ne[1] != D)
-                throw std::runtime_error("slenderengine: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
-                                         ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
-            c.ple_conv = up.f32(pc, 4 * D);
+            if (rep_src) {
+                const Tensor& pk = L(l, "ple_key.weight");
+                const Tensor& pv = L(l, "ple_value.weight");
+                if (pk.ne[0] != N || pk.ne[1] != D)
+                    throw std::runtime_error("slenderengine: " + pk.name + " is " + std::to_string(pk.ne[0]) + " by " + std::to_string(pk.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(D) + " its dense into the ple_key rows reads");
+                if (pv.ne[0] != N || pv.ne[1] != N)
+                    throw std::runtime_error("slenderengine: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
+                DW dk_meta{}, dv_meta{};
+                dk_meta.type = pk.type; dk_meta.n_in = (int) pk.ne[0]; dk_meta.n_out = (int) pk.ne[1]; dk_meta.row_bytes = pk.row_bytes();
+                dv_meta.type = pv.type; dv_meta.n_in = (int) pv.ne[0]; dv_meta.n_out = (int) pv.ne[1]; dv_meta.row_bytes = pv.row_bytes();
+                const bool pk_q8 = (pk.type == T_Q8_0);
+                const bool pv_q8 = (pv.type == T_Q8_0);
+                const auto opk_q8 = pk_q8 ? rep_src->pack_q8split(pk) : std::pair<size_t, size_t>{rep_src->append_raw(pk.data, pk.nbytes), 0};
+                const auto opv_q8 = pv_q8 ? rep_src->pack_q8split(pv) : std::pair<size_t, size_t>{rep_src->append_raw(pv.data, pv.nbytes), 0};
+                const size_t onk = rep_src->pack_f32(L(l, "ple_norm_key.weight"), D);
+                const size_t onq = rep_src->pack_f32(L(l, "ple_norm_query.weight"), D);
+                const size_t onc = rep_src->pack_f32(L(l, "ple_norm_conv.weight"), D);
+                const Tensor& pc = L(l, "ple_conv1d.weight");
+                if (pc.ne[0] != 4 || pc.ne[1] != D)
+                    throw std::runtime_error("slenderengine: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
+                                             ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
+                const size_t opc = rep_src->pack_f32(pc, 4 * D);
+                rep_src->binds.push_back([dk_meta, dv_meta, pk_q8, pv_q8, opk_q8, opv_q8, onk, onq, onc, opc](CardW& cw, uint8_t* base) {
+                    cw.ple_key = dk_meta;
+                    if (pk_q8) cw.ple_key.s = Q8S{reinterpret_cast<int8_t*>(base + opk_q8.first), reinterpret_cast<uint16_t*>(base + opk_q8.second)};
+                    else cw.ple_key.p = base + opk_q8.first;
+                    cw.ple_value = dv_meta;
+                    if (pv_q8) cw.ple_value.s = Q8S{reinterpret_cast<int8_t*>(base + opv_q8.first), reinterpret_cast<uint16_t*>(base + opv_q8.second)};
+                    else cw.ple_value.p = base + opv_q8.first;
+                    cw.ple_norm_key = reinterpret_cast<float*>(base + onk);
+                    cw.ple_norm_query = reinterpret_cast<float*>(base + onq);
+                    cw.ple_norm_conv = reinterpret_cast<float*>(base + onc);
+                    cw.ple_conv = reinterpret_cast<float*>(base + opc);
+                });
+            } else if (!rep_skip) {
+                const Tensor& pk = L(l, "ple_key.weight");
+                const Tensor& pv = L(l, "ple_value.weight");
+                // dense() reads N-wide xq rows and writes D-float rows into b->ple_key, N-float into b->ple_val
+                if (pk.ne[0] != N || pk.ne[1] != D)
+                    throw std::runtime_error("slenderengine: " + pk.name + " is " + std::to_string(pk.ne[0]) + " by " + std::to_string(pk.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(D) + " its dense into the ple_key rows reads");
+                if (pv.ne[0] != N || pv.ne[1] != N)
+                    throw std::runtime_error("slenderengine: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
+                                             ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
+                c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
+                c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
+                c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
+                c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
+                c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
+                const Tensor& pc = L(l, "ple_conv1d.weight");   // k_ple_conv reads w[ch * 4 + k]: 4 a row, D of them
+                if (pc.ne[0] != 4 || pc.ne[1] != D)
+                    throw std::runtime_error("slenderengine: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
+                                             ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
+                c.ple_conv = up.f32(pc, 4 * D);
+            }
         }
         st.done(l);
     }
-    c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
-    c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
-    c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
+    if (rep_src) {
+        const size_t ohn = rep_src->pack_f32(st.t(NL, "output_hc_norm.weight"), D);
+        const auto ohd = rep_src->pack_q8split(st.t(NL, "output_hc_down.weight"));
+        const auto ohu = rep_src->pack_q8split(st.t(NL, "output_hc_up.weight"));
+        rep_src->binds.push_back([ohn, ohd, ohu](CardW& cw, uint8_t* base) {
+            cw.head_norm = reinterpret_cast<const float*>(base + ohn);
+            cw.head_down = Q8S{reinterpret_cast<int8_t*>(base + ohd.first), reinterpret_cast<uint16_t*>(base + ohd.second)};
+            cw.head_up = Q8S{reinterpret_cast<int8_t*>(base + ohu.first), reinterpret_cast<uint16_t*>(base + ohu.second)};
+        });
+    } else if (!rep_skip) {
+        c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
+        c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
+        c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
+    }
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
     if (store == nullptr && c.out.s.q != nullptr && strata::kernels::q80_screen_supported(N) &&
         (env_int("FNX_HEAD_SCREEN", 1) != 0 || env_int("FNX_DF2_SHARD_HEAD", 1) != 0)) {
+        up.sync();
         const int64_t n_rows = (int64_t) (c.v1 - c.v0);
         const size_t sb = strata::kernels::q80_screen_bytes(N, n_rows);
         void* sp = nullptr;
@@ -1665,6 +2231,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
             free_mtp_cards(cards);
             throw std::runtime_error("mtp card " + std::to_string(c) + ": " + errs[c]);
         }
+    g_mtp_live.fetch_add(1, std::memory_order_release);
 }
 #else
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
@@ -1735,10 +2302,14 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
             free_mtp_cards(cards);   // no destructor runs for a constructor that throws
             throw std::runtime_error("mtp card " + std::to_string(c) + ": " + errs[c]);
         }
+    g_mtp_live.fetch_add(1, std::memory_order_release);
 }
 #endif
 
-Mtp::~Mtp() { free_mtp_cards(cards); }
+Mtp::~Mtp() {
+    g_mtp_live.fetch_sub(1, std::memory_order_release);
+    free_mtp_cards(cards);
+}
 
 // Block-FP8 (F8_E4M3 + FP32 weight_scale_inv) tensor-type and metadata recognition (non-breaking; preserves all
 // existing GGUF/IQ/Q8 paths).  Matches strata::kernels::fp8blk::kGgmlTypeFp8Block (43) and raw 1-byte I8 (24)
@@ -1955,8 +2526,30 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                      " (supported: IQ4_NL, Q8_0, Q5_0, Q5_1, Q4_0, Q4_1, BF16, F16, F32)");
     }
     vocab = (int) tok_embd->ne[1];
-    // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
-    {
+    // Overlap RAM locking of token_embd & ple_table (11.5+ GB in Shard 2) with GPU shard loading
+    // on plain loads (SLENDER_PLE_LOCK_ASYNC=0 restores synchronous pre-load locking).
+    std::thread ple_lock_thr;
+    std::exception_ptr ple_lock_err;
+    double ple_lock_s = 0.0;
+    struct JoinGuard {
+        std::thread& t;
+        ~JoinGuard() { if (t.joinable()) t.join(); }
+    } ple_lock_guard{ple_lock_thr};
+    const bool async_ple_lock = (how == Load::PLAIN && env_int("FNX_PLE_LOCK_ASYNC", 1) != 0);
+    if (async_ple_lock) {
+        const Tensor* te_p = tok_embd;
+        const Tensor* pt_p = ple_table;
+        ple_lock_thr = std::thread([te_p, pt_p, &ple_lock_err, &ple_lock_s] {
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                lock_in_ram(*te_p);
+                lock_in_ram(*pt_p);
+                ple_lock_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            } catch (...) {
+                ple_lock_err = std::current_exception();
+            }
+        });
+    } else {
         const auto t0 = std::chrono::steady_clock::now();
         for (const Tensor* t : {tok_embd, ple_table}) lock_in_ram(*t);
         std::fprintf(stderr, "slenderengine: %s and %s (%.1f GB) locked in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
@@ -2128,6 +2721,26 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+    // Early PLX P2P initialization so replicated model weights broadcast GPU0 -> peers over PLX P2P
+    // instead of 4x redundant CPU conversion + CPU->GPU uplink traffic.
+    bool p2p_bcast = false;
+    bool is_2x2_pix = false;
+    int pix_peer[4] = {-1, -1, -1, -1};
+    int pxb_peer[4] = {-1, -1, -1, -1};
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && !FNX_27B
+    if (how == Load::PLAIN && NCARD >= 2 && env_int("FNX_P2P_LOAD", 1) != 0) {
+        std::vector<int> devs;
+        for (int c = 0; c < NCARD; ++c) devs.push_back(cards[c].dev);
+        std::string peer_why;
+        if (strata::kernels::strata_cuda_peer_enable_and_probe(devs, peer_why)) {
+            p2p_bcast = true;
+            if (NCARD == 4) {
+                is_2x2_pix = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix_peer, pxb_peer);
+            }
+        }
+    }
+#endif
+    RepStage rep_stage;
     Stager st(g, stage_groups(g), NCARD);
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
@@ -2135,7 +2748,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty(),
+                          (p2p_bcast && c == 0) ? &rep_stage : nullptr,
+                          (p2p_bcast && c > 0));
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -2144,6 +2759,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    if (p2p_bcast) {
+        rep_stage.broadcast(cards, is_2x2_pix, pix_peer, pxb_peer);
+    }
+#if !FNX_27B
+    if (ple_lock_thr.joinable()) {
+        ple_lock_thr.join();
+        if (ple_lock_err) std::rethrow_exception(ple_lock_err);
+        std::fprintf(stderr, "slenderengine: %s and %s (%.1f GB) locked in RAM in %.1f s (overlapped with weight load)\n",
+                     tok_embd->name.c_str(), ple_table->name.c_str(), (tok_embd->nbytes + ple_table->nbytes) / 1e9, ple_lock_s);
+    }
+#endif
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";

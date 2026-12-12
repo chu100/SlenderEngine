@@ -336,10 +336,12 @@ void Engine::warm_graphs() {
     prefill(std::vector<int>(1100, tok), tok);
     std::fprintf(stderr, "slenderengine: warm: prompt path done\n");
     reset();
-    for (CardBuf* b : cb_) {
-        ck(cudaSetDevice(b->dev), "set");
-        for (LaneDev& D : b->lanes)
-            if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
+    if (env_int("FNX_LAZY_MROPE", NCARD >= 2 ? 1 : 0) == 0) {
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "set");
+            for (LaneDev& D : b->lanes)
+                if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
+        }
     }
     std::fprintf(stderr, "slenderengine: warm: verify windows ...\n");
     for (int T = 1; T <= MAXT; ++T) {

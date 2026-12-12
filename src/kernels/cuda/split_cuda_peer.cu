@@ -9,7 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -106,6 +109,54 @@ struct ProbeMatrix4 {
 };
 ProbeMatrix4 g_probe4{};
 
+struct ProbeCache {
+    std::mutex mu;
+    bool valid = false;
+    std::vector<int> devs;
+    std::string why;
+};
+ProbeCache g_probe_cache{};
+
+// Build disjoint directed-pair rounds (1-factorization of K_N) so each GPU participates in at most
+// one directed pair per round. For N=4: 6 rounds x 2 parallel pairs (PIX pairs first).
+std::vector<std::vector<std::pair<size_t, size_t>>> build_disjoint_rounds(size_t n) {
+    std::vector<std::vector<std::pair<size_t, size_t>>> rounds;
+    if (n < 2) return rounds;
+    if (n == 4) {
+        // Run PIX pairs (0,1) || (2,3) first, then cross pairs.
+        rounds = {
+            {{0, 1}, {2, 3}},
+            {{1, 0}, {3, 2}},
+            {{0, 2}, {1, 3}},
+            {{2, 0}, {3, 1}},
+            {{0, 3}, {1, 2}},
+            {{3, 0}, {2, 1}},
+        };
+        return rounds;
+    }
+    const size_t m = (n % 2 == 0) ? n : (n + 1);
+    std::vector<size_t> ring(m);
+    for (size_t i = 0; i < m; ++i) ring[i] = i;
+    for (size_t r = 0; r < m - 1; ++r) {
+        std::vector<std::pair<size_t, size_t>> fwd, rev;
+        for (size_t k = 0; k < m / 2; ++k) {
+            const size_t u = ring[k];
+            const size_t v = ring[m - 1 - k];
+            if (u < n && v < n) {
+                fwd.emplace_back(u, v);
+                rev.emplace_back(v, u);
+            }
+        }
+        if (!fwd.empty()) rounds.push_back(std::move(fwd));
+        if (!rev.empty()) rounds.push_back(std::move(rev));
+        // Circle-method rotation keeping ring[0] fixed.
+        const size_t last = ring[m - 1];
+        for (size_t i = m - 1; i > 1; --i) ring[i] = ring[i - 1];
+        ring[1] = last;
+    }
+    return rounds;
+}
+
 void assign_2x2_pairs(int p0, int p1, int q0, int q1, int pix_peer[4], int pxb_peer[4]) {
     if (p0 > p1) std::swap(p0, p1);
     if (q0 > q1) std::swap(q0, q1);
@@ -169,6 +220,14 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lk(g_probe_cache.mu);
+        if (g_probe_cache.valid && g_probe_cache.devs == devs) {
+            why = g_probe_cache.why;
+            return true;
+        }
+    }
+
     int prev_dev = 0;
     const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     if (!has_prev) cudaGetLastError();
@@ -215,185 +274,229 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
         }
     }
 
+    const size_t D = devs.size();
     const size_t n = (size_t) 1 << 20;  // 1M u32 words = 4 MiB
     const size_t bytes = n * sizeof(unsigned);
     double min_gbs = 1e300;
     double max_gbs = 0.0;
     double worst_rt = 0.0;
     ProbeMatrix4 pm4{};
-    if (devs.size() == 4) {
+    if (D == 4) {
         for (int i = 0; i < 4; ++i) pm4.devs[i] = devs[(size_t) i];
     }
 
-    for (size_t ia = 0; ia < devs.size(); ++ia) {
-        for (size_t ib = 0; ib < devs.size(); ++ib) {
-            if (ia == ib) continue;
-            const int a = devs[ia], b = devs[ib];
-            const std::string pair = "card " + std::to_string(a) + " -> card " + std::to_string(b);
-            unsigned *buf = nullptr, *bad_a = nullptr, *bad_b = nullptr;
-            unsigned *fa = nullptr, *fb = nullptr, *oka = nullptr, *okb = nullptr;
-            cudaStream_t sa = nullptr, sb = nullptr;
-            const unsigned seed = 0x5eed0000u + (unsigned) (a * 16 + b);
+    // Allocate per-device probe buffers and streams ONCE upfront (instead of per directed pair).
+    struct DevScratch {
+        unsigned* buf = nullptr;    // 4 MiB payload buffer
+        unsigned* ctrl = nullptr;   // 4 KiB control slab: [0]=bad, [64]=flag, [128]=ok
+        cudaStream_t st = nullptr;
+        long long lim = 2000000000LL;
+    };
+    std::vector<DevScratch> scr(D);
+    auto cleanup_all = [&] {
+        for (size_t i = 0; i < D; ++i) {
+            if (cudaSetDevice(devs[i]) == cudaSuccess) {
+                if (scr[i].st) cudaStreamDestroy(scr[i].st);
+                if (scr[i].buf) cudaFree(scr[i].buf);
+                if (scr[i].ctrl) cudaFree(scr[i].ctrl);
+            } else {
+                cudaGetLastError();
+            }
+        }
+    };
+    for (size_t i = 0; i < D; ++i) {
+        if (cudaSetDevice(devs[i]) != cudaSuccess) {
+            cudaGetLastError();
+            cleanup_all();
+            why = "card " + std::to_string(devs[i]) + ": set device";
+            return false;
+        }
+        scr[i].buf = (unsigned*) strata_cuda_peer_alloc(bytes);
+        scr[i].ctrl = (unsigned*) strata_cuda_peer_alloc(4096);
+        const cudaError_t se = cudaStreamCreateWithFlags(&scr[i].st, cudaStreamNonBlocking);
+        scr[i].lim = one_second_cycles(devs[i]);
+        if (!scr[i].buf || !scr[i].ctrl || se != cudaSuccess) {
+            cudaGetLastError();
+            cleanup_all();
+            why = "card " + std::to_string(devs[i]) + ": probe buffer/stream allocation failed";
+            return false;
+        }
+    }
+
+    const auto rounds = build_disjoint_rounds(D);
+    for (const auto& round : rounds) {
+        struct PairResult {
             bool pass = true;
             std::string pwhy;
-
-            auto cleanup = [&] {
-                if (cudaSetDevice(a) == cudaSuccess) {
-                    if (sa) cudaStreamDestroy(sa);
-                    if (bad_a) cudaFree(bad_a);
-                    if (fa) cudaFree(fa);
-                    if (oka) cudaFree(oka);
-                } else {
-                    cudaGetLastError();
-                }
-                if (cudaSetDevice(b) == cudaSuccess) {
-                    if (sb) cudaStreamDestroy(sb);
-                    if (buf) cudaFree(buf);
-                    if (bad_b) cudaFree(bad_b);
-                    if (fb) cudaFree(fb);
-                    if (okb) cudaFree(okb);
-                } else {
-                    cudaGetLastError();
-                }
+            double gbs = 0.0;
+            double rt_us = 0.0;
+        };
+        std::vector<PairResult> res(round.size());
+        auto run_pair = [&](size_t idx) {
+            const size_t ia = round[idx].first;
+            const size_t ib = round[idx].second;
+            const int a = devs[ia], b = devs[ib];
+            const std::string pair = "card " + std::to_string(a) + " -> card " + std::to_string(b);
+            const unsigned seed = 0x5eed0000u + (unsigned) (a * 16 + b);
+            PairResult& pr = res[idx];
+            auto fail = [&](const std::string& s) {
+                pr.pass = false;
+                pr.pwhy = pair + ": " + s;
             };
+            unsigned* buf = scr[ib].buf;
+            unsigned* bad_b = scr[ib].ctrl + 0;
+            unsigned* fb = scr[ib].ctrl + 64;
+            unsigned* okb = scr[ib].ctrl + 128;
+            unsigned* bad_a = scr[ia].ctrl + 0;
+            unsigned* fa = scr[ia].ctrl + 64;
+            unsigned* oka = scr[ia].ctrl + 128;
+            cudaStream_t sa = scr[ia].st;
+            cudaStream_t sb = scr[ib].st;
 
-            do {
-                unsigned h = 0;
-                auto fail = [&](const std::string& s) {
-                    pass = false;
-                    pwhy = pair + ": " + s;
-                };
+            // Reset control slabs on both cards.
+            if (cudaSetDevice(b) != cudaSuccess || cudaMemsetAsync(scr[ib].ctrl, 0, 1024, sb) != cudaSuccess ||
+                cudaStreamSynchronize(sb) != cudaSuccess) {
+                cudaGetLastError();
+                fail("reset control words on receiver");
+                return;
+            }
+            if (cudaSetDevice(a) != cudaSuccess || cudaMemsetAsync(scr[ia].ctrl, 0, 1024, sa) != cudaSuccess ||
+                cudaStreamSynchronize(sa) != cudaSuccess) {
+                cudaGetLastError();
+                fail("reset control words on sender");
+                return;
+            }
 
-                if (cudaSetDevice(b) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("set device");
-                    break;
-                }
-                buf = (unsigned*) strata_cuda_peer_alloc(bytes);
-                bad_b = (unsigned*) strata_cuda_peer_alloc(sizeof(unsigned));
-                fb = (unsigned*) strata_cuda_peer_alloc(256);
-                okb = (unsigned*) strata_cuda_peer_alloc(sizeof(unsigned));
-                if (!buf || !bad_b || !fb || !okb) {
-                    fail("allocation on the receiving card");
-                    break;
-                }
+            // 1. Sender kernel stores 4 MiB into receiver's device memory (warmup + timed).
+            k_cuda_peer_fill<<<64, 256, 0, sa>>>(buf, n, seed ^ 0x12345678u);
+            if (cudaStreamSynchronize(sa) != cudaSuccess) {
+                cudaGetLastError();
+                fail("the warmup store kernel failed");
+                return;
+            }
+            const auto ts0 = std::chrono::steady_clock::now();
+            k_cuda_peer_fill<<<64, 256, 0, sa>>>(buf, n, seed);
+            if (cudaStreamSynchronize(sa) != cudaSuccess) {
+                cudaGetLastError();
+                fail("the store kernel failed");
+                return;
+            }
+            const double store_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+            pr.gbs = (store_us > 0.0) ? ((double) bytes / (store_us * 1e3)) : 0.0;
 
-                if (cudaSetDevice(a) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("set device");
-                    break;
-                }
-                bad_a = (unsigned*) strata_cuda_peer_alloc(sizeof(unsigned));
-                fa = (unsigned*) strata_cuda_peer_alloc(256);
-                oka = (unsigned*) strata_cuda_peer_alloc(sizeof(unsigned));
-                if (!bad_a || !fa || !oka) {
-                    fail("allocation on the sending card");
-                    break;
-                }
+            // 2. Receiver compares all 4 MiB in full (local read bypassing L1).
+            unsigned h = 0;
+            if (cudaSetDevice(b) != cudaSuccess) {
+                cudaGetLastError();
+                fail("set device");
+                return;
+            }
+            k_cuda_peer_cmp<<<64, 256, 0, sb>>>(buf, n, seed, bad_b);
+            if (cudaStreamSynchronize(sb) != cudaSuccess ||
+                cudaMemcpy(&h, bad_b, sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                fail("the local compare kernel failed");
+                return;
+            }
+            if (h != 0) {
+                fail(std::to_string(h) + " of " + std::to_string(n) + " words arrived wrong on receiver");
+                return;
+            }
 
-                // 1. Sender kernel stores 4 MiB into receiver's device memory (warmup + timed).
-                k_cuda_peer_fill<<<64, 256>>>(buf, n, seed ^ 0x12345678u);
-                if (cudaDeviceSynchronize() != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("the warmup store kernel failed");
-                    break;
-                }
-                const auto ts0 = std::chrono::steady_clock::now();
-                k_cuda_peer_fill<<<64, 256>>>(buf, n, seed);
-                if (cudaDeviceSynchronize() != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("the store kernel failed");
-                    break;
-                }
-                const double store_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
-                const double gbs = (store_us > 0.0) ? ((double) bytes / (store_us * 1e3)) : 0.0;
-                min_gbs = (std::min)(min_gbs, gbs);
-                max_gbs = (std::max)(max_gbs, gbs);
-                if (devs.size() == 4) pm4.gbs[ia][ib] = gbs;
+            // 3. Sender reads all 4 MiB back in full (remote read bypassing L1).
+            if (cudaSetDevice(a) != cudaSuccess) {
+                cudaGetLastError();
+                fail("set device");
+                return;
+            }
+            k_cuda_peer_cmp<<<64, 256, 0, sa>>>(buf, n, seed, bad_a);
+            if (cudaStreamSynchronize(sa) != cudaSuccess ||
+                cudaMemcpy(&h, bad_a, sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                fail("the remote readback compare kernel failed");
+                return;
+            }
+            if (h != 0) {
+                fail(std::to_string(h) + " of " + std::to_string(n) + " words read back wrong on sender");
+                return;
+            }
 
-                // 2. Receiver compares all 4 MiB in full (local read bypassing L1).
-                if (cudaSetDevice(b) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("set device");
-                    break;
-                }
-                k_cuda_peer_cmp<<<64, 256>>>(buf, n, seed, bad_b);
-                if (cudaDeviceSynchronize() != cudaSuccess ||
-                    cudaMemcpy(&h, bad_b, sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("the local compare kernel failed");
-                    break;
-                }
-                if (h != 0) {
-                    fail(std::to_string(h) + " of " + std::to_string(n) + " words arrived wrong on receiver");
-                    break;
-                }
+            // 4. 200-trip system-scoped flag ping-pong over peer device memory.
+            // Run a tiny 2-trip warmup first so first-touch CUDA module load / JIT lock contention across
+            // parallel threads is excluded from the measured wire RTT.
+            const int warmup_trips = 2;
+            cudaSetDevice(b);
+            k_cuda_peer_ping<<<1, 32, 0, sb>>>(fb, fa, warmup_trips, 0, scr[ib].lim, okb);
+            cudaSetDevice(a);
+            k_cuda_peer_ping<<<1, 32, 0, sa>>>(fa, fb, warmup_trips, 1, scr[ia].lim, oka);
+            cudaSetDevice(a);
+            const cudaError_t wa = cudaStreamSynchronize(sa);
+            cudaSetDevice(b);
+            const cudaError_t wb = cudaStreamSynchronize(sb);
+            if (wa != cudaSuccess || wb != cudaSuccess ||
+                cudaSetDevice(b) != cudaSuccess || cudaMemsetAsync(scr[ib].ctrl, 0, 1024, sb) != cudaSuccess ||
+                cudaStreamSynchronize(sb) != cudaSuccess ||
+                cudaSetDevice(a) != cudaSuccess || cudaMemsetAsync(scr[ia].ctrl, 0, 1024, sa) != cudaSuccess ||
+                cudaStreamSynchronize(sa) != cudaSuccess) {
+                cudaGetLastError();
+                fail("warmup peer flag ping-pong failed");
+                return;
+            }
+            const int trips = 200;
+            const auto tp0 = std::chrono::steady_clock::now();
+            cudaSetDevice(b);
+            k_cuda_peer_ping<<<1, 32, 0, sb>>>(fb, fa, trips, 0, scr[ib].lim, okb);
+            cudaSetDevice(a);
+            k_cuda_peer_ping<<<1, 32, 0, sa>>>(fa, fb, trips, 1, scr[ia].lim, oka);
+            cudaSetDevice(a);
+            const cudaError_t ea = cudaStreamSynchronize(sa);
+            cudaSetDevice(b);
+            const cudaError_t eb = cudaStreamSynchronize(sb);
+            pr.rt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tp0).count() / trips;
+            unsigned va = 0, vb = 0;
+            cudaSetDevice(a);
+            const cudaError_t ca = cudaMemcpy(&va, oka, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            cudaSetDevice(b);
+            const cudaError_t cb = cudaMemcpy(&vb, okb, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            if (ea != cudaSuccess || eb != cudaSuccess || ca != cudaSuccess || cb != cudaSuccess || !va || !vb) {
+                cudaGetLastError();
+                fail("the 200-trip peer flag ping-pong did not complete");
+                return;
+            }
+        };
 
-                // 3. Sender reads all 4 MiB back in full (remote read bypassing L1).
-                if (cudaSetDevice(a) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("set device");
-                    break;
-                }
-                k_cuda_peer_cmp<<<64, 256>>>(buf, n, seed, bad_a);
-                if (cudaDeviceSynchronize() != cudaSuccess ||
-                    cudaMemcpy(&h, bad_a, sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("the remote readback compare kernel failed");
-                    break;
-                }
-                if (h != 0) {
-                    fail(std::to_string(h) + " of " + std::to_string(n) + " words read back wrong on sender");
-                    break;
-                }
+        if (round.size() == 1) {
+            run_pair(0);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(round.size());
+            for (size_t idx = 0; idx < round.size(); ++idx) {
+                th.emplace_back([&, idx] { run_pair(idx); });
+            }
+            for (auto& t : th) t.join();
+        }
 
-                // 4. 200-trip system-scoped flag ping-pong over peer device memory.
-                const int trips = 200;
-                if (cudaSetDevice(a) != cudaSuccess || cudaStreamCreateWithFlags(&sa, cudaStreamNonBlocking) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("stream create on sender");
-                    break;
-                }
-                if (cudaSetDevice(b) != cudaSuccess || cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking) != cudaSuccess) {
-                    cudaGetLastError();
-                    fail("stream create on receiver");
-                    break;
-                }
-                const long long lim_a = one_second_cycles(a);
-                const long long lim_b = one_second_cycles(b);
-                const auto tp0 = std::chrono::steady_clock::now();
-                cudaSetDevice(b);
-                k_cuda_peer_ping<<<1, 32, 0, sb>>>(fb, fa, trips, 0, lim_b, okb);
-                cudaSetDevice(a);
-                k_cuda_peer_ping<<<1, 32, 0, sa>>>(fa, fb, trips, 1, lim_a, oka);
-                cudaSetDevice(a);
-                const cudaError_t ea = cudaStreamSynchronize(sa);
-                cudaSetDevice(b);
-                const cudaError_t eb = cudaStreamSynchronize(sb);
-                const double rt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tp0).count() / trips;
-                unsigned va = 0, vb = 0;
-                cudaSetDevice(a);
-                const cudaError_t ca = cudaMemcpy(&va, oka, sizeof(unsigned), cudaMemcpyDeviceToHost);
-                cudaSetDevice(b);
-                const cudaError_t cb = cudaMemcpy(&vb, okb, sizeof(unsigned), cudaMemcpyDeviceToHost);
-                if (ea != cudaSuccess || eb != cudaSuccess || ca != cudaSuccess || cb != cudaSuccess || !va || !vb) {
-                    cudaGetLastError();
-                    fail("the 200-trip peer flag ping-pong did not complete");
-                    break;
-                }
-                if (rt_us > worst_rt) worst_rt = rt_us;
-                if (devs.size() == 4) pm4.rt_us[ia][ib] = rt_us;
-            } while (false);
-
-            cleanup();
-            if (!pass) {
-                why = pwhy;
+        for (size_t idx = 0; idx < round.size(); ++idx) {
+            if (!res[idx].pass) {
+                cleanup_all();
+                why = res[idx].pwhy;
                 return false;
+            }
+            const size_t ia = round[idx].first;
+            const size_t ib = round[idx].second;
+            min_gbs = (std::min)(min_gbs, res[idx].gbs);
+            max_gbs = (std::max)(max_gbs, res[idx].gbs);
+            if (res[idx].rt_us > worst_rt) worst_rt = res[idx].rt_us;
+            if (D == 4) {
+                pm4.gbs[ia][ib] = res[idx].gbs;
+                pm4.rt_us[ia][ib] = res[idx].rt_us;
             }
         }
     }
 
-    if (devs.size() == 4) {
+    cleanup_all();
+
+    if (D == 4) {
         pm4.valid = true;
         g_probe4 = pm4;
     }
@@ -401,8 +504,14 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
     char msg[256];
     std::snprintf(msg, sizeof msg,
                   "CUDA PLX P2P: all %zu directed pairs verified (4 MiB store %.1f-%.1f GB/s, 0 mismatches, flag RTT <= %.1f us)",
-                  devs.size() * (devs.size() - 1), min_gbs, max_gbs, worst_rt);
+                  D * (D - 1), min_gbs, max_gbs, worst_rt);
     why = msg;
+    {
+        std::lock_guard<std::mutex> lk(g_probe_cache.mu);
+        g_probe_cache.valid = true;
+        g_probe_cache.devs = devs;
+        g_probe_cache.why = why;
+    }
     return true;
 }
 

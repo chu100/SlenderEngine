@@ -17,6 +17,7 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/platform/gpu_numa.hpp"
+#include "strata/platform/pcie_topo.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "strata/platform/fork_defaults.hpp"
 #include "strata/core/adapt_async_default.hpp"
@@ -4075,6 +4076,85 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // Pre-CUDA PLX PCIe PIX auto-selection (--tp 2 without --gpu) and canonical 2x2 PIX ordering (--tp 4).
+        // Runs strictly before any CUDA runtime call so CUDA_VISIBLE_DEVICES takes effect cleanly.
+        if (early_has_tp && !early_help && early_prefill_gpu < 0) {
+            const char* topo_env = std::getenv("SLENDER_TP_TOPO_ORDER");
+            if (!topo_env || !topo_env[0]) topo_env = std::getenv("FNX_TP_TOPO_ORDER");
+            const bool topo_order_on = (topo_env == nullptr || std::strcmp(topo_env, "0") != 0);
+            if (topo_order_on) {
+                int early_tp_n = 0;
+                for (int i = 1; i < argc; ++i) {
+                    if (std::strcmp(argv[i], "--tp") == 0 && i + 1 < argc && argv[i + 1][0] != '\0') {
+                        int v = 0;
+                        if (parse_nonneg_int(argv[i + 1], v) && v >= 2) early_tp_n = v;
+                        break;
+                    }
+                }
+                const auto all_gpus = strata::platform::discover_nvidia_gpus_sysfs();
+                if (all_gpus.size() >= 2) {
+                    const char* cur_cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+                    std::vector<int> cands;
+                    bool cands_numeric = true;
+                    if (cur_cvd != nullptr && cur_cvd[0] != '\0') {
+                        std::vector<std::string> items;
+                        if (split_csv(cur_cvd, items)) {
+                            for (const std::string& it : items) {
+                                int gid = -1;
+                                if (!parse_nonneg_int(it, gid) || static_cast<size_t>(gid) >= all_gpus.size()) {
+                                    cands_numeric = false;
+                                    break;
+                                }
+                                if (std::find(cands.begin(), cands.end(), gid) == cands.end()) cands.push_back(gid);
+                            }
+                        } else {
+                            cands_numeric = false;
+                        }
+                    } else {
+                        cands.reserve(all_gpus.size());
+                        for (size_t g = 0; g < all_gpus.size(); ++g) cands.push_back(static_cast<int>(g));
+                    }
+                    if (cands_numeric) {
+                        if (early_tp_n == 2 && (gpu_arg == nullptr || cands.size() > 2) && cands.size() > 2) {
+                            std::vector<int> picked;
+                            bool is_pix = false;
+                            if (strata::platform::select_tp2_pix_pair(all_gpus, cands, picked, is_pix) && picked.size() == 2) {
+                                const std::string val = std::to_string(picked[0]) + "," + std::to_string(picked[1]);
+                                setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+                                setenv("CUDA_VISIBLE_DEVICES", val.c_str(), 1);
+                                std::fprintf(stderr,
+                                             "slenderengine: --tp 2 PLX topology auto-selected %s pair --gpu %s (%s, %s; set SLENDER_TP_TOPO_ORDER=0 to disable)\n",
+                                             is_pix ? "PIX" : "closest", val.c_str(),
+                                             all_gpus[static_cast<size_t>(picked[0])].bdf.c_str(),
+                                             all_gpus[static_cast<size_t>(picked[1])].bdf.c_str());
+                            }
+                        } else if ((early_tp_n == 4 || early_tp_n == 0) && cands.size() == 4) {
+                            std::vector<int> canon;
+                            if (strata::platform::canonicalize_tp4_pix_order(all_gpus, cands, canon) && canon.size() == 4) {
+                                const bool changed = (canon != cands);
+                                if (changed || cur_cvd == nullptr || cur_cvd[0] == '\0') {
+                                    std::vector<std::string> orig_s, canon_s;
+                                    for (int g : cands) orig_s.push_back(std::to_string(g));
+                                    for (int g : canon) canon_s.push_back(std::to_string(g));
+                                    const std::string val = join_csv(canon_s);
+                                    setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+                                    setenv("CUDA_VISIBLE_DEVICES", val.c_str(), 1);
+                                    if (changed) {
+                                        std::fprintf(stderr,
+                                                     "slenderengine: --tp 4 PLX topology canonically reordered GPUs %s -> %s "
+                                                     "(PIX pairs (%d,%d) & (%d,%d); set SLENDER_TP_TOPO_ORDER=0 to disable)\n",
+                                                     join_csv(orig_s).c_str(), val.c_str(),
+                                                     canon[0], canon[1], canon[2], canon[3]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
     // ---- Unified CLI entrypoint: transparent `--tp [N|auto]` tensor-parallel dispatch & auto-router ----
     bool tp_auto_layer_split = false;

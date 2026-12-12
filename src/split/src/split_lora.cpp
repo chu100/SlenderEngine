@@ -1,7 +1,11 @@
 // src/split/src/split_lora.cpp - Zero-extra-comm TP-sharded GGUF LoRA adapter loader for strata-split.
 #include "split_lora.hpp"
 
+#include "env.hpp"
 #include "tensor_convert.hpp"
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "strata/kernels/split_cuda_peer.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -862,6 +866,26 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
         if (had_dev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
     };
 
+    // Check if PLX P2P broadcast is available for replicated LoRA slabs (cuts host->GPU LoRA upload 4x -> 1x).
+    bool lora_p2p = false;
+    bool lora_2x2_pix = false;
+    int lora_pix[4] = {-1, -1, -1, -1};
+    int lora_pxb[4] = {-1, -1, -1, -1};
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (NCARD >= 2 && env_int("FNX_P2P_LOAD", 1) != 0) {
+        std::vector<int> devs;
+        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[static_cast<size_t>(c)].dev);
+        std::string pwhy;
+        if (strata::kernels::strata_cuda_peer_enable_and_probe(devs, pwhy)) {
+            lora_p2p = true;
+            if (NCARD == 4) {
+                lora_2x2_pix = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, lora_pix, lora_pxb);
+            }
+        }
+    }
+#endif
+    size_t shared_rep_bytes = 0;
+
     for (int c = 0; c < NCARD; ++c) {
         const CardW& cw = m.cards[static_cast<size_t>(c)];
         const CardIndexMap im = build_card_indices(cw);
@@ -873,6 +897,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
         struct Staged2D {
             int layer = -1;
             std::string key;
+            ShardKind kind = ShardKind::Replicated;
             int32_t in_dim = 0;
             int32_t out_dim = 0;
             int32_t rank = 0;
@@ -886,6 +911,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
         struct StagedMoe {
             int layer = -1;
             std::string key;
+            ShardKind kind = ShardKind::ColParallel;
             int32_t in_dim = 0;
             int32_t out_dim = 0;
             int32_t rank = 0;
@@ -912,6 +938,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
             Staged2D st;
             st.layer = l;
             st.key = key;
+            st.kind = sp.kind;
             st.rank = f2.rank;
             st.single_scale = f2.single_scale;
             st.uniform_scale = f2.uniform_scale;
@@ -920,8 +947,10 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
             if (sp.kind == ShardKind::Replicated) {
                 st.in_dim = f2.in_dim;
                 st.out_dim = f2.out_dim;
-                st.a = f2.a;
-                st.b_t = f2.b_t;
+                if (!lora_p2p || c == 0) {
+                    st.a = f2.a;
+                    st.b_t = f2.b_t;
+                }
             } else if (sp.kind == ShardKind::ColParallel) {
                 const std::vector<int>& rows = *sp.indices;
                 for (int idx : rows) {
@@ -934,7 +963,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                 }
                 st.in_dim = f2.in_dim;
                 st.out_dim = static_cast<int32_t>(rows.size());
-                st.a = f2.a;
+                if (!lora_p2p || c == 0) st.a = f2.a;
                 st.b_t.resize(static_cast<size_t>(st.rank) * static_cast<size_t>(st.out_dim));
                 for (int k = 0; k < st.rank; ++k) {
                     const uint16_t* src_row = f2.b_t.data() + static_cast<size_t>(k) * static_cast<size_t>(f2.out_dim);
@@ -964,7 +993,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                         dst_row[i] = src_row[static_cast<size_t>(cols[i])];
                     }
                 }
-                st.b_t = f2.b_t;
+                if (!lora_p2p || c == 0) st.b_t = f2.b_t;
             }
             if (l < 0 && key == "output") any_output = true;
             s2d.push_back(std::move(st));
@@ -983,6 +1012,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
             StagedMoe st;
             st.layer = l;
             st.key = key;
+            st.kind = sp.kind;
             st.rank = fm.rank;
             st.n_expert = fm.n_expert;
             st.scales = fm.scales;
@@ -999,7 +1029,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                 }
                 st.in_dim = fm.in_dim;
                 st.out_dim = static_cast<int32_t>(rows.size());
-                st.a = fm.a;
+                if (!lora_p2p || c == 0) st.a = fm.a;
                 st.b_t.resize(static_cast<size_t>(st.n_expert) * static_cast<size_t>(st.rank) * static_cast<size_t>(st.out_dim));
                 for (int e = 0; e < st.n_expert; ++e) {
                     for (int k = 0; k < st.rank; ++k) {
@@ -1037,7 +1067,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                         }
                     }
                 }
-                st.b_t = fm.b_t;
+                if (!lora_p2p || c == 0) st.b_t = fm.b_t;
             }
             smoe.push_back(std::move(st));
         }
@@ -1047,37 +1077,56 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
             bound_moe = smoe.size();
         }
 
+        // Partition arena into [0, rep_bytes) identical replicated slabs across all cards,
+        // followed by [rep_bytes, total_bytes) card-specific sharded slabs.
         size_t total_bytes = 0;
         for (auto& st : s2d) {
-            st.off_a = total_bytes;
-            total_bytes = align256(total_bytes + st.a.size() * sizeof(uint16_t));
-            st.off_bt = total_bytes;
-            total_bytes = align256(total_bytes + st.b_t.size() * sizeof(uint16_t));
+            if (st.kind == ShardKind::Replicated || st.kind == ShardKind::ColParallel) {
+                st.off_a = total_bytes;
+                total_bytes = align256(total_bytes + static_cast<size_t>(st.rank) * static_cast<size_t>(st.in_dim) * sizeof(uint16_t));
+            }
+            if (st.kind == ShardKind::Replicated || st.kind == ShardKind::RowParallel) {
+                st.off_bt = total_bytes;
+                total_bytes = align256(total_bytes + static_cast<size_t>(st.rank) * static_cast<size_t>(st.out_dim) * sizeof(uint16_t));
+            }
             st.off_s = total_bytes;
             total_bytes = align256(total_bytes + st.scales.size() * sizeof(float));
         }
         for (auto& st : smoe) {
-            st.off_a = total_bytes;
-            total_bytes = align256(total_bytes + st.a.size() * sizeof(uint16_t));
-            st.off_bt = total_bytes;
-            total_bytes = align256(total_bytes + st.b_t.size() * sizeof(uint16_t));
+            if (st.kind == ShardKind::ColParallel) {
+                st.off_a = total_bytes;
+                total_bytes = align256(total_bytes + static_cast<size_t>(st.n_expert) * static_cast<size_t>(st.rank) * static_cast<size_t>(st.in_dim) * sizeof(uint16_t));
+            } else {
+                st.off_bt = total_bytes;
+                total_bytes = align256(total_bytes + static_cast<size_t>(st.n_expert) * static_cast<size_t>(st.rank) * static_cast<size_t>(st.out_dim) * sizeof(uint16_t));
+            }
             st.off_s = total_bytes;
             total_bytes = align256(total_bytes + st.scales.size() * sizeof(float));
         }
+        const size_t rep_bytes = total_bytes;
+        if (c == 0) shared_rep_bytes = rep_bytes;
+        else if (rep_bytes != shared_rep_bytes) lora_p2p = false;
+
+        for (auto& st : s2d) {
+            if (st.kind == ShardKind::RowParallel) {
+                st.off_a = total_bytes;
+                total_bytes = align256(total_bytes + st.a.size() * sizeof(uint16_t));
+            } else if (st.kind == ShardKind::ColParallel) {
+                st.off_bt = total_bytes;
+                total_bytes = align256(total_bytes + st.b_t.size() * sizeof(uint16_t));
+            }
+        }
+        for (auto& st : smoe) {
+            if (st.kind == ShardKind::RowParallel) {
+                st.off_a = total_bytes;
+                total_bytes = align256(total_bytes + st.a.size() * sizeof(uint16_t));
+            } else {
+                st.off_bt = total_bytes;
+                total_bytes = align256(total_bytes + st.b_t.size() * sizeof(uint16_t));
+            }
+        }
 
         if (total_bytes > 0) {
-            std::vector<uint8_t> stage(total_bytes, 0u);
-            for (const auto& st : s2d) {
-                std::memcpy(stage.data() + st.off_a, st.a.data(), st.a.size() * sizeof(uint16_t));
-                std::memcpy(stage.data() + st.off_bt, st.b_t.data(), st.b_t.size() * sizeof(uint16_t));
-                std::memcpy(stage.data() + st.off_s, st.scales.data(), st.scales.size() * sizeof(float));
-            }
-            for (const auto& st : smoe) {
-                std::memcpy(stage.data() + st.off_a, st.a.data(), st.a.size() * sizeof(uint16_t));
-                std::memcpy(stage.data() + st.off_bt, st.b_t.data(), st.b_t.size() * sizeof(uint16_t));
-                std::memcpy(stage.data() + st.off_s, st.scales.data(), st.scales.size() * sizeof(float));
-            }
-
             const cudaError_t e_dev = cudaSetDevice(cw.dev);
             if (e_dev != cudaSuccess) {
                 cleanup_new();
@@ -1092,12 +1141,32 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                       " B) failed: " + cudaGetErrorString(e_alloc);
                 return false;
             }
-            const cudaError_t e_copy = cudaMemcpy(arena, stage.data(), total_bytes, cudaMemcpyHostToDevice);
-            if (e_copy != cudaSuccess) {
-                (void) cudaFree(arena);
-                cleanup_new();
-                err = std::string("LoRA: card ") + std::to_string(c) + " cudaMemcpy failed: " + cudaGetErrorString(e_copy);
-                return false;
+            const bool skip_rep_h2d = (lora_p2p && c > 0 && rep_bytes > 0);
+            const size_t h2d_off = skip_rep_h2d ? rep_bytes : 0;
+            const size_t h2d_bytes = total_bytes - h2d_off;
+            if (h2d_bytes > 0) {
+                std::vector<uint8_t> stage(h2d_bytes, 0u);
+                auto put_piece = [&](size_t off, const void* src, size_t nbytes) {
+                    if (nbytes == 0 || off < h2d_off) return;
+                    std::memcpy(stage.data() + (off - h2d_off), src, nbytes);
+                };
+                for (const auto& st : s2d) {
+                    if (!st.a.empty()) put_piece(st.off_a, st.a.data(), st.a.size() * sizeof(uint16_t));
+                    if (!st.b_t.empty()) put_piece(st.off_bt, st.b_t.data(), st.b_t.size() * sizeof(uint16_t));
+                    put_piece(st.off_s, st.scales.data(), st.scales.size() * sizeof(float));
+                }
+                for (const auto& st : smoe) {
+                    if (!st.a.empty()) put_piece(st.off_a, st.a.data(), st.a.size() * sizeof(uint16_t));
+                    if (!st.b_t.empty()) put_piece(st.off_bt, st.b_t.data(), st.b_t.size() * sizeof(uint16_t));
+                    put_piece(st.off_s, st.scales.data(), st.scales.size() * sizeof(float));
+                }
+                const cudaError_t e_copy = cudaMemcpy(static_cast<uint8_t*>(arena) + h2d_off, stage.data(), h2d_bytes, cudaMemcpyHostToDevice);
+                if (e_copy != cudaSuccess) {
+                    (void) cudaFree(arena);
+                    cleanup_new();
+                    err = std::string("LoRA: card ") + std::to_string(c) + " cudaMemcpy failed: " + cudaGetErrorString(e_copy);
+                    return false;
+                }
             }
             cl.d_arena = arena;
             cl.vram_bytes = total_bytes;
@@ -1128,6 +1197,71 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                 cl.moe_storage.push_back(mt);
                 bind_card_moe(cl, st.layer, st.key, &cl.moe_storage.back());
             }
+        }
+    }
+
+    // Broadcast replicated LoRA prefix [0, shared_rep_bytes) via PLX 2-hop P2P tree.
+    if (lora_p2p && shared_rep_bytes > 0 && NCARD >= 2 && new_cards[0].d_arena != nullptr) {
+        cudaError_t pe = cudaSuccess;
+        if (NCARD == 4) {
+            const int p1 = lora_2x2_pix ? lora_pix[0] : 1;
+            const int q0 = lora_2x2_pix ? lora_pxb[0] : 2;
+            const int q1 = lora_2x2_pix ? lora_pix[q0] : 3;
+            cudaStream_t st0 = nullptr, stq0 = nullptr;
+            cudaEvent_t ev02 = nullptr;
+            (void) cudaSetDevice(new_cards[0].dev);
+            pe = cudaStreamCreateWithFlags(&st0, cudaStreamNonBlocking);
+            if (pe == cudaSuccess) pe = cudaEventCreateWithFlags(&ev02, cudaEventDisableTiming);
+            if (pe == cudaSuccess) {
+                (void) cudaSetDevice(new_cards[static_cast<size_t>(q0)].dev);
+                pe = cudaStreamCreateWithFlags(&stq0, cudaStreamNonBlocking);
+            }
+            if (pe == cudaSuccess) {
+                (void) cudaSetDevice(new_cards[0].dev);
+                pe = cudaMemcpyPeerAsync(new_cards[static_cast<size_t>(q0)].d_arena, new_cards[static_cast<size_t>(q0)].dev,
+                                         new_cards[0].d_arena, new_cards[0].dev, shared_rep_bytes, st0);
+            }
+            if (pe == cudaSuccess) pe = cudaEventRecord(ev02, st0);
+            if (pe == cudaSuccess) {
+                pe = cudaMemcpyPeerAsync(new_cards[static_cast<size_t>(p1)].d_arena, new_cards[static_cast<size_t>(p1)].dev,
+                                         new_cards[0].d_arena, new_cards[0].dev, shared_rep_bytes, st0);
+            }
+            if (pe == cudaSuccess) {
+                (void) cudaSetDevice(new_cards[static_cast<size_t>(q0)].dev);
+                pe = cudaStreamWaitEvent(stq0, ev02, 0);
+            }
+            if (pe == cudaSuccess) {
+                pe = cudaMemcpyPeerAsync(new_cards[static_cast<size_t>(q1)].d_arena, new_cards[static_cast<size_t>(q1)].dev,
+                                         new_cards[static_cast<size_t>(q0)].d_arena, new_cards[static_cast<size_t>(q0)].dev,
+                                         shared_rep_bytes, stq0);
+            }
+            if (pe == cudaSuccess) {
+                (void) cudaSetDevice(new_cards[0].dev);
+                pe = cudaStreamSynchronize(st0);
+            }
+            if (pe == cudaSuccess) {
+                (void) cudaSetDevice(new_cards[static_cast<size_t>(q0)].dev);
+                pe = cudaStreamSynchronize(stq0);
+            }
+            if (stq0) { (void) cudaSetDevice(new_cards[static_cast<size_t>(q0)].dev); (void) cudaStreamDestroy(stq0); }
+            (void) cudaSetDevice(new_cards[0].dev);
+            if (ev02) (void) cudaEventDestroy(ev02);
+            if (st0) (void) cudaStreamDestroy(st0);
+        } else {
+            cudaStream_t st0 = nullptr;
+            (void) cudaSetDevice(new_cards[0].dev);
+            pe = cudaStreamCreateWithFlags(&st0, cudaStreamNonBlocking);
+            for (int c = 1; c < NCARD && pe == cudaSuccess; ++c) {
+                pe = cudaMemcpyPeerAsync(new_cards[static_cast<size_t>(c)].d_arena, new_cards[static_cast<size_t>(c)].dev,
+                                         new_cards[0].d_arena, new_cards[0].dev, shared_rep_bytes, st0);
+            }
+            if (pe == cudaSuccess) pe = cudaStreamSynchronize(st0);
+            if (st0) (void) cudaStreamDestroy(st0);
+        }
+        if (pe != cudaSuccess) {
+            cleanup_new();
+            err = std::string("LoRA: PLX P2P broadcast failed: ") + cudaGetErrorString(pe);
+            return false;
         }
     }
 

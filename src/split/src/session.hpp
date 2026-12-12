@@ -75,10 +75,11 @@ struct CacheStats {
     long evictions = 0;
 };
 
-// a conversation's cached states: kv (its whole state; null while it is live on a lane) and its checkpoints (ascending
-// by length)
+// a conversation's cached states: kv (its whole state in host RAM) or vram (Tier-1 zero-copy VRAM state; null while
+// live on a lane), and its checkpoints (ascending by length)
 struct CachedConv {
     std::shared_ptr<Engine::SeqState> kv;
+    std::shared_ptr<Engine::VramState> vram;
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
@@ -137,7 +138,8 @@ private:
     Conv live_;
     size_t bytes_held() const;
     void evict(size_t need);
-    void park_live_();
+    bool spill_lru_vram_(int need_pages);
+    void park_live_(bool allow_vram = true, int next_need_pages = 0);
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs

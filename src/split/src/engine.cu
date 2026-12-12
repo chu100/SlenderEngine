@@ -38,6 +38,10 @@
 #include "fnx_ns.hpp"
 namespace FNX_NS {
 
+extern int fnx_mtp_live_count();
+void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host);
+void each_card_thread(int n, const std::function<void(int)>& f);
+
 namespace {
 
 inline int eng_kvp_rows(int c) { return qsa_kv_hshard() ? KVP_POS : kvp_rows(c); }
@@ -49,9 +53,9 @@ inline size_t eng_kvp_rows_halves(int c, KvFmt fmt) {
     return rows * HD;
 }
 inline size_t eng_kvp_slot(int c, KvFmt fmt) { return 2 * eng_kvp_rows_halves(c, fmt) + (size_t) KVP_BLOCKS * 128; }
-inline size_t eng_kvp_page(int c, KvFmt fmt) { return KVP_SLOTS * eng_kvp_slot(c, fmt); }
+inline size_t eng_kvp_page(int c, KvFmt fmt, int slots = KVP_SLOTS) { return (size_t) slots * eng_kvp_slot(c, fmt); }
 inline size_t eng_kvp_slot(int c) { return eng_kvp_slot(c, kv_fmt()); }
-inline size_t eng_kvp_page(int c) { return eng_kvp_page(c, kv_fmt()); }
+inline size_t eng_kvp_page(int c, int slots = KVP_SLOTS) { return eng_kvp_page(c, kv_fmt(), slots); }
 
 #if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
 constexpr int ATT_SPLITS_1KV = 16;
@@ -463,6 +467,64 @@ void attn_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const
 #endif
 }
 
+struct Engine::VramRecPool {
+    static constexpr size_t MAX_CACHED = 4;
+    std::mutex mu;
+    std::vector<int> devs;
+    std::vector<size_t> sizes;
+    std::vector<std::vector<void*>> free_slabs;
+
+    bool try_acquire(const std::vector<size_t>& want_sizes, std::vector<void*>& out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (free_slabs.empty() || sizes != want_sizes) return false;
+        out = std::move(free_slabs.back());
+        free_slabs.pop_back();
+        return true;
+    }
+
+    void release(std::vector<void*>& ptrs, const std::vector<size_t>& sz) {
+        if (ptrs.size() != devs.size()) return;
+        for (void* p : ptrs)
+            if (!p) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (free_slabs.size() < MAX_CACHED && (sizes.empty() || sizes == sz)) {
+                sizes = sz;
+                free_slabs.push_back(std::move(ptrs));
+                ptrs.clear();
+                return;
+            }
+        }
+        int prev_dev = -1;
+        const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        for (size_t c = 0; c < ptrs.size(); ++c) {
+            if (ptrs[c]) {
+                (void) cudaSetDevice(devs[c]);
+                (void) cudaFree(ptrs[c]);
+                ptrs[c] = nullptr;
+            }
+        }
+        if (had_dev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+        ptrs.clear();
+    }
+
+    ~VramRecPool() {
+        int prev_dev = -1;
+        const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        for (auto& slab : free_slabs) {
+            for (size_t c = 0; c < slab.size(); ++c) {
+                if (slab[c]) {
+                    if (c < devs.size()) (void) cudaSetDevice(devs[c]);
+                    (void) cudaFree(slab[c]);
+                    slab[c] = nullptr;
+                }
+            }
+        }
+        free_slabs.clear();
+        if (had_dev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+    }
+};
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
@@ -497,6 +559,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     attn_i8_set_default(m_.g.iq_experts());   // the int8 prompt attention: on for the IQ3_S-type files, off for the others
     gdn_tc_set_default(!m_.g.iq_experts());   // the tensor-core GDN scan: off for the IQ3_S-type files (NVIDIA builds only compile it in)
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
+    // Dynamic kvp_slots: NL/4 when using DFlash2 (no MTP draft layer attached -> -9.1% KV VRAM/page),
+    // NL/4 + 1 when MTP draft layer is loaded (Mtp is always constructed before Engine).
+    {
+        const bool has_mtp_live = (fnx_mtp_live_count() > 0) ||
+                                  (env_raw("FNX_DRAFT") != nullptr && std::strcmp(env_raw("FNX_DRAFT"), "mtp") == 0);
+        kvp_slots_ = has_mtp_live ? (NL / 4 + 1) : (NL / 4);
+        if (env_raw("FNX_KV_SLOTS")) {
+            const long long vs = env_int("FNX_KV_SLOTS", kvp_slots_);
+            if (vs == NL / 4 || vs == NL / 4 + 1) kvp_slots_ = (int) vs;
+        }
+    }
+    decouple_lane_state_ = !m_.arena && (env_int("FNX_DECOUPLE_LANE_STATE", NCARD >= 2 ? 1 : 0) != 0);
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
@@ -505,7 +579,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     const bool kv_exact = env_int("FNX_KV_EXACT", FNX_QWEN4 ? 1 : 0) != 0;
     if (kv_fmt() != KV_F16 && !kv_exact) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) eng_kvp_page(cc, KV_F16) / eng_kvp_page(cc, kv_fmt()));
+        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) eng_kvp_page(cc, KV_F16, kvp_slots_) / eng_kvp_page(cc, kv_fmt(), kvp_slots_));
         ctx_pages = (int) (ctx_pages * ratio);
     }
     int n_pages = ctx_pages + extra_pages;
@@ -530,7 +604,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 free_min = std::min(free_min, fr);
-                kv_max = std::max(kv_max, (size_t) n_pages * eng_kvp_page(c) * sizeof(uint16_t));
+                kv_max = std::max(kv_max, (size_t) n_pages * eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t));
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             struct Cfg { int rows, pass; size_t mib; };
@@ -973,7 +1047,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * eng_kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -996,7 +1070,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = eng_kvp_page(c) * sizeof(uint16_t);
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -1016,12 +1090,52 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = 2 * MAXT * TOPK;
-            const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
+            const size_t page = eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t);
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
     } else {
         prefill_stages();
+        // Elastic full-VRAM KV pool sizing (SLENDER_KV_POOL_FILL=1, default ON for NCARD >= 2 && !m.arena):
+        // Fill all remaining spare VRAM (minus 1024 MiB/card safety reserve for CUDA graphs, cuBLAS, and Tier-1
+        // VRAM park recurrent state buffers) with KV pages instead of leaving 24-30 GiB stranded idle.
+        const bool pool_fill = env_int("FNX_KV_POOL_FILL", (NCARD >= 2 && !m.arena) ? 1 : 0) != 0;
+        if (pool_fill) {
+            const long long reserve_mib = env_int("FNX_KV_POOL_RESERVE_MIB", 1024);
+            const size_t base_reserve = (size_t) (std::max<long long>(256, reserve_mib)) << 20;
+            const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
+            const int extra_lanes = std::max(lanes, 1) - 1;
+            int fit_min = INT32_MAX;
+            size_t free_min = SIZE_MAX;
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
+                size_t fr = 0, tot = 0;
+                ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+                free_min = std::min(free_min, fr);
+                size_t lane_bytes = 0;
+                if (decouple_lane_state_ && extra_lanes > 0) {
+                    const CardW& w = m.cards[c];
+                    size_t lb = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;
+                    for (int l = 0; l < NL; ++l)
+                        lb += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
+                    lane_bytes = (size_t) extra_lanes * lb;
+                }
+                const size_t reserve = base_reserve + lane_bytes;
+                const size_t page_b = eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t) +
+                                      sizeof(int) * (size_t) std::max(lanes, 1);
+                const int fit = (fr > reserve && page_b > 0) ? (int) ((fr - reserve) / page_b) : 0;
+                fit_min = std::min(fit_min, fit);
+            }
+            if (fit_min > n_pages) {
+                const int old_pages = n_pages;
+                n_pages = fit_min;
+                std::fprintf(stderr,
+                             "slenderengine: elastic KV pool fill: %d -> %d pages (%d tokens %s all-VRAM, kvp_slots=%d, reserve %lld MiB/card, min free %zu MiB)\n",
+                             old_pages, n_pages, n_pages * KVP_POS,
+                             kv_fmt() == KV_NVFP4 ? "nvfp4" : (kv_fmt() == KV_Q8 ? "int8" : "f16"),
+                             kvp_slots_, reserve_mib, free_min >> 20);
+            }
+        }
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf* b = cb_[c];
@@ -1042,11 +1156,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "slenderengine: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * eng_kvp_page(c));
+            b->pool = dalloc<uint16_t>((size_t) b->n_pages * eng_kvp_page(c, kvp_slots_));
         }
         b->pt = dalloc<int>((size_t) b->n_pages);
         b->pg.pt = b->pt;
-        b->pg.page = eng_kvp_page(c);
+        b->pg.page = eng_kvp_page(c, kvp_slots_);
         b->pg.rows = eng_kvp_rows(c);
         b->pg.q8 = (int) kv_fmt();
         b->pg.hshard = qsa_hshard_eff() ? 1 : 0;
@@ -1073,6 +1187,35 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "init sync"); }
     lanes_.emplace_back();
     for (int i = m.arena ? arena_base_ : cb_[0]->n_pages; i-- > 0;) free_pages_.push_back(i);   // taken from the back: low pages first
+    vram_return_cb_ = std::make_shared<std::function<void(const std::vector<int>&)>>(
+        [this](const std::vector<int>& pgs) {
+            if (pgs.empty()) return;
+            free_pages_.insert(free_pages_.end(), pgs.begin(), pgs.end());
+            std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+        });
+    {
+        // Reusable Tier-1 VRAM recurrent-state slab pool (eliminates ~1 ms cudaMalloc/cudaFree per conversation switch).
+        auto rpool = std::make_shared<VramRecPool>();
+        rpool->devs.resize(NCARD);
+        for (int c = 0; c < NCARD; ++c) rpool->devs[(size_t) c] = cb_[c]->dev;
+        vram_rec_pool_ = rpool;
+        vram_rec_return_cb_ = std::make_shared<std::function<void(std::vector<void*>&, const std::vector<size_t>&)>>(
+            [rpool](std::vector<void*>& ptrs, const std::vector<size_t>& sizes) {
+                rpool->release(ptrs, sizes);
+            });
+        if (vram_park_enabled()) {
+            constexpr int CJ = 2 * NL + HIST_JOBS;
+            if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
+            for (CardBuf* b : cb_) {
+                if (!b->commit_jobs) {
+                    ck(cudaSetDevice(b->dev), "set");
+                    b->commit_jobs = dalloc<CopyJob>(CJ);
+                    ck(cudaEventCreateWithFlags(&b->commit_ev, cudaEventDisableTiming), "commit event");
+                    own_event(b->commit_ev);
+                }
+            }
+        }
+    }
     if (m.arena) {
         std::string per;
         for (int c = 0; c < NCARD; ++c) {
@@ -1125,7 +1268,7 @@ void Engine::tags_room(unsigned n) {
 constexpr int ARENA_STEP = 64;
 
 size_t Engine::arena_slot_off(int c) const {
-    return ((size_t) arena_base_ * eng_kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
+    return ((size_t) arena_base_ * eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
@@ -1179,7 +1322,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const int64_t need = (int64_t) w * (int64_t) (eng_kvp_page(c) * sizeof(uint16_t)) - (int64_t) arena_slot_off(c);
+    const int64_t need = (int64_t) w * (int64_t) (eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t)) - (int64_t) arena_slot_off(c);
     if (need <= 0) return 0;
     const int64_t sb = (int64_t) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
@@ -1255,7 +1398,7 @@ void Engine::arena_set(int w) {
         // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
+            const size_t page = eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t);
             ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
@@ -1309,6 +1452,10 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     // with an arena, slots lent for what the free pages lack: at least ARENA_STEP pages at a time
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && arena_w_ < arena_cap_)
         arena_set(std::min(arena_cap_, arena_w_ + std::max(short_by, ARENA_STEP)));
+    // Spill LRU Tier-1 VRAM-parked conversations to host RAM before invoking on_pool_short.
+    if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_vram_park_short) {
+        on_vram_park_short(short_by);
+    }
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty()) {
         const int was = cur_;
         in_pool_short_ = true;
@@ -1379,6 +1526,7 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
 // a lane's states on each card, carved from a run of pool pages: recurrent states, conv histories (two halves), the
 // PLE history, the QSA raw-key rings (every attention layer's and the draft layer's)
 int Engine::lane_block_pages() const {
+    if (decouple_lane_state_) return 0;
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     int n = 0;   // the most any card needs (pages differ in size between cards)
     for (int c = 0; c < NCARD; ++c) {
@@ -1386,7 +1534,7 @@ int Engine::lane_block_pages() const {
         size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
         for (int l = 0; l < NL; ++l)
             bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
-        const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
+        const size_t page = eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
     return n;
@@ -1395,27 +1543,29 @@ int Engine::lane_block_pages() const {
 int Engine::add_lane() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    auto page_bytes = [](int c) { return eng_kvp_page(c) * sizeof(uint16_t); };
-    const int n = lane_block_pages();
-    // a run of n free pages, highest first
-    std::vector<int> fr(free_pages_);
-    std::sort(fr.begin(), fr.end());
+    auto page_bytes = [&](int c) { return eng_kvp_page(c, kvp_slots_) * sizeof(uint16_t); };
     int start = -1;
-    for (int i = (int) fr.size() - n; i >= 0; --i)
-        if (fr[(size_t) i + n - 1] - fr[(size_t) i] == n - 1) {
-            start = fr[(size_t) i];
-            break;
+    const int n = lane_block_pages();
+    if (!decouple_lane_state_) {
+        // a run of n free pages, highest first
+        std::vector<int> fr(free_pages_);
+        std::sort(fr.begin(), fr.end());
+        for (int i = (int) fr.size() - n; i >= 0; --i)
+            if (fr[(size_t) i + n - 1] - fr[(size_t) i] == n - 1) {
+                start = fr[(size_t) i];
+                break;
+            }
+        // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
+        if (start < 0 && arena_w_ + n <= arena_cap_) {
+            start = arena_w_;
+            arena_set(arena_w_ + n);
+            std::fprintf(stderr, "slenderengine: arena: lane %zu's block at pages %d..%d, lent for good (no run of %d free pages below)\n", lanes_.size(),
+                         start, start + n - 1, n);
         }
-    // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
-    if (start < 0 && arena_w_ + n <= arena_cap_) {
-        start = arena_w_;
-        arena_set(arena_w_ + n);
-        std::fprintf(stderr, "slenderengine: arena: lane %zu's block at pages %d..%d, lent for good (no run of %d free pages below)\n", lanes_.size(),
-                     start, start + n - 1, n);
+        if (start < 0) throw std::runtime_error("add_lane: no run of " + std::to_string(n) + " free pages in the K/V pool");
+        free_pages_.erase(std::remove_if(free_pages_.begin(), free_pages_.end(), [&](int p) { return p >= start && p < start + n; }),
+                          free_pages_.end());
     }
-    if (start < 0) throw std::runtime_error("add_lane: no run of " + std::to_string(n) + " free pages in the K/V pool");
-    free_pages_.erase(std::remove_if(free_pages_.begin(), free_pages_.end(), [&](int p) { return p >= start && p < start + n; }),
-                      free_pages_.end());
     LaneHost h;
     h.block0 = start;
     h.block_n = n;
@@ -1424,8 +1574,19 @@ int Engine::add_lane() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        char* at = (char*) (b.pool + (size_t) start * eng_kvp_page(c));
-        ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
+        char* at = nullptr;
+        if (decouple_lane_state_) {
+            auto align256 = [](size_t v) { return (v + 255u) & ~size_t{255u}; };
+            size_t need_bytes = align256((size_t) 9 * D * 4) + align256(ring_bytes);
+            for (int l = 0; l < NL; ++l) {
+                if (is_attn(l)) need_bytes += align256(ring_bytes);
+                else need_bytes += align256((size_t) w.nv() * HS * HS * 4) + align256((size_t) 2 * 3 * w.conv_ch() * 4);
+            }
+            at = (char*) dalloc<uint8_t>(need_bytes);
+        } else {
+            at = (char*) (b.pool + (size_t) start * eng_kvp_page(c, kvp_slots_));
+            ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
+        }
         auto take = [&](size_t bytes) {
             char* p = at;
             at += (bytes + 255) & ~(size_t) 255;
@@ -1640,6 +1801,262 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
         for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
             v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
     return v;
+}
+
+Engine::VramState::~VramState() {
+    if (!dev_rec.empty()) {
+        if (auto cb = return_rec_cb.lock()) {
+            (*cb)(dev_rec, rec_bytes);
+        }
+        if (!dev_rec.empty()) {
+            int prev_dev = -1;
+            const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+            for (size_t c = 0; c < dev_rec.size(); ++c) {
+                if (dev_rec[c]) {
+                    if (c < devs.size()) (void) cudaSetDevice(devs[c]);
+                    (void) cudaFree(dev_rec[c]);
+                    dev_rec[c] = nullptr;
+                }
+            }
+            if (had_dev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+        }
+    }
+    if (!pages.empty()) {
+        if (auto cb = return_pages_cb.lock()) (*cb)(pages);
+        pages.clear();
+    }
+}
+
+bool Engine::vram_park_enabled() const {
+    return !m_.arena && (env_int("FNX_VRAM_PARK", NCARD >= 2 ? 1 : 0) != 0);
+}
+
+std::shared_ptr<Engine::VramState> Engine::park_vram() {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("park_vram: a window is not committed");
+    ensure_pages(pos_);
+    const unsigned half = (tag_ + 1u) & 1u;
+    std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+    std::vector<size_t> rec_bytes(NCARD, 0);
+    for (int c = 0; c < NCARD; ++c) {
+        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, /*kv=*/false, half, {});
+        size_t n = 0;
+        for (const auto& p : pieces[(size_t) c]) n += p.second;
+        rec_bytes[(size_t) c] = n;
+    }
+    auto vs = std::make_shared<VramState>();
+    vs->tokens = history_;
+    for (const Image& im : lanes_[(size_t) cur_].images)
+        if (im.cell + im.n <= pos_) vs->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
+    vs->lora_digest = lora_digest();
+    vs->rec_bytes = rec_bytes;
+    vs->devs.resize(NCARD);
+    for (int c = 0; c < NCARD; ++c) vs->devs[(size_t) c] = cb_[c]->dev;
+    vs->return_rec_cb = vram_rec_return_cb_;
+
+    // Fast path: reuse a cached device recurrent-state slab (0 cudaMalloc, 0 cudaMemGetInfo -> < 0.35 ms total!).
+    if (!vram_rec_pool_ || !vram_rec_pool_->try_acquire(rec_bytes, vs->dev_rec)) {
+        vs->dev_rec.assign(NCARD, nullptr);
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "park_vram set");
+            size_t fr = 0, tot = 0;
+            ck(cudaMemGetInfo(&fr, &tot), "park_vram meminfo");
+            if (fr < rec_bytes[(size_t) c] + (256ull << 20)) return nullptr;   // keep >= 256 MiB headroom on every card
+            void* p = nullptr;
+            if (cudaMalloc(&p, rec_bytes[(size_t) c]) != cudaSuccess || !p) {
+                cudaGetLastError();
+                return nullptr;   // ~VramState cleans up partial allocations
+            }
+            vs->dev_rec[(size_t) c] = p;
+        }
+    }
+
+    constexpr int CJ = 2 * NL + HIST_JOBS;
+    if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
+    for (CardBuf* b : cb_) {
+        if (!b->commit_jobs) {
+            ck(cudaSetDevice(b->dev), "set");
+            b->commit_jobs = dalloc<CopyJob>(CJ);
+            ck(cudaEventCreateWithFlags(&b->commit_ev, cudaEventDisableTiming), "commit event");
+            own_event(b->commit_ev);
+        }
+    }
+
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaEventSynchronize(b.commit_ev), "park_vram commit table");
+        CopyJob* jobs = static_cast<CopyJob*>(h_.commit_jobs) + (size_t) c * CJ;
+        char* dst_base = static_cast<char*>(vs->dev_rec[(size_t) c]);
+        size_t off = 0;
+        int k = 0;
+        bool all_aligned = ((int) pieces[(size_t) c].size() <= CJ);
+        for (const auto& pc : pieces[(size_t) c]) {
+            if (all_aligned && ((((uintptr_t) (dst_base + off) | (uintptr_t) pc.first | pc.second) & 15u) == 0)) {
+                jobs[k++] = {dst_base + off, pc.first, pc.second};
+            } else {
+                all_aligned = false;
+            }
+            off += pc.second;
+        }
+        if (all_aligned && k > 0) {
+            ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "park_vram jobs");
+            ck(cudaEventRecord(b.commit_ev, b.st), "park_vram ev");
+            copy_many(b.commit_jobs, k, b.st);
+        } else {
+            off = 0;
+            for (const auto& pc : pieces[(size_t) c]) {
+                ck(cudaMemcpyAsync(dst_base + off, pc.first, pc.second, cudaMemcpyDeviceToDevice, b.st), "park_vram d2d");
+                off += pc.second;
+            }
+        }
+        ck(cudaStreamSynchronize(b.st), "park_vram sync");
+    });
+
+    // Detach physical KV page IDs in-place (zero bytes of KV copied!).
+    vs->pages = std::move(lanes_[(size_t) cur_].pages);
+    lanes_[(size_t) cur_].pages.clear();
+    vs->return_pages_cb = vram_return_cb_;
+    history_.clear();
+    pos_ = 0;
+    if (df2_) df2_forget(cur_);
+    set_images({});
+    return vs;
+}
+
+void Engine::restore_vram(VramState& vs) {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("restore_vram: a window is not committed");
+    if (vs.lora_digest != lora_digest()) throw std::runtime_error("restore_vram: LoRA adapter digest mismatch");
+    if ((int) vs.tokens.size() + 1 > max_ctx_) throw std::runtime_error("restore_vram: the state does not fit the context");
+    if (vs.pages.empty() || vs.dev_rec.size() != (size_t) NCARD)
+        throw std::runtime_error("restore_vram: invalid or already consumed VRAM state");
+
+    const int pos = (int) vs.tokens.size();
+    const unsigned half = (tag_ + 1u) & 1u;
+    std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos, /*kv=*/false, half, {});
+        size_t n = 0;
+        for (const auto& p : pieces[(size_t) c]) n += p.second;
+        if (n != vs.rec_bytes[(size_t) c] || !vs.dev_rec[(size_t) c])
+            throw std::runtime_error("restore_vram: state saved with another layout");
+    }
+
+    // Release any leftover pages currently on cur_, then attach vs.pages zero-copy.
+    release_pages();
+    LaneHost& L = lanes_[(size_t) cur_];
+    L.pages = std::move(vs.pages);
+    vs.pages.clear();
+
+    constexpr int CJ = 2 * NL + HIST_JOBS;
+    if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
+    for (CardBuf* b : cb_) {
+        if (!b->commit_jobs) {
+            ck(cudaSetDevice(b->dev), "set");
+            b->commit_jobs = dalloc<CopyJob>(CJ);
+            ck(cudaEventCreateWithFlags(&b->commit_ev, cudaEventDisableTiming), "commit event");
+            own_event(b->commit_ev);
+        }
+    }
+
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        // Upload detached page table (~5 KiB for 262K ctx).
+        ck(cudaMemcpyAsync(b.lanes[(size_t) cur_].pt, L.pages.data(), L.pages.size() * sizeof(int), cudaMemcpyHostToDevice, b.st),
+           "restore_vram pt");
+        ck(cudaEventSynchronize(b.commit_ev), "restore_vram commit table");
+        CopyJob* jobs = static_cast<CopyJob*>(h_.commit_jobs) + (size_t) c * CJ;
+        char* src_base = static_cast<char*>(vs.dev_rec[(size_t) c]);
+        size_t off = 0;
+        int k = 0;
+        bool all_aligned = ((int) pieces[(size_t) c].size() <= CJ);
+        for (const auto& pc : pieces[(size_t) c]) {
+            if (all_aligned && ((((uintptr_t) pc.first | (uintptr_t) (src_base + off) | pc.second) & 15u) == 0)) {
+                jobs[k++] = {pc.first, src_base + off, pc.second};
+            } else {
+                all_aligned = false;
+            }
+            off += pc.second;
+        }
+        if (all_aligned && k > 0) {
+            ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "restore_vram jobs");
+            ck(cudaEventRecord(b.commit_ev, b.st), "restore_vram ev");
+            copy_many(b.commit_jobs, k, b.st);
+        } else {
+            off = 0;
+            for (const auto& pc : pieces[(size_t) c]) {
+                ck(cudaMemcpyAsync(pc.first, src_base + off, pc.second, cudaMemcpyDeviceToDevice, b.st), "restore_vram d2d");
+                off += pc.second;
+            }
+        }
+        ck(cudaStreamSynchronize(b.st), "restore_vram sync");
+    });
+    if (vram_rec_pool_) {
+        vram_rec_pool_->release(vs.dev_rec, vs.rec_bytes);
+    } else {
+        for (int c = 0; c < NCARD; ++c) {
+            if (vs.dev_rec[(size_t) c]) {
+                ck(cudaSetDevice(cb_[c]->dev), "restore_vram set");
+                ck(cudaFree(vs.dev_rec[(size_t) c]), "restore_vram free");
+                vs.dev_rec[(size_t) c] = nullptr;
+            }
+        }
+    }
+
+    history_ = vs.tokens;
+    pos_ = pos;
+    if (df2_) df2_forget(cur_);
+    set_images(vs.images);
+    const size_t keep = (size_t) (pos / KVP_POS + 1);
+    if (L.pages.size() > keep) {
+        free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
+        L.pages.resize(keep);
+        std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    }
+}
+
+std::shared_ptr<Engine::SeqState> Engine::spill_vram_to_host(VramState& vs) {
+    if (vs.pages.empty() || vs.dev_rec.size() != (size_t) NCARD)
+        throw std::runtime_error("spill_vram_to_host: invalid or already consumed VRAM state");
+    auto s = std::make_shared<SeqState>();
+    s->tokens = vs.tokens;
+    s->images = vs.images;
+    s->kv = true;
+    s->lora_digest = vs.lora_digest;
+    s->host.assign(NCARD, nullptr);
+    s->bytes.assign(NCARD, 0);
+    const int pos = (int) vs.tokens.size();
+    std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        auto& pv = pieces[(size_t) c];
+        pv.emplace_back(static_cast<char*>(vs.dev_rec[(size_t) c]), vs.rec_bytes[(size_t) c]);
+        for (int i = 0; i <= pos / KVP_POS && i < (int) vs.pages.size(); ++i)
+            pv.emplace_back((char*) (b.pool + (size_t) vs.pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
+        size_t n = 0;
+        for (const auto& p : pv) n += p.second;
+        s->host[(size_t) c] = fnx_aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        if (!s->host[(size_t) c])
+            throw std::runtime_error("spill_vram_to_host: host memory for " + std::to_string(n >> 20) + " MiB");
+        s->bytes[(size_t) c] = n;
+    }
+    each_card_thread(NCARD, [&](int c) {
+        ck(cudaSetDevice(cb_[c]->dev), "spill_vram set");
+        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[(size_t) c], s->bytes[(size_t) c], true);
+    });
+    if (vram_rec_pool_) {
+        vram_rec_pool_->release(vs.dev_rec, vs.rec_bytes);
+    } else {
+        for (int c = 0; c < NCARD; ++c) {
+            if (vs.dev_rec[(size_t) c]) {
+                ck(cudaSetDevice(cb_[c]->dev), "spill_vram set");
+                ck(cudaFree(vs.dev_rec[(size_t) c]), "spill_vram free");
+                vs.dev_rec[(size_t) c] = nullptr;
+            }
+        }
+    }
+    free_pages_.insert(free_pages_.end(), vs.pages.begin(), vs.pages.end());
+    vs.pages.clear();
+    std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    return s;
 }
 
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
@@ -2617,6 +3034,8 @@ void Engine::df2_attach(df2::Bridge&) { throw std::runtime_error("this engine wa
 
 void Engine::mtp_attach(const Mtp& mtp) {
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
+    if (kvp_slots_ < NL / 4 + 1)
+        throw std::runtime_error("mtp_attach: Engine was constructed without MTP KV slot (construct Mtp before Engine)");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -2630,7 +3049,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * eng_kvp_slot(c);   // the draft layer: the pool's last slot
+        b.mtp_kc = b.pool + (size_t) (kvp_slots_ - 1) * eng_kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + eng_kvp_rows_halves(c, kv_fmt());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;

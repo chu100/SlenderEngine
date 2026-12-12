@@ -167,6 +167,9 @@ public:
     // current, its state untouched). Not called again from inside itself, nor while a window is uncommitted (lanes
     // cannot switch then)
     std::function<void(int lane, int pages)> on_pool_short;
+    // Called when free_pages_ is short (BEFORE on_pool_short), so Session/ConvCache can spill LRU Tier-1 VRAM-parked
+    // conversations to host RAM without switching lanes.
+    std::function<bool(int need_pages)> on_vram_park_short;
     // FNX_ARENA: the K/V pool's top (pages [0, w) are K/V); slots go back to the experts once the pages at the top are
     // free and no lend came in the last hold_s seconds (the top falls to the highest page in use); the slots each card
     // lends now
@@ -219,6 +222,27 @@ public:
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
+    // Tier-1 Zero-Copy Spare-VRAM parked conversation state: detaches physical KV page IDs in-place (0 bytes KV copy)
+    // and keeps a compact D2D copy of recurrent/conv/QSA-ring/PLE state on GPU (< 0.5 ms park & restore).
+    struct VramState {
+        std::vector<int> tokens;
+        std::vector<Image> images;
+        uint64_t lora_digest = 0;
+        std::vector<int> pages;       // detached physical KV page IDs (owned until restored/spilled/destroyed)
+        std::vector<void*> dev_rec;   // per-card contiguous device copy of non-KV recurrent state
+        std::vector<size_t> rec_bytes;
+        std::vector<int> devs;
+        std::weak_ptr<std::function<void(const std::vector<int>&)>> return_pages_cb;
+        std::weak_ptr<std::function<void(std::vector<void*>&, const std::vector<size_t>&)>> return_rec_cb;
+        VramState() = default;
+        VramState(const VramState&) = delete;
+        VramState& operator=(const VramState&) = delete;
+        ~VramState();
+    };
+    bool vram_park_enabled() const;
+    std::shared_ptr<VramState> park_vram();
+    void restore_vram(VramState& s);
+    std::shared_ptr<SeqState> spill_vram_to_host(VramState& s);
     // per-layer dumps, card 0's view (every copied value is the same on all cards):
     // name, layer, T rows of `n` floats
     std::function<void(const std::string&, int, int, int, const std::vector<float>&)> dump;
@@ -246,6 +270,12 @@ public:
 private:
     Model& m_;
     int max_ctx_, pos_ = 0;
+    int kvp_slots_ = KVP_SLOTS;
+    bool decouple_lane_state_ = false;
+    std::shared_ptr<std::function<void(const std::vector<int>&)>> vram_return_cb_;
+    struct VramRecPool;
+    std::shared_ptr<VramRecPool> vram_rec_pool_;
+    std::shared_ptr<std::function<void(std::vector<void*>&, const std::vector<size_t>&)>> vram_rec_return_cb_;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;
