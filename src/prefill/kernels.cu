@@ -6346,7 +6346,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 sel = kGdnCols;
             } else why = "unknown path";
         } else {
-            if (gdn_fp32_wy_enabled() && T >= 32) {
+            if (chunk_env != 0 && gdn_fp32_wy_enabled() && T >= 32) {
                 if (gdn_fp32_wy_launch<HV_T, C_T, false>(nullptr, h, nullptr, nullptr, 0.0f, state, gate, beta, z, gamma, eps,
                                                          y, y16, T, cs, ld16, with_out, state_bf16)) {
                     sel = kGdnTcSplit;

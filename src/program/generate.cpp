@@ -1065,6 +1065,7 @@ struct Options {
     int spec = 0;
 #endif
     bool spec_given = false;           ///< --spec was explicitly passed on the CLI
+    bool spec_zero_requested = false;  ///< explicit --spec 0 (internally window=1, reported as spec=0)
     bool spec_auto = false;            ///< --spec was chosen automatically for drafter / native pack
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
@@ -5032,7 +5033,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_given = true; }
+        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_given = true; o.spec_zero_requested = (o.spec == 0); }
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") o.trim_stage_weights = true;
@@ -15950,7 +15951,7 @@ int main(int argc, char** argv) {
         std::string kv_res_s = eff_kv_res > 0 ? std::to_string((long long) eff_kv_res) : "all_vram";
         if (o.kv_resident_auto) kv_res_s += "(auto)";
 
-        const int eff_spec = (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
+        const int eff_spec = o.spec_zero_requested ? 0 : (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
         std::string spec_s = std::to_string(eff_spec);
         if (o.spec_auto) spec_s += "(auto)";
 
@@ -26948,6 +26949,13 @@ int main(int argc, char** argv) {
                     if (st == 0) std::fprintf(stderr, "strata decode GPU stages (ms/window):%s\n", pr.c_str());   // text as before
                     else std::fprintf(stderr, "strata decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());
                 }
+            } else if (dec_windows > 0) {
+                for (int st = 0; st < n_stages; ++st) {
+                    const std::string pr = stage_ver(st).profile_report();
+                    if (pr.empty()) continue;
+                    if (st == 0) std::fprintf(stderr, "strata decode GPU stages (ms/window):%s\n", pr.c_str());
+                    else std::fprintf(stderr, "strata decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());
+                }
             }
             if (drive.d.fs) std::fprintf(stderr, "slenderengine serve: %s\n", drive.d.fs->report().c_str());
             if (!cancelled) {
@@ -30090,7 +30098,7 @@ int main(int argc, char** argv) {
         }
         {   // STRATA_VERIFY_PROFILE / STRATA_ROUTE_STATS: works for both --spec 0 (T=1) and speculative windows
             const std::string pt = ver.profile_by_t_report();
-            if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());
+            if (!pt.empty()) std::fprintf(stderr, "GPU stages per window width (ms):\n%s", pt.c_str());
             const std::string rs = ver.route_stats_report();
             if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
         }

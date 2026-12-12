@@ -10910,7 +10910,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fp16_l = !mmq_plan(m.device).layer[(size_t) l];
-        const bool lm_fused = !moe_lora_l && lm_layer_fused(l, Sn);
+        const bool lm_fused = !moe_lora_gu && lm_layer_fused(l, Sn);
         const bool lm_exl3_fused = !moe_lora_gu && !lm_fused && m.group_cap == 0 && lay.native &&
                                    layer_all_exl3(lay, l) &&
                                    strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
