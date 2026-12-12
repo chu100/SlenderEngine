@@ -35,12 +35,33 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+              bool pdl_wait_prev = false);
 /// Register-level Q8_0 -> BF16 dequantizing overload of `gr_upmix` (CUDA sm_80+; `STRATA_PF_UPMIX_Q8=0` opts out):
-/// reads GGML Q8_0 blocks directly without materializing a BF16 weight copy in HBM (`hc_bf16_view`), bit-identical to
-/// `fused_gr_dequant_q8_0` + `gr_upmix`. Returns false (nothing launched) on HIP or ineligible shapes/devices.
+/// reads GGML Q8_0 blocks (or S05 in-place SoA Q8S) directly without materializing a BF16 weight copy in HBM
+/// (`hc_bf16_view`), bit-identical to `fused_gr_dequant_q8_0` + `gr_upmix`. Returns false (nothing launched) on HIP
+/// or ineligible shapes/devices.
 bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, const float* rs, const float* w_norm,
-                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+                   bool pdl_wait_prev = false);
+/// F03 (CUDA sm_80+, `STRATA_PF_HC_STRIP=1` default ON, `=0` disables, `>=32` sets explicit strip length):
+/// returns the L2-resident Hyper-Connection strip length in tokens (dynamically sized from device `l2CacheSize`:
+/// 64 on 6 MiB sm_86, 128 on 16 MiB, 256 on 32 MiB 5060 Ti, 384 on 48 MiB 4070 Ti, 512 on >=60 MiB), or 0 when off.
+int64_t pf_hc_strip_tokens();
+/// F03 (CUDA sm_80+): single-strip optional write (`bo != nullptr`) + RMSNorm + `rs` + fused BF16 inject into
+/// `inj_next_out [T, HC]`, with `L2::evict_first` on one-shot `bo` loads and optional `sm_90+` PDL chaining.
+bool gr_strip_prep_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                          const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
+                          int64_t T, void* stream, bool pdl_wait_prev = false, int64_t ldx = 0);
+/// F03 (CUDA sm_80+): lossless BF16 HMMA-F32 HC down projection + fused `silu(lo / HC)` -> `lo16`, with
+/// `L2::evict_first` on `w_down` loads, deterministic SM-scaled split-K (using `split_buf`), and `sm_90+` PDL chaining.
+bool gr_down_silu(const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16, float* split_buf,
+                  int64_t split_buf_floats, int64_t T, void* stream, bool pdl_wait_prev = false, int64_t ldx = 0);
+/// F03 (CUDA sm_80+): lossless Q8S/Q8_0 -> BF16 register-dequantizing overload of `gr_down_silu`, with
+/// `L2::evict_first` on `w_down` loads and `sm_90+` PDL chaining (0-ULP vs `fused_gr_dequant_q8_0` + BF16 HMMA-F32).
+bool gr_down_silu_q8_0(const uint16_t* xn16, const void* w_down_q8_0, uint16_t* lo16, float* split_buf,
+                       int64_t split_buf_floats, int64_t T, void* stream, bool pdl_wait_prev = false,
+                       int64_t ldx = 0);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
