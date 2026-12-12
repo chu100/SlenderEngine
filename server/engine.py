@@ -199,6 +199,90 @@ def _attach_windows_job(pid: int) -> int | None:
         return None
 
 
+def parse_vram_cards(raw: Any, gpu_ids_raw: Any = None) -> list[dict[str, int]]:
+    """Parse `vram_cards=used/total:free,...` (plus optional `gpu_ids=0,1,...`) into structured per-card dicts."""
+    if not raw:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    gpu_ids: list[int] = []
+    if gpu_ids_raw is not None:
+        if isinstance(gpu_ids_raw, (list, tuple)):
+            for x in gpu_ids_raw:
+                try:
+                    gpu_ids.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+        else:
+            for part in str(gpu_ids_raw).split(","):
+                p = part.strip()
+                if p.lstrip("-").isdigit():
+                    gpu_ids.append(int(p))
+    cards: list[dict[str, int]] = []
+    for idx, item in enumerate(text.split(",")):
+        s = item.strip()
+        if not s:
+            continue
+        try:
+            used_total, free_s = s.split(":", 1) if ":" in s else (s, "")
+            used_s, total_s = used_total.split("/", 1) if "/" in used_total else (used_total, "0")
+            used_m = int(float(used_s))
+            total_m = int(float(total_s))
+            free_m = int(float(free_s)) if free_s != "" else max(0, total_m - used_m)
+        except ValueError:
+            continue
+        gid = gpu_ids[idx] if idx < len(gpu_ids) else idx
+        cards.append({
+            "card": idx,
+            "gpu_id": gid,
+            "used_mib": used_m,
+            "total_mib": total_m,
+            "free_mib": free_m,
+        })
+    return cards
+
+
+def _parse_gpu_ids_field(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        out: list[int] = []
+        for x in raw:
+            try:
+                out.append(int(x))
+            except (TypeError, ValueError):
+                pass
+        return out
+    out = []
+    for part in str(raw).split(","):
+        p = part.strip()
+        if p.lstrip("-").isdigit():
+            out.append(int(p))
+    return out
+
+
+def _extract_argv_flag(argv: list[str], flag: str) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _exl3_quant_from_info(info: dict[str, Any]) -> str | None:
+    if not info.get("exl3_pack"):
+        return None
+    bpw = str(info.get("exl3_bpw") or "").strip()
+    if not bpw or bpw.lower() == "asym":
+        return "EXL3 (asym)"
+    try:
+        return f"EXL3 ({float(bpw):.1f}bpw)"
+    except ValueError:
+        return f"EXL3 ({bpw})"
+
+
 def _load_meta_and_formatter(
     mpath: Any, pack_dir: Any = None, *, load_formatter: bool = True,
 ) -> tuple[dict[str, Any], ChatFormatter | None]:
@@ -383,7 +467,8 @@ class AsyncEngineSupervisor:
                 build_cfg["park"] = self.parker.mode
             argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(build_cfg, self.bin_dir)
             self.backend = backend
-            pack_meta = peek_pack_meta(cfg.get("pack"))
+            effective_pack = cfg.get("pack") or _extract_argv_flag(argv, "--pack")
+            pack_meta = peek_pack_meta(effective_pack)
             self.model_meta = dict(pack_meta)
             mpath = cfg.get("model")
             has_model = bool(mpath and os.path.exists(str(mpath)))
@@ -423,7 +508,7 @@ class AsyncEngineSupervisor:
                 if has_model:
                     meta_fmt_task = asyncio.create_task(
                         asyncio.to_thread(
-                            _load_meta_and_formatter, mpath, cfg.get("pack"), load_formatter=load_formatter,
+                            _load_meta_and_formatter, mpath, effective_pack, load_formatter=load_formatter,
                         )
                     )
                 self._proc = await asyncio.create_subprocess_exec(*argv, **kw)
@@ -465,6 +550,9 @@ class AsyncEngineSupervisor:
             self.model_meta = dict(meta)
             if pack_meta and not self.model_meta.get("is_exl3"):
                 self.model_meta.update(pack_meta)
+            if not self.model_meta.get("is_exl3") and (exl3_q := _exl3_quant_from_info(self.engine_info)):
+                self.model_meta["is_exl3"] = True
+                self.model_meta["quant"] = exl3_q
             if formatter_override is not None:
                 self.formatter = formatter_override
             elif loaded_fmt is not None:
@@ -673,9 +761,19 @@ class AsyncEngineSupervisor:
                 "expert_cache_mib", "arena_mib", "resident_mib", "host_complement_mib",
                 "vram_expert_cache_mib", "vram_dense_mib", "vram_kv_mib", "vram_drafter_mib",
                 "vram_vision_mib", "vram_prefill_mib", "vram_other_mib", "vram_elastic",
+                "tp", "topo", "vram_cards", "kv_tokens_all_vram", "kv_fmt", "wht_head",
+                "exl3_pack", "exl3_mode", "exl3_bpw", "vram_park",
+                "conversation_cache_mib", "conversation_cache_mode",
+                "cache_parked", "cache_vram_parked", "cache_ram_mib", "cache_evictions",
             ):
                 if k in self.engine_info:
                     self.vram_info[k] = self.engine_info[k]
+            if "gpu_ids" in self.engine_info:
+                self.vram_info["gpu_ids"] = _parse_gpu_ids_field(self.engine_info["gpu_ids"])
+            if "vram_cards" in self.engine_info:
+                parsed_cards = parse_vram_cards(self.engine_info["vram_cards"], self.engine_info.get("gpu_ids"))
+                if parsed_cards:
+                    self.vram_info["cards"] = parsed_cards
             if "warming" in self.engine_info:
                 w = self.engine_info["warming"]
                 if isinstance(w, bool):
@@ -787,6 +885,12 @@ class AsyncEngineSupervisor:
                         info[k] = float(v) if "." in v else int(v)
                     except ValueError:
                         info[k] = v
+            if "gpu_ids" in info:
+                info["gpu_ids"] = _parse_gpu_ids_field(info["gpu_ids"])
+            if "vram_cards" in info:
+                parsed_cards = parse_vram_cards(info["vram_cards"], info.get("gpu_ids"))
+                if parsed_cards:
+                    info["cards"] = parsed_cards
             self.vram_info = info
             if self._vram_fut and not self._vram_fut.done():
                 self._vram_fut.set_result(info)
@@ -869,8 +973,13 @@ class AsyncEngineSupervisor:
     async def cancel_all(self) -> int:
         return sum([1 for rid in list(self._requests) if await self.cancel(rid)])
 
+    def _supports_live_vram(self) -> bool:
+        if self.backend != "sfnx":
+            return True
+        return bool(self.engine_info.get("vram_cards") or self.engine_info.get("session_io"))
+
     async def query_vram(self) -> dict[str, Any]:
-        if not self.loaded or self.backend == "sfnx":
+        if not self.loaded or not self._supports_live_vram():
             return dict(self.vram_info)
         self._vram_fut = asyncio.get_running_loop().create_future()
         try:
@@ -882,16 +991,37 @@ class AsyncEngineSupervisor:
     def _session_supported(self) -> bool:
         if not self.loaded:
             return False
-        if self.backend != "slenderengine" or self.batch_slots > 1:
+        if self.batch_slots > 1:
             if not self._park_unsupported_logged:
                 self._park_unsupported_logged = True
-                why = f"backend={self.backend}" if self.backend != "slenderengine" else f"batch_slots={self.batch_slots}"
-                self.console.print_engine_event("park", f"SSD session SAVE/RESTORE skipped ({why}; requires single-GPU solo mode)")
+                self.console.print_engine_event("park", f"SSD session SAVE/RESTORE skipped (batch_slots={self.batch_slots}; requires solo mode)")
+            return False
+        if self.backend == "sfnx":
+            if int(self.engine_info.get("session_io") or 0) == 1:
+                return True
+            if not self._park_unsupported_logged:
+                self._park_unsupported_logged = True
+                self.console.print_engine_event("park", "SSD session SAVE/RESTORE skipped (backend=sfnx without session_io=1)")
+            return False
+        if self.backend != "slenderengine":
+            if not self._park_unsupported_logged:
+                self._park_unsupported_logged = True
+                self.console.print_engine_event("park", f"SSD session SAVE/RESTORE skipped (backend={self.backend})")
             return False
         return True
 
     def _model_key(self) -> str:
-        return build_model_key(self.launch_config, self.max_context)
+        base = build_model_key(self.launch_config, self.max_context)
+        tp = self.engine_info.get("tp") or self.launch_config.get("tp")
+        try:
+            tp_n = int(tp) if tp is not None and str(tp).strip().lower() != "auto" else 1
+        except (TypeError, ValueError):
+            tp_n = 1
+        if self.backend == "sfnx" or tp_n >= 2:
+            pack = str(self.launch_config.get("pack") or "").strip()
+            pack_tag = f"|pack={Path(pack).name}" if pack else ""
+            return f"{base}|tp={max(2, tp_n)}{pack_tag}"
+        return base
 
     async def _session_cmd_locked(self, op: str, path: str, timeout: float = 60.0) -> dict[str, Any]:
         if not self._session_supported():

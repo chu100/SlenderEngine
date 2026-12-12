@@ -283,9 +283,25 @@ class ConsoleLog:
         if max_ctx := int(status_dict.get("max_context") or 0):
             parts.append(f"ctx {max_ctx:,}")
         vram = status_dict.get("vram") if isinstance(status_dict.get("vram"), dict) else {}
+        einfo = status_dict.get("engine_info") if isinstance(status_dict.get("engine_info"), dict) else {}
+        cards = vram.get("cards") if isinstance(vram.get("cards"), list) else []
+        raw_tp = vram.get("tp") if vram.get("tp") is not None else einfo.get("tp")
+        tp_n = int(raw_tp) if str(raw_tp or "").lstrip("-").isdigit() else 0
+        topo = str(vram.get("topo") or einfo.get("topo") or "").strip()
+        if tp_n >= 2 or len(cards) >= 2:
+            n_cards = tp_n or len(cards)
+            parts.append(f"TP{n_cards} ({topo})" if topo else f"TP{n_cards}")
         used, total, free = vram.get("used_mib"), vram.get("total_mib"), vram.get("free_mib")
         expert_cache, arena = vram.get("expert_cache_mib"), vram.get("arena_mib")
-        if used is not None and total:
+        if len(cards) >= 2 and used is not None and total:
+            card_used_g = [float(c.get("used_mib", 0)) / 1024.0 for c in cards]
+            card_tot_g = [float(c.get("total_mib", 0)) / 1024.0 for c in cards]
+            if max(card_used_g) - min(card_used_g) <= 0.25 and max(card_tot_g) - min(card_tot_g) <= 0.25:
+                per_s = f"{len(cards)}x {card_used_g[0]:.1f}/{card_tot_g[0]:.1f} GiB"
+            else:
+                per_s = ", ".join(f"g{c.get('gpu_id', c.get('card'))}:{u:.1f}/{t:.1f}" for c, u, t in zip(cards, card_used_g, card_tot_g))
+            parts.append(f"VRAM {float(used) / 1024.0:.1f}/{float(total) / 1024.0:.1f} GiB ({per_s})")
+        elif used is not None and total:
             parts.append(f"VRAM {float(used) / 1024.0:.1f}/{float(total) / 1024.0:.1f} GiB")
         elif expert_cache is not None and float(expert_cache) > 0 and free is not None:
             parts.append(f"VRAM cache {float(expert_cache) / 1024.0:.1f} GiB ({float(free) / 1024.0:.1f} GiB free)")
@@ -293,6 +309,22 @@ class ConsoleLog:
             parts.append(f"VRAM arena {float(arena) / 1024.0:.1f} GiB ({float(free) / 1024.0:.1f} GiB free)")
         elif free is not None:
             parts.append(f"VRAM {float(free) / 1024.0:.1f} GiB free")
+        if tp_n >= 2 or len(cards) >= 2:
+            mgpu_tags: list[str] = []
+            kv_all = vram.get("kv_tokens_all_vram") if vram.get("kv_tokens_all_vram") is not None else einfo.get("kv_tokens_all_vram")
+            kv_fmt = str(vram.get("kv_fmt") or einfo.get("kv_fmt") or "").strip()
+            if kv_all is not None and int(kv_all) > 0:
+                kv_k = int(kv_all) // 1024 if int(kv_all) >= 4096 else int(kv_all)
+                kv_u = f"{kv_k}k" if int(kv_all) >= 4096 else str(int(kv_all))
+                mgpu_tags.append(f"kv={kv_fmt}:{kv_u}" if kv_fmt else f"kv={kv_u}")
+            if vram.get("wht_head") or einfo.get("wht_head"):
+                mgpu_tags.append("WHT")
+            if (vram.get("exl3_pack") or einfo.get("exl3_pack")) and "exl3" not in str(status_dict.get("quant") or "").lower():
+                mgpu_tags.append("EXL3")
+            if vram.get("vram_park") or einfo.get("vram_park"):
+                mgpu_tags.append("vram_park")
+            if mgpu_tags:
+                parts.append(" ".join(mgpu_tags))
         if status_dict.get("warming"):
             parts.append("warming RAM complement")
         vis = status_dict.get("vision") if isinstance(status_dict.get("vision"), dict) else {}

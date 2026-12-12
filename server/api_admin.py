@@ -163,6 +163,10 @@ async def status(request: Request) -> JSONResponse:
     for vk in (
         "resident_mib", "host_complement_mib", "vram_expert_cache_mib", "vram_dense_mib",
         "vram_kv_mib", "vram_drafter_mib", "vram_vision_mib", "vram_prefill_mib", "vram_other_mib",
+        "tp", "topo", "vram_cards", "kv_tokens_all_vram", "kv_fmt", "wht_head",
+        "exl3_pack", "exl3_mode", "exl3_bpw", "vram_park",
+        "conversation_cache_mib", "conversation_cache_mode",
+        "cache_parked", "cache_vram_parked", "cache_ram_mib", "cache_evictions",
     ):
         if vk not in vram and vk in (eng.engine_info or {}):
             vram[vk] = eng.engine_info[vk]
@@ -180,8 +184,25 @@ async def status(request: Request) -> JSONResponse:
             vram.setdefault("total_mib", pick.get("vram_total_mib"))
             if "free_mib" not in vram and pick.get("vram_total_mib") is not None and pick.get("vram_used_mib") is not None:
                 vram["free_mib"] = max(0, int(pick["vram_total_mib"]) - int(pick["vram_used_mib"]))
+    multi_gpu: dict[str, Any] | None = None
+    cards = vram.get("cards") if isinstance(vram.get("cards"), list) else []
+    tp_n = int(vram.get("tp") or 0) if str(vram.get("tp") or "").lstrip("-").isdigit() else 0
+    if eng.loaded and (tp_n >= 2 or len(cards) >= 2):
+        multi_gpu = {
+            "tp": tp_n or len(cards),
+            "gpu_ids": vram.get("gpu_ids") or [c.get("gpu_id", c.get("card")) for c in cards],
+            "topo": vram.get("topo") or "",
+            "cards": cards,
+            "kv_tokens_all_vram": vram.get("kv_tokens_all_vram"),
+            "kv_fmt": vram.get("kv_fmt"),
+            "wht_head": bool(vram.get("wht_head")),
+            "exl3_pack": bool(vram.get("exl3_pack")),
+            "exl3_mode": vram.get("exl3_mode"),
+            "vram_park": bool(vram.get("vram_park")),
+            "session_io": bool(int((eng.engine_info or {}).get("session_io") or 0)),
+        }
     parker = getattr(request.app.state, "parker", None) or getattr(eng, "parker", None)
-    return JSONResponse({
+    resp_doc: dict[str, Any] = {
         "state": eng.state, "loaded": eng.loaded,
         "warming": bool(eng.loaded and getattr(eng, "warming", False)),
         "resident_mib": vram.get("resident_mib") if eng.loaded else None,
@@ -198,7 +219,10 @@ async def status(request: Request) -> JSONResponse:
         "load_progress": _format_load_progress(eng), "error": eng.error, "vram": vram,
         "park": parker.stats() if parker is not None else None,
         "capabilities": {"vision": vis_enabled, "presets": True, "model_switch": True},
-    })
+    }
+    if multi_gpu is not None:
+        resp_doc["multi_gpu"] = multi_gpu
+    return JSONResponse(resp_doc)
 
 
 async def live(request: Request) -> JSONResponse:

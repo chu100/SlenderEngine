@@ -466,6 +466,19 @@ def _has_cli_flag(args: list[str], *names: str) -> bool:
     return False
 
 
+_SPLIT_UNSUPPORTED_VAL_FLAGS = frozenset({
+    "--ple-io", "--ram-keep-gib", "--resident-budget-gib", "--vram-reserve-mib",
+    "--expert-cache", "--expert-profile", "--kv-resident", "--inkling-kv",
+    "--prefill", "--spec-min-p", "--conversation-cache-slots",
+    "--conversation-cache-min-free-mib", "--prompt-cache", "--draft-fallback",
+    "--peer-prefill-rows", "--prefill-gpu", "--peer-device",
+    "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+})
+_SPLIT_UNSUPPORTED_BOOL_FLAGS = frozenset({
+    "--resident-experts", "--batch-mtp",
+})
+
+
 def _strip_cli_flags(args: list[str], value_flags: set[str], bool_flags: set[str]) -> list[str]:
     """Strip flags (and their argument tokens) from `extra_args` when explicitly overridden by first-class `cfg` keys."""
     if not args or (not value_flags and not bool_flags):
@@ -487,6 +500,38 @@ def _strip_cli_flags(args: list[str], value_flags: set[str], bool_flags: set[str
             continue
         out.append(tok)
         i += 1
+    return out
+
+
+def _dedupe_extra_args(args: list[str]) -> list[str]:
+    """Deduplicate repeated `--flag value` pairs in extra_args (keeping the last value) while preserving repeatable `--lora`."""
+    if len(args) < 2:
+        return list(args)
+    repeatable = {"--lora", "--lora-scaled"}
+    seen_pos: dict[str, int] = {}
+    items: list[tuple[str | None, list[str]]] = []
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        if tok.startswith("-"):
+            head = tok.split("=", 1)[0] if "=" in tok else tok
+            if "=" not in tok and i + 1 < n and not args[i + 1].startswith("-"):
+                chunk = [tok, args[i + 1]]
+                i += 2
+            else:
+                chunk = [tok]
+                i += 1
+            if head not in repeatable and head in seen_pos:
+                items[seen_pos[head]] = (None, [])
+            if head not in repeatable:
+                seen_pos[head] = len(items)
+            items.append((head, chunk))
+        else:
+            items.append((None, [tok]))
+            i += 1
+    out: list[str] = []
+    for _, chunk in items:
+        out.extend(chunk)
     return out
 
 
@@ -636,15 +681,19 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     # Track first-class flags explicitly set in `cfg` so conflicting duplicates in `extra_args` are stripped.
     override_val_flags: set[str] = set()
     override_bool_flags: set[str] = set()
+    is_multi_tp = is_split or tp_auto
     if tp_auto:
         argv += ["--tp", "auto"]
         override_val_flags.add("--tp")
     elif use_unified_tp:
         argv += ["--tp", str(tp)]
         override_val_flags.add("--tp")
-    if use_unified_tp and cfg.get("gpu") is not None and str(cfg["gpu"]).strip() != "":
-        argv += ["--gpu", str(cfg["gpu"]).strip()]
-        override_val_flags.add("--gpu")
+    if (use_unified_tp or tp_auto) and cfg.get("gpu") is not None:
+        raw_gpu = cfg["gpu"]
+        gpu_s = ",".join(str(x).strip() for x in raw_gpu if str(x).strip()) if isinstance(raw_gpu, (list, tuple)) else str(raw_gpu).strip()
+        if gpu_s != "":
+            argv += ["--gpu", gpu_s]
+            override_val_flags.add("--gpu")
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
         override_val_flags.add("--tp-weights")
@@ -655,15 +704,25 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             spec_n = int(spec_val)
         except (TypeError, ValueError):
             spec_n = None
-    spec_disabled = spec_n is not None and spec_n <= 1
+    spec_disabled = (not is_multi_tp) and (spec_n is not None and spec_n <= 1)
+    _FLAG_ALIASES = {
+        "--model": {"--model", "-m", "--native"},
+        "--ple-gguf": {"--ple-gguf", "--ple"},
+        "--max-context": {"--max-context", "--ctx", "-c"},
+        "--draft": {"--draft", "--draft-model", "--draft-pack"},
+    }
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
                       ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft")):
         if spec_disabled and key in ("mtp", "draft"):
-            override_val_flags.add(flag)
+            override_val_flags.update(_FLAG_ALIASES.get(flag, {flag}))
             continue
         if cfg.get(key) is not None and str(cfg[key]).strip() != "":
             argv += [flag, str(cfg[key]).strip()]
-            override_val_flags.add(flag)
+            override_val_flags.update(_FLAG_ALIASES.get(flag, {flag}))
+    if is_split and tp == 4 and "--kv" not in override_val_flags and not _has_cli_flag(extra_list, "--kv"):
+        # 4-GPU 64 GB class: default to lossless FP16 KV cache unless caller explicitly overrides --kv.
+        argv += ["--kv", "f16"]
+        override_val_flags.add("--kv")
     if spec_n is not None and spec_n >= 0:
         argv += ["--spec", str(spec_n)]
         override_val_flags.add("--spec")
@@ -686,6 +745,21 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
         argv += ["--batch", str(int(cfg["batch"]))]
         override_val_flags.add("--batch")
+    # Forward --pack cleanly for single-GPU AND multi-GPU (--tp 2 / --tp 4 / --tp auto, EXL3 v8/v42 packs!).
+    pack_val = cfg.get("pack")
+    if not pack_val and cfg.get("model"):
+        mp = Path(str(cfg["model"]))
+        if mp.is_file():
+            sib_pack = _find_siblings(mp).get("pack")
+            if sib_pack:
+                if is_split:
+                    if peek_pack_meta(sib_pack).get("is_exl3"):
+                        pack_val = sib_pack
+                elif _pack_matches_model(Path(sib_pack), mp.name) >= 1:
+                    pack_val = sib_pack
+    if pack_val is not None and str(pack_val).strip() != "":
+        argv += ["--pack", str(pack_val).strip()]
+        override_val_flags.add("--pack")
     park_mode = str(cfg.get("park") or "ram").strip().lower()
     conv_mib_raw = cfg.get("conversation_cache_mib")
     has_conv_mib = conv_mib_raw is not None and not isinstance(conv_mib_raw, bool) and str(conv_mib_raw).strip() != ""
@@ -698,7 +772,11 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     elif has_conv_mib:
         argv += ["--conversation-cache-mib", str(int(conv_mib_raw))]
         override_val_flags.add("--conversation-cache-mib")
-    if not is_split:
+    if is_multi_tp:
+        # Never leak single-GPU-only flags (e.g. --ram-keep-gib, --ple-io) into split / --tp auto argv.
+        override_val_flags.update(_SPLIT_UNSUPPORTED_VAL_FLAGS)
+        override_bool_flags.update(_SPLIT_UNSUPPORTED_BOOL_FLAGS)
+    else:
         conv_slots_raw = cfg.get("conversation_cache_slots")
         if conv_slots_raw is not None and not isinstance(conv_slots_raw, bool) and str(conv_slots_raw).strip() != "":
             argv += ["--conversation-cache-slots", str(int(conv_slots_raw))]
@@ -712,16 +790,6 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         if has_pc:
             argv += ["--prompt-cache", str(int(pc_raw))]
             override_val_flags.add("--prompt-cache")
-        pack_val = cfg.get("pack")
-        if not pack_val and cfg.get("model"):
-            mp = Path(str(cfg["model"]))
-            if mp.is_file():
-                sib_pack = _find_siblings(mp).get("pack")
-                if sib_pack and _pack_matches_model(Path(sib_pack), mp.name) >= 1:
-                    pack_val = sib_pack
-        if pack_val is not None and str(pack_val).strip() != "":
-            argv += ["--pack", str(pack_val)]
-            override_val_flags.add("--pack")
         kv_res = cfg.get("kv_resident")
         if kv_res is not None and not isinstance(kv_res, bool):
             kv_res_s = str(kv_res).strip()
@@ -793,5 +861,5 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         if item and str(item).strip():
             argv += ["--lora", str(item).strip()]
     if extra_list:
-        argv.extend(_strip_cli_flags(extra_list, override_val_flags, override_bool_flags))
+        argv.extend(_dedupe_extra_args(_strip_cli_flags(extra_list, override_val_flags, override_bool_flags)))
     return argv, ("sfnx" if is_split else "slenderengine")

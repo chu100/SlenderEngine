@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "engine.hpp"
@@ -71,6 +72,7 @@ struct ReadHints {
 
 struct CacheStats {
     int checkpoints = 0, parked = 0;
+    int vram_parked = 0;
     size_t bytes = 0;
     long evictions = 0;
 };
@@ -90,8 +92,59 @@ struct CachedConv {
 struct ConvCache {
     std::vector<CachedConv> parked;
     long clock = 0, evictions = 0;
-    size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    size_t budget = 0;           // bytes of host memory for parked conversations and checkpoints
+    bool vram_park_only = false; // allow Tier-1 zero-copy VRAM parking even when host RAM budget is 0
 };
+
+// Smart automatic host-RAM conversation cache budget (MiB) for multi-GPU --serve when --conversation-cache-mib is omitted.
+// Reserves >= 8 GiB host headroom and caps Tier-2 RAM fallback at 8 GiB; returns 0 on tight-RAM hosts (where Tier-1 VRAM
+// park still activates with 0 host RAM bytes when spare VRAM pages exist).
+long auto_conversation_cache_mib(int ncard, bool vram_park_on, long min_free_vram_mib, long avail_ram_mib);
+
+// Lossless multi-GPU binary session persistence (.ses, magic "SFXS" v1): preserves exact tokens, image spans,
+// LoRA digest, and every card's KV pages + GDN recurrent S + conv/PLE histories + QSA rings + MTP cells.
+constexpr uint32_t SES_MAGIC = 0x53584653u;  // "SFXS" little-endian
+constexpr uint32_t SES_VERSION = 1u;
+constexpr uint32_t SES_HEADER_BYTES = 96u;
+constexpr uint32_t SES_FLAG_MTP = 1u << 0;
+constexpr uint32_t SES_FLAG_QSA_HSHARD = 1u << 1;
+constexpr uint32_t SES_FLAG_GDN_BF16 = 1u << 2;
+constexpr uint32_t SES_FLAG_EXL3_PACK = 1u << 3;
+
+struct SessionFileIdentity {
+    uint64_t model_hash = 0;
+    uint64_t lora_digest = 0;
+    uint64_t layout_hash = 0;
+    uint32_t ncard = 0;
+    uint32_t kv_fmt = 0;
+    uint32_t nl = 0;
+    uint32_t n_embd = 0;
+    uint32_t vocab = 0;
+    uint32_t flags = 0;
+};
+
+struct SessionIoResult {
+    bool ok = false;
+    std::string error_kind;   // "invalid" | "io" | "memory"
+    std::string error;
+    size_t tokens = 0;
+    size_t bytes = 0;
+};
+
+SessionFileIdentity compute_session_identity(const Model& m, const Engine& e, bool has_mtp, bool gdn_bf16);
+
+SessionIoResult write_session_file(
+    const std::string& path,
+    const Engine::SeqState& state,
+    const SessionFileIdentity& id,
+    const std::function<void(uint64_t, uint64_t)>& progress = {});
+
+SessionIoResult read_session_file(
+    const std::string& path,
+    const SessionFileIdentity& expect,
+    int max_ctx,
+    std::shared_ptr<Engine::SeqState>& out_state,
+    const std::function<void(uint64_t, uint64_t)>& progress = {});
 
 class Session {
 public:
@@ -117,6 +170,8 @@ public:
     // conversation again, exactly as it was
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
+    // Replace the lane's live conversation with `s` (even when the lane currently holds another conversation).
+    void restore_state(const Engine::SeqState& s);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     bool gdn_bf16 = false;   // true: store GDN recurrent state in BF16 (FNX_GDN_BF16=1 / STRATA_GDN_STATE=bf16; recurrence math stays FP32; default false for backward compatibility)
     bool gdn_state_bf16() const { return gdn_bf16; }

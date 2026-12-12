@@ -47,10 +47,14 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/exl3_pack.hpp"
 #include "../src/session.hpp"
 #include "../src/split_lora.hpp"
 #include "../src/win_compat.hpp"
 #include "sfnx_input.hpp"
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "strata/kernels/split_cuda_peer.hpp"
+#endif
 #if defined(FNX_VISION)
 #include "strata/vision/encoder_cuda.hpp"
 #include "strata/vision/encoder_region.hpp"
@@ -81,7 +85,8 @@ struct Args {
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     std::vector<std::pair<std::string, float>> lora_specs;   // --lora FILE[:SCALE] / --lora-scaled FILE SCALE (repeatable)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1, vision_max_tokens = 4096;
-    long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
+    long cache_mib = -1;            // -1: smart auto Tier-1 VRAM + bounded Tier-2 RAM park; 0: explicit off
+    bool cache_mib_explicit = false;
     bool vision = false;     // GENI / BGENI: prompts with images (in-process --mmproj or SVE1 vision embeddings)
     bool no_mmproj = false;  // --no-mmproj / --no-vision: disable mmproj auto-discovery
 };
@@ -180,7 +185,11 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--max-context" || k == "--ctx" || k == "-c") a.max_ctx = parse_ctx_suffix(val(), k);
         else if (k == "--spec") { a.K = std::stoi(val()); spec_set = true; }
         else if (k == "--lookup") a.lookup = std::stoi(val());
-        else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
+        else if (k == "--conversation-cache-mib") {
+            a.cache_mib = std::stol(val());
+            if (a.cache_mib < 0) throw std::runtime_error("--conversation-cache-mib must be >= 0");
+            a.cache_mib_explicit = true;
+        }
         else if (k == "--batch") a.batch = std::stoi(val());
         else if (k == "--tp-weights") {
             const std::string s = val();
@@ -810,7 +819,22 @@ struct Server {
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input, VisionCtx vision_ctx = {})
         : a(args), m(model), e(eng), in(input), vctx(vision_ctx) {
         cache = std::make_shared<fnx::ConvCache>();
-        cache->budget = (size_t) a.cache_mib << 20;
+        if (!a.cache_mib_explicit) {
+            const std::vector<long> fvec = e.free_vram_mib();
+            long min_free_vram_mib = 0;
+            if (!fvec.empty()) {
+                min_free_vram_mib = fvec[0];
+                for (long v : fvec) min_free_vram_mib = std::min(min_free_vram_mib, v);
+            }
+            const int64_t avail_ram_b = fnx::fnx_avail_ram_bytes();
+            const long avail_ram_mib = avail_ram_b > 0 ? (long) (avail_ram_b >> 20) : 0L;
+            a.cache_mib = fnx::auto_conversation_cache_mib(fnx::NCARD, e.vram_park_enabled(), min_free_vram_mib, avail_ram_mib);
+            cache->budget = (size_t) (a.cache_mib > 0 ? a.cache_mib : 0) << 20;
+            cache->vram_park_only = (a.cache_mib == 0 && e.vram_park_enabled() && min_free_vram_mib >= 512);
+        } else {
+            cache->budget = (size_t) (a.cache_mib > 0 ? a.cache_mib : 0) << 20;
+            cache->vram_park_only = false;
+        }
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
@@ -819,6 +843,204 @@ struct Server {
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.warm_graphs();
+    }
+
+    std::string detect_topo() const {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        auto env_is = [](const char* k, const char* v) {
+            const char* s = std::getenv(k);
+            return s != nullptr && std::strcmp(s, v) == 0;
+        };
+        if (env_is("FNX_PEER", "0") || env_is("STRATA_NO_P2P", "1") ||
+            env_is("STRATA_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1")) {
+            return "host";
+        }
+        if (fnx::NCARD == 4) {
+            std::vector<int> devs;
+            devs.reserve(fnx::NCARD);
+            for (int c = 0; c < fnx::NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
+            int pix[4] = {}, pxb[4] = {};
+            if (strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix, pxb)) return "2x2-PIX";
+            return "PIX";
+        }
+        if (fnx::NCARD == 2) return "PIX";
+        return "P2P";
+#elif FNX_HIP
+        const char* p = std::getenv("FNX_PEER");
+        return (p && std::strcmp(p, "0") == 0) ? "host" : "hip-peer";
+#else
+        return "host";
+#endif
+    }
+
+    std::string exl3_bpw_tag() const {
+        if (!m.exl3_pack) return "";
+        int first = 0;
+        bool uniform = true;
+        for (int l = 0; l < fnx::NL; ++l) {
+            const int vs[3] = {m.exl3_pack->bpw_g_u[l], m.exl3_pack->bpw_u_u[l], m.exl3_pack->bpw_d_u[l]};
+            for (int v : vs) {
+                if (v <= 0) continue;
+                if (first == 0) first = v;
+                else if (v != first) uniform = false;
+            }
+        }
+        if (first <= 0 || !uniform) return "asym";
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.1f", (double) first * 0.5);
+        return std::string(buf);
+    }
+
+    std::string telemetry_kv(bool for_vram_cmd) const {
+        const std::vector<long> fvec = e.free_vram_mib();
+        long sum_used = 0, sum_free = 0, sum_total = 0;
+        std::string gpu_ids, vram_cards;
+        for (int c = 0; c < fnx::NCARD; ++c) {
+            const int dev = m.cards[(size_t) c].dev;
+            const long free_m = (c < (int) fvec.size()) ? fvec[(size_t) c] : 0L;
+            const long total_m = (c < (int) m.caps.size() && m.caps[(size_t) c].total_vram > 0)
+                ? (long) (m.caps[(size_t) c].total_vram >> 20)
+                : 0L;
+            const long used_m = (total_m >= free_m && total_m > 0)
+                ? (total_m - free_m)
+                : (long) (m.cards[(size_t) c].bytes >> 20);
+            sum_used += used_m;
+            sum_free += free_m;
+            sum_total += total_m;
+            if (!gpu_ids.empty()) gpu_ids += ",";
+            gpu_ids += std::to_string(dev);
+            if (!vram_cards.empty()) vram_cards += ",";
+            vram_cards += std::to_string(used_m) + "/" + std::to_string(total_m) + ":" + std::to_string(free_m);
+        }
+        bool wht_all = !m.cards.empty();
+        for (int c = 0; c < fnx::NCARD; ++c) wht_all = wht_all && (m.cards[(size_t) c].head_wht != nullptr);
+#if FNX_27B
+        const char* kv_s = "f16";
+        const long kv_toks = (long) e.free_pages() * fnx::S27_PP;
+#else
+        const char* kv_s = fnx::kv_fmt() == fnx::KV_NVFP4 ? "nvfp4" : (fnx::kv_fmt() == fnx::KV_Q8 ? "int8" : "f16");
+        const long kv_toks = (long) e.free_pages() * fnx::KVP_POS;
+#endif
+        const fnx::CacheStats cs = slots[0].sess->cache_stats();
+        const bool park_on = (cache->budget > 0) || (cache->vram_park_only && e.vram_park_enabled());
+        const char* park_mode = a.cache_mib_explicit ? (a.cache_mib > 0 ? "manual" : "off") : (park_on ? "auto" : "off");
+        std::ostringstream os;
+        if (for_vram_cmd) {
+            os << "used_mib=" << sum_used << " free_mib=" << sum_free << " total_mib=" << sum_total;
+        } else {
+            os << "vram_used_mib=" << sum_used << " vram_free_mib=" << sum_free << " vram_total_mib=" << sum_total;
+        }
+        os << " tp=" << fnx::NCARD
+           << " gpu_ids=" << gpu_ids
+           << " topo=" << detect_topo()
+           << " vram_cards=" << vram_cards
+           << " kv_tokens_all_vram=" << kv_toks
+           << " kv_fmt=" << kv_s
+           << " wht_head=" << (wht_all ? 1 : 0)
+           << " exl3_pack=" << (m.exl3_pack ? 1 : 0);
+        if (m.exl3_pack) {
+            os << " exl3_mode=" << (m.exl3_pack->ep_mode ? "ep" : "tp");
+            const std::string bpw = exl3_bpw_tag();
+            if (!bpw.empty()) os << " exl3_bpw=" << bpw;
+        }
+        os << " vram_park=" << ((park_on && e.vram_park_enabled()) ? 1 : 0)
+           << " conversation_cache_mode=" << park_mode
+           << " cache_parked=" << cs.parked
+           << " cache_vram_parked=" << cs.vram_parked
+           << " cache_ram_mib=" << (cs.bytes >> 20)
+           << " cache_evictions=" << cs.evictions;
+        return os.str();
+    }
+
+    void emit_vram() {
+        say("VRAM " + telemetry_kv(true));
+    }
+
+    void emit_stats() {
+        say("INFO " + telemetry_kv(false));
+    }
+
+    void handle_session_io(const std::string& cmd, const std::string& line) {
+        const bool is_save = (cmd == "SAVE");
+        const auto t0 = std::chrono::steady_clock::now();
+        auto ms_now = [&] {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        auto serr = [&](const std::string& kind, const std::string& why) {
+            std::string one = why;
+            for (char& ch : one) if (ch == '\n' || ch == '\r') ch = ' ';
+            std::fprintf(stderr, "slenderengine: session %s failed (%s): %s\n", is_save ? "SAVE" : "RESTORE", kind.c_str(), one.c_str());
+            say("SERR " + kind + " 0 " + one);
+        };
+        if (a.batch > 1 || any_decoding()) {
+            serr("invalid", "session files do not support --batch (parallel requests)");
+            return;
+        }
+        const size_t sp = line.find(' ');
+        const std::string path = (sp == std::string::npos) ? std::string() : line.substr(sp + 1);
+        if (path.empty()) {
+            serr("invalid", "missing path");
+            return;
+        }
+        auto progress = [&](uint64_t done, uint64_t total) {
+            say("SESSION " + std::to_string(done) + " " + std::to_string(total));
+        };
+        const bool has_mtp = (a.draft != "dflash2");
+        const fnx::SessionFileIdentity id = fnx::compute_session_identity(m, e, has_mtp, slots[0].sess->gdn_state_bf16());
+        if (is_save) {
+            e.use_lane(slots[0].lane);
+            if (e.pos() <= 0 || e.history().empty()) {
+                serr("invalid", "no complete session to save");
+                return;
+            }
+            std::shared_ptr<fnx::Engine::SeqState> st;
+            try {
+                say("SWAIT capture 30");
+                st = e.save_state(true);
+            } catch (const std::bad_alloc&) {
+                serr("memory", "not enough RAM to capture multi-GPU session state");
+                return;
+            } catch (const std::exception& ex) {
+                serr("io", ex.what());
+                return;
+            }
+            say("SWAIT write 60");
+            const fnx::SessionIoResult wr = fnx::write_session_file(path, *st, id, progress);
+            if (!wr.ok) {
+                serr(wr.error_kind.empty() ? "io" : wr.error_kind, wr.error);
+                return;
+            }
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "SAVED %zu %zu %.1f", wr.tokens, wr.bytes, ms_now());
+            std::fprintf(stderr, "slenderengine: session saved %zu tokens, %zu bytes to %s in %.1f ms\n",
+                         wr.tokens, wr.bytes, path.c_str(), ms_now());
+            say(buf);
+            return;
+        }
+        // RESTORE <path>
+        say("SWAIT read 60");
+        std::shared_ptr<fnx::Engine::SeqState> st;
+        const fnx::SessionIoResult rd = fnx::read_session_file(path, id, a.max_ctx, st, progress);
+        if (!rd.ok) {
+            serr(rd.error_kind.empty() ? "invalid" : rd.error_kind, rd.error);
+            return;
+        }
+        try {
+            say("SWAIT transfer 30");
+            slots[0].sess->restore_state(*st);
+        } catch (const fnx::Refused& ex) {
+            serr("memory", ex.what());
+            return;
+        } catch (const std::exception& ex) {
+            serr("invalid", ex.what());
+            return;
+        }
+        slots[0].idle_since = std::chrono::steady_clock::now();
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "RESTORED %zu %zu %.1f", rd.tokens, rd.bytes, ms_now());
+        std::fprintf(stderr, "slenderengine: session restored %zu tokens, %zu bytes from %s in %.1f ms\n",
+                     rd.tokens, rd.bytes, path.c_str(), ms_now());
+        say(buf);
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -1364,6 +1586,18 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
+            if (cmd == "VRAM") {
+                emit_vram();
+                continue;
+            }
+            if (cmd == "STATS") {
+                emit_stats();
+                continue;
+            }
+            if (cmd == "SAVE" || cmd == "RESTORE") {
+                handle_session_io(cmd, line);
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1651,7 +1885,14 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "slenderengine: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
-        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
+        std::fprintf(stderr, "slenderengine: conversation cache: %s (Tier-1 VRAM park %s, Tier-2 RAM budget %ld MiB)\n",
+                     a.cache_mib_explicit ? (srv.a.cache_mib > 0 ? "manual" : "off")
+                                          : ((srv.a.cache_mib > 0 || srv.cache->vram_park_only) ? "auto" : "off"),
+                     ((srv.a.cache_mib > 0 || srv.cache->vram_park_only) && e->vram_park_enabled()) ? "ON" : "OFF",
+                     srv.a.cache_mib > 0 ? srv.a.cache_mib : 0L);
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) +
+            " conversation_cache_mib=" + std::to_string(srv.a.cache_mib > 0 ? srv.a.cache_mib : 0L) +
+            " session_io=1 " + srv.telemetry_kv(false) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
             (vision_inproc ? " vision=inproc" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
