@@ -149,6 +149,7 @@ public:
     // their memory taken at start, not when a request first needs one. Every lane is left empty
     void warm_graphs();
     bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
+    bool ragged_batch_on() const;   // MG13: 16 topology-invariant ragged batched graphs (batch_graphs[1..MAXT]) + batched RecoverSSM
     double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
     std::vector<long> free_vram_mib() const;   // per card
     // with FNX_ROUTE_COUNT=1: how often each expert was picked, [decode | prompt][NL][NEXP] (empty when off)
@@ -393,8 +394,19 @@ private:
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
+    // MG13: Topology-invariant ragged-lane batched graphs + batched RecoverSSM + pipelined multi-lane sharded DFlash2
+    struct RaggedBatchState;
+    std::shared_ptr<RaggedBatchState> rag_;
+    void rag_init();
+    void rag_upload_desc(int c, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& row_pos,
+                         const std::vector<unsigned>& tags);
+    void enqueue_rows_ragged(int T);
+    void rag_commit_recover_ssm(int c, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& keep,
+                                const std::vector<int>& r0);
+    static void df2_set_launch_lane(int lane);
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
+        bool ragged_recover = false;
     } rows_pending_;
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;

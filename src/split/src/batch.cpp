@@ -84,7 +84,59 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     if (e_.warm_capture_ms > 0.0) capture_ms_ = e_.warm_capture_ms;   // FNX_PRECAP: the capture's measured cost, not the default
+    if (e_.ragged_batch_on()) cost_.group_ms = 0.0;   // MG13: ragged GDN core runs all lanes in one kernel launch (0 group penalty)
+#if !FNX_HIP
+    live_cost_ = env_int("FNX_LIVE_ROWCOST", 1) != 0;
+#else
+    live_cost_ = env_int("FNX_LIVE_ROWCOST", 0) != 0;
+#endif
+    df2_call_env_ = env_raw("FNX_DF2_CALL_MS") != nullptr;
+    df2_lane_ms_ = df2_call_env_ ? env_num("FNX_DF2_CALL_MS", 2.5) : (e_.ragged_batch_on() ? 0.85 : 2.5);
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+}
+
+void BatchDecoder::update_row_cost(int T, double verify_ms, bool captured, bool df2, int df2_lanes, double draft_ms, int draft_calls) {
+    if (!live_cost_) return;
+    if (!captured && T >= 1 && T <= MAXT && verify_ms > 0.1 && verify_ms < 200.0) {
+        constexpr double alpha = 0.15;
+        if (verify_cnt_[T] == 0) verify_ema_[T] = verify_ms;
+        else verify_ema_[T] = (1.0 - alpha) * verify_ema_[T] + alpha * verify_ms;
+        ++verify_cnt_[T];
+        int lo_min = 0, lo_max = 0, hi_max = 0;
+        for (int t = 1; t <= cost_.knee && t <= MAXT; ++t) {
+            if (verify_cnt_[t] >= 2) {
+                if (!lo_min) lo_min = t;
+                lo_max = t;
+            }
+        }
+        for (int t = cost_.knee + 1; t <= MAXT; ++t) {
+            if (verify_cnt_[t] >= 2) hi_max = t;
+        }
+        if (lo_min > 0 && lo_max > lo_min) {
+            const double slope = std::clamp((verify_ema_[lo_max] - verify_ema_[lo_min]) / (double) (lo_max - lo_min), 0.05, 2.5);
+            const double r0 = std::clamp(verify_ema_[lo_min] - slope * (double) (lo_min - 1), 1.5, 40.0);
+            cost_.row_lo = 0.8 * cost_.row_lo + 0.2 * slope;
+            cost_.round_ms = 0.8 * cost_.round_ms + 0.2 * r0;
+        } else if (lo_min > 0) {
+            const double r0 = std::clamp(verify_ema_[lo_min] - cost_.row_lo * (double) (lo_min - 1), 1.5, 40.0);
+            cost_.round_ms = 0.8 * cost_.round_ms + 0.2 * r0;
+        } else if (hi_max > 0) {
+            const double r0 = std::clamp(verify_ema_[hi_max] - cost_.rows_ms(hi_max), 1.5, 40.0);
+            cost_.round_ms = 0.8 * cost_.round_ms + 0.2 * r0;
+        }
+        if (lo_max > 0 && hi_max > cost_.knee) {
+            const double slope_hi = std::clamp((verify_ema_[hi_max] - verify_ema_[lo_max]) / (double) (hi_max - lo_max), cost_.row_lo, 3.5);
+            cost_.row_hi = 0.8 * cost_.row_hi + 0.2 * slope_hi;
+        }
+    }
+    if (df2 && !df2_call_env_ && df2_lanes >= 2 && draft_ms > 0.05 && draft_ms < 100.0) {
+        const double per_lane = std::clamp(draft_ms / (double) (df2_lanes + 1), 0.2, 2.5);
+        df2_lane_ms_ = 0.85 * df2_lane_ms_ + 0.15 * per_lane;
+    } else if (!df2 && draft_calls > 0 && draft_ms > 0.05 && draft_ms < 100.0) {
+        const double per_call = std::clamp(draft_ms / (double) draft_calls, 0.1, 3.0);
+        cost_.call_ms = 0.85 * cost_.call_ms + 0.15 * per_call;
+        cost_.chain_ms = 0.85 * cost_.chain_ms + 0.15 * per_call;
+    }
 }
 
 bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
@@ -251,8 +303,11 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
+    last_df2_lanes_ = 0;
     draft_next(lanes, going, r0, got);
     last_draft_ms = ms_since(td);
+    update_row_cost(T, last_verify_ms, e_.last_capture_ms > 0.0, mode_ == BatchDrafts::mtp && e_.df2_on(),
+                    last_df2_lanes_, last_draft_ms, last_calls);
     e_.use_lane(was);
     last_ms = ms_since(t0);
     return out;
@@ -289,12 +344,16 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
+    const double df2_call_ms = df2_lane_ms_;
     for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
+    } else if (e_.ragged_batch_on()) {
+        // MG13: all 1..MAXT batched graphs are topology-invariant (zero capture cost, zero group penalty) -> instant optimal ragged plan!
+        plan = choose_rows(offers, MAXT, base, cost_, {}, 0.0);
+        blocked_streak_ = 0;
     } else {
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
@@ -508,6 +567,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         who.push_back(g);
     }
     if (rq.empty()) return;
+    last_df2_lanes_ = (int) rq.size();
     e_.df2_draft(rq);
     ++last_calls;
     for (size_t n = 0; n < who.size(); ++n) {

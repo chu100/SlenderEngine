@@ -840,9 +840,9 @@ struct Server {
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
+        e.warm_graphs();
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
-        e.warm_graphs();
     }
 
     std::string detect_topo() const {
@@ -1416,7 +1416,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
+            e.set_pass_rows(any_decoding() ? bco_pass_rows_ : 0);   // other requests decode: they run between passes (BCO: 4096 on CUDA, 8192 on HIP)
             s.read(r.ids, st, progress(-1, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1511,7 +1511,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);
+            e.set_pass_rows(any_decoding() ? bco_pass_rows_ : 0);
             s.read(r.ids, st, progress(i, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1635,6 +1635,11 @@ struct Server {
         }
     }
     const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
+#if FNX_HIP
+    const int bco_pass_rows_ = (int) fnx::env_int("FNX_BCO_PASS_ROWS", 8192);
+#else
+    const int bco_pass_rows_ = (int) fnx::env_int("FNX_BCO_PASS_ROWS", 4096);
+#endif
 };
 
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
