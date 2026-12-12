@@ -202,6 +202,11 @@ void session_release(SessionState& s) {
             }
             q.owns_rope = false;
         }
+        if (q.idx_pooled_on_host && q.idx_pooled != nullptr) {
+            cudaFreeHost(q.idx_pooled);
+            q.idx_pooled = nullptr;
+            q.idx_pooled_on_host = false;
+        }
     }
 }
 

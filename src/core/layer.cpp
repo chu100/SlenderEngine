@@ -37,6 +37,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_wht_indexer.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -599,6 +600,8 @@ namespace {
 int64_t g_kv_resident = 0;
 std::atomic<uint64_t> g_kv_host_bytes{0};
 bool g_idx_fp16 = false;
+int g_idx_wht_override = -1;        // L01: -1 = auto (enabled with WHT UVA or STRATA_IDX_WHT=1), 0 = off, 1 = on
+int g_idx_wht_uva_override = -1;    // L01: -1 = auto (<= 12.5 GiB VRAM at >= 131072 cells), 0 = VRAM, 1 = UVA host FP32
 int g_rope_on_host_override = -1;   // -1 = auto (<= 6 GiB VRAM, or <= 12.5 GiB at >= 131072 cells), 0 = VRAM, 1 = host-offload when >= 64K
 int g_rope_table_skip_override = -1; // -1 = auto (resolve_rope_table_skip), 0 = allocate table, 1 = skip table
 // Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (kv_mode == 3, strictly --kv int8 floor).
@@ -1103,6 +1106,60 @@ uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells) {
 
 void qsa_set_idx_fp16(bool enabled) { g_idx_fp16 = enabled; }
 bool qsa_idx_fp16() { return g_idx_fp16; }
+void qsa_set_idx_wht(bool enabled) { g_idx_wht_override = enabled ? 1 : 0; }
+bool qsa_idx_wht() {
+    if (g_idx_fp16) return false;
+    if (const char* v = slender::env_get("IDX_WHT"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    if (g_idx_wht_override >= 0) return g_idx_wht_override != 0;
+    return qsa_idx_wht_uva();
+}
+void qsa_set_idx_wht_uva(bool enabled) { g_idx_wht_uva_override = enabled ? 1 : 0; }
+bool qsa_idx_wht_uva() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (g_idx_fp16) return false;
+    if (const char* v = slender::env_get("IDX_WHT_UVA"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    if (g_idx_wht_uva_override >= 0) return g_idx_wht_uva_override != 0;
+    return false;
+#else
+    return false;
+#endif
+}
+
+static bool qsa_idx_wht_uva_for(int64_t max_cells, int kv_mode) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (kv_mode == 2 || g_idx_fp16) return false;  // ring drafter has no indexer; FP16 is mutually exclusive
+    if (const char* v = slender::env_get("IDX_WHT_UVA"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    if (g_idx_wht_uva_override >= 0) return g_idx_wht_uva_override != 0;
+    if (max_cells >= 131072) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+            constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
+            return total_b <= kLongCtxMaxVram;
+        }
+        (void) cudaGetLastError();
+    }
+    return false;
+#else
+    (void) max_cells; (void) kv_mode;
+    return false;
+#endif
+}
+
+static bool qsa_idx_wht_for(int64_t max_cells, int kv_mode) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (kv_mode == 2 || g_idx_fp16) return false;
+    if (qsa_idx_wht_uva_for(max_cells, kv_mode)) return true;
+    if (const char* v = slender::env_get("IDX_WHT"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    return g_idx_wht_override > 0;
+#else
+    (void) max_cells; (void) kv_mode;
+    return false;
+#endif
+}
 void qsa_set_rope_on_host(bool enabled) { g_rope_on_host_override = enabled ? 1 : 0; }
 void qsa_set_rope_table_skip(bool enabled) { g_rope_table_skip_override = enabled ? 1 : 0; }
 bool qsa_rope_table_skip() {
@@ -1214,7 +1271,14 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * (g_idx_fp16 ? 2ull : 4ull);    // pooled
+    const bool idx_uva = qsa_idx_wht_uva_for(max_cells, p.mode);
+    const bool idx_wht = qsa_idx_wht_for(max_cells, p.mode);
+    if (!idx_uva) {
+        n += (uint64_t) p.pooled_rows * s.idx_dim * (g_idx_fp16 ? 2ull : 4ull); // pooled (VRAM)
+    }
+    if (idx_wht) {
+        n += strata::kernels::qsa_wht_plane_bytes(p.pooled_rows) + 32;          // L01 WHT-128 plane (136 B/blk VRAM)
+    }
     n += 16;                                                                   // block_pos
     if (with_rope && !qsa_rope_table_skip() && !qsa_rope_on_host(max_cells))
         n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;                     // cos + sin tables
@@ -1343,9 +1407,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    st.idx_fp16 = g_idx_fp16;
-    st.idx_pooled = st.idx_fp16 ? (float*) c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim)
-                                : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    const bool idx_uva = qsa_idx_wht_uva_for(max_cells, p.mode);
+    const bool idx_wht = qsa_idx_wht_for(max_cells, p.mode);
+    st.idx_fp16 = idx_uva ? false : g_idx_fp16;
+    st.idx_wht = idx_wht;
+    st.idx_pooled_on_host = false;
+    st.idx_wht_q8 = nullptr;
+    st.idx_wht_meta = nullptr;
+    if (idx_uva) {
+        const size_t pbytes = (size_t) p.pooled_rows * (size_t) s.idx_dim * sizeof(float);
+        void* dp = nullptr;
+        if (strata::core::host_alloc_guarded((void**) &st.idx_pooled, pbytes,
+                                             cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dp, st.idx_pooled, 0) != cudaSuccess ||
+            dp != st.idx_pooled) {
+            if (st.idx_pooled) { cudaFreeHost(st.idx_pooled); st.idx_pooled = nullptr; }
+            return 0;
+        }
+        st.idx_pooled_on_host = true;
+    } else {
+        st.idx_pooled = st.idx_fp16 ? (float*) c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim)
+                                    : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    }
+    if (idx_wht) {
+        st.idx_wht_q8 = c.take<int8_t>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_wht_meta = c.take<float>((uint64_t) p.pooled_rows * 2ull);
+    }
     st.idx_block_pos = c.take<int32_t>(1);
     st.rope_on_host = false;
     st.rope_skipped = false;
@@ -1558,6 +1645,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
         cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
         cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * (st.idx_fp16 ? 2u : 4u), cs);
+        if (st.idx_wht && st.idx_wht_q8 && st.idx_wht_meta) {
+            cudaMemsetAsync(st.idx_wht_q8, 0, (size_t) st.idx_pooled_rows * s.idx_dim, cs);
+            cudaMemsetAsync(st.idx_wht_meta, 0, (size_t) st.idx_pooled_rows * 2u * sizeof(float), cs);
+        }
         return;
     }
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -1589,6 +1680,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * (st.idx_fp16 ? 2u : 4u), cs);
+    if (st.idx_wht && st.idx_wht_q8 && st.idx_wht_meta) {
+        cudaMemsetAsync(st.idx_wht_q8, 0, (size_t) st.idx_pooled_rows * s.idx_dim, cs);
+        cudaMemsetAsync(st.idx_wht_meta, 0, (size_t) st.idx_pooled_rows * 2u * sizeof(float), cs);
+    }
     // Shrink lazy host KV tail chunks past the 16K-token baseline when resetting a conversation (outside graph capture).
     if (st.kv_mode == 1 && st.kv_host_lazy >= 0 && kv_host_shrink_enabled()) {
         bool need_shrink = false;
@@ -1679,8 +1774,27 @@ n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);
 // attn_q8k
 n += strata::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16;
 // attn_scratch
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+if (qsa_idx_wht()) {
+    const int64_t max_blocks = (max_cells / s.idx_block) + 2;
+    n += strata::kernels::qsa_wht_decode_scratch_bytes(1, max_blocks) + 32;
+}
+#endif
 return align_up16(n) + 256;}
-uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));    b.attn_scratch = c.take<float>(strata::kernels::qsa_decode_attn_scratch_floats(cap, s));    return c.used;}
+uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));    b.attn_scratch = c.take<float>(strata::kernels::qsa_decode_attn_scratch_floats(cap, s));
+    b.wht_scratch = nullptr;
+    b.wht_scratch_bytes = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (qsa_idx_wht()) {
+        const int64_t max_blocks = (max_cells / s.idx_block) + 2;
+        b.wht_scratch_bytes = strata::kernels::qsa_wht_decode_scratch_bytes(1, max_blocks);
+        b.wht_scratch = c.take_bytes(b.wht_scratch_bytes);
+        if (b.wht_scratch != nullptr && b.wht_scratch_bytes > 0) {
+            (void) cudaMemset(b.wht_scratch, 0, (size_t) b.wht_scratch_bytes);
+        }
+    }
+#endif
+    return c.used;}
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //
 // **THE ENGINE SPENDS 1.047 ms PER LAYER WITH THE EXPERTS OFF, AND EVERY COST MODEL IN `bench/` PREDICTS LESS
@@ -1910,7 +2024,8 @@ if (st.kv_nvfp4) {
     strata::kernels::kv_append_nvfp4_step(st.k_nvfp4, st.v_nvfp4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && !st.kv_nvfp4) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && !st.kv_nvfp4) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp16};        if (native_qsa_indexer_enabled()) {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && !st.kv_nvfp4) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && !st.kv_nvfp4) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp16,
+                                   st.idx_wht_q8, st.idx_wht_meta};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
@@ -1938,9 +2053,20 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     if (g_fast_select) {
-        // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-        qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream, -1, st.idx_fp16);
-        qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (st.idx_wht && st.idx_wht_q8 != nullptr && st.idx_wht_meta != nullptr && !st.idx_fp16 &&
+            b.wht_scratch != nullptr &&
+            qsa_wht_decode_select(QsaWhtPlane{st.idx_wht_q8, st.idx_wht_meta, st.idx_pooled_rows}, st.idx_pooled,
+                                  st.idx_dead, b.q_idx, st.step, 1, max_blocks, cap, s, b.wht_scratch,
+                                  b.wht_scratch_bytes, b.ids, stream)) {
+            // L01 0-ULP WHT-128 progressive selection succeeded
+        } else
+#endif
+        {
+            // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
+            qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream, -1, st.idx_fp16);
+            qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+        }
     } else {
     qsa_index_step(st.idx_pooled, b.q_idx, nullptr, s, st.step, max_blocks, b.cell_scores, stream);    topk_512_step(b.cell_scores, s, cap, st.step, b.ids, stream);
     }

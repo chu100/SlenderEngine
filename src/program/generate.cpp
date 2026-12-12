@@ -5761,6 +5761,7 @@ int main(int argc, char** argv) {
     // L2-cached, saves 64 MiB VRAM at 262K) under the <= 6 GiB / long-context <= 12.5 GiB gate; STRATA_ROPE_ON_HOST=0 opts out.
     {
         const char* idx_env = slender::env_get("IDX_FP16");
+        const char* wht_uva_env = slender::env_get("IDX_WHT_UVA");
         constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
         constexpr uint64_t k8GbClassMaxVram = (uint64_t) (8.5 * 1073741824.0);
         const bool long_ctx_tight = o.max_context >= 131072 &&
@@ -5768,10 +5769,25 @@ int main(int argc, char** argv) {
                                      (init_vram_total > 0 && init_vram_total <= kLongCtxMaxVram));
         const bool mid_ctx_8gb = o.max_context >= 32768 &&
                                  init_vram_total > 0 && init_vram_total <= k8GbClassMaxVram;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        const bool idx_fp16_explicit = (idx_env != nullptr && idx_env[0] != '\0');
+        const bool wht_uva_explicit = (wht_uva_env != nullptr && wht_uva_env[0] != '\0');
+        const bool idx_wht_uva = wht_uva_explicit
+                                     ? (std::atoi(wht_uva_env) != 0)
+                                     : (!idx_fp16_explicit && long_ctx_tight);
+        const bool idx_fp16 = idx_fp16_explicit
+                                  ? (std::atoi(idx_env) != 0)
+                                  : (!idx_wht_uva &&
+                                     ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || mid_ctx_8gb));
+        strata::core::qsa_set_idx_fp16(idx_fp16);
+        strata::core::qsa_set_idx_wht_uva(idx_wht_uva && !idx_fp16);
+#else
+        (void) wht_uva_env;
         const bool idx_fp16 = (idx_env != nullptr && idx_env[0] != '\0')
                                   ? (std::atoi(idx_env) != 0)
                                   : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || long_ctx_tight || mid_ctx_8gb);
         strata::core::qsa_set_idx_fp16(idx_fp16);
+#endif
         const char* rope_env = slender::env_get("ROPE_ON_HOST");
 #if defined(STRATA_USE_HIP)
         bool hip_discrete_tight = false;
@@ -5796,6 +5812,12 @@ int main(int argc, char** argv) {
         if (idx_fp16) {
             std::fprintf(stderr, "slenderengine: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
+        } else if (strata::core::qsa_idx_wht_uva()) {
+            std::fprintf(stderr, "slenderengine: QSA WHT-128 INT8 + UVA FP32 ON (0-ULP lossless, 136 B/blk VRAM; "
+                                 "STRATA_IDX_WHT_UVA=0 opts out)\n");
+        } else if (strata::core::qsa_idx_wht()) {
+            std::fprintf(stderr, "slenderengine: QSA WHT-128 INT8 + VRAM FP32 ON (0-ULP lossless, 136 B/blk screen; "
+                                 "STRATA_IDX_WHT=0 opts out)\n");
         }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)

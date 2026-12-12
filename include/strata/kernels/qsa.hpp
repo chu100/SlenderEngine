@@ -218,6 +218,8 @@ struct QsaIndexerBuffers {
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
     bool pooled_fp16 = false;
+    int8_t* wht_q8 = nullptr;    ///< L01 optional: (max_blocks, 128) INT8 WHT-128 plane (128 B/blk)
+    float* wht_meta = nullptr;   ///< L01 optional: (max_blocks, 2) {scale, rho8_up} (8 B/blk)
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
