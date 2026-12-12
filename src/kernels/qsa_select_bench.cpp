@@ -5,6 +5,10 @@
 // Usage: qsa_select_bench [context=131072] [queries=256] [reps=10] [capacity_cells]
 // capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
 // (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
@@ -71,6 +75,192 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids_old, (size_t) (nq * cap) * 4), "malloc");
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
+    if (std::getenv("QSA_BENCH_PROLOGUE")) {
+        // Pillar L02: 0-ULP parity + timing of fused 2-launch indexer prologue vs 4-launch baseline.
+        const int64_t N = 2048, ID = 128, IQ = 4, R = 4, max_cells = std::max<int64_t>(ctx + 16, 4096);
+        const int n_tok = (int) std::max<int64_t>(1, std::min<int64_t>(nq, 8));
+        const bool mtp_share = std::getenv("QSA_BENCH_MTP_SHARE") != nullptr;
+        const int n_q = mtp_share ? 1 : n_tok;
+        std::vector<float> hx((size_t) (n_tok * N)), hgn_q(ID), hgn_k(ID);
+        std::vector<uint16_t> hwiq((size_t) (IQ * ID * N)), hwik((size_t) (ID * N));
+        for (auto& v : hx) v = nd(rng);
+        for (auto& v : hgn_q) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : hgn_k) v = 1.0f + 0.1f * nd(rng);
+        for (auto& v : hwiq) v = k::bf16_from_f32(0.05f * nd(rng));
+        for (auto& v : hwik) v = k::bf16_from_f32(0.05f * nd(rng));
+        std::vector<int32_t> hqpos((size_t) (n_q * IQ)), hkpos((size_t) (n_tok * k::kStepCount), 0);
+        const int32_t base_pos = (int32_t) std::max<int64_t>(0, ctx - n_tok);
+        for (int t = 0; t < n_q; ++t)
+            for (int h = 0; h < IQ; ++h) hqpos[(size_t) (t * IQ + h)] = base_pos + t;
+        for (int t = 0; t < n_tok; ++t) hkpos[(size_t) (t * k::kStepCount + k::kStepPos)] = base_pos + t;
+
+        float *dx = up(hx), *dgn_q = up(hgn_q), *dgn_k = up(hgn_k);
+        uint16_t *dwiq = up(hwiq), *dwik = up(hwik);
+        int32_t *dqpos = up(hqpos), *dkpos = up(hkpos);
+        float *dq_ref = nullptr, *dk_ref = nullptr, *dq_fus = nullptr, *dk_fus = nullptr;
+        ck(cudaMalloc(&dq_ref, (size_t) (n_q * IQ * ID) * 4), "malloc");
+        ck(cudaMalloc(&dk_ref, (size_t) (n_tok * ID) * 4), "malloc");
+        ck(cudaMalloc(&dq_fus, (size_t) (n_q * IQ * ID) * 4), "malloc");
+        ck(cudaMalloc(&dk_fus, (size_t) (n_tok * ID) * 4), "malloc");
+
+        const size_t tail_n = (size_t) ((R - 1) * ID), pool_n = (size_t) ((max_cells / R + 2) * ID);
+        std::vector<float> htail(tail_n), hdead(ID);
+        for (auto& v : htail) v = 0.5f * nd(rng);
+        for (auto& v : hdead) v = 0.5f * nd(rng);
+        auto make_state = [&]() {
+            k::QsaIndexerBuffers b{};
+            b.tail = up(htail);
+            b.dead = up(hdead);
+            ck(cudaMalloc(&b.pooled, pool_n * 4), "malloc pooled");
+            ck(cudaMemset(b.pooled, 0, pool_n * 4), "zero pooled");
+            ck(cudaMalloc(&b.block_pos, 16), "malloc bp");
+            ck(cudaMemset(b.block_pos, 0, 16), "zero bp");
+            b.pooled_fp16 = false;
+            return b;
+        };
+        k::QsaIndexerBuffers br = make_state(), bf = make_state();
+        float* dsnap_ref = nullptr;
+        float* dsnap_fus = nullptr;
+        ck(cudaMalloc(&dsnap_ref, tail_n * 4), "malloc snap");
+        ck(cudaMalloc(&dsnap_fus, tail_n * 4), "malloc snap");
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+        k::RopeScaling rs{};
+        rs.freq_base = k::qsa_freq_base();
+        const float eps = k::qsa_rms_eps();
+
+        // Baseline 4 launches (+ tail snap copy)
+        if (n_tok == 1) k::bf16_gemv_fp32_mmvf(dx, dwik, dk_ref, N, ID, st);
+        else k::bf16_gemv_fp32_mmvf_multi(dx, N, dwik, dk_ref, ID, N, ID, n_tok, st);
+        ck(cudaMemcpyAsync(dsnap_ref, br.tail, tail_n * 4, cudaMemcpyDeviceToDevice, st), "snap");
+        k::native_qsa_indexer_append_steps(dk_ref, dkpos + k::kStepPos, k::kStepCount, n_tok, 0, dgn_k, eps, br, s, max_cells, rs, st);
+        if (n_q == 1) k::bf16_gemv_fp32_mmvf(dx, dwiq, dq_ref, N, IQ * ID, st);
+        else k::bf16_gemv_fp32_mmvf_multi(dx, N, dwiq, dq_ref, IQ * ID, N, IQ * ID, n_q, st);
+        k::native_qsa_rms_norm_rope(dq_ref, (int) ID, dgn_q, dq_ref, n_q * (int) IQ, (int) ID, (int) s.n_rot, eps, rs, dqpos, st);
+
+        // Fused 2 launches
+        if (!k::qsa_idx_qk_proj_bf16(dx, N, dwiq, dwik, dq_fus, dk_fus, N, n_q, n_tok, st) ||
+            !k::qsa_idx_prep_append(dq_fus, dgn_q, dqpos, n_q, dk_fus, dkpos + k::kStepPos, k::kStepCount, n_tok, 0,
+                                    dgn_k, eps, bf, dsnap_fus, s, max_cells, rs, st)) {
+            std::fprintf(stderr, "FAIL: fused prologue declined\n");
+            return 2;
+        }
+        ck(cudaStreamSynchronize(st), "sync prologue");
+
+        auto eq_buf = [](const void* a, const void* b, size_t bytes) {
+            std::vector<uint8_t> ha(bytes), hb(bytes);
+            ck(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost), "d2h a");
+            ck(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost), "d2h b");
+            return std::memcmp(ha.data(), hb.data(), bytes) == 0;
+        };
+        const bool ok_q = eq_buf(dq_ref, dq_fus, (size_t) (n_q * IQ * ID) * 4);
+        const bool ok_k = eq_buf(dk_ref, dk_fus, (size_t) (n_tok * ID) * 4);
+        const bool ok_t = eq_buf(br.tail, bf.tail, tail_n * 4);
+        const bool ok_d = eq_buf(br.dead, bf.dead, (size_t) ID * 4);
+        const bool ok_p = eq_buf(br.pooled, bf.pooled, pool_n * 4);
+        const bool ok_s = eq_buf(dsnap_ref, dsnap_fus, tail_n * 4);
+        const bool ok_bp = eq_buf(br.block_pos, bf.block_pos, 4);
+        const bool ok = ok_q && ok_k && ok_t && ok_d && ok_p && ok_s && ok_bp;
+
+        cudaEvent_t a0, a1;
+        cudaEventCreate(&a0); cudaEventCreate(&a1);
+        auto timed_p = [&](auto f) {
+            cudaEventRecord(a0, st);
+            for (int r = 0; r < reps; ++r) f();
+            cudaEventRecord(a1, st);
+            ck(cudaEventSynchronize(a1), "sync");
+            float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+            return ms / (float) reps;
+        };
+        const float t_ref = timed_p([&] {
+            if (n_tok == 1) k::bf16_gemv_fp32_mmvf(dx, dwik, dk_ref, N, ID, st);
+            else k::bf16_gemv_fp32_mmvf_multi(dx, N, dwik, dk_ref, ID, N, ID, n_tok, st);
+            k::native_qsa_indexer_append_steps(dk_ref, dkpos + k::kStepPos, k::kStepCount, n_tok, 0, dgn_k, eps, br, s, max_cells, rs, st);
+            if (n_q == 1) k::bf16_gemv_fp32_mmvf(dx, dwiq, dq_ref, N, IQ * ID, st);
+            else k::bf16_gemv_fp32_mmvf_multi(dx, N, dwiq, dq_ref, IQ * ID, N, IQ * ID, n_q, st);
+            k::native_qsa_rms_norm_rope(dq_ref, (int) ID, dgn_q, dq_ref, n_q * (int) IQ, (int) ID, (int) s.n_rot, eps, rs, dqpos, st);
+        });
+        const float t_fus = timed_p([&] {
+            k::qsa_idx_qk_proj_bf16(dx, N, dwiq, dwik, dq_fus, dk_fus, N, n_q, n_tok, st);
+            k::qsa_idx_prep_append(dq_fus, dgn_q, dqpos, n_q, dk_fus, dkpos + k::kStepPos, k::kStepCount, n_tok, 0,
+                                   dgn_k, eps, bf, nullptr, s, max_cells, rs, st);
+        });
+        std::printf("%s fused prologue (n_q=%d n_k=%d pos=%d): 4-launch %.3f us -> 2-launch %.3f us (%.2fx) "
+                    "[q=%d k=%d tail=%d dead=%d pooled=%d snap=%d bp=%d]\n",
+                    ok ? "PASS" : "FAIL", n_q, n_tok, base_pos, t_ref * 1e3f, t_fus * 1e3f, t_ref / t_fus,
+                    (int) ok_q, (int) ok_k, (int) ok_t, (int) ok_d, (int) ok_p, (int) ok_s, (int) ok_bp);
+        return ok ? 0 : 1;
+    }
+    if (std::getenv("QSA_BENCH_DECODE_2LAUNCH")) {
+        // Pillar L02: 0-ULP memcmp == 0 parity + CUDA Graph capture/replay + A/B timing at L=50K/150K.
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, st, -1);
+        k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, st);
+        ck(cudaMemsetAsync(ids_new, 0xff, (size_t) (nq * cap) * 4, st), "memset ids_new");
+        if (!k::qsa_select_decode_2launch(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc_new, ids_new, st, false)) {
+            std::fprintf(stderr, "FAIL: qsa_select_decode_2launch declined\n");
+            return 2;
+        }
+        ck(cudaStreamSynchronize(st), "sync 2launch");
+        std::vector<int32_t> ha((size_t) (nq * cap)), hb(ha.size());
+        ck(cudaMemcpy(ha.data(), ids_old, ha.size() * 4, cudaMemcpyDeviceToHost), "down old");
+        ck(cudaMemcpy(hb.data(), ids_new, hb.size() * 4, cudaMemcpyDeviceToHost), "down 2launch");
+        int64_t exact = 0;
+        for (int64_t i = 0; i < nq; ++i) {
+            const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+            exact += (std::memcmp(ha.data() + i * cap, hb.data() + i * cap, (size_t) w * 4) == 0);
+        }
+
+        // Verify CUDA Graph capture + 5 replays (proves zero cudaMemsetAsync + clean d_hist reset!).
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin capture");
+        k::qsa_select_decode_2launch(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc_new, ids_new, st, false);
+        ck(cudaStreamEndCapture(st, &graph), "end capture");
+        size_t num_nodes = 0;
+        ck(cudaGraphGetNodes(graph, nullptr, &num_nodes), "get nodes");
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+        int64_t graph_exact = 0;
+        for (int rep = 0; rep < 5; ++rep) {
+            ck(cudaMemsetAsync(ids_new, 0xee, (size_t) (nq * cap) * 4, st), "poison ids_new");
+            ck(cudaGraphLaunch(exec, st), "graph launch");
+        }
+        ck(cudaStreamSynchronize(st), "sync graph");
+        ck(cudaMemcpy(hb.data(), ids_new, hb.size() * 4, cudaMemcpyDeviceToHost), "down graph");
+        for (int64_t i = 0; i < nq; ++i) {
+            const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+            graph_exact += (std::memcmp(ha.data() + i * cap, hb.data() + i * cap, (size_t) w * 4) == 0);
+        }
+
+        cudaEvent_t a0, a1;
+        cudaEventCreate(&a0); cudaEventCreate(&a1);
+        auto timed_s = [&](auto f) {
+            cudaEventRecord(a0, st);
+            for (int r = 0; r < reps; ++r) f();
+            cudaEventRecord(a1, st);
+            ck(cudaEventSynchronize(a1), "sync");
+            float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+            return ms / (float) reps;
+        };
+        const float t_base = timed_s([&] {
+            k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, st, -1);
+            k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, st);
+        });
+        const float t_2l = timed_s([&] {
+            k::qsa_select_decode_2launch(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc_new, ids_new, st, false);
+        });
+        const float t_2l_g = timed_s([&] { ck(cudaGraphLaunch(exec, st), "graph launch"); });
+        const bool ok = (exact == nq) && (graph_exact == nq) && (num_nodes == 2);
+        std::printf("%s decode 2-launch ctx %lld, %lld queries: scores+topk %.3f ms -> 2-launch %.3f ms (graph %.3f ms, %.2fx, %zu nodes), "
+                    "0-ULP memcmp identical %lld/%lld (graph %lld/%lld)\n",
+                    ok ? "PASS" : "FAIL", (long long) ctx, (long long) nq, t_base, t_2l, t_2l_g, t_base / t_2l,
+                    num_nodes, (long long) exact, (long long) nq, (long long) graph_exact, (long long) nq);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        cudaStreamDestroy(st);
+        return ok ? 0 : 1;
+    }
     if (std::getenv("QSA_BENCH_DECODE_SPLIT")) {
         uint16_t* d_split = nullptr;
         float* d_eps = nullptr;

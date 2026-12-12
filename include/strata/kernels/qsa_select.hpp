@@ -18,6 +18,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
 
@@ -173,5 +174,34 @@ void qsa_pooled_pack_bitplane(const float* pooled_fp32, uint16_t* pooled_split, 
 bool qsa_select_decode_bitplane(const uint16_t* pooled_split, const float* dead, const float* q_idx,
                                 const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
                                 float* scores_scratch, float* eps_scratch, int32_t* ids, void* stream);
+
+/// Pillar L02: Universal sm_80+ 2-launch streaming histogram-filter + L2-survivor exact top-k decode selector
+/// (STRATA_QSA_TOPK_2LAUNCH=1 default ON on sm_80+, =0 for A/B). Zero static __device__ globals, zero cudaMemsetAsync,
+/// multi-stream & CUDA-graph safe, 0-ULP bit-identical to qsa_block_scores + qsa_block_topk.
+bool qsa_topk_2launch_on();
+
+/// Fused 2-launch decode selector:
+///   Launch 1: scores `pooled` (FP32/FP16) + accumulates per-query 10-bit histogram into stream-private workspace.
+///   Launch 2: 1024-thread CTA (PDL-chained on sm_90+) finds exact cutoff bin, scans L2 scores once, resolves
+///             borderline exact (0-ULP), resets histogram to 0, and emits strictly ascending cell IDs.
+bool qsa_select_decode_2launch(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores_scratch,
+                               int32_t* ids, void* stream, bool pooled_fp16 = false);
+
+/// Pillar L02: Fused QSA Indexer Prologue (STRATA_QSA_FUSED_PROLOGUE=1 default ON on CUDA, =0 for A/B):
+/// cuts side_ prologue from 4 launches (wik, append, wiq, norm_rope) -> 2 launches (-20 graph nodes/tok).
+bool qsa_fused_prologue_on();
+
+/// Launch 1 of fused indexer prologue: computes wiq (512 rows x n_q tokens) and wik (128 rows x n_k tokens) in ONE
+/// launch reading `x` once per 4 rows, 0-ULP bit-identical to bf16_gemv_fp32_mmvf(_multi).
+bool qsa_idx_qk_proj_bf16(const float* x, int64_t ldx, const uint16_t* wiq, const uint16_t* wik,
+                          float* q_out, float* k_out, int64_t n_in, int n_q, int n_k, void* stream);
+
+/// Launch 2 of fused indexer prologue: 4*n_q CTAs run 0-ULP exact q_idx RMSNorm+RoPE in-place + 1 CTA runs optional
+/// tail snapshot copy and 0-ULP exact idx_append (n_k steps).
+bool qsa_idx_prep_append(float* q_idx, const float* q_gamma, const int32_t* q_pos, int n_q,
+                         const float* k_raw, const int32_t* k_pos_dev, int k_pos_stride, int n_k, int32_t pos_base,
+                         const float* k_gamma, float epsilon, const QsaIndexerBuffers& b, float* tail_snap_dst,
+                         const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream);
 
 }  // namespace strata::kernels

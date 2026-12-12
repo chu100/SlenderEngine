@@ -3742,7 +3742,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1, st.idx_fp16);
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_sel, max_blocks_,
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
-                    } else {
+                    } else
+#if !defined(STRATA_GPU_METAL)
+                    if (qsa_topk_2launch_on() &&
+                        qsa_select_decode_2launch(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount,
+                                                  n_sel, max_blocks_, cap_, s, scores_ + (size_t) tb * max_blocks_,
+                                                  sel_ + (size_t) tb * cap_, ns, st.idx_fp16)) {
+                    } else
+#endif
+                    {
                         qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_sel,
                                          max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1, st.idx_fp16);
                         qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_sel, max_blocks_, cap_,
@@ -3804,10 +3812,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 if (sidem) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
-                    idx_key(side_);
-                    idx_snap(side_);
-                    idx_append(side_);
-                    idx_query(side_);
+                    bool fused_prologue = false;
+#if !defined(STRATA_GPU_METAL)
+                    const bool no_idx_lora =
+#if defined(STRATA_HAVE_LORA)
+                        !(ll && (ll->idx_k || ll->idx_q) && lora_h_);
+#else
+                        true;
+#endif
+                    if (qsa_fused_prologue_on() && !batch_rec_ && no_idx_lora && fuse_nr &&
+                        native_norm_rope_usable((int) ID, (int) s.n_rot) &&
+                        ((dec_batch && !g_no_batch_kv) || n == 1) && n >= 1 && n <= 8 &&
+                        s.idx_dim == 128 && s.idx_n_head == 4 && s.idx_block == 4 && s.n_rot == 64) {
+                        const int n_q = mtp_share ? 1 : n;
+                        const int32_t* q_pos = (mtp_share || n == 1) ? (pos_ + tb * NH) : (pos_i + tb * IQ);
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp16};
+                        float* snap_dst = (grp == 0 && !self_commit) ? (tail_snap_ + (size_t) qi * TS) : nullptr;
+                        if (qsa_idx_qk_proj_bf16(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
+                                                 (const uint16_t*) wik->data, qidx_ + tb * IQ * ID, idx_raw + tb * ID,
+                                                 N, n_q, n, side_) &&
+                            qsa_idx_prep_append(qidx_ + tb * IQ * ID, (const float*) wiqn->data, q_pos, n_q,
+                                                idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount, n, 0,
+                                                (const float*) wikn->data, EPS, ib, snap_dst, s, st.max_cells,
+                                                rope_scaling(), side_)) {
+                            fused_prologue = true;
+                        }
+                    }
+#endif
+                    if (!fused_prologue) {
+                        idx_key(side_);
+                        idx_snap(side_);
+                        idx_append(side_);
+                        idx_query(side_);
+                    }
                     idx_select(side_);
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
