@@ -37,6 +37,9 @@ bool gfx12_iq2s_default();
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
+/// Scatter per-(tok, k) routing weights `w_in[i]` into expert-sorted row order `row_w[slot[i]] = w_in[i]`.
+void scatter_row_weights(const int32_t* slot, const float* w_in, float* row_w, int64_t n_rows, void* stream);
+
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 2-byte aligned).  `xa` from quantize_act_native; H in `ha` (act_bytes(n, 640)); down into `dm` at the
 /// rows of `group`.  `dm` 16-byte aligned (gfx12 stores float4; checked there - the prompt path's buffers are 256-aligned

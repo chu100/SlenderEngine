@@ -63,6 +63,24 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+__device__ __forceinline__ void strata_red_add_f32(float* addr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
+__global__ void scatter_row_weights_kernel(const int32_t* __restrict__ slot,
+                                           const float* __restrict__ w_in,
+                                           float* __restrict__ row_w,
+                                           int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows) return;
+    const int32_t pos = slot[i];
+    if ((uint32_t) pos < (uint32_t) n_rows) row_w[pos] = w_in[i];
+}
+
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
 constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
@@ -1183,6 +1201,34 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                     }
                 }
             }
+        } else if (b.scatter_acc != nullptr) {
+            int32_t tok_r[2][2];
+            float w_r[2][2];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const bool n_ok = (n == 0 || on1);
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int r = nb0 + 8 * n + 2 * tig + p;
+                    const bool ok = n_ok && (r < nrows);
+                    tok_r[n][p] = ok ? __ldg(b.scatter_tok + (row0 + r)) : -1;
+                    w_r[n][p] = ok ? __ldg(b.scatter_w + (row0 + r)) : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    if (n == 1 && !on1) break;
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int32_t tok = tok_r[n][q & 1];
+                        if (tok >= 0) {
+                            const int col = rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g;
+                            strata_red_add_f32(b.scatter_acc + (size_t) tok * N_EMBD + col, acc[i][n][q] * w_r[n][q & 1]);
+                        }
+                    }
+                }
         } else {
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -2412,24 +2458,52 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                 }
             }
         } else if (warp_active) {
-            const bool aligned_dm = ((N_EMBD & 1) == 0) && (((uintptr_t) dm & 7u) == 0u);
             const int rbase = fb * BN;
-#pragma unroll
-            for (int r = 0; r < NR; ++r) {
-                const int col = rbase + warp_n * kWarpRows + r * 8 + 2 * tig;
+            if (b.scatter_acc != nullptr) {
+                const int col0 = rbase + warp_n * kWarpRows + 2 * tig;
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     const int ta = warp_m * (MT * 16) + mt * 16 + group;
                     const int tb = ta + 8;
-                    if (ta < nrows) {
-                        float* dst = dm + (size_t) (row0 + ta) * N_EMBD + col;
-                        if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][0], acc[mt][r][1]);
-                        else { dst[0] = acc[mt][r][0]; dst[1] = acc[mt][r][1]; }
+                    const bool va = (ta < nrows);
+                    const bool vb = (tb < nrows);
+                    const int32_t toka = va ? __ldg(b.scatter_tok + (row0 + ta)) : 0;
+                    const float wa = va ? __ldg(b.scatter_w + (row0 + ta)) : 0.0f;
+                    const int32_t tokb = vb ? __ldg(b.scatter_tok + (row0 + tb)) : 0;
+                    const float wb = vb ? __ldg(b.scatter_w + (row0 + tb)) : 0.0f;
+                    float* base_a = va ? (b.scatter_acc + (size_t) toka * N_EMBD + col0) : nullptr;
+                    float* base_b = vb ? (b.scatter_acc + (size_t) tokb * N_EMBD + col0) : nullptr;
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        if (va) {
+                            strata_red_add_f32(base_a + r * 8 + 0, acc[mt][r][0] * wa);
+                            strata_red_add_f32(base_a + r * 8 + 1, acc[mt][r][1] * wa);
+                        }
+                        if (vb) {
+                            strata_red_add_f32(base_b + r * 8 + 0, acc[mt][r][2] * wb);
+                            strata_red_add_f32(base_b + r * 8 + 1, acc[mt][r][3] * wb);
+                        }
                     }
-                    if (tb < nrows) {
-                        float* dst = dm + (size_t) (row0 + tb) * N_EMBD + col;
-                        if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][2], acc[mt][r][3]);
-                        else { dst[0] = acc[mt][r][2]; dst[1] = acc[mt][r][3]; }
+                }
+            } else {
+                const bool aligned_dm = ((N_EMBD & 1) == 0) && (((uintptr_t) dm & 7u) == 0u);
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const int col = rbase + warp_n * kWarpRows + r * 8 + 2 * tig;
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        const int ta = warp_m * (MT * 16) + mt * 16 + group;
+                        const int tb = ta + 8;
+                        if (ta < nrows) {
+                            float* dst = dm + (size_t) (row0 + ta) * N_EMBD + col;
+                            if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][0], acc[mt][r][1]);
+                            else { dst[0] = acc[mt][r][0]; dst[1] = acc[mt][r][1]; }
+                        }
+                        if (tb < nrows) {
+                            float* dst = dm + (size_t) (row0 + tb) * N_EMBD + col;
+                            if (aligned_dm) *reinterpret_cast<float2*>(dst) = make_float2(acc[mt][r][2], acc[mt][r][3]);
+                            else { dst[0] = acc[mt][r][2]; dst[1] = acc[mt][r][3]; }
+                        }
                     }
                 }
             }
@@ -2754,6 +2828,24 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                     }
                 }
             }
+        } else if (b.scatter_acc != nullptr) {
+            const int rbase = fb * WR;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int n = 0; n < NB; ++n) {
+                    if (nb0 + 8 * n >= nrows) break;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const int r = nb0 + 8 * n + 2 * tig + (c & 1);
+                        if (r < nrows) {
+                            const int32_t tok = __ldg(b.scatter_tok + (row0 + r));
+                            const float w = __ldg(b.scatter_w + (row0 + r));
+                            const int col = rbase + 64 * wf + 16 * i + 8 * (c >> 1) + g;
+                            strata_red_add_f32(b.scatter_acc + (size_t) tok * 2560 + col, acc[i][n][c] * w);
+                        }
+                    }
+                }
         } else {
             const int rbase = fb * WR;
 #pragma unroll
@@ -3105,16 +3197,30 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     for (int nt = 0; nt < 2; ++nt) {
                         const int r = 32 * wn + 16 * nt + l16;
                         if (r < nrows) {
+                            if (b.scatter_acc != nullptr) {
+                                const int32_t tok = b.scatter_tok[row0 + r];
+                                const float w = b.scatter_w[row0 + r];
 #if STRATA_NAT_W12
-                            // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
-                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * geo.n_embd + rbase + 32 * wm + 16 * mt + 8 * hi);
-                            d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
-                            d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
-#else
-                            float* d = dm + (size_t) (row0 + r) * geo.n_embd + rbase + 32 * wm + 16 * mt + hi;
+                                float* d = b.scatter_acc + (size_t) tok * geo.n_embd + rbase + 32 * wm + 16 * mt + 8 * hi;
 #pragma unroll
-                            for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
+                                for (int i = 0; i < 8; ++i) strata_red_add_f32(d + i, acc[mt][nt][i] * w);
+#else
+                                float* d = b.scatter_acc + (size_t) tok * geo.n_embd + rbase + 32 * wm + 16 * mt + hi;
+#pragma unroll
+                                for (int i = 0; i < 8; ++i) strata_red_add_f32(d + 2 * i, acc[mt][nt][i] * w);
 #endif
+                            } else {
+#if STRATA_NAT_W12
+                                // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
+                                float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * geo.n_embd + rbase + 32 * wm + 16 * mt + 8 * hi);
+                                d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
+                                d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
+#else
+                                float* d = dm + (size_t) (row0 + r) * geo.n_embd + rbase + 32 * wm + 16 * mt + hi;
+#pragma unroll
+                                for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
+#endif
+                            }
                         }
                     }
             }
@@ -4403,12 +4509,18 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
     ck(cudaGetLastError(), "quantize_act_native");
 }
 
+void scatter_row_weights(const int32_t* slot, const float* w_in, float* row_w, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    scatter_row_weights_kernel<<<blocks(n_rows, 256), 256, 0, (cudaStream_t) stream>>>(slot, w_in, row_w, n_rows);
+    ck(cudaGetLastError(), "scatter_row_weights");
+}
+
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
+    if (b.scatter_acc == nullptr && strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
         ck(cudaGetLastError(), "experts_native (hip_prefill_kq)");
         return;
     }
@@ -4435,7 +4547,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0;
         const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
 #endif
-        if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
+        if (d.w12 && b.scatter_acc == nullptr && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
             std::exit(1);
         }
@@ -4499,8 +4611,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
 #undef STRATA_NW_GU
 #define STRATA_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
-        if (f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s);
-        else if ((f16 && f16_d(g.d_type)) || f16_q8d) {
+        if (b.scatter_acc == nullptr && f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s);
+        else if (b.scatter_acc == nullptr && ((f16 && f16_d(g.d_type)) || f16_q8d)) {
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
@@ -4519,6 +4631,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         WideBatch w;
         w.e0 = b.e0;
         w.e1 = b.e1;
+        w.scatter_acc = b.scatter_acc;
+        w.scatter_tok = b.scatter_tok;
+        w.scatter_w = b.scatter_w;
         std::copy(b.blob, b.blob + (b.e1 - b.e0), w.blob);
         experts_native(w, g, n_expert, n, scratch, xa, src, ha, dm, stream);
         return;
@@ -4664,6 +4779,9 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             Batch sub_b;
             sub_b.e0 = e0;
             sub_b.e1 = (std::min)(b.e1, e0 + kMaxBatch);
+            sub_b.scatter_acc = b.scatter_acc;
+            sub_b.scatter_tok = b.scatter_tok;
+            sub_b.scatter_w = b.scatter_w;
             std::copy(b.blob + (sub_b.e0 - b.e0), b.blob + (sub_b.e1 - b.e0), sub_b.blob);
             experts_native(sub_b, g, n_expert, n, scratch, xa, src, ha, dm, stream);
         }
@@ -5245,11 +5363,20 @@ __device__ __forceinline__ void imma2_gu_epilogue(float (&acc)[kImmaMT][2][4], u
     }
 }
 
+__device__ __forceinline__ void imma2_red_add_f32(float* addr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
 // Shared epilogue for ALL 2-pass IMMA MoE Down kernels: writes dm[(r0 + j) * n_embd + row0 + col]
-// (keeps F01's m.Dm contract completely intact!).
+// or direct-scatter-adds weighted rows into scatter_acc[tok * n_embd + col] (F01 + F04 unified!).
 __device__ __forceinline__ void imma2_down_epilogue(float (&acc)[kImmaMT][2][4], uint8_t* smem_base,
                                                     bool split_k, int n, int r0, int row0, int n_embd,
-                                                    float* dm) {
+                                                    float* dm, float* scatter_acc,
+                                                    const int32_t* scatter_tok, const float* scatter_w) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -5281,13 +5408,25 @@ __device__ __forceinline__ void imma2_down_epilogue(float (&acc)[kImmaMT][2][4],
         }
         __syncthreads();
         for (int j = warp; j < n; j += (kImmaThreads / 32)) {
-            float* dst = dm + static_cast<size_t>(r0 + j) * n_embd + row0;
             const float* src0 = s_o + j * kOSt;
             const float* src1 = s_o + (32 + j) * kOSt;
+            if (scatter_acc != nullptr) {
+                const int32_t tok = __ldg(scatter_tok + (r0 + j));
+                const float w = __ldg(scatter_w + (r0 + j));
+                float* dst = scatter_acc + static_cast<size_t>(tok) * n_embd + row0;
 #pragma unroll
-            for (int off = 0; off < kImmaBN; off += 32) {
-                if (row0 + off + lane < n_embd) {
-                    dst[off + lane] = src0[off + lane] + src1[off + lane];
+                for (int off = 0; off < kImmaBN; off += 32) {
+                    if (row0 + off + lane < n_embd) {
+                        imma2_red_add_f32(dst + off + lane, (src0[off + lane] + src1[off + lane]) * w);
+                    }
+                }
+            } else {
+                float* dst = dm + static_cast<size_t>(r0 + j) * n_embd + row0;
+#pragma unroll
+                for (int off = 0; off < kImmaBN; off += 32) {
+                    if (row0 + off + lane < n_embd) {
+                        dst[off + lane] = src0[off + lane] + src1[off + lane];
+                    }
                 }
             }
         }
@@ -5297,17 +5436,40 @@ __device__ __forceinline__ void imma2_down_epilogue(float (&acc)[kImmaMT][2][4],
         for (int mt = 0; mt < kImmaMT; ++mt) {
             const int ta = tok_base + mt * 16 + group;
             const int tb = ta + 8;
+            if (scatter_acc != nullptr) {
+                const int32_t tok_a = (ta < n) ? __ldg(scatter_tok + (r0 + ta)) : 0;
+                const float w_a = (ta < n) ? __ldg(scatter_w + (r0 + ta)) : 0.0f;
+                const int32_t tok_b = (tb < n) ? __ldg(scatter_tok + (r0 + tb)) : 0;
+                const float w_b = (tb < n) ? __ldg(scatter_w + (r0 + tb)) : 0.0f;
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int col = row0 + wn * 16 + r * 8 + 2 * tig;
-                if (col < n_embd) {
-                    if (ta < n) {
-                        *reinterpret_cast<float2*>(dm + static_cast<size_t>(r0 + ta) * n_embd + col) =
-                            make_float2(acc[mt][r][0], acc[mt][r][1]);
+                for (int r = 0; r < 2; ++r) {
+                    const int col = row0 + wn * 16 + r * 8 + 2 * tig;
+                    if (col < n_embd) {
+                        if (ta < n) {
+                            float* da = scatter_acc + static_cast<size_t>(tok_a) * n_embd + col;
+                            imma2_red_add_f32(da + 0, acc[mt][r][0] * w_a);
+                            imma2_red_add_f32(da + 1, acc[mt][r][1] * w_a);
+                        }
+                        if (tb < n) {
+                            float* db = scatter_acc + static_cast<size_t>(tok_b) * n_embd + col;
+                            imma2_red_add_f32(db + 0, acc[mt][r][2] * w_b);
+                            imma2_red_add_f32(db + 1, acc[mt][r][3] * w_b);
+                        }
                     }
-                    if (tb < n) {
-                        *reinterpret_cast<float2*>(dm + static_cast<size_t>(r0 + tb) * n_embd + col) =
-                            make_float2(acc[mt][r][2], acc[mt][r][3]);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int col = row0 + wn * 16 + r * 8 + 2 * tig;
+                    if (col < n_embd) {
+                        if (ta < n) {
+                            *reinterpret_cast<float2*>(dm + static_cast<size_t>(r0 + ta) * n_embd + col) =
+                                make_float2(acc[mt][r][0], acc[mt][r][1]);
+                        }
+                        if (tb < n) {
+                            *reinterpret_cast<float2*>(dm + static_cast<size_t>(r0 + tb) * n_embd + col) =
+                                make_float2(acc[mt][r][2], acc[mt][r][3]);
+                        }
                     }
                 }
             }
@@ -5998,7 +6160,8 @@ k_moe_imma_gen(fused::Batch b, fused::NativeGeom geom, ImmaTables tb,
         if constexpr (IS_GU) {
             imma2_gu_epilogue<HAS_LORA>(acc, smem_base, split_k, n, r0, row0, geom.n_ff, e, ha_bytes, lora_p);
         } else {
-            imma2_down_epilogue(acc, smem_base, split_k, n, r0, row0, geom.n_embd, dm);
+            imma2_down_epilogue(acc, smem_base, split_k, n, r0, row0, geom.n_embd, dm,
+                                b.scatter_acc, b.scatter_tok, b.scatter_w);
         }
         if (ti + static_cast<int>(gridDim.y) < t1_idx) __syncthreads();
     }
@@ -6639,6 +6802,9 @@ void experts_native(const fused::WideBatch& b, const fused::NativeGeom& g, int n
         fused::Batch sub_b;
         sub_b.e0 = e0;
         sub_b.e1 = (std::min)(b.e1, e0 + fused::kMaxBatch);
+        sub_b.scatter_acc = b.scatter_acc;
+        sub_b.scatter_tok = b.scatter_tok;
+        sub_b.scatter_w = b.scatter_w;
         std::copy(b.blob + (sub_b.e0 - b.e0), b.blob + (sub_b.e1 - b.e0), sub_b.blob);
         experts_native(sub_b, g, n_expert, n, scratch, xa, src, ha, dm, stream, lora_opaque);
     }

@@ -1720,6 +1720,14 @@ exl3_prefill_gu_swiglu_bm64_kernel(Exl3PrefillBatch b,
 #endif
 }
 
+__device__ __forceinline__ void exl3_pf_red_add_f32(float* addr, float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 1c (Pillar F05): Fused Grouped EXL3 Gate + Up + SwiGLU/GeGLU
 //   BN = 256, BM = 64, 512 threads (16 warps, 16 cols/warp = 256 cols/CTA, 1 CTA/SM)!
@@ -2079,7 +2087,7 @@ exl3_prefill_gu_swiglu_bn256_kernel(Exl3PrefillBatch b,
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: Fused Grouped EXL3 Down Projection (FP16 H -> FP32 Dm)
+// Kernel 2: Fused Grouped EXL3 Down Projection (FP16 H -> FP32 Dm or Direct ScatterAdd)
 //   256 threads (8 warps), BM = 64 rows/CTA, exact 32.0 KiB SMEM -> 3 CTAs/SM on sm_89/sm_120!
 //   Pure cp.async on BOTH fused (16B cp.async.cg) and LoRA unrotated (8B cp.async.ca) paths!
 // ---------------------------------------------------------------------------
@@ -2314,10 +2322,24 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
                     const float4 y4 = *reinterpret_cast<const float4*>(&sm.ep[r_loc][k0]);
                     float y0 = y4.x, y1 = y4.y, y2 = y4.z, y3 = y4.w;
                     exl3_pf_warp_fwht_128_contig(y0, y1, y2, y3, lane);
-                    float* dst = dm_f32_out +
-                        static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_embd) + n_base + k0;
-                    *reinterpret_cast<float4*>(dst) =
-                        make_float4(y0 * sv01.x, y1 * sv01.y, y2 * sv23.x, y3 * sv23.y);
+                    const float o0 = y0 * sv01.x;
+                    const float o1 = y1 * sv01.y;
+                    const float o2 = y2 * sv23.x;
+                    const float o3 = y3 * sv23.y;
+                    if (b.scatter_acc != nullptr) {
+                        const int32_t tok = __ldg(b.scatter_tok + (row0 + r_abs));
+                        const float w = __ldg(b.scatter_w + (row0 + r_abs));
+                        float* dst = b.scatter_acc +
+                            static_cast<size_t>(tok) * static_cast<size_t>(n_embd) + n_base + k0;
+                        exl3_pf_red_add_f32(dst + 0, o0 * w);
+                        exl3_pf_red_add_f32(dst + 1, o1 * w);
+                        exl3_pf_red_add_f32(dst + 2, o2 * w);
+                        exl3_pf_red_add_f32(dst + 3, o3 * w);
+                    } else {
+                        float* dst = dm_f32_out +
+                            static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_embd) + n_base + k0;
+                        *reinterpret_cast<float4*>(dst) = make_float4(o0, o1, o2, o3);
+                    }
                 }
             }
         };

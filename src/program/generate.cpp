@@ -14178,11 +14178,13 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (lm_arch_ok && lm_layers_ok && nonres_lm >= (2ull << 30)) {
+                if (lm_arch_ok && lm_layers_ok && nonres_lm >= (1ull << 30)) {
                     const int64_t k_cap = (std::min)(xcache.slots(), (std::max<int64_t>)(0, lend_slots(target_cap)));
                     const uint64_t nonres_with_cap = nonres_lm + bytes_from_slots(k_cap);
-                    // Match prefill.cpp lm_prepare threshold (>= 2 GiB non-resident and >= 0.75 MiB/tok at m.T).
-                    if (nonres_with_cap >= (uint64_t) target_cap * (3ull << 18)) {
+                    // Match prefill.cpp lm_prepare threshold (>= 1 GiB non-resident and >= 0.25 MiB/tok at m.T).
+                    // Keeping m.T=8192 here lets Layer-Major's elastic Pool 3 borrow only what each long prompt needs
+                    // (0 extra slots for short prompts, 1-pass S=L up to 150K on both UD-Q4_K_M and EXL3-16.5G).
+                    if (nonres_with_cap >= (uint64_t) target_cap * (1ull << 18)) {
                         cap_for_lm = true;
                     }
                 }

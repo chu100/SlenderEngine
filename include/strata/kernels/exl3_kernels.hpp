@@ -156,6 +156,11 @@ struct Exl3PrefillBatch {
     int e1 = 0;
     bool keep_unrotated_h = false;   ///< Keep unrotated h_f16 (required when MoE-Down LoRA reads h_f16)
     const uint8_t* blob[kExl3PrefillMaxBatch] = {};
+    // Optional F01 direct weighted-scatter-add: when scatter_acc != nullptr, Down GEMM epilogue accumulates
+    // `val * scatter_w[row]` directly into `scatter_acc[scatter_tok[row] * n_embd + col]` (bypasses dm_f32).
+    float* scatter_acc = nullptr;
+    const int32_t* scatter_tok = nullptr;
+    const float* scatter_w = nullptr;
 };
 static_assert(sizeof(Exl3PrefillBatch) <= 3800, "Exl3PrefillBatch must fit inside CUDA kernel params");
 
