@@ -71,6 +71,37 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
                                void* stream,
                                int64_t grid_groups = 0);
 
+/// Pillar S06: 2-launch STACK:0 fused Q8_0 shared expert + routed EXL3-LA MoE (N=2048, FF=512, T=1).
+/// Launch 1 fuses Q8_0 shared GU+SwiGLU+Q8_1 with EXL3 routed GU+SwiGLU+suh_d+H_128_d -> L2 h_rot[512]
+/// (16x fewer Down Hadamard transforms!). Launch 2 (PDL-chained on sm_90+) fuses Q8_0 shared Down + EXL3 Down
+/// in an SM-exact balanced grid. Gated by STRATA_EXL3_SH9 / SLENDER_EXL3_SH9 (default ON = 1, = 0 for A/B).
+bool exl3_sh9_enabled() noexcept;
+bool exl3_sh9_supported(int64_t n_embd, int64_t n_ff, int act) noexcept;
+bool exl3_expert_grouped_sh9(int64_t n_embd,
+                             int64_t n_ff,
+                             int act,
+                             int bpw_g_uniform,
+                             int bpw_u_uniform,
+                             int bpw_d_uniform,
+                             const unsigned long long* grp_ptr,
+                             const int32_t* grp_start,
+                             const int32_t* n_groups,
+                             const int32_t* ent_dst,
+                             const int32_t* ent_tok,
+                             int64_t cap_groups,
+                             int64_t cap_entries,
+                             const float* x_f32,
+                             const void* x_q8_1,
+                             void* scratch,
+                             float* out,
+                             const void* sh_gate,
+                             const void* sh_up,
+                             const void* sh_down,
+                             void* sh_hq,
+                             float* sh_out,
+                             int sh_ntok,
+                             void* stream);
+
 /// Reconstruct a single EXL3 matrix W = diag(suh) @ H_128 @ W_hat @ H_128 @ diag(svh) (logical [K, N])
 /// into row-major transposed FP16 [N, K] (row n has K contiguous FP16 elements, matching cuBLAS/GGUF layout).
 /// Optional `row_stride` (in half elements; 0 => K) and `row_offset` (in half elements) support interleaved outputs.

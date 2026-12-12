@@ -6,6 +6,7 @@
 //   - Fused 2D H_128 FP16 reconstruction kernel (warp-FWHT, only 2 __syncthreads per 128x128 block).
 #include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/exl3_la.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/slender_env.hpp"
 
@@ -3280,6 +3281,491 @@ exl3_down_t1_la_kernel(const unsigned long long* grp_ptr_,
 #endif
 }
 
+
+// ---------------------------------------------------------------------------
+// Pillar S06: 2-Launch STACK:0 Fused `exl3_sh9` (Q8_0 Shared Expert + 8 EXL3-LA Routed Experts)
+//   - Launch 1 (`exl3_sh9_gu_kernel`, 512t, 2 CTAs/SM, 8.5 KiB SMEM):
+//       1:1 fast-shared backfill grid = 16 Q8_0 shared CTAs [0..15] + 8*cap_groups EXL3-LA GU CTAs [16..].
+//       Each routed CTA runs full 2-way intra-CTA split-K (kh=0 on kc 0..7, kh=1 on kc 8..15 -> 1,024 warps
+//       in flight, 0-ULP bitwise identical to exl3_gu_t1_la_kernel<INTRA_SPLITK=true>). Fast shared CTAs
+//       finish in ~10 us and immediately backfill any tail routed CTAs with zero wave tail.
+//   - Launch 2 (`exl3_sh9_down_kernel`, 256t, 4 CTAs/SM, 2.5 KiB SMEM, PDL-chained on sm_90+):
+//       1:1 fast-shared backfill grid = 64 Q8_0 shared Down CTAs [0..63] + 16*cap_groups EXL3-LA Down CTAs [64..].
+//       Disjoint branch return (`if (bid < sh_ctas) { ... return; }`) keeps Q8_0 and EXL3 register live ranges
+//       100% disjoint -> REG <= 64, STACK:0 LOCAL:0 across all specializations!
+// ---------------------------------------------------------------------------
+struct alignas(2) Exl3ShQ80Block {
+    uint16_t d;
+    int8_t qs[32];
+};
+struct alignas(4) Exl3ShQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Exl3ShQ80Block) == 34, "Exl3ShQ80Block size");
+static_assert(sizeof(Exl3ShQ81Block) == 36, "Exl3ShQ81Block size");
+
+struct Exl3ShQ80ChunkRaw { uint32_t wa, wb, w_tail; };
+
+__device__ __forceinline__ uint32_t exl3_sh_ldg_ef_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("{ .reg .b64 _pol; createpolicy.fractional.L2::evict_first.b64 _pol, 1.0; "
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], _pol; }"
+        : "=r"(r) : "l"(p));
+    return r;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ Exl3ShQ80ChunkRaw exl3_sh_q80_load_chunk(const Exl3ShQ80Block* __restrict__ chunk_ptr, int lane) {
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(chunk_ptr);
+    const int b = lane >> 2;
+    const int p = lane & 3;
+    const int qs_w = (34 * b + 2 + 8 * p) >> 2;
+    Exl3ShQ80ChunkRaw r;
+    r.wa = exl3_sh_ldg_ef_u32(p32 + qs_w);
+    r.wb = exl3_sh_ldg_ef_u32(p32 + qs_w + 1);
+    r.w_tail = ((lane & 7) == 3) ? exl3_sh_ldg_ef_u32(p32 + qs_w + 2) : 0u;
+    return r;
+}
+
+__device__ __forceinline__ void exl3_sh_q80_decode_chunk(
+    const Exl3ShQ80ChunkRaw& raw, int lane, int& v0, int& v1, float& d0) {
+    const int b = lane >> 2;
+    const int p = lane & 3;
+    const uint32_t wa_next = __shfl_down_sync(0xFFFFFFFFu, raw.wa, 1);
+    const uint32_t wc = (p == 3) ? raw.w_tail : wa_next;
+    const uint32_t d_src = (p == 0) ? raw.wa : raw.w_tail;
+    const uint32_t wd = __shfl_sync(0xFFFFFFFFu, d_src, 4 * b - (b & 1));
+    const uint16_t d_bits = (b & 1) ? static_cast<uint16_t>(wd >> 16) : static_cast<uint16_t>(wd & 0xFFFFu);
+    d0 = __half2float(__ushort_as_half(d_bits));
+    if ((b & 1) == 0) {
+        v0 = static_cast<int>(__funnelshift_r(raw.wa, raw.wb, 16u));
+        v1 = static_cast<int>(__funnelshift_r(raw.wb, wc, 16u));
+    } else {
+        v0 = static_cast<int>(raw.wa);
+        v1 = static_cast<int>(raw.wb);
+    }
+}
+
+__device__ __forceinline__ float exl3_sh_q80_apply(int q0, int q1, float dw, const Exl3ShQ81Block* __restrict__ bx, int iqs) {
+    const int* xq = reinterpret_cast<const int*>(bx->qs);
+    int sumi = 0;
+    sumi = __dp4a(q0, xq[iqs], sumi);
+    sumi = __dp4a(q1, xq[iqs + 1], sumi);
+    const float dx = __low2float(bx->ds);
+    return dw * dx * static_cast<float>(sumi);
+}
+
+__device__ __forceinline__ float exl3_sh_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float exl3_sh_fast_div(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    float r;
+    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return a / b;
+#endif
+}
+
+__device__ __forceinline__ int8_t exl3_sh_q8_1_quant_fast(float xi, float d, float amax) {
+    if (amax == 0.0f) return 0;
+    const float q = roundf(exl3_sh_fast_div(xi, d));
+    return static_cast<int8_t>(q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+}
+
+template <int BPW_GU_X2>
+__global__ void __launch_bounds__(512, 2)
+exl3_sh9_gu_kernel(const unsigned long long* grp_ptr_,
+                   const int32_t* grp_start_,
+                   const int32_t* n_groups_,
+                   const int32_t* ent_tok_,
+                   const float* x_f32_,
+                   const Exl3ShQ81Block* x_q8_1_,
+                   float* gate_out_,
+                   float* up_out_,
+                   const Exl3ShQ80Block* __restrict__ sh_gate,
+                   const Exl3ShQ80Block* __restrict__ sh_up,
+                   Exl3ShQ81Block* sh_hq_) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    pdl_wait();
+    pdl_trigger();
+
+    union SmemExl3Sh9Gu {
+        struct {
+            Exl3ShQ81Block sx[64];
+            float res[64];
+        } sh;
+        struct {
+            float xrot[2048];
+            float ep[128];
+        } rt;
+    };
+    __shared__ __align__(16) SmemExl3Sh9Gu sm;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid  = static_cast<int>(blockIdx.x);
+
+    if (bid < 16) {
+        // Disjoint Q8_0 shared expert branch (tiles 0..15): 0-ULP bit-exact to shared_expert_q8_0_gu_swiglu_q8_1_kernel<1>.
+        const float* STRATA_PDL_RESTRICT x_f32 = x_f32_;
+        const Exl3ShQ81Block* STRATA_PDL_RESTRICT x_q8_1 = x_q8_1_;
+        Exl3ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
+        constexpr int xb = 64;
+        constexpr int kWarps = 16;
+        if (x_q8_1 != nullptr) {
+            const int* src = reinterpret_cast<const int*>(x_q8_1);
+            int* dst = reinterpret_cast<int*>(sm.sh.sx);
+            for (int i = tid; i < xb * 9; i += 512) dst[i] = src[i];
+        } else {
+            for (int blk = warp; blk < xb; blk += kWarps) {
+                const float xi = x_f32[blk * 32 + lane];
+                float amax = fabsf(xi), sum = xi;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+                    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+                }
+                const float d = q8_1_finite(exl3_sh_fast_div(amax, 127.0f));
+                sm.sh.sx[blk].qs[lane] = exl3_sh_q8_1_quant_fast(xi, d, amax);
+                if (lane == 0) sm.sh.sx[blk].ds = q8_1_ds(d, sum);
+            }
+        }
+        __syncthreads();
+
+        const int r0 = bid * 32;
+        const int kbx_base = lane >> 2;
+        const int iqs = 2 * (lane & 3);
+        for (int p = 0; p < 2; ++p) {
+            const int i0 = p * 32 + warp;
+            const int i1 = i0 + 16;
+            const Exl3ShQ80Block* w0 = (i0 < 32 ? sh_gate : sh_up) + static_cast<size_t>(r0 + (i0 & 31)) * xb;
+            const Exl3ShQ80Block* w1 = (i1 < 32 ? sh_gate : sh_up) + static_cast<size_t>(r0 + (i1 & 31)) * xb;
+            float s0 = 0.0f, s1 = 0.0f;
+            Exl3ShQ80ChunkRaw cur0a = exl3_sh_q80_load_chunk(w0, lane);
+            Exl3ShQ80ChunkRaw cur1a = exl3_sh_q80_load_chunk(w1, lane);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const Exl3ShQ80ChunkRaw cur0b = exl3_sh_q80_load_chunk(w0 + 8 * w + 32, lane);
+                const Exl3ShQ80ChunkRaw cur1b = exl3_sh_q80_load_chunk(w1 + 8 * w + 32, lane);
+                const int kbx0 = 8 * w + kbx_base;
+                const int kbx1 = kbx0 + 32;
+                int q0a, q1a; float d0a;
+                exl3_sh_q80_decode_chunk(cur0a, lane, q0a, q1a, d0a);
+                float t0 = __fadd_rn(0.0f, exl3_sh_q80_apply(q0a, q1a, d0a, sm.sh.sx + kbx0, iqs));
+                int q0b, q1b; float d0b;
+                exl3_sh_q80_decode_chunk(cur1a, lane, q0b, q1b, d0b);
+                float t1 = __fadd_rn(0.0f, exl3_sh_q80_apply(q0b, q1b, d0b, sm.sh.sx + kbx0, iqs));
+                if (w + 1 < 4) {
+                    cur0a = exl3_sh_q80_load_chunk(w0 + 8 * (w + 1), lane);
+                    cur1a = exl3_sh_q80_load_chunk(w1 + 8 * (w + 1), lane);
+                }
+                exl3_sh_q80_decode_chunk(cur0b, lane, q0a, q1a, d0a);
+                t0 += exl3_sh_q80_apply(q0a, q1a, d0a, sm.sh.sx + kbx1, iqs);
+                s0 = (w == 0) ? t0 : __fadd_rn(s0, t0);
+                exl3_sh_q80_decode_chunk(cur1b, lane, q0b, q1b, d0b);
+                t1 += exl3_sh_q80_apply(q0b, q1b, d0b, sm.sh.sx + kbx1, iqs);
+                s1 = (w == 0) ? t1 : __fadd_rn(s1, t1);
+            }
+            const float a = exl3_sh_warp_sum(s0);
+            const float b = exl3_sh_warp_sum(s1);
+            if (lane == 0) { sm.sh.res[i0] = a; sm.sh.res[i1] = b; }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const float gg = sm.sh.res[lane];
+            const float uu = sm.sh.res[32 + lane];
+            const float xi = __fmul_rn(__fdividef(gg, __fadd_rn(1.0f, __expf(-gg))), uu);
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+                sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+            }
+            const float d = q8_1_finite(exl3_sh_fast_div(amax, 127.0f));
+            sh_hq[bid].qs[lane] = exl3_sh_q8_1_quant_fast(xi, d, amax);
+            if (lane == 0) sh_hq[bid].ds = q8_1_ds(d, sum);
+        }
+        return;
+    }
+
+    // Disjoint routed EXL3-LA branch (bid >= 16): 1:1 with (g, proj, n_blk), full 2-way intra-CTA split-K!
+    // 0-ULP bitwise identical to exl3_gu_t1_la_kernel<BPW_GU_X2, true>.
+    const int rt    = bid - 16;
+    const int g     = rt >> 3;
+    const int ng    = *n_groups_;
+    if (g >= ng) return;
+
+    const int proj  = (rt >> 2) & 1;
+    const int n_blk = rt & 3;
+    const int kh     = warp >> 3;
+    const int nt_loc = warp & 7;
+    const int tid_g  = lane & 3;
+
+    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            STRATA_PDL_RESTRICT ent_tok   = ent_tok_;
+    const float*              STRATA_PDL_RESTRICT x_f32     = x_f32_;
+
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+    const uint8_t cb_id   = hdr->cb_id;
+    const bool is_la      = (hdr->flags & kExl3FlagLaneAligned) != 0u;
+    const int bpw         = (BPW_GU_X2 > 0) ? BPW_GU_X2 : static_cast<int>(hdr->bpw_x2[proj]);
+    const uint32_t* mat_u32 = reinterpret_cast<const uint32_t*>(
+        blob + ((proj == 0) ? hdr->gate_off : hdr->up_off));
+    float* out_base = (proj == 0) ? gate_out_ : up_out_;
+
+    for (int e = e0; e < e1; ++e) {
+        if (e > e0) __syncthreads();
+        {
+            const float* xt = x_f32 + static_cast<size_t>(ent_tok[e]) * 2048u + (warp << 7);
+            const uint16_t* suh = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[proj]) + (warp << 7);
+            float v0 = xt[lane]      * exl3_f16_load(suh + lane);
+            float v1 = xt[lane + 32] * exl3_f16_load(suh + lane + 32);
+            float v2 = xt[lane + 64] * exl3_f16_load(suh + lane + 64);
+            float v3 = xt[lane + 96] * exl3_f16_load(suh + lane + 96);
+            exl3_warp_fwht_128(v0, v1, v2, v3, lane);
+            const int loc_off = warp << 7;
+            sm.rt.xrot[loc_off + lane]      = v0;
+            sm.rt.xrot[loc_off + lane + 32] = v1;
+            sm.rt.xrot[loc_off + lane + 64] = v2;
+            sm.rt.xrot[loc_off + lane + 96] = v3;
+        }
+        __syncthreads();
+
+        float acc_l = 0.0f, acc_r = 0.0f;
+        const float2* xrot_f2 = reinterpret_cast<const float2*>(sm.rt.xrot) + (kh << 9);
+        if (is_la) {
+            const uint32_t* unit_p = mat_u32 + exl3_la_unit_u32_offset(n_blk, kh << 3, nt_loc, 16, bpw);
+            exl3_t1_la_kloop_dispatch<BPW_GU_X2>(
+                xrot_f2, unit_p, 8, bpw, cb_id, lane, tid_g, acc_l, acc_r);
+        } else {
+            const int words = 4 * bpw;
+            const size_t tile_step = 32u * static_cast<size_t>(words);
+            const uint32_t* tp = mat_u32 +
+                (static_cast<size_t>(kh << 6) * 32u + static_cast<size_t>((n_blk << 3) + nt_loc)) *
+                static_cast<size_t>(words);
+            exl3_t1_simt_kloop_generic(
+                xrot_f2, tp, tile_step, 64, bpw, cb_id, lane, tid_g, acc_l, acc_r);
+        }
+
+        acc_l += __shfl_xor_sync(0xFFFFFFFFu, acc_l, 1);
+        acc_l += __shfl_xor_sync(0xFFFFFFFFu, acc_l, 2);
+        acc_r += __shfl_xor_sync(0xFFFFFFFFu, acc_r, 1);
+        acc_r += __shfl_xor_sync(0xFFFFFFFFu, acc_r, 2);
+
+        const int cb = (nt_loc << 4) + (lane >> 2);
+        if (kh == 0 && tid_g == 0) {
+            sm.rt.ep[cb]     = acc_l;
+            sm.rt.ep[cb + 8] = acc_r;
+        }
+        __syncthreads();
+        if (kh == 1 && tid_g == 0) {
+            sm.rt.ep[cb]     += acc_l;
+            sm.rt.ep[cb + 8] += acc_r;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int n_base = n_blk << 7;
+            const uint16_t* svh = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[proj]) + n_base;
+            float v0 = sm.rt.ep[lane];
+            float v1 = sm.rt.ep[lane + 32];
+            float v2 = sm.rt.ep[lane + 64];
+            float v3 = sm.rt.ep[lane + 96];
+            exl3_warp_fwht_128(v0, v1, v2, v3, lane);
+            float* dst = out_base + static_cast<size_t>(e) * 512u + n_base;
+            dst[lane]      = v0 * exl3_f16_load(svh + lane);
+            dst[lane + 32] = v1 * exl3_f16_load(svh + lane + 32);
+            dst[lane + 64] = v2 * exl3_f16_load(svh + lane + 64);
+            dst[lane + 96] = v3 * exl3_f16_load(svh + lane + 96);
+        }
+    }
+#else
+    (void) grp_ptr_; (void) grp_start_; (void) n_groups_; (void) ent_tok_;
+    (void) x_f32_; (void) x_q8_1_; (void) gate_out_; (void) up_out_;
+    (void) sh_gate; (void) sh_up; (void) sh_hq_;
+#endif
+}
+
+template <int BPW_D_X2>
+__global__ void __launch_bounds__(256, 4)
+exl3_sh9_down_kernel(const unsigned long long* grp_ptr_,
+                     const int32_t* grp_start_,
+                     const int32_t* n_groups_,
+                     const int32_t* ent_dst_,
+                     const float* gate_in_,
+                     const float* up_in_,
+                     float* out_,
+                     const Exl3ShQ80Block* __restrict__ sh_down,
+                     const Exl3ShQ81Block* sh_hq_,
+                     float* sh_out_) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    pdl_wait();
+    pdl_trigger();
+
+    union SmemExl3Sh9Dn {
+        Exl3ShQ81Block s_hq[16];
+        struct {
+            float xrot[512];
+            float ep[128];
+        } rt;
+    };
+    __shared__ __align__(16) SmemExl3Sh9Dn sm;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid  = static_cast<int>(blockIdx.x);
+
+    if (bid < 64) {
+        // Disjoint Q8_0 shared expert Down branch (tiles 0..63): 0-ULP bit-exact to shared_expert_q8_0_down_kernel<1>.
+        const Exl3ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
+        float* STRATA_PDL_RESTRICT sh_out = sh_out_;
+        {
+            const int* src = reinterpret_cast<const int*>(sh_hq);
+            int* dst = reinterpret_cast<int*>(sm.s_hq);
+            if (tid < 16 * 9) dst[tid] = src[tid];
+        }
+        __syncthreads();
+
+        const int kbx0 = lane >> 2;
+        const int kbx1 = kbx0 + 8;
+        const int iqs  = 2 * (lane & 3);
+        for (int p = 0; p < 2; ++p) {
+            const int r0 = bid * 32 + p * 16 + warp;
+            const int r1 = r0 + 8;
+            const Exl3ShQ80Block* w0 = sh_down + static_cast<size_t>(r0) * 16u;
+            const Exl3ShQ80Block* w1 = sh_down + static_cast<size_t>(r1) * 16u;
+            const Exl3ShQ80ChunkRaw c0a = exl3_sh_q80_load_chunk(w0, lane);
+            const Exl3ShQ80ChunkRaw c0b = exl3_sh_q80_load_chunk(w0 + 8, lane);
+            const Exl3ShQ80ChunkRaw c1a = exl3_sh_q80_load_chunk(w1, lane);
+            const Exl3ShQ80ChunkRaw c1b = exl3_sh_q80_load_chunk(w1 + 8, lane);
+            int q0, q1; float d0;
+            exl3_sh_q80_decode_chunk(c0a, lane, q0, q1, d0);
+            float s0 = __fadd_rn(0.0f, exl3_sh_q80_apply(q0, q1, d0, sm.s_hq + kbx0, iqs));
+            exl3_sh_q80_decode_chunk(c1a, lane, q0, q1, d0);
+            float s1 = __fadd_rn(0.0f, exl3_sh_q80_apply(q0, q1, d0, sm.s_hq + kbx0, iqs));
+            exl3_sh_q80_decode_chunk(c0b, lane, q0, q1, d0);
+            s0 = __fadd_rn(s0, __fadd_rn(0.0f, exl3_sh_q80_apply(q0, q1, d0, sm.s_hq + kbx1, iqs)));
+            exl3_sh_q80_decode_chunk(c1b, lane, q0, q1, d0);
+            s1 = __fadd_rn(s1, __fadd_rn(0.0f, exl3_sh_q80_apply(q0, q1, d0, sm.s_hq + kbx1, iqs)));
+            const float a = exl3_sh_warp_sum(s0);
+            const float b = exl3_sh_warp_sum(s1);
+            if (lane == 0) {
+                sh_out[r0] = a;
+                sh_out[r1] = b;
+            }
+        }
+        return;
+    }
+
+    // Disjoint routed EXL3-LA Down branch (bid >= 64): 1:1 with (g, n_blk), 0-ULP identical to exl3_down_t1_la_kernel.
+    const int rt    = bid - 64;
+    const int g     = rt >> 4;
+    const int ng    = *n_groups_;
+    if (g >= ng) return;
+
+    const int n_blk = rt & 15;
+    const int tid_g = lane & 3;
+
+    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            STRATA_PDL_RESTRICT ent_dst   = ent_dst_;
+    const float*              STRATA_PDL_RESTRICT gate_in   = gate_in_;
+    const float*              STRATA_PDL_RESTRICT up_in     = up_in_;
+    float*                    STRATA_PDL_RESTRICT out       = out_;
+
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+    const uint8_t cb_id      = hdr->cb_id;
+    const bool is_la         = (hdr->flags & kExl3FlagLaneAligned) != 0u;
+    const int bpw_d          = (BPW_D_X2 > 0) ? BPW_D_X2 : static_cast<int>(hdr->bpw_x2[2]);
+    const uint32_t* down_u32 = reinterpret_cast<const uint32_t*>(blob + hdr->down_off);
+
+    for (int e = e0; e < e1; ++e) {
+        if (e > e0) __syncthreads();
+        if (warp < 4) {
+            const int k_off = warp << 7;
+            const size_t h_off = static_cast<size_t>(e) * 512u + static_cast<size_t>(k_off);
+            const float* gt = gate_in + h_off;
+            const float* ut = up_in   + h_off;
+            const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]) + k_off;
+            float v0 = exl3_apply_act(gt[lane],      ut[lane],      0) * exl3_f16_load(suh_d + lane);
+            float v1 = exl3_apply_act(gt[lane + 32], ut[lane + 32], 0) * exl3_f16_load(suh_d + lane + 32);
+            float v2 = exl3_apply_act(gt[lane + 64], ut[lane + 64], 0) * exl3_f16_load(suh_d + lane + 64);
+            float v3 = exl3_apply_act(gt[lane + 96], ut[lane + 96], 0) * exl3_f16_load(suh_d + lane + 96);
+            exl3_warp_fwht_128(v0, v1, v2, v3, lane);
+            sm.rt.xrot[k_off + lane]      = v0;
+            sm.rt.xrot[k_off + lane + 32] = v1;
+            sm.rt.xrot[k_off + lane + 64] = v2;
+            sm.rt.xrot[k_off + lane + 96] = v3;
+        }
+        __syncthreads();
+
+        float acc_l = 0.0f, acc_r = 0.0f;
+        const float2* xrot_f2 = reinterpret_cast<const float2*>(sm.rt.xrot);
+        if (is_la) {
+            const uint32_t* unit_p = down_u32 + exl3_la_unit_u32_offset(n_blk, 0, warp, 4, bpw_d);
+            exl3_t1_la_kloop_dispatch<BPW_D_X2>(
+                xrot_f2, unit_p, 4, bpw_d, cb_id, lane, tid_g, acc_l, acc_r);
+        } else {
+            const int words_d = 4 * bpw_d;
+            const size_t tile_step = 128u * static_cast<size_t>(words_d);
+            const uint32_t* tp = down_u32 + static_cast<size_t>((n_blk << 3) + warp) * static_cast<size_t>(words_d);
+            exl3_t1_simt_kloop_generic(
+                xrot_f2, tp, tile_step, 32, bpw_d, cb_id, lane, tid_g, acc_l, acc_r);
+        }
+
+        acc_l += __shfl_xor_sync(0xFFFFFFFFu, acc_l, 1);
+        acc_l += __shfl_xor_sync(0xFFFFFFFFu, acc_l, 2);
+        acc_r += __shfl_xor_sync(0xFFFFFFFFu, acc_r, 1);
+        acc_r += __shfl_xor_sync(0xFFFFFFFFu, acc_r, 2);
+
+        if (tid_g == 0) {
+            const int cb = (warp << 4) + (lane >> 2);
+            sm.rt.ep[cb]     = acc_l;
+            sm.rt.ep[cb + 8] = acc_r;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int n_base = n_blk << 7;
+            const uint16_t* svh_d = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[2]) + n_base;
+            float v0 = sm.rt.ep[lane];
+            float v1 = sm.rt.ep[lane + 32];
+            float v2 = sm.rt.ep[lane + 64];
+            float v3 = sm.rt.ep[lane + 96];
+            exl3_warp_fwht_128(v0, v1, v2, v3, lane);
+            float* dst = out + static_cast<size_t>(ent_dst[e]) * 2048u + n_base;
+            dst[lane]      = v0 * exl3_f16_load(svh_d + lane);
+            dst[lane + 32] = v1 * exl3_f16_load(svh_d + lane + 32);
+            dst[lane + 64] = v2 * exl3_f16_load(svh_d + lane + 64);
+            dst[lane + 96] = v3 * exl3_f16_load(svh_d + lane + 96);
+        }
+    }
+#else
+    (void) grp_ptr_; (void) grp_start_; (void) n_groups_; (void) ent_dst_;
+    (void) gate_in_; (void) up_in_; (void) out_; (void) sh_down; (void) sh_hq_; (void) sh_out_;
+#endif
+}
+
 #else  // defined(__HIPCC__)
 // ---------------------------------------------------------------------------
 // AMD RDNA2 (gfx1030/gfx1032) Native HIP Wave32 Path
@@ -4954,6 +5440,63 @@ void launch_exl3_down_t1(int bpw_d_x2,
     launch_pdl(exl3_down_t1_kernel<0>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, n_embd, n_ff, act, split_k, stride_f_floats, out);
 }
 
+void launch_exl3_sh9_gu(int bpw_gu_x2,
+                        dim3 grid, cudaStream_t s,
+                        const unsigned long long* grp_ptr,
+                        const int32_t* grp_start,
+                        const int32_t* n_groups,
+                        const int32_t* ent_tok,
+                        const float* x_f32,
+                        const Exl3ShQ81Block* x_q8_1,
+                        float* gate_out,
+                        float* up_out,
+                        const Exl3ShQ80Block* sh_gate,
+                        const Exl3ShQ80Block* sh_up,
+                        Exl3ShQ81Block* sh_hq) {
+    const dim3 block(512u);
+    switch (bpw_gu_x2) {
+        case 3:  launch_pdl(exl3_sh9_gu_kernel<3>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 4:  launch_pdl(exl3_sh9_gu_kernel<4>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 5:  launch_pdl(exl3_sh9_gu_kernel<5>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 6:  launch_pdl(exl3_sh9_gu_kernel<6>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 7:  launch_pdl(exl3_sh9_gu_kernel<7>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 8:  launch_pdl(exl3_sh9_gu_kernel<8>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 9:  launch_pdl(exl3_sh9_gu_kernel<9>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 10: launch_pdl(exl3_sh9_gu_kernel<10>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        case 12: launch_pdl(exl3_sh9_gu_kernel<12>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq); return;
+        default: break;
+    }
+    launch_pdl(exl3_sh9_gu_kernel<0>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_tok, x_f32, x_q8_1, gate_out, up_out, sh_gate, sh_up, sh_hq);
+}
+
+void launch_exl3_sh9_down(int bpw_d_x2,
+                          dim3 grid, cudaStream_t s,
+                          const unsigned long long* grp_ptr,
+                          const int32_t* grp_start,
+                          const int32_t* n_groups,
+                          const int32_t* ent_dst,
+                          const float* gate_in,
+                          const float* up_in,
+                          float* out,
+                          const Exl3ShQ80Block* sh_down,
+                          const Exl3ShQ81Block* sh_hq,
+                          float* sh_out) {
+    const dim3 block(256u);
+    switch (bpw_d_x2) {
+        case 3:  launch_pdl(exl3_sh9_down_kernel<3>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 4:  launch_pdl(exl3_sh9_down_kernel<4>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 5:  launch_pdl(exl3_sh9_down_kernel<5>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 6:  launch_pdl(exl3_sh9_down_kernel<6>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 7:  launch_pdl(exl3_sh9_down_kernel<7>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 8:  launch_pdl(exl3_sh9_down_kernel<8>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 9:  launch_pdl(exl3_sh9_down_kernel<9>,  grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 10: launch_pdl(exl3_sh9_down_kernel<10>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        case 12: launch_pdl(exl3_sh9_down_kernel<12>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out); return;
+        default: break;
+    }
+    launch_pdl(exl3_sh9_down_kernel<0>, grid, block, 0, s, grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, out, sh_down, sh_hq, sh_out);
+}
+
 void launch_exl3_gu_512(int bpw_x2,
                         dim3 grid, cudaStream_t s,
                         const unsigned long long* grp_ptr,
@@ -5921,6 +6464,106 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
                              gate_buf, up_buf, static_cast<int>(n_embd), static_cast<int>(n_ff), act, out);
         exl3_check("exl3_expert_grouped_mixed/down");
     }
+#endif
+}
+
+bool exl3_sh9_enabled() noexcept {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = slender::env_get("EXL3_SH9");
+        return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+bool exl3_sh9_supported(int64_t n_embd, int64_t n_ff, int act) noexcept {
+#if defined(__HIPCC__)
+    (void) n_embd; (void) n_ff; (void) act;
+    return false;
+#else
+    return n_embd == 2048 && n_ff == 512 && act == 0 && exl3_device_ok();
+#endif
+}
+
+bool exl3_expert_grouped_sh9(int64_t n_embd,
+                             int64_t n_ff,
+                             int act,
+                             int bpw_g_uniform,
+                             int bpw_u_uniform,
+                             int bpw_d_uniform,
+                             const unsigned long long* grp_ptr,
+                             const int32_t* grp_start,
+                             const int32_t* n_groups,
+                             const int32_t* ent_dst,
+                             const int32_t* ent_tok,
+                             int64_t cap_groups,
+                             int64_t cap_entries,
+                             const float* x_f32,
+                             const void* x_q8_1,
+                             void* scratch,
+                             float* out,
+                             const void* sh_gate,
+                             const void* sh_up,
+                             const void* sh_down,
+                             void* sh_hq,
+                             float* sh_out,
+                             int sh_ntok,
+                             void* stream) {
+#if defined(__HIPCC__)
+    (void) n_embd; (void) n_ff; (void) act;
+    (void) bpw_g_uniform; (void) bpw_u_uniform; (void) bpw_d_uniform;
+    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok;
+    (void) cap_groups; (void) cap_entries; (void) x_f32; (void) x_q8_1;
+    (void) scratch; (void) out; (void) sh_gate; (void) sh_up; (void) sh_down;
+    (void) sh_hq; (void) sh_out; (void) sh_ntok; (void) stream;
+    return false;
+#else
+    if (!exl3_sh9_supported(n_embd, n_ff, act)) return false;
+    if (sh_ntok != 1 || cap_groups < 0 || cap_entries < 0 || cap_entries > cap_groups) return false;
+    if (x_f32 == nullptr || sh_gate == nullptr || sh_up == nullptr || sh_down == nullptr ||
+        sh_hq == nullptr || sh_out == nullptr) return false;
+    if (cap_groups > 0 && (scratch == nullptr || out == nullptr || grp_ptr == nullptr ||
+                           grp_start == nullptr || n_groups == nullptr ||
+                           ent_dst == nullptr || ent_tok == nullptr)) return false;
+    if (((reinterpret_cast<uintptr_t>(sh_gate) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(sh_up)   & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(sh_down) & 3u) != 0u)) return false;
+
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int gu_bpw = (bpw_g_uniform > 0 && bpw_g_uniform == bpw_u_uniform) ? bpw_g_uniform : 0;
+    const size_t f_bytes  = static_cast<size_t>(cap_entries > 0 ? cap_entries : 1) * static_cast<size_t>(n_ff) * sizeof(float);
+    const size_t stride_f = (f_bytes + 255u) & ~static_cast<size_t>(255u);
+    float* gate_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch));
+    float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
+
+    // 1:1 fast-shared backfill grids:
+    //   Launch 1: 16 Q8_0 shared CTAs [0..15] + 8*cap_groups full 2-way split-K EXL3-LA GU CTAs [16..].
+    //   Launch 2: 64 Q8_0 shared Down CTAs [0..63] + 16*cap_groups EXL3-LA Down CTAs [64..].
+    const unsigned gu_ctas = static_cast<unsigned>(16 + cap_groups * 8);
+    const unsigned dn_ctas = static_cast<unsigned>(64 + cap_groups * 16);
+
+    const auto* xq_in = static_cast<const Exl3ShQ81Block*>(x_q8_1);
+    const auto* sg_in = static_cast<const Exl3ShQ80Block*>(sh_gate);
+    const auto* su_in = static_cast<const Exl3ShQ80Block*>(sh_up);
+    const auto* sd_in = static_cast<const Exl3ShQ80Block*>(sh_down);
+    auto* shq_buf     = static_cast<Exl3ShQ81Block*>(sh_hq);
+
+    if (g_exl3_bench_phase != 2) {
+        launch_exl3_sh9_gu(gu_bpw, dim3(gu_ctas), s,
+                           grp_ptr, grp_start, n_groups, ent_tok,
+                           x_f32, xq_in, gate_buf, up_buf, sg_in, su_in, shq_buf);
+        exl3_check("exl3_expert_grouped_sh9/gu");
+    }
+    if (g_exl3_bench_phase != 1) {
+        launch_exl3_sh9_down(bpw_d_uniform, dim3(dn_ctas), s,
+                             grp_ptr, grp_start, n_groups, ent_dst,
+                             gate_buf, up_buf, out, sd_in, shq_buf, sh_out);
+        exl3_check("exl3_expert_grouped_sh9/down");
+    }
+    return true;
 #endif
 }
 

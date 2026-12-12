@@ -111,17 +111,17 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                         const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
                         float s2[2];
                         row_dot_160_sub8<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, t, s2, s_grid);
-                        if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
+                        if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick2(s2, t) * sc;
                     } else if (n == 3) {
                         const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
                         float s3[3];
                         row_dot_160_sub8<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, t, s3, s_grid);
-                        if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
+                        if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick3(s3, t) * sc;
                     } else {
                         const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
                         float s4[4];
                         row_dot_160_sub8<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, t, s4, s_grid);
-                        if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
+                        if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick4(s4, t) * sc;
                     }
                 }
             }
@@ -152,17 +152,17 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                         const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
                         float s2[2];
                         row_dot_80_sub16<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, t, s2, s_grid);
-                        if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
+                        if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick2(s2, t) * sc;
                     } else if (n == 3) {
                         const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
                         float s3[3];
                         row_dot_80_sub16<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, t, s3, s_grid);
-                        if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
+                        if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick3(s3, t) * sc;
                     } else {
                         const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
                         float s4[4];
                         row_dot_80_sub16<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, t, s4, s_grid);
-                        if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
+                        if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick4(s4, t) * sc;
                     }
                 }
             }
@@ -206,17 +206,17 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                                 const int off2[2] = { 0, 64 };
                                 float s2[2];
                                 row_dot_k_sub16<TG, K_2048, 2, true, STAGE_GRID>(wr, s_x, off2, 2, t, s2, s_grid);
-                                if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
+                                if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick2(s2, t) * sc;
                             } else if (n == 3) {
                                 const int off3[3] = { 0, 64, 128 };
                                 float s3[3];
                                 row_dot_k_sub16<TG, K_2048, 3, true, STAGE_GRID>(wr, s_x, off3, 3, t, s3, s_grid);
-                                if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
+                                if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick3(s3, t) * sc;
                             } else {
                                 const int off4[4] = { 0, 64, 128, 192 };
                                 float s4[4];
                                 row_dot_k_sub16<TG, K_2048, 4, true, STAGE_GRID>(wr, s_x, off4, 4, t, s4, s_grid);
-                                if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
+                                if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = iq_pick4(s4, t) * sc;
                             }
                         }
                     }
@@ -267,17 +267,17 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                             const int off2[2] = { 0, xb };
                             float s2[2];
                             row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xs, off2, 2, nb, lane, s2, s_grid);
-                            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane] * sc;
+                            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick2(s2, lane) * sc;
                         } else if (n == 3) {
                             const int off3[3] = { 0, xb, 2 * xb };
                             float s3[3];
                             row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xs, off3, 3, nb, lane, s3, s_grid);
-                            if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane] * sc;
+                            if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick3(s3, lane) * sc;
                         } else {
                             const int off4[4] = { 0, xb, 2 * xb, 3 * xb };
                             float s4[4];
                             row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xs, off4, 4, nb, lane, s4, s_grid);
-                            if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane] * sc;
+                            if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick4(s4, lane) * sc;
                         }
                     }
                 }
@@ -308,17 +308,17 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
                 float s2[2];
                 row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, nb, lane, s2, s_grid);
-                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane] * sc;
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick2(s2, lane) * sc;
             } else if (n == 3) {
                 const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
                 float s3[3];
                 row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, nb, lane, s3, s_grid);
-                if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane] * sc;
+                if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick3(s3, lane) * sc;
             } else {
                 const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
                 float s4[4];
                 row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, nb, lane, s4, s_grid);
-                if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane] * sc;
+                if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = iq_pick4(s4, lane) * sc;
             }
         }
     }
@@ -460,7 +460,7 @@ template<int TG, int R, int MINB>
 #if defined(__HIPCC__)
 __global__ void __launch_bounds__(256, MINB * 2) expdec_gu_kernel(
 #else
-__global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
+__global__ void __launch_bounds__(256, (R >= 2 ? 2 : (MINB > 2 ? 2 : MINB))) expdec_gu_kernel(
 #endif
                                                                             const unsigned long long* __restrict__ grp_ptr,
                                                                             const int32_t* __restrict__ grp_start,
@@ -647,7 +647,11 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 // down (IQ4_NL: 32 sub-warps of 8 lanes; Q2_0: 16 of 16), R rows per lane, `rb` rows per block (a multiple of the
 // rows per pass; n_embd too).  The entries' h rows are contiguous in hq (entry e at e * ED_HB).
 template<int TD, int R>
+#if defined(__HIPCC__)
 __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
+__global__ void __launch_bounds__(256, (R >= 2 ? 2 : STRATA_EXPDEC_MINB)) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,
