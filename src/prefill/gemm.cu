@@ -7,7 +7,11 @@
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fp8_block_gemm.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_tc_gemm.hpp"
+#if !defined(__HIPCC__)
+#include "pf_imma_dense.cuh"
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -1923,6 +1927,29 @@ inline void launch_quantize_act_bf16_inject(const uint16_t* x_bf16, void* act_bu
 }  // namespace
 #endif
 
+int pf_imma_2pass_mode() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_PF_IMMA_2PASS");
+        if (v != nullptr && v[0] != '\0') {
+            if (std::strcmp(v, "0") == 0) return 0;
+            if (std::strcmp(v, "auto") != 0 && std::atoi(v) != 0) return 2;
+        }
+        // Auto-promote to full 100%-lossless 2-pass IMMA whenever user disables silent-lossy 1-pass Q8_1!
+        const char* q8_off = std::getenv("STRATA_PF_Q8_TC");
+        const char* kq_off = std::getenv("STRATA_MMQ_KQ");
+        if ((q8_off != nullptr && q8_off[0] == '0') || (kq_off != nullptr && kq_off[0] == '0')) return 2;
+        return 1;   // Hybrid auto default
+    }();
+    return (env_mode > 0 && imma_dense::device_supports_imma()) ? env_mode : 0;
+#endif
+}
+
+bool pf_imma_2pass_enabled() { return pf_imma_2pass_mode() > 0; }
+bool pf_imma_2pass_force_all() { return pf_imma_2pass_mode() >= 2; }
+
 bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy, int64_t ldx) {
 #if defined(__HIPCC__)
@@ -1932,16 +1959,67 @@ bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64
     if (T <= 0 || N <= 0) return true;
     const int64_t ldy_eff = ldy > 0 ? ldy : N;
     const int64_t ldx_eff = ldx > 0 ? ldx : K;
-    if (K < 256 || (K % 256) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
+    if (K < 64 || (K % 32) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
         T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy_eff > INT_MAX || ldx_eff > INT_MAX ||
         ((uintptr_t) W_q8_0 & 15u) != 0 || ((uintptr_t) X_bf16 & 7u) != 0 ||
-        scratch_ == nullptr || scratch_elems_ <= 0 ||
-        (size_t) scratch_elems_ * 2 < strata::kernels::q8tc::act_bytes(1, (int) K) ||
+        scratch_ == nullptr || scratch_elems_ <= 0) {
+        return false;
+    }
+    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+    const bool q8tc_covers = (K >= 256 && (K % 256) == 0 &&
+                              scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K) &&
+                              strata::kernels::q8tc::available());
+    // F04: 16-bit-exact 2-pass IMMA (full lossless when forced, or auto for non-256-aligned K like hc_up K=320!).
+    if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_covers)) &&
+        scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
+        invalidate_act_cache();
+        strata::kernels::Q8SoaView soa{};
+        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
+                            soa.n_in == (int) K && soa.n_out == (int) N;
+        auto run_chunk = [&](int64_t t0, int64_t chunk) {
+            const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
+            imma_dense::launch_quant_2pass<2, false>(X_bf16 + t0 * ldx_eff, act, (int) chunk, (int) K,
+                                                     (int) ldx_eff, (cudaStream_t) stream_);
+            imma_dense::Q8MultiArgs p{};
+            p.w_ptr[0] = is_soa ? static_cast<const void*>(soa.qs) : W_q8_0;
+            p.w_d[0] = is_soa ? soa.d : nullptr;
+            p.out[0] = Y + t0 * ldy_eff;
+            p.rows[0] = (int) N;
+            p.ldo[0] = (int) ldy_eff;
+            p.nt_end[0] = ((int) N + 63) / 64;
+            p.a_hi = act.a_hi;
+            p.a_lo = act.a_lo;
+            p.a_d = act.a_d;
+            p.C = (int) chunk;
+            p.cols = (int) K;
+            p.num_segs = 1;
+            if (is_soa) imma_dense::launch_q8_imma_multi<true>(p, (cudaStream_t) stream_);
+            else imma_dense::launch_q8_imma_multi<false>(p, (cudaStream_t) stream_);
+        };
+        const size_t need_all = imma_dense::act_bytes((int) T, (int) K, false);
+        if (need_all <= scratch_bytes) {
+            run_chunk(0, T);
+        } else {
+            const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float);
+            int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+            if (max_t > T) max_t = T;
+            while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, false) > scratch_bytes) --max_t;
+            if (max_t >= 128) max_t = (max_t / 128) * 128;
+            else if (max_t >= 64) max_t = (max_t / 64) * 64;
+            if (max_t < 1) max_t = 1;
+            for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+                run_chunk(t0, (T - t0 < max_t) ? (T - t0) : max_t);
+            }
+        }
+        if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        return true;
+    }
+    if (K < 256 || (K % 256) != 0 ||
+        scratch_bytes < strata::kernels::q8tc::act_bytes(1, (int) K) ||
         !strata::kernels::q8tc::available()) {
         return false;
     }
     invalidate_act_cache();
-    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
     const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
     if (need_all <= scratch_bytes) {
         launch_quantize_act_bf16(X_bf16, scratch_, (int) T, (int) K, (int) ldx_eff, stream_);
@@ -1984,16 +2062,68 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
     const int64_t ldy_inj_eff = ldy_inj > 0 ? ldy_inj : N_inj;
     const int64_t ldx_eff = ldx > 0 ? ldx : K;
     if (N <= 0 || W_inj_bf16 == nullptr || Y_inj == nullptr || N_inj < 1 || N_inj > 4 ||
-        K < 256 || (K % 256) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
+        K < 64 || (K % 32) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
         T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy_eff > INT_MAX || ldy_inj_eff > INT_MAX || ldx_eff > INT_MAX ||
         ((uintptr_t) W_q8_0 & 15u) != 0 || ((uintptr_t) X_bf16 & 7u) != 0 || ((uintptr_t) W_inj_bf16 & 7u) != 0 ||
-        scratch_ == nullptr || scratch_elems_ <= 0 ||
-        (size_t) scratch_elems_ * 2 < strata::kernels::q8tc::act_bytes(1, (int) K) ||
+        scratch_ == nullptr || scratch_elems_ <= 0) {
+        return false;
+    }
+    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+    const bool q8tc_covers = (K >= 256 && (K % 256) == 0 &&
+                              scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K) &&
+                              strata::kernels::q8tc::available());
+    // F04: 16-bit-exact 2-pass IMMA + fused 1-pass BF16 inject dot product.
+    if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_covers)) &&
+        scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
+        invalidate_act_cache();
+        strata::kernels::Q8SoaView soa{};
+        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
+                            soa.n_in == (int) K && soa.n_out == (int) N;
+        auto run_chunk = [&](int64_t t0, int64_t chunk) {
+            const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
+            imma_dense::launch_quant_2pass_bf16_inject(X_bf16 + t0 * ldx_eff, act, W_inj_bf16,
+                                                       Y_inj + t0 * ldy_inj_eff, (int) chunk, (int) N_inj, (int) K,
+                                                       (int) ldx_eff, (int) ldy_inj_eff, (cudaStream_t) stream_);
+            imma_dense::Q8MultiArgs p{};
+            p.w_ptr[0] = is_soa ? static_cast<const void*>(soa.qs) : W_q8_0;
+            p.w_d[0] = is_soa ? soa.d : nullptr;
+            p.out[0] = Y + t0 * ldy_eff;
+            p.rows[0] = (int) N;
+            p.ldo[0] = (int) ldy_eff;
+            p.nt_end[0] = ((int) N + 63) / 64;
+            p.a_hi = act.a_hi;
+            p.a_lo = act.a_lo;
+            p.a_d = act.a_d;
+            p.C = (int) chunk;
+            p.cols = (int) K;
+            p.num_segs = 1;
+            if (is_soa) imma_dense::launch_q8_imma_multi<true>(p, (cudaStream_t) stream_);
+            else imma_dense::launch_q8_imma_multi<false>(p, (cudaStream_t) stream_);
+        };
+        const size_t need_all = imma_dense::act_bytes((int) T, (int) K, false);
+        if (need_all <= scratch_bytes) {
+            run_chunk(0, T);
+        } else {
+            const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float);
+            int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+            if (max_t > T) max_t = T;
+            while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, false) > scratch_bytes) --max_t;
+            if (max_t >= 128) max_t = (max_t / 128) * 128;
+            else if (max_t >= 64) max_t = (max_t / 64) * 64;
+            if (max_t < 1) max_t = 1;
+            for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+                run_chunk(t0, (T - t0 < max_t) ? (T - t0) : max_t);
+            }
+        }
+        if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        return true;
+    }
+    if (K < 256 || (K % 256) != 0 ||
+        scratch_bytes < strata::kernels::q8tc::act_bytes(1, (int) K) ||
         !strata::kernels::q8tc::available()) {
         return false;
     }
     invalidate_act_cache();
-    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
     const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
     if (need_all <= scratch_bytes) {
         launch_quantize_act_bf16_inject(X_bf16, scratch_, W_inj_bf16, Y_inj, (int) T, (int) N_inj, (int) K,
@@ -2188,19 +2318,197 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
 #if !defined(__HIPCC__)
-    // Direct INT8 Tensor-Core GEMM for GGML Q8_0 (type 8) on CUDA sm_80+ (STRATA_PF_Q8_TC=0 opts out).
-    // Runs before the FP16 weight cache (w16_) and side_scratch_ so gemm_w16_parity stays bitwise exact and
-    // Q8_0 weights are never duplicated into FP16 cache allocations. Reuses scratch_ for quantized activations.
+    // F04: Universal sm_80+ 16-bit-exact 2-pass INT8 IMMA dense GEMM.
+    // Hybrid default (`auto`): keeps fast 1-pass IMMA for q8tc-covered shapes, auto-engages 2-pass IMMA for IQ4_XS
+    // and non-q8tc shapes; `STRATA_PF_IMMA_2PASS=1` (or `STRATA_PF_Q8_TC=0` / `STRATA_MMQ_KQ=0`) runs 2-pass everywhere.
     static const bool act_cache_env = [] {
         const char* v = std::getenv("STRATA_PF_ACT_CACHE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
-    const bool use_act_cache = act_cache_env && act_cache_enabled_;
     static const bool q8_tc_on = [] {
         const char* v = std::getenv("STRATA_PF_Q8_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
-    if (q8_tc_on && ggml_type == 8 && beta == 0.0f && (ldx == 0 || ldx == K) &&
+    static const bool kq_tc_on = [] {
+        const char* v = std::getenv("STRATA_PF_KQ_TC");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const bool use_act_cache = act_cache_env && act_cache_enabled_;
+    const bool q8tc_will_take =
+        !pf_imma_2pass_force_all() && beta == 0.0f && (ldx == 0 || ldx == K) &&
+        T >= 32 && N >= 64 && (N % 64) == 0 && K >= 256 && (K % 256) == 0 &&
+        T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
+        ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
+        scratch_ != nullptr && scratch_elems_ > 0 && strata::kernels::q8tc::available() &&
+        ((q8_tc_on && ggml_type == 8) || (kq_tc_on && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14)));
+    if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_will_take)) &&
+        beta == 0.0f && (ldx == 0 || ldx == K) &&
+        T >= 1 && N >= 1 && K >= 64 && T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
+        ((uintptr_t) X & 7u) == 0 && scratch_ != nullptr && scratch_elems_ > 0) {
+        const int64_t ldy_eff = ldy > 0 ? ldy : N;
+        const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+        if (ggml_type == 8 && (K % 32) == 0 && ((uintptr_t) W_blocks & 1u) == 0 && ldy_eff <= INT_MAX &&
+            scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
+            strata::kernels::Q8SoaView soa{};
+            const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_blocks, soa) &&
+                                soa.n_in == (int) K && soa.n_out == (int) N;
+            const size_t need_all = imma_dense::act_bytes((int) T, (int) K, false);
+            if (need_all <= scratch_bytes) {
+                const bool hit = use_act_cache && act_cache_valid_ && act_cache_is_2pass_ &&
+                                 act_cache_x_ == X && act_cache_t_ == T && act_cache_k_ == K &&
+                                 act_cache_stream_ == stream_;
+                const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) T, (int) K, false);
+                if (!hit) {
+                    imma_dense::launch_quant_2pass<1, false>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                    if (use_act_cache) {
+                        act_cache_valid_ = true;
+                        act_cache_is_2pass_ = true;
+                        act_cache_has_sum_ = false;
+                        act_cache_x_ = X;
+                        act_cache_t_ = T;
+                        act_cache_k_ = K;
+                        act_cache_stream_ = stream_;
+                    } else {
+                        invalidate_act_cache();
+                    }
+                }
+                imma_dense::Q8MultiArgs p{};
+                p.w_ptr[0] = is_soa ? static_cast<const void*>(soa.qs) : W_blocks;
+                p.w_d[0] = is_soa ? soa.d : nullptr;
+                p.out[0] = Y;
+                p.rows[0] = (int) N;
+                p.ldo[0] = (int) ldy_eff;
+                p.nt_end[0] = ((int) N + 63) / 64;
+                p.a_hi = act.a_hi;
+                p.a_lo = act.a_lo;
+                p.a_d = act.a_d;
+                p.C = (int) T;
+                p.cols = (int) K;
+                p.num_segs = 1;
+                if (is_soa) imma_dense::launch_q8_imma_multi<true>(p, (cudaStream_t) stream_);
+                else imma_dense::launch_q8_imma_multi<false>(p, (cudaStream_t) stream_);
+            } else {
+                invalidate_act_cache();
+                const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float);
+                int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                if (max_t > T) max_t = T;
+                while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, false) > scratch_bytes) --max_t;
+                if (max_t >= 128) max_t = (max_t / 128) * 128;
+                else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                if (max_t < 1) max_t = 1;
+                for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+                    const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
+                    const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
+                    imma_dense::launch_quant_2pass<1, false>(X + t0 * K, act, (int) chunk, (int) K, (int) K,
+                                                             (cudaStream_t) stream_);
+                    imma_dense::Q8MultiArgs p{};
+                    p.w_ptr[0] = is_soa ? static_cast<const void*>(soa.qs) : W_blocks;
+                    p.w_d[0] = is_soa ? soa.d : nullptr;
+                    p.out[0] = Y + t0 * ldy_eff;
+                    p.rows[0] = (int) N;
+                    p.ldo[0] = (int) ldy_eff;
+                    p.nt_end[0] = ((int) N + 63) / 64;
+                    p.a_hi = act.a_hi;
+                    p.a_lo = act.a_lo;
+                    p.a_d = act.a_d;
+                    p.C = (int) chunk;
+                    p.cols = (int) K;
+                    p.num_segs = 1;
+                    if (is_soa) imma_dense::launch_q8_imma_multi<true>(p, (cudaStream_t) stream_);
+                    else imma_dense::launch_q8_imma_multi<false>(p, (cudaStream_t) stream_);
+                }
+            }
+            if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            return;
+        }
+        const bool kq_align_ok = (ggml_type == 14) ? (((uintptr_t) W_blocks & 1u) == 0)
+                               : (ggml_type == 23) ? (((uintptr_t) W_blocks & 7u) == 0)
+                                                   : (((uintptr_t) W_blocks & 15u) == 0);
+        if (imma_dense::kq_type_supported(ggml_type) && K >= 256 && (K % 256) == 0 && kq_align_ok &&
+            ldy_eff <= INT_MAX) {
+            const bool need_sum = (ggml_type == 12 || ggml_type == 13);
+            if (scratch_bytes >= imma_dense::act_bytes(1, (int) K, need_sum)) {
+                const size_t need_all = imma_dense::act_bytes((int) T, (int) K, need_sum);
+                if (need_all <= scratch_bytes) {
+                    const bool hit = use_act_cache && act_cache_valid_ && act_cache_is_2pass_ &&
+                                     act_cache_x_ == X && act_cache_t_ == T && act_cache_k_ == K &&
+                                     act_cache_stream_ == stream_ && (!need_sum || act_cache_has_sum_);
+                    const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) T, (int) K, need_sum);
+                    if (!hit) {
+                        if (need_sum)
+                            imma_dense::launch_quant_2pass<1, true>(X, act, (int) T, (int) K, (int) K,
+                                                                    (cudaStream_t) stream_);
+                        else
+                            imma_dense::launch_quant_2pass<1, false>(X, act, (int) T, (int) K, (int) K,
+                                                                     (cudaStream_t) stream_);
+                        if (use_act_cache) {
+                            act_cache_valid_ = true;
+                            act_cache_is_2pass_ = true;
+                            act_cache_has_sum_ = need_sum;
+                            act_cache_x_ = X;
+                            act_cache_t_ = T;
+                            act_cache_k_ = K;
+                            act_cache_stream_ = stream_;
+                        } else {
+                            invalidate_act_cache();
+                        }
+                    }
+                    imma_dense::KqMultiArgs p{};
+                    p.w_ptr[0] = W_blocks;
+                    p.out[0] = Y;
+                    p.rows[0] = (int) N;
+                    p.ldo[0] = (int) ldy_eff;
+                    p.nt_end[0] = ((int) N + 63) / 64;
+                    p.a_hi = act.a_hi;
+                    p.a_lo = act.a_lo;
+                    p.a_d = act.a_d;
+                    p.a_s = act.a_s;
+                    p.C = (int) T;
+                    p.cols = (int) K;
+                    p.num_segs = 1;
+                    imma_dense::launch_kq_imma_multi(ggml_type, p, (cudaStream_t) stream_);
+                } else {
+                    invalidate_act_cache();
+                    const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float) +
+                                           (need_sum ? (size_t) (K >> 5) * sizeof(int32_t) : 0u);
+                    int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                    if (max_t > T) max_t = T;
+                    while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, need_sum) > scratch_bytes) --max_t;
+                    if (max_t >= 128) max_t = (max_t / 128) * 128;
+                    else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                    if (max_t < 1) max_t = 1;
+                    for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+                        const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
+                        const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, need_sum);
+                        if (need_sum)
+                            imma_dense::launch_quant_2pass<1, true>(X + t0 * K, act, (int) chunk, (int) K, (int) K,
+                                                                    (cudaStream_t) stream_);
+                        else
+                            imma_dense::launch_quant_2pass<1, false>(X + t0 * K, act, (int) chunk, (int) K, (int) K,
+                                                                     (cudaStream_t) stream_);
+                        imma_dense::KqMultiArgs p{};
+                        p.w_ptr[0] = W_blocks;
+                        p.out[0] = Y + t0 * ldy_eff;
+                        p.rows[0] = (int) N;
+                        p.ldo[0] = (int) ldy_eff;
+                        p.nt_end[0] = ((int) N + 63) / 64;
+                        p.a_hi = act.a_hi;
+                        p.a_lo = act.a_lo;
+                        p.a_d = act.a_d;
+                        p.a_s = act.a_s;
+                        p.C = (int) chunk;
+                        p.cols = (int) K;
+                        p.num_segs = 1;
+                        imma_dense::launch_kq_imma_multi(ggml_type, p, (cudaStream_t) stream_);
+                    }
+                }
+                if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                return;
+            }
+        }
+    }
+    // Fast 1-pass Q8_1 INT8 TC GEMM (hybrid auto default for q8tc-covered types/shapes; off when forced 2-pass).
+    if (!pf_imma_2pass_force_all() && q8_tc_on && ggml_type == 8 && beta == 0.0f && (ldx == 0 || ldx == K) &&
         T >= 1 && N >= 1 && K >= 256 && (K % 256) == 0 &&
         T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
@@ -2212,12 +2520,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
             const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
-                const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                const bool hit = use_act_cache && act_cache_valid_ && !act_cache_is_2pass_ && act_cache_x_ == X && act_cache_t_ == T &&
                                  act_cache_k_ == K && act_cache_stream_ == stream_;
                 if (!hit) {
                     strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                     if (use_act_cache) {
                         act_cache_valid_ = true;
+                        act_cache_is_2pass_ = false;
                         act_cache_has_sum_ = false;
                         act_cache_x_ = X;
                         act_cache_t_ = T;
@@ -2248,13 +2557,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             return;
         }
     }
-    // Direct zero-scratch INT8 Tensor-Core GEMM for GGML Q4_K (12), Q5_K (13), Q6_K (14) on CUDA sm_80+
-    // (STRATA_PF_KQ_TC=0 opts out; default ON). Runs before w16_ and side_scratch_ to preserve gemm_w16_parity.
-    static const bool kq_tc_on = [] {
-        const char* v = std::getenv("STRATA_PF_KQ_TC");
-        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
-    }();
-    if (kq_tc_on && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14) &&
+    if (!pf_imma_2pass_force_all() && kq_tc_on && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14) &&
         beta == 0.0f && (ldx == 0 || ldx == K) &&
         T >= 32 && N >= 64 && (N % 64) == 0 && K >= 256 && (K % 256) == 0 &&
         T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
@@ -2270,13 +2573,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
                                              : strata::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
-                const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                const bool hit = use_act_cache && act_cache_valid_ && !act_cache_is_2pass_ && act_cache_x_ == X && act_cache_t_ == T &&
                                  act_cache_k_ == K && act_cache_stream_ == stream_ && (!need_sum || act_cache_has_sum_);
                 if (!hit) {
                     if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
                     else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                     if (use_act_cache) {
                         act_cache_valid_ = true;
+                        act_cache_is_2pass_ = false;
                         act_cache_has_sum_ = need_sum;
                         act_cache_x_ = X;
                         act_cache_t_ = T;
@@ -2436,7 +2740,199 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
     }();
     const bool use_act_cache = act_cache_env && act_cache_enabled_;
 
-    if (multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
+    // F04: Universal sm_80+ 16-bit-exact 2-pass IMMA fused multi-segment launch sharing (a_hi, a_lo, a_d, a_s).
+    const bool imma2_multi_try =
+        pf_imma_2pass_force_all() ||
+        (pf_imma_2pass_enabled() &&
+         (segs[0].ggml_type == 23 || T < 32 || K < 256 || (K % 256) != 0 || !strata::kernels::q8tc::available()));
+    if (imma2_multi_try && multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
+        K >= 64 && T <= INT_MAX && K <= INT_MAX && ((uintptr_t) X & 7u) == 0 &&
+        scratch_ != nullptr && scratch_elems_ > 0) {
+        const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+        const int t0 = segs[0].ggml_type;
+        bool same_type = true;
+        bool any_need_sum = false;
+        bool all_imma_types = true;
+        for (int s = 0; s < num_segs; ++s) {
+            const int st = segs[s].ggml_type;
+            if (st != t0) same_type = false;
+            if (st == 12 || st == 13) any_need_sum = true;
+            if (st != 8 && !imma_dense::kq_type_supported(st)) all_imma_types = false;
+        }
+        if (same_type && t0 == 8 && (K % 32) == 0 && scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
+            bool all_ok = true;
+            int soa_cnt = 0;
+            strata::kernels::Q8SoaView soas[3]{};
+            int64_t ldy_effs[3]{};
+            for (int s = 0; s < num_segs; ++s) {
+                const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
+                if (segs[s].N < 1 || segs[s].N > INT_MAX || ldy_eff > INT_MAX ||
+                    segs[s].W_blocks == nullptr || segs[s].Y == nullptr ||
+                    ((uintptr_t) segs[s].W_blocks & 1u) != 0) {
+                    all_ok = false;
+                    break;
+                }
+                ldy_effs[s] = ldy_eff;
+                if (strata::kernels::native_q8_0_soa_lookup(segs[s].W_blocks, soas[s]) &&
+                    soas[s].n_in == (int) K && soas[s].n_out == (int) segs[s].N) {
+                    ++soa_cnt;
+                }
+            }
+            if (all_ok && (soa_cnt == num_segs || soa_cnt == 0)) {
+                const bool is_soa = (soa_cnt == num_segs);
+                auto launch_q8m = [&](const imma_dense::Act2Pass& act, int64_t tok0, int64_t chunk) {
+                    imma_dense::Q8MultiArgs p{};
+                    int nt_acc = 0;
+                    for (int s = 0; s < num_segs; ++s) {
+                        p.w_ptr[s] = is_soa ? static_cast<const void*>(soas[s].qs) : segs[s].W_blocks;
+                        p.w_d[s] = is_soa ? soas[s].d : nullptr;
+                        p.out[s] = segs[s].Y + tok0 * ldy_effs[s];
+                        p.rows[s] = (int) segs[s].N;
+                        p.ldo[s] = (int) ldy_effs[s];
+                        nt_acc += ((int) segs[s].N + 63) / 64;
+                        p.nt_end[s] = nt_acc;
+                    }
+                    p.a_hi = act.a_hi; p.a_lo = act.a_lo; p.a_d = act.a_d;
+                    p.C = (int) chunk; p.cols = (int) K; p.num_segs = num_segs;
+                    if (is_soa) imma_dense::launch_q8_imma_multi<true>(p, (cudaStream_t) stream_);
+                    else imma_dense::launch_q8_imma_multi<false>(p, (cudaStream_t) stream_);
+                };
+                const size_t need_all = imma_dense::act_bytes((int) T, (int) K, false);
+                if (need_all <= scratch_bytes) {
+                    const bool hit = use_act_cache && act_cache_valid_ && act_cache_is_2pass_ &&
+                                     act_cache_x_ == X && act_cache_t_ == T && act_cache_k_ == K &&
+                                     act_cache_stream_ == stream_;
+                    const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) T, (int) K, false);
+                    if (!hit) {
+                        imma_dense::launch_quant_2pass<1, false>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                        if (use_act_cache) {
+                            act_cache_valid_ = true; act_cache_is_2pass_ = true; act_cache_has_sum_ = false;
+                            act_cache_x_ = X; act_cache_t_ = T; act_cache_k_ = K; act_cache_stream_ = stream_;
+                        } else {
+                            invalidate_act_cache();
+                        }
+                    }
+                    launch_q8m(act, 0, T);
+                } else {
+                    invalidate_act_cache();
+                    const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float);
+                    int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                    if (max_t > T) max_t = T;
+                    while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, false) > scratch_bytes) --max_t;
+                    if (max_t >= 128) max_t = (max_t / 128) * 128;
+                    else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                    if (max_t < 1) max_t = 1;
+                    for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
+                        const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
+                        const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
+                        imma_dense::launch_quant_2pass<1, false>(X + tok0 * K, act, (int) chunk, (int) K, (int) K,
+                                                                 (cudaStream_t) stream_);
+                        launch_q8m(act, tok0, chunk);
+                    }
+                }
+                if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                return;
+            }
+        } else if (same_type && imma_dense::kq_type_supported(t0) && K >= 256 && (K % 256) == 0) {
+            const bool need_sum = (t0 == 12 || t0 == 13);
+            if (scratch_bytes >= imma_dense::act_bytes(1, (int) K, need_sum)) {
+                bool all_ok = true;
+                int64_t ldy_effs[3]{};
+                const uintptr_t align_mask = (t0 == 14) ? 1u : (t0 == 23) ? 7u : 15u;
+                for (int s = 0; s < num_segs; ++s) {
+                    const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
+                    if (segs[s].N < 1 || segs[s].N > INT_MAX || ldy_eff > INT_MAX ||
+                        segs[s].W_blocks == nullptr || segs[s].Y == nullptr ||
+                        ((uintptr_t) segs[s].W_blocks & align_mask) != 0) {
+                        all_ok = false;
+                        break;
+                    }
+                    ldy_effs[s] = ldy_eff;
+                }
+                if (all_ok) {
+                    auto launch_kqm = [&](const imma_dense::Act2Pass& act, int64_t tok0, int64_t chunk) {
+                        imma_dense::KqMultiArgs p{};
+                        int nt_acc = 0;
+                        for (int s = 0; s < num_segs; ++s) {
+                            p.w_ptr[s] = segs[s].W_blocks;
+                            p.out[s] = segs[s].Y + tok0 * ldy_effs[s];
+                            p.rows[s] = (int) segs[s].N;
+                            p.ldo[s] = (int) ldy_effs[s];
+                            nt_acc += ((int) segs[s].N + 63) / 64;
+                            p.nt_end[s] = nt_acc;
+                        }
+                        p.a_hi = act.a_hi; p.a_lo = act.a_lo; p.a_d = act.a_d; p.a_s = act.a_s;
+                        p.C = (int) chunk; p.cols = (int) K; p.num_segs = num_segs;
+                        imma_dense::launch_kq_imma_multi(t0, p, (cudaStream_t) stream_);
+                    };
+                    const size_t need_all = imma_dense::act_bytes((int) T, (int) K, need_sum);
+                    if (need_all <= scratch_bytes) {
+                        const bool hit = use_act_cache && act_cache_valid_ && act_cache_is_2pass_ &&
+                                         act_cache_x_ == X && act_cache_t_ == T && act_cache_k_ == K &&
+                                         act_cache_stream_ == stream_ && (!need_sum || act_cache_has_sum_);
+                        const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) T, (int) K, need_sum);
+                        if (!hit) {
+                            if (need_sum)
+                                imma_dense::launch_quant_2pass<1, true>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                            else
+                                imma_dense::launch_quant_2pass<1, false>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                            if (use_act_cache) {
+                                act_cache_valid_ = true; act_cache_is_2pass_ = true; act_cache_has_sum_ = need_sum;
+                                act_cache_x_ = X; act_cache_t_ = T; act_cache_k_ = K; act_cache_stream_ = stream_;
+                            } else {
+                                invalidate_act_cache();
+                            }
+                        }
+                        launch_kqm(act, 0, T);
+                    } else {
+                        invalidate_act_cache();
+                        const size_t per_tok = 2u * (size_t) K + (size_t) ((K + 255) >> 8) * sizeof(float) +
+                                               (need_sum ? (size_t) (K >> 5) * sizeof(int32_t) : 0u);
+                        int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                        if (max_t > T) max_t = T;
+                        while (max_t > 1 && imma_dense::act_bytes((int) max_t, (int) K, need_sum) > scratch_bytes) --max_t;
+                        if (max_t >= 128) max_t = (max_t / 128) * 128;
+                        else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                        if (max_t < 1) max_t = 1;
+                        for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
+                            const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
+                            const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, need_sum);
+                            if (need_sum)
+                                imma_dense::launch_quant_2pass<1, true>(X + tok0 * K, act, (int) chunk, (int) K, (int) K, (cudaStream_t) stream_);
+                            else
+                                imma_dense::launch_quant_2pass<1, false>(X + tok0 * K, act, (int) chunk, (int) K, (int) K, (cudaStream_t) stream_);
+                            launch_kqm(act, tok0, chunk);
+                        }
+                    }
+                    if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    return;
+                }
+            }
+        } else if (use_act_cache && all_imma_types && (K % 256) == 0) {
+            // Mixed 2-pass IMMA types (e.g. Q8_0 + Q6_K + Q4_K, or mixed SoA/AOS Q8_0): prime 2-pass cache once.
+            const size_t need_all = imma_dense::act_bytes((int) T, (int) K, any_need_sum);
+            if (need_all <= scratch_bytes) {
+                const bool hit = act_cache_valid_ && act_cache_is_2pass_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                 act_cache_k_ == K && act_cache_stream_ == stream_ && (!any_need_sum || act_cache_has_sum_);
+                if (!hit) {
+                    const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) T, (int) K, any_need_sum);
+                    if (any_need_sum)
+                        imma_dense::launch_quant_2pass<1, true>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                    else
+                        imma_dense::launch_quant_2pass<1, false>(X, act, (int) T, (int) K, (int) K, (cudaStream_t) stream_);
+                    act_cache_valid_ = true;
+                    act_cache_is_2pass_ = true;
+                    act_cache_has_sum_ = any_need_sum;
+                    act_cache_x_ = X;
+                    act_cache_t_ = T;
+                    act_cache_k_ = K;
+                    act_cache_stream_ = stream_;
+                }
+            }
+        }
+    }
+
+    if (!pf_imma_2pass_force_all() && multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
         K >= 256 && (K % 256) == 0 && T <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) X & 7u) == 0 && scratch_ != nullptr && scratch_elems_ > 0 &&
         strata::kernels::q8tc::available()) {

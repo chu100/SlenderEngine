@@ -4,6 +4,7 @@
 // register arrays to guarantee STACK 0 / LOCAL 0 across sm_60..sm_120 and AMD HIP/gfx906.
 #include "strata/kernels/lora.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/prefill/gemm.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -540,6 +541,15 @@ __device__ __forceinline__ float read_x_row_elem(const void* x, int row, int ldx
         const int off = col & 63;
         const float sc = reinterpret_cast<const float*>(blk + 64)[off >> 5];
         return static_cast<float>(static_cast<int8_t>(blk[off])) * sc;
+    } else if constexpr (X_KIND == 3) {
+        // F04: Row-contiguous 16-bit-exact 2-pass IMMA activation row (144 B / 64 elems):
+        // [a_hi[ldx] | a_lo[ldx] | a_d[ldx/32] (float) | a_s[ldx/32] (int32)]
+        const size_t row_bytes = static_cast<size_t>(ldx >> 6) * 144u;
+        const uint8_t* rp = static_cast<const uint8_t*>(x) + static_cast<size_t>(row) * row_bytes;
+        const int qh = static_cast<int>(static_cast<int8_t>(rp[col]));
+        const int ql = static_cast<int>(static_cast<int8_t>(rp[ldx + col]));
+        const float ad = reinterpret_cast<const float*>(rp + 2 * ldx)[col >> 5];
+        return (ad * (1.0f / 256.0f)) * static_cast<float>((qh << 8) + ql);
     } else {
         return static_cast<const float*>(x)[static_cast<size_t>(row) * static_cast<size_t>(ldx) + static_cast<size_t>(col)];
     }
@@ -853,6 +863,28 @@ void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_id
                           int x_row_base, int y_row_base) {
     lora_moe_prefill_add_kind(x, x_is_f16 ? LoraXKind::F16 : LoraXKind::F32, expert_ids, row_bounds,
                               n_groups, lt, y, ldx, ldy, stream, src_idx, out_col_stride, x_row_base, y_row_base);
+}
+
+void lora_moe_prefill_add_imma2(const void* x_imma2, bool /*per32_scale*/, const int32_t* expert_ids,
+                                const int32_t* row_bounds, int n_groups, const strata::core::LoraMoeTensor& lt,
+                                float* y, int ldx, int ldy, void* stream, const int32_t* src_idx,
+                                int out_col_stride, int x_row_base, int y_row_base) {
+    if (n_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
+        !lt.d_a || !lt.d_b_t || !lt.d_scales || !x_imma2 || !row_bounds || !y) {
+        return;
+    }
+    const int sx = ldx > 0 ? ldx : lt.in_dim;
+    const int sy = ldy > 0 ? ldy : lt.out_dim;
+    const int col_st = out_col_stride > 0 ? out_col_stride : 1;
+    const unsigned gy = (n_groups < 64) ? 4u : 1u;
+    const dim3 grid(static_cast<unsigned>(n_groups), gy);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    lora_moe_prefill_add_kernel<3><<<grid, 256, 0, cs>>>(
+        x_imma2, expert_ids, row_bounds, n_groups,
+        static_cast<const __half*>(lt.d_a), static_cast<const __half*>(lt.d_b_t), lt.d_scales,
+        lt.in_dim, lt.out_dim, lt.rank, lt.n_expert,
+        y, sx, sy, src_idx, col_st, x_row_base, y_row_base);
+    check_cuda_launch("lora_moe_prefill_add_imma2");
 }
 
 }  // namespace strata::kernels
