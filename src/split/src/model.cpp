@@ -58,6 +58,21 @@ bool qsa_kv_hshard() {
 
 bool qsa_hshard_eff() { return qsa_kv_hshard() || qsa_hshard(); }
 
+bool qsa_pix2d() {
+    static const bool on = [] {
+#if FNX_HIP
+        return false;
+#else
+        if constexpr (FNX_27B || NCARD != 4 || NKVH != 2 || (NQH % 4) != 0) return false;
+        if (qsa_kv_hshard() || qsa_hshard()) return false;
+        const long long v = env_int("FNX_QSA_PIX2D", 1);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_QSA_PIX2D: 0 or 1, got " + std::to_string(v));
+        return v != 0;
+#endif
+    }();
+    return on;
+}
+
 namespace {
 std::atomic<int> g_mtp_live{0};
 }  // namespace
@@ -1530,9 +1545,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     return;
 #endif
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
-    std::vector<int> qrows_all, kvrows_all;
+    std::vector<int> qrows_all, kvrows_all, qrows_pair;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    for (int h = c.kv0 * (NQH / NKVH); h < (c.kv0 + 1) * (NQH / NKVH); ++h)
+        for (int i = 0; i < 2 * HD; ++i) qrows_pair.push_back(h * 2 * HD + i);
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
@@ -1659,8 +1676,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            const std::vector<int>& qr = qsa_hshard_eff() ? qrows : qrows_all;
-            const std::vector<int>& kvr = qsa_kv_hshard() ? kvrows : kvrows_all;
+            const std::vector<int>& qr = qsa_hshard_eff() ? qrows : (qsa_pix2d() ? qrows_pair : qrows_all);
+            const std::vector<int>& kvr = (qsa_kv_hshard() || qsa_pix2d()) ? kvrows : kvrows_all;
             if (const Tensor* tq = L_opt(l, "attn_q.weight")) {
                 w.wq = up.dense(up.rows(*tq, qr));
                 w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvr));
@@ -2020,9 +2037,11 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
-    std::vector<int> qrows_all, kvrows_all;
+    std::vector<int> qrows_all, kvrows_all, qrows_pair;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    for (int h = c.kv0 * (NQH / NKVH); h < (c.kv0 + 1) * (NQH / NKVH); ++h)
+        for (int i = 0; i < 2 * HD; ++i) qrows_pair.push_back(h * 2 * HD + i);
     LayerW& w = mc.L;
     const char* hp[2] = {"attn_hyper_connection.", "mlp_hyper_connection."};
     for (int h = 0; h < 2; ++h) {
@@ -2055,9 +2074,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
             w.router = up.put<float>(h.data(), h.size() * 4);
         }
     }
-    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qsa_hshard_eff() ? qrows : qrows_all));
-    w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], qsa_kv_hshard() ? kvrows : kvrows_all));
-    w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], qsa_kv_hshard() ? kvrows : kvrows_all));
+    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qsa_hshard_eff() ? qrows : (qsa_pix2d() ? qrows_pair : qrows_all)));
+    w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], (qsa_kv_hshard() || qsa_pix2d()) ? kvrows : kvrows_all));
+    w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], (qsa_kv_hshard() || qsa_pix2d()) ? kvrows : kvrows_all));
     w.wo = up.dense(up.cols(f["self_attn.o_proj.weight"], woblocks));
     w.q_norm = up.f32(f["self_attn.q_norm.weight"], HD);
     w.k_norm = up.f32(f["self_attn.k_norm.weight"], HD);
@@ -2140,13 +2159,15 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
     auto T = [&](const std::string& sfx) -> const Tensor& { return mg.t(prefix + sfx); };
     auto T_opt = [&](const std::string& sfx) -> const Tensor* { return mg.find(prefix + sfx); };
 
-    std::vector<int> qrows, kvrows, woblocks, qrows_all, kvrows_all;
+    std::vector<int> qrows, kvrows, woblocks, qrows_all, kvrows_all, qrows_pair;
     for (int h = c.q0; h < c.q0 + c.nq; ++h) {
         for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
         for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
     }
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
+    for (int h = c.kv0 * (NQH / NKVH); h < (c.kv0 + 1) * (NQH / NKVH); ++h)
+        for (int i = 0; i < 2 * HD; ++i) qrows_pair.push_back(h * 2 * HD + i);
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
 
@@ -2181,8 +2202,8 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
             w.router = up.put<float>(rbuf.data(), rbuf.size() * 4);
         }
     }
-    const std::vector<int>& qr = qsa_hshard_eff() ? qrows : qrows_all;
-    const std::vector<int>& kvr = qsa_kv_hshard() ? kvrows : kvrows_all;
+    const std::vector<int>& qr = qsa_hshard_eff() ? qrows : (qsa_pix2d() ? qrows_pair : qrows_all);
+    const std::vector<int>& kvr = (qsa_kv_hshard() || qsa_pix2d()) ? kvrows : kvrows_all;
     if (const Tensor* tq = T_opt("attn_q.weight")) {
         w.wq = up.dense(up.rows(*tq, qr));
         w.wk = up.dense(up.rows(T("attn_k.weight"), kvr));
