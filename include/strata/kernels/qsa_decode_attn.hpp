@@ -81,11 +81,37 @@ inline bool qsa_decode_attn_batch_shared(const float*, const QsaAttnPools&, cons
                                          int64_t, void*, const int32_t* = nullptr) {
     return false;
 }
+inline bool qsa_decode_attn_batch_gated_q8(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
+                                           int64_t, const QsaShapes&, float*, const float*, float*, void*,
+                                           int64_t, void*, const int32_t* = nullptr, bool = false) {
+    return false;
+}
+inline bool qsa_decode_attn_batch_shared_gated_q8(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
+                                                  int64_t, const QsaShapes&, float*, uint64_t, const float*, float*,
+                                                  void*, int64_t, void*, const int32_t* = nullptr, bool = false) {
+    return false;
+}
 #else
 bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                                   const int32_t* steps, int64_t cap, const QsaShapes& s,
                                   float* scratch, uint64_t scratch_stride_floats, float* out,
                                   int64_t n_q, void* stream, const int32_t* phys_slots = nullptr);
+/// Pillar L05: Fused QSA decode attention + sigmoid attention gate + direct Q8_1 quantization for out_proj.
+/// Writes Q8_1 blocks to `out_q8_1`, and optionally FP32 gated output to `out_f32` (pass nullptr to skip FP32
+/// stores when no downstream FP32 consumer such as attn_output LoRA needs them).  `identity_pt == true` denotes
+/// `kv_mode == 0` (all KV resident, identity page_table[p] == p), bypassing page_table loads.
+/// Returns `false` (nothing launched) when unsupported (HIP/Metal, lane-cell mode, invalid geometry/buffers).
+bool qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                    const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                    float* scratch, const float* q_full, float* out_f32, void* out_q8_1,
+                                    int64_t n_q, void* stream, const int32_t* phys_slots = nullptr,
+                                    bool identity_pt = false);
+/// Pillar L05: Shared-KV multi-query variant of `qsa_decode_attn_batch_gated_q8` (contiguous speculative chain).
+bool qsa_decode_attn_batch_shared_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                           const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                           float* scratch, uint64_t scratch_stride_floats, const float* q_full,
+                                           float* out_f32, void* out_q8_1, int64_t n_q, void* stream,
+                                           const int32_t* phys_slots = nullptr, bool identity_pt = false);
 #endif
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.

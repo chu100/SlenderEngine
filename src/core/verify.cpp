@@ -3919,7 +3919,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                         true;
 #endif
-                    if (qsa_fused_prologue_on() && !batch_rec_ && no_idx_lora && fuse_nr &&
+                    const bool wht_idx_active =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        (st.idx_wht && st.idx_wht_q8 != nullptr && st.idx_wht_meta != nullptr && !st.idx_fp16 &&
+                         wht_scratch_ != nullptr);
+#else
+                        false;
+#endif
+                    if (qsa_fused_prologue_on() && !wht_idx_active && !batch_rec_ && no_idx_lora && fuse_nr &&
                         native_norm_rope_usable((int) ID, (int) s.n_rot) &&
                         ((dec_batch && !g_no_batch_kv) || n == 1) && n >= 1 && n <= 8 &&
                         s.idx_dim == 128 && s.idx_n_head == 4 && s.idx_block == 4 && s.n_rot == 64) {
@@ -4400,24 +4407,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 const QsaAttnPools pools = qsa_attn_pools(st);
+                bool attn_fused_done = false;
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                // KV streaming: make selections' blocks resident (device-side, inside the graph).
+                // KV streaming: skip cleanly when inactive (kv_mode != 1; L05).
                 // L03 v3: fuse 1-pass warp-broadcast phys_slots translation, zero-launch write-head pre-claim, and
-                // full-duplex trailing-CTA D2H cell flush directly into resolve + copy (-10 launches/tok, 0 extra launches!).
+                // full-duplex trailing-CTA D2H cell flush directly into resolve + copy (-10 launches/tok).
                 bool pretranslated = false;
-#if !defined(STRATA_GPU_METAL)
                 if (st.kv_mode == 1) {
+#if !defined(STRATA_GPU_METAL)
                     const bool do_trans = qsa_pretranslate_on() && !split_attn;
-                    int32_t* pslots = do_trans ? (phys_slots_ + (size_t) tb * cap_) : nullptr;
+                    int32_t* pslots_tr = do_trans ? (phys_slots_ + (size_t) tb * cap_) : nullptr;
                     strata::kernels::kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
                                                        sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, s,
-                                                       cs, mtp_share, pslots, wh_active, wh_vram_only);
+                                                       cs, mtp_share, pslots_tr, wh_active, wh_vram_only);
                     pretranslated = do_trans;
-                } else
-#endif
-                {
+#else
                     qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs, mtp_share);
+#endif
                 }
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
@@ -4434,64 +4441,94 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-#if !defined(STRATA_GPU_METAL)
-                if (qsa_pretranslate_on()) {
-                    int32_t* pslots = phys_slots_ + (size_t) tb * cap_;
-                    if (!pretranslated) {
-                        qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n,
-                                            cap_, s, pslots, cs);
-                    }
-                    if (!pjoin_done) {
-                        if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-                            err = "verify: the queries' branch could not join";
-                            return false;
-                        }
-                        pjoin_done = true;
-                    }
-                    if (!(mtp_share &&
-                          qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                       step_ + tb * kStepCount, cap_, s,
-                                                       attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                       (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
-                                                       pslots)))
-                        qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                              s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
-                                              pslots);
-                } else
+                const bool resident_id_pt = (st.kv_mode == 0);
+                const bool want_fused_gate_q8 = !(st.kv_rot || st.kv_hybrid);
+                const bool need_attn32_lora =
+#if defined(STRATA_HAVE_LORA)
+                    (ll && ll->attn_output && lora_h_);
+#else
+                    false;
 #endif
-                {
-                    if (!pjoin_done) {
-                        if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-                            err = "verify: the queries' branch could not join";
-                            return false;
-                        }
-                        pjoin_done = true;
+                float* fused_f32_out = need_attn32_lora ? (attn32_ + tb * NH * HD) : nullptr;
+                int32_t* pslots = nullptr;
+#if !defined(STRATA_GPU_METAL)
+                if (qsa_pretranslate_on() && !resident_id_pt) {
+                    pslots = phys_slots_ + (size_t) tb * cap_;
+                    if (!pretranslated) {
+                        qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n, cap_, s,
+                                            pslots, cs);
                     }
-                    if (!(mtp_share &&
-                          qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                       step_ + tb * kStepCount, cap_, s,
-                                                       attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                       (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
-                                                       nullptr)))
-                        qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                              s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
+#endif
+                if (!pjoin_done) {
+                    if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        err = "verify: the queries' branch could not join";
+                        return false;
+                    }
+                    pjoin_done = true;
+                }
+                if (want_fused_gate_q8 && mtp_share &&
+                    qsa_decode_attn_batch_shared_gated_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                          step_ + tb * kStepCount, cap_, s,
+                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                          (uint64_t) attn_scratch_floats_, qfull_ + tb * NH * 2 * HD,
+                                                          fused_f32_out, xq_, n, cs, pslots, resident_id_pt)) {
+                    attn_fused_done = true;
+                    il_ready = false;
+                } else if (want_fused_gate_q8 &&
+                           qsa_decode_attn_batch_gated_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                          step_ + tb * kStepCount, cap_, s,
+                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                          qfull_ + tb * NH * 2 * HD, fused_f32_out, xq_, n, cs, pslots,
+                                                          resident_id_pt)) {
+                    attn_fused_done = true;
+                    il_ready = false;
+                } else if (!(mtp_share &&
+                             qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                          step_ + tb * kStepCount, cap_, s,
+                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                          (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                                          pslots))) {
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
+                                          cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                          attn_ + tb * NH * HD, n, cs, pslots);
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t) {
-                    if (native_qsa_enabled())
-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                              (int) NH, (int) HD, cs);
+                if (!attn_fused_done) {
+                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
                     else
-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    for (int t = tb; t < te; ++t) {
+                        if (native_qsa_enabled())
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
+                    stamp(l, 14, grp);
+                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                } else {
+                    stamp(l, 14, grp);
                 }
-                stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                }
+                if (batch_rec_) {
+                    stamp(l, 13, grp);
+                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
+                    else
+                    for (int t = tb; t < te; ++t) {
+                        if (native_qsa_enabled())
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
+                    stamp(l, 14, grp);
+                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                }
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #if defined(STRATA_HAVE_LORA)
                 if (ll && ll->attn_output && lora_h_)
