@@ -7555,7 +7555,7 @@ int main(int argc, char** argv) {
     // Format- & VRAM-aware elastic cap (STRATA_KV_ELASTIC_CAP=1 default ON; =0 restores legacy fixed 16K/32K policy):
     //   Computes exact bytes/cell (2048 f16, 1056 int8, 816 k8v4, 576 q4_0/nvfp4) from QsaShapes and stays in
     //   zero-overhead identity-mapped VRAM (kv_mode=0) whenever max_context fits within kv_vram_cap:
-    //     <= 9.5 GiB  (8 GB class):  ~0.36 GiB cap (368 MiB)
+    //     <= 9.5 GiB  (8 GB class):  0.375 GiB cap (384 MiB: covers <=68K nvfp4 100% VRAM; ~58K VRAM window at 150K)
     //     <= 13.0 GiB (12 GB class):  0.75 GiB cap (768 MiB: covers 50K int8/nvfp4 & 36K f16; streams 150K f16)
     //     <= 17.0 GiB (16 GB class):  1.05 GiB cap (1075 MiB: covers 50K f16 & 150K nvfp4 in VRAM; streams 150K f16)
     if (!o.kv_resident_given && o.kv_resident == 0 && !o.kv_grow && !o.shared_kv_pool &&
@@ -7577,9 +7577,11 @@ int main(int argc, char** argv) {
         } else if (init_vram_total <= k16GbClassBytes) {
             uint64_t kv_vram_cap = 0;
             uint64_t stream_vram_budget = 0;
+            int64_t res_align = 4096;
             if (init_vram_total <= k8GbClassBytes) {
-                kv_vram_cap = 368ull << 20;
-                stream_vram_budget = 320ull << 20;
+                kv_vram_cap = 384ull << 20;
+                stream_vram_budget = 336ull << 20;
+                res_align = 2048;
             } else if (init_vram_total <= k12GbClassBytes) {
                 kv_vram_cap = 768ull << 20;
                 stream_vram_budget = 640ull << 20;
@@ -7642,7 +7644,7 @@ int main(int argc, char** argv) {
                 const int64_t raw_cells = bytes_per_cell_all > 0
                                               ? (int64_t) (stream_vram_budget / bytes_per_cell_all)
                                               : int64_t{32768};
-                const int64_t aligned_cells = (raw_cells / 4096) * 4096;
+                const int64_t aligned_cells = (raw_cells / res_align) * res_align;
                 const int64_t target_res = (std::min)(int64_t{65536}, (std::max)(min_res, aligned_cells));
                 if (target_res < o.max_context) {
                     o.kv_resident = target_res;
