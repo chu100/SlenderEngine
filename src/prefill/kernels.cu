@@ -3928,11 +3928,15 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
             cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sm));
             cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         };
-        // Fused TC-WY (default mode=1: exact 22-bit f16x3 HMMA < 2e-5 + zero-HBM conv1d + L2 SB + fused norm)
+        // Fused TC-WY (Pillar F05: Zero-DSMEM double-buffered NTL=2/NTL=4 + NTL=1 + legacy DSMEM fallback)
         cfg_fn((const void*) tc48::gdn_tc_prep_fused_kernel<HV_T, C_T, FUSED_CONV>, tc48::kTcPrepFusedSmem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 3>, tc48::kTcScanFusedNtl1Smem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, false, 3>, tc48::kTcScanFusedNtl1Smem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 2>, tc48::kTcScanFusedNtl1Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_db_ntl2_kernel<HV_T, C_T, FUSED_CONV, true>, tc48::kTcScanDbNtl2Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_db_ntl2_kernel<HV_T, C_T, FUSED_CONV, false>, tc48::kTcScanDbNtl2Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_db_ntl4_kernel<HV_T, C_T, FUSED_CONV, true>, tc48::kTcScanDbNtl4Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_db_ntl4_kernel<HV_T, C_T, FUSED_CONV, false>, tc48::kTcScanDbNtl4Smem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone, 3>, tc48::kTcScanFusedSmem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb, 3>, tc48::kTcScanFusedSmem);
         cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, 3>, tc48::kTcScanFusedSmem);
@@ -3958,11 +3962,17 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
     const bool use_dsmem = with_out && dsmem_bin_ok[dev];
     const int n_scan = HV_T * 2;
     if (gdn_fp32_wy_mode() != 2) {
-        // Default mode=1 on CUDA: Zero-HBM Fused Conv1D + L2-Resident Super-Block + Exact f16x3 HMMA + Coalesced Fused Norm!
-        // Uses NTL=1 (double-buffered k/q/sc, 1x L2 traffic, 0 cluster barriers) when sms >= HV_T (e.g. HV=32 on 36-SM 5060 Ti);
-        // falls back to NTL=2 (64/96 CTAs @ 2 CTAs/SM + DSMEM) when sms < HV_T (e.g. HV=48 on 36-SM card).
-        const tc48::GtcFusedScratch tsc = tc48::gdn_tc_fused_scratch();
-        if (tsc.kq == nullptr) return false;
+        // Pillar F05 (default mode=1 on CUDA): SM-Aware Double-Buffered Zero-DSMEM + Pipelined DSMEM WY GDN Prefill!
+        //   - Zero-HBM Fused Conv1D + Exact 22-bit f16x3 HMMA (both BF16 & strict FP32 state)
+        //   - L2-sized super-blocks (sb_ch=16 on 32 MiB L2, sb_ch=32 on 48 MiB L2; VRAM-safe fallback)
+        //   - SM-aware dispatch:
+        //       * sms >= 1.5*HV_T (60-SM 4070 Ti, 82-SM 3090, 128-SM 4090, 170-SM 5090):
+        //           Zero-DSMEM double-buffered NTL=4 (128 CTAs, 8c movmatrix -> eliminates 47% idle SMs on 4070 Ti!)
+        //       * sms < 1.5*HV_T with DSMEM (36-SM 5060 Ti sm_120):
+        //           Upgraded NTL=2 DSMEM (2 CTAs/SM = 1 wave, 0 oc_out HBM writes, T/P & K overlapped, -1 barrier!)
+        //       * sms < 1.5*HV_T without DSMEM (small sm_80/86/89 GPUs):
+        //           Zero-DSMEM double-buffered NTL=2 (or NTL=1 fallback)
+        //       * SLENDER_GDN_NTL=1/2/4/-1 & SLENDER_GDN_SB_CH overrides for clean A/B
         static const int env_sb = [] {
             const char* v = std::getenv("SLENDER_GDN_SB_CH");
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
@@ -3975,14 +3985,54 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
             const char* v = std::getenv("SLENDER_GDN_NTL");
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
         }();
-        const bool ntl1_ok = (sms >= HV_T) && ((size_t) strata::smem_optin_of(smem_optin) >= tc48::kTcScanFusedNtl1Smem);
-        // Default on sm_90+/sm_120: NTL=2 DSMEM (64 CTAs @ 2 CTAs/SM overlaps barriers & cp.async -> faster than NTL=1!).
-        // On sm_86/sm_89 (no DSMEM): NTL=1 avoids separate norm kernel when sms >= HV_T.
-        const bool use_ntl1 = (env_ntl == 1) ? ntl1_ok : (env_ntl == 2 ? false : (!use_dsmem && ntl1_ok));
+        const size_t smem_avail = static_cast<size_t>(strata::smem_optin_of(smem_optin));
+        const bool ntl1_ok = (sms >= HV_T) && (smem_avail >= tc48::kTcScanFusedNtl1Smem);
+        const bool db_ntl2_ok = (smem_avail >= tc48::kTcScanDbNtl2Smem);
+        const bool db_ntl4_ok = (smem_avail >= tc48::kTcScanDbNtl4Smem);
+
+        int sel_ntl = 0;  // 1=ntl1, 2=db_ntl2, 4=db_ntl4, -1=NTL=2 DSMEM / compact
+        if (env_ntl == -1) {
+            sel_ntl = -1;
+        } else if (env_ntl == 1 && ntl1_ok) {
+            sel_ntl = 1;
+        } else if (env_ntl == 2 && db_ntl2_ok) {
+            sel_ntl = 2;
+        } else if (env_ntl == 4 && db_ntl4_ok) {
+            sel_ntl = 4;
+        } else {
+            if (sms >= HV_T + (HV_T >> 1) && db_ntl4_ok) {
+                sel_ntl = 4;
+            } else if (use_dsmem) {
+                sel_ntl = -1;
+            } else if (db_ntl2_ok) {
+                sel_ntl = 2;
+            } else if (ntl1_ok) {
+                sel_ntl = 1;
+            } else {
+                sel_ntl = -1;
+            }
+        }
         (void) hbuf;
-        int sb_ch = (env_sb > 0) ? env_sb : ((l2_bytes >= 24 * 1024 * 1024) ? 16 : 8);
+
+        int sb_ch = env_sb;
+        if (sb_ch <= 0) {
+            if (l2_bytes >= 44 * 1024 * 1024)      sb_ch = (HV_T <= 32) ? 32 : 24;
+            else if (l2_bytes >= 8 * 1024 * 1024)  sb_ch = 16;
+            else                                    sb_ch = 8;
+        }
         if (sb_ch < 1) sb_ch = 1;
-        if (sb_ch > tc48::GTCF_SB_MAX_CH) sb_ch = tc48::GTCF_SB_MAX_CH;
+        if (sb_ch > tc48::GTCF_SB_MAX_CH_L2) sb_ch = tc48::GTCF_SB_MAX_CH_L2;
+        tc48::GtcFusedScratch tsc = tc48::gdn_tc_fused_scratch_sized(HV_T, sb_ch);
+        if (tsc.kq == nullptr && sb_ch > 16) {
+            sb_ch = 16;
+            tsc = tc48::gdn_tc_fused_scratch_sized(HV_T, sb_ch);
+        }
+        if (tsc.kq == nullptr && sb_ch > 8) {
+            sb_ch = 8;
+            tsc = tc48::gdn_tc_fused_scratch_sized(HV_T, sb_ch);
+        }
+        if (tsc.kq == nullptr) return false;
+
         const int64_t sb_tok = (int64_t) sb_ch * tc48::GWY_CH;
         for (int64_t t0 = 0; t0 < T; t0 += sb_tok) {
             const int64_t ntok = std::min<int64_t>(sb_tok, T - t0);
@@ -3991,7 +4041,39 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
                 <<<dim3(static_cast<unsigned>(nch_sb), HK), 256, tc48::kTcPrepFusedSmem, s>>>(
                     h_or_qkv, conv_w, history, l2eps, gate, beta,
                     tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
-            if (use_ntl1) {
+            if (sel_ntl == 4) {
+                if (with_out) {
+                    tc48::gdn_tc_scan_db_ntl4_kernel<HV_T, C_T, FUSED_CONV, true>
+                        <<<static_cast<unsigned>(HV_T * 4), 128, tc48::kTcScanDbNtl4Smem, s>>>(
+                            state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                            y, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                    const unsigned n_norm_blk = std::min<unsigned>(
+                        static_cast<unsigned>(sms * 8), static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                    tc48::gdn_tc_norm_sb_kernel<HV_T, 4>
+                        <<<n_norm_blk, 128, 0, s>>>(y, tsc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+                } else {
+                    tc48::gdn_tc_scan_db_ntl4_kernel<HV_T, C_T, FUSED_CONV, false>
+                        <<<static_cast<unsigned>(HV_T * 4), 128, tc48::kTcScanDbNtl4Smem, s>>>(
+                            state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                            y, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                }
+            } else if (sel_ntl == 2) {
+                if (with_out) {
+                    tc48::gdn_tc_scan_db_ntl2_kernel<HV_T, C_T, FUSED_CONV, true>
+                        <<<static_cast<unsigned>(HV_T * 2), 128, tc48::kTcScanDbNtl2Smem, s>>>(
+                            state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                            y, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                    const unsigned n_norm_blk = std::min<unsigned>(
+                        static_cast<unsigned>(sms * 8), static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                    tc48::gdn_tc_norm_sb_kernel<HV_T, 2>
+                        <<<n_norm_blk, 128, 0, s>>>(y, tsc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+                } else {
+                    tc48::gdn_tc_scan_db_ntl2_kernel<HV_T, C_T, FUSED_CONV, false>
+                        <<<static_cast<unsigned>(HV_T * 2), 128, tc48::kTcScanDbNtl2Smem, s>>>(
+                            state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                            y, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                }
+            } else if (sel_ntl == 1) {
                 if (with_out) {
                     if (env_np == 2) {
                         tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 2>

@@ -6688,7 +6688,13 @@ size_t exl3_prefill_group_bytes(int64_t n_rows, int n_expert) noexcept {
     const int e = (n_expert > 0) ? n_expert : 1;
     const size_t head = ((static_cast<size_t>(4 * e + 2) * 4u) + 15u) & ~static_cast<size_t>(15u);
     const size_t max_tiles = static_cast<size_t>((n_rows > 0 ? (n_rows / kExl3PrefillTileRows) : 0) + e);
-    return head + max_tiles * sizeof(int2);
+    const size_t tiles_b = max_tiles * sizeof(int2);
+#if !defined(STRATA_HIP_GFX906)
+    const size_t part_b = static_cast<size_t>(kExl3PfMaxCountBlocks) * static_cast<size_t>(e) * sizeof(int32_t);
+    return head + ((tiles_b > part_b) ? tiles_b : part_b);
+#else
+    return head + tiles_b;
+#endif
 }
 
 void exl3_prefill_group(const int32_t* ids,
@@ -6706,13 +6712,14 @@ void exl3_prefill_group(const int32_t* ids,
     if (n_rows <= 0 || n_expert <= 0) return;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const Exl3PfTables tb = exl3_pf_tables(scratch, n_expert);
-    cudaMemsetAsync(tb.cnt, 0, static_cast<size_t>(n_expert) * sizeof(int32_t), s);
-    const int c_blocks = static_cast<int>((std::min<int64_t>)((n_rows + 255) / 256, 256));
+    // Pillar F05: Zero-CE SM-only grouping (0 cudaMemsetAsync -> never stalls behind cudaMemcpyBatchAsync!).
+    const int c_blocks = static_cast<int>(
+        (std::min<int64_t>)((n_rows + 1023) / 1024, static_cast<int64_t>(kExl3PfMaxCountBlocks)));
     exl3_pf_count_kernel<<<c_blocks, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), s>>>(
-        ids, n_rows, n_expert, tb.cnt);
+        ids, n_rows, n_expert, reinterpret_cast<int32_t*>(tb.tiles));
     int scan_threads = 32;
     while (scan_threads < n_expert) scan_threads <<= 1;
-    exl3_pf_scan_kernel<<<1, scan_threads, 0, s>>>(tb, n_expert);
+    exl3_pf_scan_kernel<<<1, scan_threads, 0, s>>>(tb, n_expert, c_blocks);
     const int p_blocks = static_cast<int>((n_rows + 255) / 256);
     exl3_pf_place_kernel<<<p_blocks, 256, 0, s>>>(ids, n_rows, k, n_expert, tb, slot, src);
     exl3_check("exl3_prefill_group");
@@ -6818,18 +6825,26 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
         if (v == nullptr || v[0] == '\0') return 1;  // auto: BM=64 when avg rows/expert > 16
         return (std::atoi(v) != 0) ? 2 : 0;          // 2 = force BM=64, 0 = opt-out (BM=32)
     }();
+    static const bool bn256_env = [] {
+        const char* v = slender::env_get("EXL3_PF_BN256");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
     const bool fuse_hrot = fuse_hrot_env && !b.keep_unrotated_h;
     const bool use_bm64  = (bm64_mode == 2) || (bm64_mode == 1 && n_rows > static_cast<int64_t>(n_expert) * 16);
+    const bool use_bn256 = use_bm64 && bn256_env && ((n_ff % 256) == 0);
     const unsigned gu_blocks_32 = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * 2 * (n_ff / 128), 131072));
     const unsigned gu_blocks_64 = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * (n_ff / 128), 131072));
+    const unsigned gu_blocks_256 = static_cast<unsigned>(
+        (std::min<int64_t>)(max_tiles * (n_ff / 256), 131072));
     const unsigned dn_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * (n_embd / 128), 131072));
 
     static const bool carveout_init = [] {
         // GU BM=32 uses 32,896 B SMEM; GU BM=64 uses 34,048 B SMEM (<= 48 KiB -> 2 CTAs/SM in 100 KiB).
         // Request max shared memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        // Note: GU BN=256 runs 512t @ 1 CTA/SM with 34 KiB SMEM -> keep default/max-L1 carveout (64 KiB L1)!
         (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false, false>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared);
@@ -6871,7 +6886,25 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
     }();
     (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
-        if (use_bm64) {
+        if (use_bn256) {
+            if (fuse_hrot) {
+                if (f16acc) {
+                    exl3_prefill_gu_swiglu_bn256_kernel<true, true><<<gu_blocks_256, 512, 0, s>>>(
+                        b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+                } else {
+                    exl3_prefill_gu_swiglu_bn256_kernel<false, true><<<gu_blocks_256, 512, 0, s>>>(
+                        b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+                }
+            } else {
+                if (f16acc) {
+                    exl3_prefill_gu_swiglu_bn256_kernel<true, false><<<gu_blocks_256, 512, 0, s>>>(
+                        b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+                } else {
+                    exl3_prefill_gu_swiglu_bn256_kernel<false, false><<<gu_blocks_256, 512, 0, s>>>(
+                        b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+                }
+            }
+        } else if (use_bm64) {
             if (fuse_hrot) {
                 if (f16acc) {
                     exl3_prefill_gu_swiglu_bm64_kernel<true, true><<<gu_blocks_64, 256, 0, s>>>(
