@@ -746,6 +746,43 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     return true;
 }
 
+void NativeHead::configure_bitplane_plan(int max_cols, int planned_wht_bits) noexcept {
+    if (max_cols > 0) {
+        const int clamped = (std::min)(max_cols, strata::kernels::kQ80BpMaxCols);
+        if (bp_scratch_ == nullptr) {
+            bp_max_cols_ = clamped;
+        }
+    }
+    if (planned_wht_bits == 0 || planned_wht_bits == 2 || planned_wht_bits == 3) {
+        bp_planned_wht_bits_ = planned_wht_bits;
+    } else {
+        bp_planned_wht_bits_ = -1;
+    }
+}
+
+uint64_t NativeHead::estimate_inplace_bitplane_bytes(int max_cols, int wht_bits,
+                                                     uint64_t* out_scratch_meta,
+                                                     uint64_t* out_wht) const noexcept {
+    if (out_scratch_meta) *out_scratch_meta = 0;
+    if (out_wht) *out_wht = 0;
+    if (!loaded() || host_ != nullptr || bp_inplace_ || type_ != 8 ||
+        std::getenv("STRATA_Q8_SM60") != nullptr ||
+        !strata::kernels::q80_bp_supported(n_in_, 1)) {
+        return 0;
+    }
+    const int mc = (max_cols > 0)
+        ? (std::min)(max_cols, strata::kernels::kQ80BpMaxCols)
+        : strata::kernels::kQ80BpMaxCols;
+    const uint64_t sc_b = (uint64_t) strata::kernels::q80_bp_scratch_bytes(n_out_, mc);
+    const uint64_t xq_b = (uint64_t) strata::kernels::native_q8_1_bytes(n_in_, mc);
+    const uint64_t meta_b = (uint64_t) strata::kernels::q80_bp_meta_vram_bytes(n_out_);
+    const uint64_t sm_b = sc_b + xq_b + meta_b;
+    const uint64_t wht_b = (uint64_t) strata::kernels::q80_bp_wht_estimate_bytes(n_in_, n_out_, wht_bits);
+    if (out_scratch_meta) *out_scratch_meta = sm_b;
+    if (out_wht) *out_wht = wht_b;
+    return sm_b + wht_b;
+}
+
 bool NativeHead::enable_bitplane_inplace(std::string& err) {
     if (!loaded() || host_ != nullptr || room_lent_) {
         err = "native head bitplane inplace: requires VRAM-resident unlent weights";
@@ -760,8 +797,16 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
         err = "native head bitplane inplace: incompatible with STRATA_Q8_SM60";
         return false;
     }
-    const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
-    const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);
+    const int alloc_cols = (bp_max_cols_ > 0 && bp_scratch_ == nullptr && bp_xq_ == nullptr)
+        ? (std::min)(bp_max_cols_, strata::kernels::kQ80BpMaxCols)
+        : strata::kernels::kQ80BpMaxCols;
+    if (bp_scratch_ == nullptr && bp_xq_ == nullptr) {
+        bp_max_cols_ = alloc_cols;
+    } else if (bp_max_cols_ <= 0) {
+        bp_max_cols_ = strata::kernels::kQ80BpMaxCols;
+    }
+    const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, alloc_cols);
+    const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, alloc_cols);
     if (bp_hi_ != nullptr) {
         strata::kernels::q80_bp_release(bp_hi_);
         cudaFree(bp_hi_);
@@ -777,6 +822,7 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
         return false;
     }
     try {
+        strata::kernels::q80_bp_set_planned_wht_bits(bp_planned_wht_bits_);
         strata::kernels::q80_bp_pack_inplace(weights_, n_in_, n_out_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = std::string("native head bitplane inplace: pack sync failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -792,8 +838,8 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
     const int s0_bits = strata::kernels::q80_bp_svd_rank(weights_);
     bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b + s0_b;
     std::fprintf(stderr,
-                 "slenderengine: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch, Stage-0 WHT=%db [%.1f MiB])\n",
-                 n_in_, n_out_, (double) (sc_b + xq_b) / 1048576.0, s0_bits, (double) s0_b / 1048576.0);
+                 "slenderengine: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, max_cols=%d, 0 extra weight VRAM, %.1f MiB scratch, Stage-0 WHT=%db [%.1f MiB])\n",
+                 n_in_, n_out_, alloc_cols, (double) (sc_b + xq_b) / 1048576.0, s0_bits, (double) s0_b / 1048576.0);
     return true;
 }
 
@@ -809,7 +855,7 @@ bool NativeHead::run_argmax_bitplane(const float* mixed, int ncols, int32_t* out
     }
     const bool ok_shape = (vhead_bp_ != nullptr)
                               ? (n_in_ >= 256 && (n_in_ & 255) == 0 && ncols >= 1 && ncols <= strata::kernels::kVheadBpMaxT)
-                              : strata::kernels::q80_bp_supported(n_in_, ncols);
+                              : (strata::kernels::q80_bp_supported(n_in_, ncols) && (bp_max_cols_ <= 0 || ncols <= bp_max_cols_));
     if (!ok_shape) {
         err = "native head bitplane: unsupported ncols or n_in";
         return false;
@@ -845,7 +891,8 @@ bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t
         }
         return true;
     }
-    if (!strata::kernels::q80_bp_supported(n_in_, ncols)) {
+    if (!strata::kernels::q80_bp_supported(n_in_, ncols) ||
+        (bp_max_cols_ > 0 && ncols > bp_max_cols_)) {
         err = "native head bitplane: unsupported ncols or n_in";
         return false;
     }

@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -148,11 +149,11 @@ constexpr std::size_t kHdrPaddedBytes = align256(sizeof(BpScratchHdr));
 // so argmax inside graphs never allocates or synchronizes. Freed on unpack_inplace, q80_bp_release, or exit.
 
 struct WhtData {
-    int bits = 0;                 // 0 (disabled) or 3 (progressive 2b+1b WHT-256 mean-centered)
+    int bits = 0;                 // 0 (disabled), 2 (compact 2b-only, drops 60.6 MiB d_lo1), or 3 (2b+1b)
     float* d_mu = nullptr;        // [n_in] row-mean vector mu (FP32)
     uint4* d_hi2 = nullptr;       // [n_out * (n_in / 64)] packed 2-bit MSB plane (121.25 MiB @ 248K x 2048)
-    uint2* d_lo1 = nullptr;       // [n_out * (n_in / 64)] packed 1-bit LSB plane (60.62 MiB @ 248K x 2048)
-    float4* d_meta = nullptr;     // [n_out] {a3, rho2_up, rho3_up, w_hat_norm_up} (3.79 MiB @ 248K)
+    uint2* d_lo1 = nullptr;       // [n_out * (n_in / 64)] optional 1-bit LSB plane (60.62 MiB @ 248K x 2048; nullptr in 2b mode)
+    float4* d_meta = nullptr;     // [n_out] {a, rho2_up, rho3_up, w_hat_norm_up} (3.79 MiB @ 248K)
     std::size_t vram_bytes = 0;
 
     void free_all() noexcept {
@@ -1660,13 +1661,17 @@ __global__ void __launch_bounds__(256) q80_bp_wht_filter_s0a_kernel(
     const float* s2_col = d_wht_s2 + std::size_t(t) * std::size_t(n_out);
     uint32_t* out_col = d_wht_surv1 + std::size_t(t) * std::size_t(n_out);
 
-    for (int row = tid; row < n_out; row += stride) {
-        const float s2 = __ldg(s2_col + row);
-        const float4 m = __ldg(d_meta + row);
-        const float raw_m2 = fmaf(m.y, x_norm, m.w * xh_eps);
-        const float m2 = fmaf(raw_m2, 1.001f, fmaf(fabsf(s2) + abs_mu, 1e-4f, 1e-4f));
-        const bool fin = isfinite_bits(s2) && isfinite_bits(m2);
-        const bool surv = !fin || !((s2 + m2) < final_lb);
+    const int n_out_aligned = (n_out + 255) & ~255;
+    for (int row = tid; row < n_out_aligned; row += stride) {
+        bool surv = false;
+        if (row < n_out) {
+            const float s2 = __ldg(s2_col + row);
+            const float4 m = __ldg(d_meta + row);
+            const float raw_m2 = fmaf(m.y, x_norm, m.w * xh_eps);
+            const float m2 = fmaf(raw_m2, 1.001f, fmaf(fabsf(s2) + abs_mu, 1e-4f, 1e-4f));
+            const bool fin = isfinite_bits(s2) && isfinite_bits(m2);
+            surv = !fin || !((s2 + m2) < final_lb);
+        }
 
         const uint32_t mask = __ballot_sync(0xffffffffu, surv);
         if (mask != 0u) {
@@ -1678,6 +1683,97 @@ __global__ void __launch_bounds__(256) q80_bp_wht_filter_s0a_kernel(
             if (surv) {
                 const uint32_t rel = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
                 out_col[base_idx + rel] = static_cast<uint32_t>(row);
+            }
+        }
+    }
+}
+
+// ---- Stage 0A Direct L2 Filter (2b-only mode, no d_lo1): Compacts survivors straight to d_svd_surv2_row ----
+// Skips refine_lo1, svd_eval_seed, and svd_compact_filter (-3 launches, -60.62 MiB VRAM), falling back
+// transparently to tile-masked Stage-1 4-bit screening if survivors exceed svd_cap (100% 0-ULP exact).
+
+__global__ void __launch_bounds__(256) q80_bp_wht_filter_s0a_direct_kernel(
+    const float4* __restrict__ d_meta,
+    int n_out, uint32_t svd_cap, int n_mask_words,
+    BpScratchHdr* hdr_,
+    const float* d_wht_s2_,
+    uint32_t* d_svd_surv2_row_,
+    uint32_t* d_svd_tile_mask_) {
+
+    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
+    const float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    uint32_t* STRATA_PDL_RESTRICT d_svd_surv2_row = d_svd_surv2_row_;
+    uint32_t* STRATA_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
+    pdl_wait();
+    pdl_trigger();
+
+    const int t = int(blockIdx.y);
+    if (hdr->bad_col[t] != 0u) return;
+
+    const int tid_in_blk = int(threadIdx.x);
+    const int lane = tid_in_blk & 31;
+    const int tid = int(blockIdx.x) * 256 + tid_in_blk;
+    const int stride = int(gridDim.x) * 256;
+
+    const float final_lb = ordered_u32_to_float(hdr->best_lb4_u[t]);
+    const float x_norm = hdr->x_norm[t];
+    const float xh_eps = hdr->xh_eps[t];
+    const float abs_mu = fabsf(hdr->mu_dot[t]);
+    const float* s2_col = d_wht_s2 + std::size_t(t) * std::size_t(n_out);
+    uint32_t* out_col = d_svd_surv2_row + std::size_t(t) * std::size_t(svd_cap);
+    uint32_t* mask_col = d_svd_tile_mask + std::size_t(t) * std::size_t(n_mask_words);
+
+    const int n_out_aligned = (n_out + 255) & ~255;
+    for (int row = tid; row < n_out_aligned; row += stride) {
+        bool surv = false;
+        if (row < n_out) {
+            const float s2 = __ldg(s2_col + row);
+            const float4 m = __ldg(d_meta + row);
+            const float raw_m2 = fmaf(m.y, x_norm, m.w * xh_eps);
+            const float m2 = fmaf(raw_m2, 1.001f, fmaf(fabsf(s2) + abs_mu, 1e-4f, 1e-4f));
+            const bool fin = isfinite_bits(s2) && isfinite_bits(m2);
+            surv = !fin || !((s2 + m2) < final_lb);
+        }
+
+        const uint32_t mask = __ballot_sync(0xffffffffu, surv);
+        if (mask != 0u) {
+            uint32_t base_idx = 0u;
+            if (lane == 0) {
+                base_idx = atomicAdd(&hdr->svd_surv2_cnt[t], static_cast<uint32_t>(__popc(mask)));
+            }
+            base_idx = __shfl_sync(0xffffffffu, base_idx, 0);
+            if (surv) {
+                const uint32_t rel = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                const uint32_t pos = base_idx + rel;
+                if (pos < svd_cap) {
+                    out_col[pos] = static_cast<uint32_t>(row);
+                } else {
+                    atomicOr(&hdr->svd_overflow[t], 1u);
+                }
+                const int tile = row >> 4;
+                const uint32_t tbit = 1u << (tile & 31);
+                if ((mask_col[tile >> 5] & tbit) == 0u) {
+                    atomicOr(&mask_col[tile >> 5], tbit);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    __threadfence();
+    if (tid_in_blk == 0) {
+        const uint32_t done = atomicAdd(&hdr->wht_surv1_cnt[t], 1u) + 1u;
+        if (done == static_cast<uint32_t>(gridDim.x)) {
+            __threadfence();
+            const uint32_t ov = atomicAdd(&hdr->svd_overflow[t], 0u);
+            const uint32_t cnt2 = atomicAdd(&hdr->svd_surv2_cnt[t], 0u);
+            const uint32_t direct_limit = min(svd_cap, static_cast<uint32_t>(n_out));
+            if (ov != 0u || cnt2 > direct_limit) {
+                hdr->svd_use_direct[t] = 0u;
+                hdr->svd_use_mask[t] = 1u;
+            } else {
+                hdr->svd_use_direct[t] = 1u;
+                hdr->svd_use_mask[t] = 0u;
             }
         }
     }
@@ -4553,7 +4649,9 @@ __global__ void __launch_bounds__(128) q80_wht_build_planes_kernel(
         const double inv_step = (std_v > 1e-18) ? (1.0 / (0.52 * std_v)) : 0.0;
 
         uint32_t* hi2_u32 = reinterpret_cast<uint32_t*>(d_hi2 + std::size_t(row) * std::size_t(kChunks));
-        uint32_t* lo1_u32 = reinterpret_cast<uint32_t*>(d_lo1 + std::size_t(row) * std::size_t(kChunks));
+        uint32_t* lo1_u32 = (d_lo1 != nullptr)
+            ? reinterpret_cast<uint32_t*>(d_lo1 + std::size_t(row) * std::size_t(kChunks))
+            : nullptr;
 
         double dot_wq3 = 0.0, dot_q3q3 = 0.0;
         double dot_wq2 = 0.0, dot_q2q2 = 0.0;
@@ -4608,7 +4706,7 @@ __global__ void __launch_bounds__(128) q80_wht_build_planes_kernel(
                 }
                 hi2_u32[b256 * 16 + lane] = w;
             }
-            if (lane < 8) {
+            if (lo1_u32 != nullptr && lane < 8) {
                 const int base = lane * 32;
                 uint32_t w = 0u;
 #pragma unroll
@@ -4636,9 +4734,9 @@ __global__ void __launch_bounds__(128) q80_wht_build_planes_kernel(
             const float pos_inf = __int_as_float(0x7f800000);
             if (any_bad != 0u || !isfinite(w_sq)) {
                 d_meta[row] = make_float4(0.0f, pos_inf, pos_inf, pos_inf);
-            } else if (!(w_sq > 0.0) || !(dot_q3q3 > 0.0)) {
+            } else if (!(w_sq > 0.0) || (d_lo1 != nullptr ? !(dot_q3q3 > 0.0) : !(dot_q2q2 > 0.0))) {
                 d_meta[row] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            } else {
+            } else if (d_lo1 != nullptr) {
                 const float a3 = static_cast<float>(dot_wq3 / dot_q3q3);
                 const double a3d = static_cast<double>(a3);
                 const double w_nrm = sqrt(w_sq);
@@ -4649,33 +4747,64 @@ __global__ void __launch_bounds__(128) q80_wht_build_planes_kernel(
                 const double what_sq = a3d * a3d * fmax(dot_q2q2, dot_q3q3);
                 const float what_nrm = f64_to_f32_round_up(sqrt(what_sq) * (1.0 + 1e-5));
                 d_meta[row] = make_float4(a3, rho2, rho3, what_nrm);
+            } else {
+                // Compact 2b-only mode: use optimal least-squares 2-bit scale a2 = dot(w, q2) / ||q2||^2
+                // for strictly tighter exact Parseval residual norm rho2 without allocating 60.62 MiB d_lo1.
+                const float a2 = static_cast<float>(dot_wq2 / dot_q2q2);
+                const double a2d = static_cast<double>(a2);
+                const double w_nrm = sqrt(w_sq);
+                const double r2_sq = fmax(0.0, w_sq - 2.0 * a2d * dot_wq2 + a2d * a2d * dot_q2q2);
+                const float rho2 = f64_to_f32_round_up(sqrt(r2_sq) * (1.0 + 1e-5) + 1.5e-4 * w_nrm);
+                const double what_sq = a2d * a2d * dot_q2q2;
+                const float what_nrm = f64_to_f32_round_up(sqrt(what_sq) * (1.0 + 1e-5));
+                d_meta[row] = make_float4(a2, rho2, rho2, what_nrm);
             }
         }
     }
 }
 
-bool wht_stage0_requested(int n_out, bool& out_explicit) {
+std::atomic<int> g_planned_wht_bits{-1};
+
+// Resolves desired Stage-0 WHT bit depth: 0 (off), 2 (compact 2b-only), or 3 (full 2b+1b).
+// Explicit SLENDER_HEAD_WHT / SLENDER_HEAD_SVD_R ALWAYS overrides pre-planned ledger policy.
+int wht_stage0_resolve_bits(int n_out, bool& out_explicit, bool& out_planned) {
     out_explicit = false;
-    if (n_out < 512) return false;
+    out_planned = false;
+    if (n_out < 512) return 0;
     if (const char* env = std::getenv("SLENDER_HEAD_WHT"); env != nullptr && env[0] != '\0') {
         out_explicit = true;
-        return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0);
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) {
+            return 0;
+        }
+        if (std::strcmp(env, "2") == 0 || std::strcmp(env, "2b") == 0) {
+            return 2;
+        }
+        if (std::strcmp(env, "3") == 0 || std::strcmp(env, "3b") == 0) {
+            return 3;
+        }
+        // SLENDER_HEAD_WHT=1 / true / on: use full 2b+1b (3b) WHT for optimal real-LLM pruning.
+        return 3;
     }
     if (const char* env = std::getenv("SLENDER_HEAD_SVD_R"); env != nullptr && env[0] != '\0') {
         out_explicit = true;
         if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) {
-            return false;
+            return 0;
         }
-        return std::atoi(env) > 0;
+        return std::atoi(env) > 0 ? 3 : 0;
     }
-    return true;  // Default ON when free VRAM has >= 128 MiB headroom
+    const int planned = g_planned_wht_bits.load(std::memory_order_acquire);
+    if (planned == 0 || planned == 2 || planned == 3) {
+        out_planned = true;
+        return planned;
+    }
+    return 3;  // Default full 2b+1b WHT when unplanned
 }
 
-std::size_t estimate_wht_perm_bytes(int n_in, int n_out) noexcept {
-    if (n_in <= 0 || n_out <= 0) return 0u;
+std::size_t estimate_wht_perm_bytes(int n_in, int n_out, int wht_bits = 3) noexcept {
+    if (n_in <= 0 || n_out <= 0 || (wht_bits != 2 && wht_bits != 3)) return 0u;
     const std::size_t mu_b = std::size_t(n_in) * sizeof(float);
     const std::size_t hi2_b = std::size_t(n_out) * std::size_t(n_in / 4);
-    const std::size_t lo1_b = std::size_t(n_out) * std::size_t(n_in / 8);
+    const std::size_t lo1_b = (wht_bits == 3) ? (std::size_t(n_out) * std::size_t(n_in / 8)) : 0u;
     const std::size_t meta_b = std::size_t(n_out) * sizeof(float4);
     return mu_b + hi2_b + lo1_b + meta_b;
 }
@@ -4684,19 +4813,22 @@ template <int NB>
 void try_build_wht_from_q80(const uint8_t* raw_q80, const void* cache_key, int n_out, cudaStream_t s) {
     constexpr int N = NB * 32;
     bool explicit_req = false;
-    if (!wht_stage0_requested(n_out, explicit_req)) return;
+    bool planned_req = false;
+    const int want_bits = wht_stage0_resolve_bits(n_out, explicit_req, planned_req);
+    if (want_bits != 2 && want_bits != 3) return;
 
-    const std::size_t perm_bytes = estimate_wht_perm_bytes(N, n_out);
-    const std::size_t headroom = explicit_req ? (std::size_t(64u) << 20) : (std::size_t(128u) << 20);
+    const std::size_t perm_bytes = estimate_wht_perm_bytes(N, n_out, want_bits);
+    const std::size_t headroom = (explicit_req || planned_req) ? (std::size_t(48u) << 20) : (std::size_t(128u) << 20);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return;
     }
     if (free_b <= perm_bytes + headroom) {
-        if (explicit_req) {
+        if (explicit_req || planned_req) {
             std::fprintf(stderr,
-                         "slenderengine: Stage-0 WHT 2b+1b skipped (%.0f MiB free, needs %.1f MiB + %.0f MiB headroom)\n",
+                         "slenderengine: Stage-0 WHT %s skipped (%.0f MiB free, needs %.1f MiB + %.0f MiB headroom)\n",
+                         want_bits == 3 ? "2b+1b" : "2b",
                          double(free_b) / 1048576.0, double(perm_bytes) / 1048576.0,
                          double(headroom) / 1048576.0);
         }
@@ -4707,11 +4839,11 @@ void try_build_wht_from_q80(const uint8_t* raw_q80, const void* cache_key, int n
     WhtData wht{};
     const std::size_t mu_b = std::size_t(N) * sizeof(float);
     const std::size_t hi2_b = std::size_t(n_out) * std::size_t(N / 4);
-    const std::size_t lo1_b = std::size_t(n_out) * std::size_t(N / 8);
+    const std::size_t lo1_b = (want_bits == 3) ? (std::size_t(n_out) * std::size_t(N / 8)) : 0u;
     const std::size_t meta_b = std::size_t(n_out) * sizeof(float4);
     if (cudaMalloc(&wht.d_mu, mu_b) != cudaSuccess ||
         cudaMalloc(&wht.d_hi2, hi2_b) != cudaSuccess ||
-        cudaMalloc(&wht.d_lo1, lo1_b) != cudaSuccess ||
+        (lo1_b > 0u && cudaMalloc(&wht.d_lo1, lo1_b) != cudaSuccess) ||
         cudaMalloc(&wht.d_meta, meta_b) != cudaSuccess) {
         (void) cudaGetLastError();
         wht.free_all();
@@ -4737,14 +4869,14 @@ void try_build_wht_from_q80(const uint8_t* raw_q80, const void* cache_key, int n
         return;
     }
 
-    wht.bits = 3;
+    wht.bits = want_bits;
     wht.vram_bytes = perm_bytes;
     rho_cache().attach_wht(cache_key, N, n_out, wht);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (n_out >= 32768) {
         std::fprintf(stderr,
-                     "slenderengine: native head: Stage-0 exact WHT-256 2b+1b ready (N=%d, V=%d, %.1f MiB, %.1f ms)\n",
-                     N, n_out, double(perm_bytes) / 1048576.0, ms);
+                     "slenderengine: native head: Stage-0 exact WHT-256 %s ready (N=%d, V=%d, %.1f MiB, %.1f ms)\n",
+                     want_bits == 3 ? "2b+1b" : "2b", N, n_out, double(perm_bytes) / 1048576.0, ms);
     }
 }
 
@@ -5014,9 +5146,11 @@ void dispatch_argmax_nb(const uint8_t* hi_base, const uint8_t* lo_base,
     q80_bp_launch(q80_bp_prep_kernel<NB>, dim3(unsigned(ncols)), dim3(128), s,
                   x, ncols, hdr, d_svd_tile_mask, n_mask_words);
 
-    // 2. Stage-0 Exact WHT-256 Mean-Centered Progressive 2b+1b Screen + Direct 0-ULP Exact Argmax (T = 1..8).
-    if (meta.wht_bits == 3 && ncols <= kWhtMaxCols &&
-        meta.d_mu != nullptr && meta.d_hi2 != nullptr && meta.d_lo1 != nullptr && meta.d_meta != nullptr) {
+    // 2. Stage-0 Exact WHT-256 Mean-Centered Screen (compact 2b-only or 2b+1b) + Direct 0-ULP Exact Argmax (T = 1..8).
+    const bool wht_3b = (meta.wht_bits == 3 && meta.d_lo1 != nullptr);
+    const bool wht_2b = (meta.wht_bits == 2);
+    if ((wht_3b || wht_2b) && ncols <= kWhtMaxCols &&
+        meta.d_mu != nullptr && meta.d_hi2 != nullptr && meta.d_meta != nullptr) {
         const unsigned grid_wht = static_cast<unsigned>(std::max(1, std::min((n_out + 3) / 4, sms * 8)));
         const unsigned grid_filt = static_cast<unsigned>(std::max(1, std::min(64, (n_out + 255) / 256)));
 
@@ -5032,20 +5166,27 @@ void dispatch_argmax_nb(const uint8_t* hi_base, const uint8_t* lo_base,
         q80_bp_launch(q80_bp_wht_eval_seed_kernel<NB, USE_RAW_Q80>,
                       dim3(static_cast<unsigned>(ncols)), dim3(32), s,
                       hi_base, lo_base, raw_q80, x, n_out, hdr);
-        q80_bp_launch(q80_bp_wht_filter_s0a_kernel,
-                      dim3(grid_filt, static_cast<unsigned>(ncols)), dim3(256), s,
-                      meta.d_meta, n_out, hdr, d_wht_s2, d_wht_surv1);
-        q80_bp_launch(q80_bp_wht_refine_lo1_kernel<NB>,
-                      dim3(grid_wht, static_cast<unsigned>(ncols)), dim3(128), s,
-                      meta.d_lo1, meta.d_meta, n_out, svd_cap, n_mask_words,
-                      hdr, d_xh_q, d_wht_s2, d_wht_surv1, d_svd_surv_row, d_svd_surv_ub, d_svd_tile_mask);
-        q80_bp_launch(q80_bp_svd_eval_seed_kernel<NB, USE_RAW_Q80>,
-                      dim3(static_cast<unsigned>(ncols)), dim3(32), s,
-                      hi_base, lo_base, raw_q80, x, n_out, hdr);
-        q80_bp_launch(q80_bp_svd_compact_filter_kernel,
-                      dim3(static_cast<unsigned>(ncols)), dim3(256), s,
-                      n_out, svd_cap, n_mask_words, hdr,
-                      d_svd_surv_row, d_svd_surv_ub, d_svd_surv2_row, d_svd_tile_mask);
+        if (wht_3b) {
+            q80_bp_launch(q80_bp_wht_filter_s0a_kernel,
+                          dim3(grid_filt, static_cast<unsigned>(ncols)), dim3(256), s,
+                          meta.d_meta, n_out, hdr, d_wht_s2, d_wht_surv1);
+            q80_bp_launch(q80_bp_wht_refine_lo1_kernel<NB>,
+                          dim3(grid_wht, static_cast<unsigned>(ncols)), dim3(128), s,
+                          meta.d_lo1, meta.d_meta, n_out, svd_cap, n_mask_words,
+                          hdr, d_xh_q, d_wht_s2, d_wht_surv1, d_svd_surv_row, d_svd_surv_ub, d_svd_tile_mask);
+            q80_bp_launch(q80_bp_svd_eval_seed_kernel<NB, USE_RAW_Q80>,
+                          dim3(static_cast<unsigned>(ncols)), dim3(32), s,
+                          hi_base, lo_base, raw_q80, x, n_out, hdr);
+            q80_bp_launch(q80_bp_svd_compact_filter_kernel,
+                          dim3(static_cast<unsigned>(ncols)), dim3(256), s,
+                          n_out, svd_cap, n_mask_words, hdr,
+                          d_svd_surv_row, d_svd_surv_ub, d_svd_surv2_row, d_svd_tile_mask);
+        } else {
+            q80_bp_launch(q80_bp_wht_filter_s0a_direct_kernel,
+                          dim3(grid_filt, static_cast<unsigned>(ncols)), dim3(256), s,
+                          meta.d_meta, n_out, svd_cap, n_mask_words, hdr, d_wht_s2,
+                          d_svd_surv2_row, d_svd_tile_mask);
+        }
         q80_bp_launch(q80_bp_svd_exact_kernel<NB, USE_RAW_Q80>,
                       dim3(grid_s2_x, static_cast<unsigned>(ncols)), dim3(128), s,
                       hi_base, lo_base, raw_q80, x, n_out, ncols, svd_cap, hdr,
@@ -5494,6 +5635,28 @@ std::size_t q80_bp_svd_vram_bytes(const void* key) noexcept {
     } catch (...) {
         return 0u;
     }
+}
+
+std::size_t q80_bp_wht_estimate_bytes(int n_in, int n_out, int wht_bits) noexcept {
+    return estimate_wht_perm_bytes(n_in, n_out, wht_bits);
+}
+
+std::size_t q80_bp_meta_vram_bytes(int n_out) noexcept {
+    if (n_out <= 0) return 0u;
+    return std::size_t(n_out) * (sizeof(float2) + std::size_t(kRhoGroups) * sizeof(uint16_t)) +
+           std::size_t(kHotSeedCount) * sizeof(int32_t) + sizeof(uint32_t);
+}
+
+void q80_bp_set_planned_wht_bits(int wht_bits) noexcept {
+    if (wht_bits == 0 || wht_bits == 2 || wht_bits == 3) {
+        g_planned_wht_bits.store(wht_bits, std::memory_order_release);
+    } else {
+        g_planned_wht_bits.store(-1, std::memory_order_release);
+    }
+}
+
+int q80_bp_planned_wht_bits() noexcept {
+    return g_planned_wht_bits.load(std::memory_order_acquire);
 }
 
 

@@ -80,6 +80,11 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
 size_t device_free_bytes();
 
+/// True when Windows WDDM DXGI local VRAM budget clamping (`STRATA_WDDM_BUDGET`, default ON) succeeded
+/// in `device_free_bytes()`, meaning `free_b` already excludes OS/DWM compositor VRAM. False on non-Windows,
+/// when `STRATA_WDDM_BUDGET=0`, or when the DXGI query is unavailable.
+bool dxgi_budget_active() noexcept;
+
 /// Queue 9 (Item 9.3): resolves STRATA_CACHE_RECENCY_FRAC (in [0.0, 0.30]).
 /// Default 0.10 when `usable_slots >= 512 && !per_layer_admission && !sealed && !batch`, else 0.0 unless explicitly set.
 double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission, bool sealed, bool batch);
