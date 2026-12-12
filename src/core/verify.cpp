@@ -1154,6 +1154,36 @@ bool fuse_gdn_qkv_z_on() {
 #endif
 }
 
+// Wave-2 Pillar S07: STRATA_GDN_CORE_FUSED (default ON = 1 on CUDA sm_80+, 0 disables for A/B).
+// Fuses conv1d + SiLU + L2 norm + alpha/beta + exact exp(double) decay + 256-CTA L2::evict_last recurrence +
+// gated RMS norm + optional Q8_1 quantize into ONE kernel launch.
+bool gdn_core_fused_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_CORE_FUSED");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Wave-2 Pillar S07: STRATA_ROUTER_FUSED (default ON = 1 on CUDA sm_80+, 0 disables for A/B).
+// Fuses 128-CTA cooperative BF16/FP32 router GEMV (L2::evict_first) + shared-expert gate + exact Top-K +
+// resident plan / conditional doorbell hit-plan into ONE kernel launch.
+bool router_fused_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ROUTER_FUSED");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
 // P06: Inline 2-kernel PDL-chained Q8_0 shared expert on cs_ (zero sh_cs_ fork, unlocks PDL=1 on partial-VRAM EXL3).
 // Default ON = 1 on CUDA sm_75+, STRATA_SH_INLINE=0 disables.
 bool sh_inline_on() {
@@ -2938,9 +2968,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return false;
     };
     // GDN gates (a/b) depend only on xm and layer weights (batch-safe); QSA indexer select is per-slot in batch mode.
-    // When fuse_convab_on() can fuse conv+a/b into one launch on cs (!batch_rec_ && !prof_on_), let fuse_ab win over
+    // When S07 gdn_core_fused or fuse_convab_on() can fuse conv+a/b into one launch on cs, let it win over
     // gdn_sidem so STRATA_SIDE_MIXER stays scoped to QSA (avoids 30 side_ forks/joins + 30 separate gdn_ab_multi launches).
-    const bool gdn_sidem = side_mixer && !(fuse_convab_on() && !batch_rec_ && !prof_on_);
+    const bool gdn_core_want =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        gdn_core_fused_on() && !batch_rec_ && !df_branch_ && G == 1 &&
+        strata::kernels::gdn_core_fused_supported((int) HK, (int) HV, (int) N, T);
+#else
+        false;
+#endif
+    const bool gdn_sidem = side_mixer && !gdn_core_want && !(fuse_convab_on() && !batch_rec_ && !prof_on_);
     const bool sidem = side_mixer && !batch_rec_;
     auto stamp = [&](int64_t l, int i, int grp) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
@@ -3615,6 +3652,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::lora_add_f32(xm, *ll->attn_qkv, qkv + (size_t) tb * C, n, lora_h_, (int) N, (int) C, cs);
 #endif
                 stamp(l, 2, grp);
+                const bool use_gdn_core_fused =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    gdn_core_want && !br && tb == 0 && !gdn_sidem &&
+                    (!self_commit || n == 1);
+#else
+                    false;
+#endif
+                if (use_gdn_core_fused) {
+                    stamp(l, 3, grp);
+                    stamp(l, 4, grp);
+                    if (!gdn_side_proj && !fuse_qkv_z && !dense_tc_fuse_qkv_z && !z_early) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                    stamp(l, 5, grp);
+                    if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        err = "verify: the gate projection's branch could not join";
+                        return false;
+                    }
+#if defined(STRATA_HAVE_LORA)
+                    if (ll && ll->attn_gate && lora_h_)
+                        strata::kernels::lora_add_f32(xm, *ll->attn_gate, z_ + (size_t) tb * ZV, n, lora_h_, (int) N, (int) ZV, cs);
+#endif
+                    strata::kernels::gdn_core_fused(state, conv, qkv, (const float*) wc->data,
+                                                    xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                                    (const float*) wdt->data, (const float*) wsa->data,
+                                                    z_, (const float*) wnm->data, EPS, y_,
+                                                    g_qfuse() ? (void*) xq_ : nullptr,
+                                                    self_commit ? nullptr : hb,
+                                                    self_commit ? nullptr : gate,
+                                                    self_commit ? nullptr : beta,
+                                                    (int) N, (int) C, (int) HK, (int) HV, n,
+                                                    self_commit, gdn_bf16, cs);
+                    stamp(l, 6, grp);
+                } else {
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     strata::kernels::GdnConvL2BatchArgs ca;
                     bool fits = batch_gdn_groups_on();
@@ -3718,6 +3787,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr,
                                     gdn_bf16);
                 stamp(l, 6, grp);
+                }
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
@@ -4841,85 +4911,142 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         const bool batched_native_router = (dec_batch && (n > 1 || router_lora_here || w_sgi != nullptr)) && w_router != nullptr &&
                                            native_router_enabled() && native_router_topk_supported((int) NE, (int) K);
+        // Wave-2 Pillar S07: 1-launch 128-CTA cooperative router (GEMV + optional sh_g + exact Top-K + plan/doorbell).
+        const bool router_w_is_bf16 = (w_router != nullptr && w_router->kind == WeightKind::Bf16InF32);
+        const bool router_w_ok = (w_router != nullptr && (router_w_is_bf16 || w_router->kind == WeightKind::F32));
+        const bool sgi_w_ok = (w_sgi == nullptr || w_sgi->kind == WeightKind::Bf16InF32);
+        const bool use_router_fused =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            router_fused_on() && dec_batch && router_w_ok && sgi_w_ok && !router_lora_here &&
+            !has_route_override && native_router_enabled() &&
+            strata::kernels::router_fused_supported((int) N, (int) NE, (int) K, n);
+#else
+            false;
+#endif
         if (fuse_router_plan) {
             try {
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready) {
-                    if (n == 1)
-                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                            (int) N, (int) NE, cs);
-                    else
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                                  NE, N, NE, n, cs);
-                }
+                if (use_router_fused) {
+                    strata::kernels::router_route_fused(
+                        mixed_ + tb * N, w_router->data, router_w_is_bf16,
+                        w_sgi != nullptr ? w_sgi->data : nullptr, w_sgi != nullptr ? (sh_g_ + tb) : nullptr,
+                        logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                        (int) N, (int) NE, (int) K, n,
+                        strata::kernels::RouterFusedMode::kAllResidentPlan,
+                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                        plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                        m_plan_err_,
+                        nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, cs);
+                    sg_ready = (w_sgi != nullptr);
+                } else {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready) {
+                        if (n == 1)
+                            bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                (int) N, (int) NE, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                      NE, N, NE, n, cs);
+                    }
 #if defined(STRATA_HAVE_LORA)
-                if (ll && ll->router && lora_h_)
-                    strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
+                    if (ll && ll->router && lora_h_)
+                        strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
 #endif
-                native_router_topk_plan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
-                                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                        plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
-                                        cs, m_plan_err_);
+                    native_router_topk_plan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                            hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                            plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                            cs, m_plan_err_);
+                }
             } catch (const std::exception& e) { err = "verify router+plan: " + std::string(e.what()); return false; }
         } else if (fuse_router_db) {
             try {
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready) {
-                    if (n == 1)
-                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                            (int) N, (int) NE, cs);
-                    else
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                                  NE, N, NE, n, cs);
-                }
-#if defined(STRATA_HAVE_LORA)
-                if (ll && ll->router && lora_h_)
-                    strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
-#endif
                 const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
                 int32_t* hpl = hit_pl_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                if (use_router_fused) {
+                    int32_t* pl_grp = hit_fast_bypass ? (plan_ + (size_t) grp * (size_t) (plan_i32_ + 16)) : nullptr;
+                    strata::kernels::router_route_fused(
+                        mixed_ + tb * N, w_router->data, router_w_is_bf16,
+                        w_sgi != nullptr ? w_sgi->data : nullptr, w_sgi != nullptr ? (sh_g_ + tb) : nullptr,
+                        logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                        (int) N, (int) NE, (int) K, n,
+                        strata::kernels::RouterFusedMode::kDoorbellHitPlan,
+                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                        hpl, (long long) max_t_ * K,
+                        nullptr,
+                        m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
+                        hit_fast_bypass ? (skip_ + grp) : nullptr,
+                        hit_fast_bypass ? m_gpu_handled_ : nullptr,
+                        pl_grp, cs);
+                    sg_ready = (w_sgi != nullptr);
+                    if (hit_fast_bypass) hit_bypass_ready_[grp] = true;
+                } else {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready) {
+                        if (n == 1)
+                            bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                (int) N, (int) NE, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                      NE, N, NE, n, cs);
+                    }
+#if defined(STRATA_HAVE_LORA)
+                    if (ll && ll->router && lora_h_)
+                        strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (hit_fast_bypass) {
-                    int32_t* pl_grp = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    if (hit_fast_bypass) {
+                        int32_t* pl_grp = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                        native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                                            xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
+                                                            hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                            (long long) hits_.blob, hpl, (long long) max_t_ * K, cs,
+                                                            skip_ + grp, m_gpu_handled_, pl_grp);
+                        hit_bypass_ready_[grp] = true;
+                    } else
+#endif
                     native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
                                                         xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
                                                         hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
-                                                        (long long) hits_.blob, hpl, (long long) max_t_ * K, cs,
-                                                        skip_ + grp, m_gpu_handled_, pl_grp);
-                    hit_bypass_ready_[grp] = true;
-                } else
-#endif
-                native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
-                                                    xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
-                                                    hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
-                                                    (long long) hits_.blob, hpl, (long long) max_t_ * K, cs);
+                                                        (long long) hits_.blob, hpl, (long long) max_t_ * K, cs);
+                }
                 hit_pl_ready_[grp] = true;
             } catch (const std::exception& e) { err = "verify router+db+hitplan: " + std::string(e.what()); return false; }
-        } else if (batched_native_router) {
+        } else if (batched_native_router || (use_router_fused && n == 1)) {
             try {
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready) {
-                    if (n == 1)
-                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                            (int) N, (int) NE, cs);
-                    else
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                                  NE, n, cs);
-                }
+                if (use_router_fused) {
+                    strata::kernels::router_route_fused(
+                        mixed_ + tb * N, w_router->data, router_w_is_bf16,
+                        w_sgi != nullptr ? w_sgi->data : nullptr, w_sgi != nullptr ? (sh_g_ + tb) : nullptr,
+                        logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                        (int) N, (int) NE, (int) K, n,
+                        strata::kernels::RouterFusedMode::kTopkOnly,
+                        nullptr, nullptr, nullptr, 0ll, nullptr, 0ll, nullptr,
+                        nullptr, nullptr, nullptr, 0u, nullptr, nullptr, nullptr, cs);
+                    sg_ready = (w_sgi != nullptr);
+                } else {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready) {
+                        if (n == 1)
+                            bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                (int) N, (int) NE, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                      NE, n, cs);
+                    }
 #if defined(STRATA_HAVE_LORA)
-                if (ll && ll->router && lora_h_)
-                    strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
+                    if (ll && ll->router && lora_h_)
+                        strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
 #endif
-                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {

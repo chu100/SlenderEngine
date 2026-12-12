@@ -448,4 +448,53 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
 
+// ---- Wave-2 Pillar S07: Fused 1-Kernel 256-CTA GDN Core (L2::evict_last) + Fused 1-Kernel 128-CTA Router ----
+
+/// S07: True when the 256-CTA (h_v * 8) fused 1-kernel GDN core (conv1d + SiLU + L2 norm + alpha/beta + exact
+/// exp(double) decay + L2::evict_last state recurrence + gated RMS norm + optional Q8_1 quantize) is supported
+/// and enabled on the current CUDA sm_80+ device (STRATA_GDN_CORE_FUSED=1 default ON, =0 disables for A/B).
+bool gdn_core_fused_supported(int h_k, int h_v, int n_embd, int n_tok);
+
+/// S07: Fused 1-kernel 256-CTA (h_v * 8 CTAs, 128 threads/CTA, STACK:0) GDN decode core.
+/// Replaces `gdn_conv_ab_multi` + `gdn_step_norm_multi` in ONE launch, supporting BOTH BF16 (`state_bf16 == true`)
+/// and FP32 (`state_bf16 == false`) recurrent states with `L2::evict_last` cache persistence on sm_80+.
+/// - `commit == true` (T == 1 self-commit): updates `conv_hist` and `state` in-place (race-free arrival counters).
+/// - `commit == false` (speculative T = 1..8): keeps `conv_hist` and `state` read-only and populates non-null
+///   `h_out`, `gate_out`, `beta_out` for deferred `gdn_commit_layers`.
+void gdn_core_fused(void* state, float* conv_hist, const float* qkv, const float* conv_w,
+                    const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                    const float* dt, const float* ssm_a, const float* z, const float* gamma,
+                    float eps, float* y, void* xq_out,
+                    float* h_out, float* gate_out, float* beta_out,
+                    int n_embd, int conv_channels, int h_k, int h_v, int n_tok,
+                    bool commit, bool state_bf16, void* stream);
+
+/// S07: Mode for the 1-launch 128-CTA fused cooperative router (`router_route_fused`).
+enum class RouterFusedMode : int {
+    kTopkOnly = 0,         ///< BF16/FP32 GEMV (+ optional sh_g) + exact softmax-before-top-K (ids, weights)
+    kAllResidentPlan = 1,  ///< + exact all-resident grouped plan (replaces mmvf + native_router_topk_plan)
+    kDoorbellHitPlan = 2,  ///< + exact conditional float4 doorbell + hit_pl (replaces mmvf + native_router_topk_doorbell_hitplan)
+};
+
+/// S07: True when the 1-launch 128-CTA fused cooperative router is supported and enabled for (n_in, n_expert, k, n_tok)
+/// on the current CUDA sm_80+ device (STRATA_ROUTER_FUSED=1 default ON, =0 disables for A/B).
+bool router_fused_supported(int n_in, int n_expert, int k, int n_tok);
+
+/// S07: Fused 1-kernel 128-CTA (n_expert / 2 CTAs, 256 threads/CTA, STACK:0) cooperative router:
+/// BF16 (or FP32 when `w_is_bf16 == false`) GEMV with `L2::evict_first` weights + optional shared-expert gate row
+/// (`w_sgi -> sh_g_out`) + 0-ULP exact softmax-before-top-K (`ids`, `weights`) + optional all-resident plan
+/// (`kAllResidentPlan`) or conditional float4 doorbell + partial-hit plan (`kDoorbellHitPlan`), ALL in 1 launch.
+void router_route_fused(const float* x, const void* w_router, bool w_is_bf16,
+                        const void* w_sgi, float* sh_g_out,
+                        float* logits, int32_t* ids, float* weights,
+                        int n_in, int n_expert, int k, int n_tok,
+                        RouterFusedMode mode,
+                        const int32_t* res_layer, const uint8_t* cache_base,
+                        const unsigned long long* slot_off, long long blob,
+                        int32_t* plan_or_hit_pl, long long capx,
+                        uint32_t* plan_err,
+                        float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t ring,
+                        uint32_t* skip, uint32_t* gpu_handled, int32_t* host_pl,
+                        void* stream);
+
 }  // namespace strata::kernels
