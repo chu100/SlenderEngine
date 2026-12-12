@@ -96,6 +96,10 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+namespace strata::core {
+void verify_set_prepare_pos0(const Verifier* v, int64_t pos0);
+void verify_while_t1_stop(const Verifier* v);
+}  // namespace strata::core
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -17587,6 +17591,20 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        {
+            static const bool precapture_t1_on = [] {
+                const char* v = std::getenv("STRATA_PRECAPTURE_T1");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (precapture_t1_on && !multi_gpu && o.batch == 0 && !pipe) {
+                bool pre_no_vram = false;
+                std::string pre_err;
+                strata::core::verify_set_prepare_pos0(&ver, 0);
+                if (!ver.prepare(1, pre_no_vram, pre_err) && !pre_err.empty()) {
+                    std::fprintf(stderr, "slenderengine serve: T=1 pre-capture skipped (%s)\n", pre_err.c_str());
+                }
+            }
+        }
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -29734,6 +29752,33 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        // Pillar S08: Pre-capture T=1 graph before the decode timer starts, overlapped with async_lent refill
+        // and prefill-seeded expert cache warmup (eliminates the 146-190 ms Round-0 capture cliff!).
+        {
+            poll_async_lent(false, true, -1);
+            static const bool prefill_warm_kick_on = [] {
+                const char* v = std::getenv("STRATA_PREFILL_WARM");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (prefill_warm_kick_on && !drive.d.usage.empty() && !o.deterministic && cli_adapt_async &&
+                !async_lent.active() && !prompt_counts_saved.empty()) {
+                cli_adapt_start();
+            }
+            static const bool precapture_t1_on = [] {
+                const char* v = std::getenv("STRATA_PRECAPTURE_T1");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (precapture_t1_on && !multi_gpu && o.batch == 0) {
+                bool pre_no_vram = false;
+                std::string pre_err;
+                strata::core::verify_set_prepare_pos0(&ver, p);
+                if (!ver.prepare(1, pre_no_vram, pre_err) && !pre_err.empty()) {
+                    std::fprintf(stderr, "slenderengine: T=1 pre-capture skipped (%s)\n", pre_err.c_str());
+                }
+            }
+            poll_async_lent(false, true, -1);
+            if (cli_adapt_async) (void) cli_adapt_poll();
+        }
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
@@ -30054,6 +30099,7 @@ int main(int argc, char** argv) {
                              (long long) produced.size(), (long long) rounds);
         }
         // the last commit (set_commit_async) before anything reads the session again
+        strata::core::verify_while_t1_stop(&ver);
         if (!ver.wait_commit(err)) {
             std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;

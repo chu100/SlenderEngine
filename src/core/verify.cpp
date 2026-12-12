@@ -64,6 +64,7 @@
 #if !defined(STRATA_GPU_METAL)
 #include "strata/kernels/ple_p2p.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
+#include "strata/kernels/vhead_bitplane.hpp"
 #endif
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 namespace strata::kernels {
@@ -1314,6 +1315,268 @@ void p06_destroy(const Verifier* v) {
     }
 }
 
+// ---- Pillar S08: Pre-Capture pos0 hint & WDDM TDR-Safe Device-Side WHILE_T1 State ----
+struct VerifierS08State {
+    int64_t prepare_pos0 = -1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    bool init_tried = false;
+    bool init_ok = false;
+    bool active = false;
+    int active_sl = 0;
+    int device = 0;
+    cudaStream_t cs = nullptr;
+    uint32_t max_chunk = 16u;
+    uint32_t iter_in_chunk = 0u;
+    uint32_t go_seq = 0u;
+    uint32_t out_seq = 0u;
+    unsigned long long watchdog_cycles = 1000000000ull;  // ~500 ms calibrated from device clockRate
+    uint32_t* h_go = nullptr;                             // [4] mapped pinned host doorbell: [0]=seq, [1]=cmd(1=next,0=stop)
+    uint32_t* d_go = nullptr;                             // device alias of h_go
+    strata::kernels::WhileT1HostOut* h_out = nullptr;     // mapped pinned host output cacheline
+    strata::kernels::WhileT1HostOut* d_out = nullptr;     // device alias of h_out
+    uint32_t* d_state = nullptr;                          // [3] device state: seen, iter, out_seq
+    cudaGraphExec_t exec[2] = {nullptr, nullptr};         // per sel_long_ [0..1]
+#endif
+};
+
+std::mutex& s08_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::unordered_map<const Verifier*, VerifierS08State*>& s08_map() {
+    static std::unordered_map<const Verifier*, VerifierS08State*> mp;
+    return mp;
+}
+VerifierS08State* s08_get(const Verifier* v) {
+    std::lock_guard<std::mutex> lk(s08_mutex());
+    auto it = s08_map().find(v);
+    return it != s08_map().end() ? it->second : nullptr;
+}
+VerifierS08State* s08_ensure(const Verifier* v) {
+    std::lock_guard<std::mutex> lk(s08_mutex());
+    auto& ptr = s08_map()[v];
+    if (ptr == nullptr) ptr = new VerifierS08State();
+    return ptr;
+}
+
+bool while_t1_env_enabled() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WHILE_T1");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+uint32_t while_t1_chunk_limit() {
+    static const uint32_t lim = []() -> uint32_t {
+        if (const char* v = std::getenv("STRATA_WHILE_T1_CHUNK"); v != nullptr && v[0] != '\0') {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 64) return static_cast<uint32_t>(n);
+        }
+#if defined(_WIN32)
+        return 16u;  // Win11 WDDM TDR-safe (~120-250 ms/chunk << 2000 ms TDR limit)
+#else
+        return 32u;
+#endif
+    }();
+    return lim;
+}
+
+void while_t1_stop_locked(VerifierS08State* st, int device, cudaStream_t cs) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (st == nullptr || !st->active) return;
+    if (st->h_go != nullptr) {
+        st->h_go[1] = 0u;  // CMD_STOP
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+        st->h_go[0] = ++st->go_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+    }
+    if (cs != nullptr) {
+        const OnDevice on_dev(device);
+        (void) cudaStreamSynchronize(cs);
+    }
+    st->active = false;
+    st->iter_in_chunk = 0u;
+#else
+    (void) st; (void) device; (void) cs;
+#endif
+}
+
+void s08_destroy(const Verifier* v, int device, cudaStream_t cs) {
+    VerifierS08State* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s08_mutex());
+        auto it = s08_map().find(v);
+        if (it != s08_map().end()) {
+            st = it->second;
+            s08_map().erase(it);
+        }
+    }
+    if (st == nullptr) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    while_t1_stop_locked(st, device, cs);
+    const OnDevice on_dev(device);
+    for (int i = 0; i < 2; ++i) {
+        if (st->exec[i] != nullptr) {
+            (void) cudaGraphExecDestroy(st->exec[i]);
+            st->exec[i] = nullptr;
+        }
+    }
+    if (st->d_state != nullptr) (void) cudaFree(st->d_state);
+    if (st->h_go != nullptr) (void) cudaFreeHost(st->h_go);
+    if (st->h_out != nullptr) (void) cudaFreeHost(st->h_out);
+#else
+    (void) device; (void) cs;
+#endif
+    delete st;
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+bool s08_init_while_t1_resources(VerifierS08State* st, int device, cudaStream_t cs) {
+    if (st->init_tried) return st->init_ok;
+    st->init_tried = true;
+    st->device = device;
+    st->cs = cs;
+    st->max_chunk = while_t1_chunk_limit();
+    if (strata::kernels::while_t1_init_kernel_ptr() == nullptr) return false;
+    const OnDevice on_dev(device);
+    int clock_khz = 0;
+    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, device) == cudaSuccess && clock_khz > 0) {
+        st->watchdog_cycles = static_cast<unsigned long long>(clock_khz) * 500ull;  // ~500 ms << 2000 ms WDDM TDR
+    } else {
+        (void) cudaGetLastError();
+        st->watchdog_cycles = 1000000000ull;
+    }
+    if (cudaHostAlloc((void**) &st->h_go, 64, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &st->d_go, st->h_go, 0) != cudaSuccess ||
+        cudaHostAlloc((void**) &st->h_out, sizeof(strata::kernels::WhileT1HostOut), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &st->d_out, st->h_out, 0) != cudaSuccess ||
+        cudaMalloc((void**) &st->d_state, 4 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(st->d_state, 0, 4 * sizeof(uint32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (st->d_state != nullptr) { (void) cudaFree(st->d_state); st->d_state = nullptr; }
+        if (st->h_go != nullptr) { (void) cudaFreeHost(st->h_go); st->h_go = nullptr; st->d_go = nullptr; }
+        if (st->h_out != nullptr) { (void) cudaFreeHost(st->h_out); st->h_out = nullptr; st->d_out = nullptr; }
+        return false;
+    }
+    std::memset(st->h_go, 0, 64);
+    std::memset(st->h_out, 0, sizeof(strata::kernels::WhileT1HostOut));
+    st->go_seq = 0u;
+    st->out_seq = 0u;
+    st->init_ok = true;
+    return true;
+}
+
+template <typename RecordFn, typename PrioFn>
+bool s08_capture_while_t1(VerifierS08State* st, int device, cudaStream_t cs, int sl,
+                          const int32_t* m_out, const uint32_t* m_nf, const uint32_t* m_plan_err,
+                          bool use_prio, RecordFn&& record_fn, PrioFn&& prio_fn, std::string& err) {
+    if (sl < 0 || sl > 1) return false;
+    if (st->exec[sl] != nullptr) return true;
+    if (!s08_init_while_t1_resources(st, device, cs)) {
+        err = "verify: WHILE_T1 mapped/state resource init failed";
+        return false;
+    }
+    const auto cap_t0 = std::chrono::steady_clock::now();
+    const OnDevice on_dev(device);
+    cudaGraph_t outer_g = nullptr;
+    cudaGraphConditionalHandle handle{};
+    if (cudaGraphCreate(&outer_g, 0) != cudaSuccess ||
+        cudaGraphConditionalHandleCreate(&handle, outer_g, 1u, cudaGraphCondAssignDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (outer_g != nullptr) (void) cudaGraphDestroy(outer_g);
+        err = "verify: WHILE_T1 outer graph/handle create failed";
+        return false;
+    }
+    cudaKernelNodeParams kp{};
+    kp.func = strata::kernels::while_t1_init_kernel_ptr();
+    kp.gridDim = dim3(1, 1, 1);
+    kp.blockDim = dim3(32, 1, 1);
+    uint32_t* d_state_arg = st->d_state;
+    void* kargs[1] = {&d_state_arg};
+    kp.kernelParams = kargs;
+    cudaGraphNode_t init_node = nullptr;
+    if (cudaGraphAddKernelNode(&init_node, outer_g, nullptr, 0, &kp) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaGraphDestroy(outer_g);
+        err = "verify: WHILE_T1 init node failed";
+        return false;
+    }
+    cudaGraphNodeParams np{};
+    np.type = cudaGraphNodeTypeConditional;
+    np.conditional.handle = handle;
+    np.conditional.type = cudaGraphCondTypeWhile;
+    np.conditional.size = 1;
+    cudaGraphNode_t cond_node = nullptr;
+#if CUDART_VERSION >= 13000
+    const cudaError_t ae = cudaGraphAddNode(&cond_node, outer_g, &init_node, nullptr, 1, &np);
+#else
+    const cudaError_t ae = cudaGraphAddNode(&cond_node, outer_g, &init_node, 1, &np);
+#endif
+    if (ae != cudaSuccess || np.conditional.phGraph_out == nullptr || np.conditional.phGraph_out[0] == nullptr) {
+        (void) cudaGetLastError();
+        (void) cudaGraphDestroy(outer_g);
+        err = "verify: WHILE_T1 conditional node failed";
+        return false;
+    }
+    cudaGraph_t body_g = np.conditional.phGraph_out[0];
+    if (cudaStreamBeginCaptureToGraph(cs, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaGraphDestroy(outer_g);
+        err = "verify: WHILE_T1 begin capture failed";
+        return false;
+    }
+    std::string rerr;
+    const bool rec_ok = record_fn(rerr);
+    if (rec_ok) {
+        uint64_t handle_bits = 0ull;
+        std::memcpy(&handle_bits, &handle, sizeof(handle));
+        strata::kernels::while_t1_launch_step_and_poll(
+            m_out, m_nf, m_plan_err, st->d_out, st->d_go, st->d_state,
+            st->max_chunk, st->watchdog_cycles, handle_bits, cs);
+    }
+    cudaGraph_t dummy = nullptr;
+    const cudaError_t ee = cudaStreamEndCapture(cs, &dummy);
+    if (!rec_ok || ee != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaGraphDestroy(outer_g);
+        err = !rec_ok ? rerr : (std::string("verify: WHILE_T1 end capture: ") + cudaGetErrorString(ee));
+        return false;
+    }
+    unsigned long long iflags = 0;
+    if (use_prio) {
+        prio_fn(body_g);
+        iflags = cudaGraphInstantiateFlagUseNodePriority;
+    }
+    cudaGraphExec_t ex = nullptr;
+    cudaError_t ie = cudaGraphInstantiate(&ex, outer_g, iflags);
+    if (ie != cudaSuccess && iflags != 0) {
+        (void) cudaGetLastError();
+        ie = cudaGraphInstantiate(&ex, outer_g, 0);
+    }
+    (void) cudaGraphDestroy(outer_g);
+    if (ie != cudaSuccess || ex == nullptr) {
+        (void) cudaGetLastError();
+        err = std::string("verify: WHILE_T1 instantiate: ") + cudaGetErrorString(ie);
+        return false;
+    }
+    st->exec[sl] = ex;
+    const cudaError_t ue = cudaGraphUpload(ex, cs);
+    const cudaError_t us = cudaStreamSynchronize(cs);
+    if (ue != cudaSuccess || us != cudaSuccess) (void) cudaGetLastError();
+    std::fprintf(stderr, "strata verify: captured WHILE_T1 (sl=%d, chunk=%u, upload %s, sync %s) in %.1f ms\n",
+                 sl, (unsigned) st->max_chunk, cudaGetErrorString(ue), cudaGetErrorString(us),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
+    return true;
+}
+#endif
+
 // 143-amdk / Wave 5: STRATA_FUSE_HITS - moe_hit_add folded into the combine (HIP gfx103/gfx12 and CUDA sm_89/sm_120 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
@@ -1461,8 +1724,23 @@ const int64_t g_test_drop = [] {
 }();
 }  // namespace
 
+void verify_set_prepare_pos0(const Verifier* v, int64_t pos0) {
+    if (v == nullptr) return;
+    s08_ensure(v)->prepare_pos0 = pos0;
+}
+
+void verify_while_t1_stop(const Verifier* v) {
+    if (v == nullptr) return;
+    VerifierS08State* st = s08_get(v);
+    if (st == nullptr) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    while_t1_stop_locked(st, st->device, st->cs);
+#endif
+}
+
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
+    verify_while_t1_stop(this);
     trace_ev("RELEASE", -1, -1, timeout_ms);
     if (P2pExpertPool* pp = verify_get_p2p_pool(this); pp != nullptr && pp->valid()) pp->release_waits();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
@@ -1571,6 +1849,7 @@ Verifier::~Verifier() {
         slot.compare_exchange_strong(me, nullptr);
     }
     const OnDevice on_device(device_);
+    s08_destroy(this, device_, cs_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (pcie_cs_) cudaStreamSynchronize(pcie_cs_);
@@ -5942,11 +6221,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
       // Queue 11B (Item D2-wire): 2-stage 0-ULP exact Q8_0 bit-plane greedy head inside captured non-batch
       // graphs and all-greedy batch graphs (sampled non-batch graphs use exec_samp_ with rec_force_full_logits_,
       // and sampled batch graphs use single-pass full-logits q80_bp_mmvq_inplace).
+      const bool bp_head_shape_ok =
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+          (head_ != nullptr && head_->vhead_bitplane() != nullptr)
+              ? (N >= 256 && (N & 255) == 0 && T >= 1 && T <= strata::kernels::kVheadBpMaxT)
+              : (T >= 1 && T <= strata::kernels::kQ80BpMaxCols && strata::kernels::q80_bp_supported((int) N, T));
+#else
+          false;
+#endif
       const bool use_bp_head =
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
           !rec_force_full_logits_ && !lora_has_output() && verify_bp_head_on() && head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
-          (!batch_rec_ || batch_bp_rec_) && T >= 1 && T <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
-          strata::kernels::q80_bp_supported((int) N, T);
+          (!batch_rec_ || batch_bp_rec_) && tap_file_ == nullptr && bp_head_shape_ok;
 #else
           false;
 #endif
@@ -6032,40 +6318,46 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
+                if (head_->type() == 30) {
+                    // All-UD Contract: 0-ULP FP32-accumulated BF16 LM head (takes FP32 head_mixed_ directly, no Q8_1 quant).
+                    float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+                    const float* const hm = head_mixed_ + (size_t) h0 * (size_t) N;
+                    if (HT <= 8) {
+                        strata::kernels::bf16_gemv_fp32_mmvf_multi(hm, N, static_cast<const uint16_t*>(head_->weights()),
+                                                                   hl, n_vocab_, N, n_vocab_, HT, cs);
+                    } else {
+                        strata::kernels::bf16_gemv_fp32_mmvf_cols(hm, static_cast<const uint16_t*>(head_->weights()),
+                                                                  hl, N, n_vocab_, HT, cs);
+                    }
+                } else {
+                    if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (use_bp_head) {
-                    struct BpNfGuard {
-                        bool active;
-                        ~BpNfGuard() {
-                            if (active) strata::kernels::q80_bp_set_thread_nonfinite(nullptr, 0);
+                    if (use_bp_head) {
+                        uint32_t* const nf_ptr = (nan_guard_on() && m_nf_ != nullptr)
+                            ? (m_nf_ + (size_t) h0 * (size_t) strata::kernels::kNonfiniteBlocks)
+                            : nullptr;
+                        const int nf_stride = nf_ptr != nullptr ? strata::kernels::kNonfiniteBlocks : 0;
+                        if (!head_->run_argmax_bitplane_q8_1(xq_, HT, m_out_ + h0, nullptr, cs, err, nf_ptr, nf_stride)) return false;
+                    } else if (head_->bitplane_inplace()) {
+                        float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+                        for (int c0 = 0; c0 < HT; c0 += strata::kernels::kQ80BpMaxCols) {
+                            const int nc = std::min(HT - c0, strata::kernels::kQ80BpMaxCols);
+                            const size_t xq_off = (size_t) c0 * (size_t) (N / 32) * 36;
+                            strata::kernels::q80_bp_mmvq_inplace(head_->weights(), xq_ + xq_off,
+                                                                 hl + (size_t) c0 * (size_t) n_vocab_,
+                                                                 (int) N, (int) n_vocab_, nc, cs);
                         }
-                    } nf_guard{nan_guard_on() && m_nf_ != nullptr};
-                    if (nf_guard.active) {
-                        strata::kernels::q80_bp_set_thread_nonfinite(
-                            m_nf_ + (size_t) h0 * (size_t) strata::kernels::kNonfiniteBlocks,
-                            strata::kernels::kNonfiniteBlocks);
-                    }
-                    if (!head_->run_argmax_bitplane_q8_1(xq_, HT, m_out_ + h0, nullptr, cs, err)) return false;
-                } else if (head_->bitplane_inplace()) {
-                    float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
-                    for (int c0 = 0; c0 < HT; c0 += strata::kernels::kQ80BpMaxCols) {
-                        const int nc = std::min(HT - c0, strata::kernels::kQ80BpMaxCols);
-                        const size_t xq_off = (size_t) c0 * (size_t) (N / 32) * 36;
-                        strata::kernels::q80_bp_mmvq_inplace(head_->weights(), xq_ + xq_off,
-                                                             hl + (size_t) c0 * (size_t) n_vocab_,
-                                                             (int) N, (int) n_vocab_, nc, cs);
-                    }
-                } else
-#endif
-                {
-                    float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
-                    if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                        if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
-                        strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
-                                                        (int) n_vocab_, (int) HT, cs);
                     } else
-                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+#endif
+                    {
+                        float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+                        if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                            if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
+                            strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                            (int) n_vocab_, (int) HT, cs);
+                        } else
+                            native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
@@ -6890,6 +7182,181 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     const bool use_samp = pre ? pre_samp : want_samp_graph(T, measure);
     const bool skip_commit_cap = max_t_ == 1 && !always_publish_ && one_token_self_commit();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    {
+        const bool sampled_w = !sampling_.greedy && sampling_.temperature > 0.0f;
+        const bool pen_w = hist_d_ != nullptr &&
+                           (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                            sampling_.penalty_present != 0.0f);
+        const bool test_stall_w = g_test_stall > 0 && windows + 1 == g_test_stall;
+        const bool kv_pool_w = ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 3;
+        const bool adapt_busy_w = adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire);
+        const bool logits_dump_w = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        const bool while_eligible =
+            while_t1_env_enabled() && T == 1 && ar_on() && !always_publish_ && one_token_self_commit() &&
+            !pre && !staged_ && next_ == nullptr && lb_ == 0 && le_ >= g.n_layers && !remote_opt_ &&
+            !prof_on_ && trace_h_ == nullptr && trace_m_ == nullptr && !taps_hook && !tap_on_ &&
+            tap_file_ == nullptr && !measure && head_sampling_ && !use_samp &&
+            !(sampled_w || pen_w || sampling_.logit_bias != nullptr) && !ple_p2p_on_ &&
+            !kv_pool_w && !adapt_busy_w && !test_stall_w && !logits_dump_w;
+        VerifierS08State* s08 = while_eligible ? s08_ensure(this) : s08_get(this);
+        if (s08 != nullptr && s08->active && (!while_eligible || s08->active_sl != sel_long_)) {
+            while_t1_stop_locked(s08, device_, cs_);
+        }
+        if (while_eligible && s08 != nullptr) {
+            if (commit_pending_) {
+                commit_pending_ = false;
+                const cudaError_t cse = cudaEventSynchronize(commit_done_);
+                if (cse != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(cse); return false; }
+            }
+            std::string werr;
+            bool wcap_ok = s08->exec[sel_long_] != nullptr;
+            if (!wcap_ok) {
+                const bool use_prio_w = graph_prio_on() && !prof_on_;
+                wcap_ok = s08_capture_while_t1(
+                    s08, device_, cs_, sel_long_, m_out_, nan_guard_on() ? m_nf_ : nullptr, m_plan_err_, use_prio_w,
+                    [&](std::string& rerr) -> bool {
+                        prio_forks_.clear();
+                        prio_tails_.clear();
+                        struct FullLogitsGuardW {
+                            bool& flag;
+                            bool prev;
+                            FullLogitsGuardW(bool& f) : flag(f), prev(f) { flag = false; }
+                            ~FullLogitsGuardW() { flag = prev; }
+                        } fg(rec_force_full_logits_);
+                        return record_window(1, cs_, rerr);
+                    },
+                    [&](cudaGraph_t bg) { apply_node_priorities(bg, 1); },
+                    werr);
+                if (!wcap_ok) {
+                    std::fprintf(stderr, "strata verify: WHILE_T1 capture unavailable (%s); falling back to T=1 graph\n",
+                                 werr.c_str());
+                }
+            }
+            if (wcap_ok) {
+                const Clock::time_point wt0 = Clock::now();
+                const QsaShapes qs = shapes_of(g);
+                h_tok_[0] = tokens[0];
+                qsa_step_fill(h_step_, pos0, qs);
+                const int32_t pos_t = (int32_t) pos0;
+                int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+                int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+                for (int64_t h = 0; h < g.n_head; ++h) h_pos_[h] = pos_t;
+                for (int64_t h = 0; h < g.n_head_kv; ++h) pk[h] = pos_t;
+                for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[h] = pos_t;
+                *(volatile uint32_t*) h_seq_ = 0;
+                *(volatile uint32_t*) h_flagA_ = 0;
+                *(volatile uint32_t*) h_flagB_ = 0;
+                if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+                const bool do_ple_w = ss.ple.ready() && ple_stage();
+                if (do_ple_w) {
+                    int32_t prev_w[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    uint32_t ple_rows_w[PLE_N_HEADS];
+                    ngram_rows(&tokens[0], prev_w, 1, ss.ple.consts, ple_rows_w);
+                    if (!ss.ple.table->gather_batch(ple_rows_w, 1, h_ple_, err)) {
+                        while_t1_stop_locked(s08, device_, cs_);
+                        return false;
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+                *(volatile uint32_t*) h_flag_ = 1;
+                last_t_ = 1;
+                if (rs_on_) ++rs_win_[1];
+                last_pos0_ = pos0;
+                last_tokens_[0] = tokens[0];
+                ms_host += ms_since(wt0);
+
+                const uint32_t want_seq = ++s08->out_seq;
+                auto launch_chunk = [&]() -> bool {
+                    s08->h_go[0] = 0u;
+                    s08->h_go[1] = 1u;
+                    s08->go_seq = 0u;
+                    s08->iter_in_chunk = 0u;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    strata_store_fence();
+                    strata::dispatch::Stats::get().graph_launch(1, 0);
+                    const cudaError_t le = cudaGraphLaunch(s08->exec[sel_long_], cs_);
+                    if (le != cudaSuccess) {
+                        err = std::string("verify: WHILE_T1 launch: ") + cudaGetErrorString(le);
+                        return false;
+                    }
+                    (void) cudaStreamQuery(cs_);
+                    s08->active = true;
+                    s08->active_sl = sel_long_;
+                    return true;
+                };
+
+                if (!s08->active) {
+                    if (!launch_chunk()) return false;
+                } else {
+                    s08->h_go[1] = 1u;  // CMD_NEXT
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    strata_store_fence();
+                    s08->h_go[0] = ++s08->go_seq;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    strata_store_fence();
+                }
+
+                const volatile uint32_t* p_seq = &s08->h_out->seq;
+                uint32_t spins = 0u;
+                while (*p_seq < want_seq) {
+                    strata_cpu_pause();
+                    if ((++spins & 4095u) == 0u) {
+                        const cudaError_t qe = cudaStreamQuery(cs_);
+                        if (qe == cudaSuccess) {
+                            if (*p_seq >= want_seq) break;
+                            // GPU exited cleanly (e.g. 500 ms WDDM watchdog between host calls): re-launch chunk!
+                            s08->active = false;
+                            s08->iter_in_chunk = 0u;
+                            if (!launch_chunk()) return false;
+                        } else if (qe != cudaErrorNotReady) {
+                            s08->active = false;
+                            s08->iter_in_chunk = 0u;
+                            err = std::string("verify: WHILE_T1 stream error: ") + cudaGetErrorString(qe);
+                            return false;
+                        }
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                const int32_t tok_w = ((const volatile int32_t*) &s08->h_out->tok)[0];
+                const uint32_t nf_w = ((const volatile uint32_t*) &s08->h_out->nf)[0];
+                const uint32_t perr_w = ((const volatile uint32_t*) &s08->h_out->plan_err)[0];
+                ++s08->iter_in_chunk;
+                if (s08->iter_in_chunk >= s08->max_chunk || nf_w != 0u || perr_w != 0u) {
+                    s08->active = false;
+                    s08->iter_in_chunk = 0u;
+                    const cudaError_t se = cudaStreamSynchronize(cs_);
+                    if (se != cudaSuccess) {
+                        err = std::string("verify: WHILE_T1 chunk sync: ") + cudaGetErrorString(se);
+                        return false;
+                    }
+                }
+                if (perr_w != 0u || (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0u)) {
+                    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0u;
+                    err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+                    return false;
+                }
+                head_logits_materialized_ = !bp_head_used_[1];
+                out[0] = tok_w;
+                h_out_[0] = tok_w;
+                if (do_ple_w && out[0] >= 0) {
+                    int32_t nxt_prev_w[2] = {ss.ple_prev[1], tokens[0]};
+                    uint32_t nxt_rows_w[PLE_N_HEADS];
+                    ngram_rows(&out[0], nxt_prev_w, 1, ss.ple.consts, nxt_rows_w);
+                    ss.ple.table->prefetch_rows(nxt_rows_w);
+                }
+                note_nonfinite(1, nullptr);
+                if (nf_row_ >= 0 && s08->active) {
+                    while_t1_stop_locked(s08, device_, cs_);
+                }
+                ++windows;
+                return true;
+            }
+        }
+    }
+#endif
     if (!capture(T, err, use_samp) || (!skip_commit_cap && !capture_commit(err))) return false;
     const bool chain = chain_overlap();
     if (!pre && chain) {   // capture every downstream overlapped stage up front on this thread before Stage 0 launches
@@ -7656,6 +8123,7 @@ void Verifier::publish_plan(void* ctx) {
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                                std::string& err) {
+    verify_while_t1_stop(this);
     if (next_ != nullptr) return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
     const OnDevice on_device(device_);
 #if defined(STRATA_GPU_METAL)
@@ -7809,6 +8277,7 @@ bool Verifier::wait_commit(std::string& err) {
     (void) err;
     return true;
 #endif
+    verify_while_t1_stop(this);
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -8650,9 +9119,48 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
+    if (VerifierS08State* s08_pos = s08_get(this); s08_pos != nullptr && s08_pos->prepare_pos0 >= 0) {
+        sel_long_ = select_long_on() && s08_pos->prepare_pos0 + T >= select_long_at() ? 1 : 0;
+    }
+    const bool use_samp = want_samp_graph(T, false);
+    const bool skip_commit_cap = max_t_ == 1 && !always_publish_ && one_token_self_commit();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (T == 1 && while_t1_env_enabled() && ar_on() && !always_publish_ && one_token_self_commit() &&
+        !use_samp && le_ >= g_->n_layers && !remote_opt_ && !prof_on_ && trace_h_ == nullptr &&
+        trace_m_ == nullptr && !tap_on_ && tap_file_ == nullptr && head_sampling_ && !ple_p2p_on_ &&
+        !(ss_->qsa_alloc > 0 && ss_->qsa_states[ss_->qsa_primary()].kv_mode == 3) &&
+        std::getenv("STRATA_LOGITS_DUMP") == nullptr) {
+        VerifierS08State* s08 = s08_ensure(this);
+        if (s08 != nullptr && s08->exec[sel_long_] == nullptr) {
+            std::string werr;
+            const bool use_prio_w = graph_prio_on() && !prof_on_;
+            if (s08_capture_while_t1(
+                    s08, device_, cs_, sel_long_, m_out_, nan_guard_on() ? m_nf_ : nullptr, m_plan_err_, use_prio_w,
+                    [&](std::string& rerr) -> bool {
+                        prio_forks_.clear();
+                        prio_tails_.clear();
+                        struct FullLogitsGuardW {
+                            bool& flag;
+                            bool prev;
+                            FullLogitsGuardW(bool& f) : flag(f), prev(f) { flag = false; }
+                            ~FullLogitsGuardW() { flag = prev; }
+                        } fg(rec_force_full_logits_);
+                        return record_window(1, cs_, rerr);
+                    },
+                    [&](cudaGraph_t bg) { apply_node_priorities(bg, 1); },
+                    werr)) {
+                return true;
+            }
+        } else if (s08 != nullptr && s08->exec[sel_long_] != nullptr) {
+            return true;
+        }
+    }
+#endif
+    const cudaGraphExec_t cur_ex = use_samp ? exec_samp_[sel_long_][T]
+                                            : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+    if (cur_ex != nullptr && (skip_commit_cap || commit_exec_ != nullptr)) return true;
     capture_oom_ = false;
-    if (capture(T, err)) return true;
+    if (capture(T, err, use_samp) && (skip_commit_cap || capture_commit(err))) return true;
     no_vram = capture_oom_;
     return false;
 #endif
@@ -8660,6 +9168,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err) {
+    verify_while_t1_stop(this);
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
@@ -8689,8 +9198,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         !lora_has_output() && verify_bp_head_on() && verify_bp_head_batch_on() && le_ >= g.n_layers &&
         head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
-        S >= 1 && S <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
-        strata::kernels::q80_bp_supported((int) g.n_embd, S) && batch_slots_greedy(rows, S);
+        tap_file_ == nullptr && batch_slots_greedy(rows, S) &&
+        ((head_->vhead_bitplane() != nullptr)
+             ? (g.n_embd >= 256 && (g.n_embd & 255) == 0 && S >= 1 && S <= strata::kernels::kVheadBpMaxT)
+             : (S >= 1 && S <= strata::kernels::kQ80BpMaxCols && strata::kernels::q80_bp_supported((int) g.n_embd, S)));
 #else
         false;
 #endif
@@ -9451,15 +9962,26 @@ bool Verifier::materialize_head_logits(int T, bool sync, std::string& err) const
         for (int h0 = 0; h0 < T; h0 += strata::kernels::kQ80BpMaxCols) {
             const int HT = std::min(T - h0, strata::kernels::kQ80BpMaxCols);
             float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
-            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, N, HT, cs_);
-            if (head_->bitplane_inplace()) {
-                strata::kernels::q80_bp_mmvq_inplace(head_->weights(), xq_, hl, N, (int) n_vocab_, HT, cs_);
-            } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), HT, (int) n_vocab_)) {
-                if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, N, HT, cs_);
-                strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, N,
-                                                (int) n_vocab_, HT, cs_);
+            if (head_->type() == 30) {
+                const float* const hm = head_mixed_ + (size_t) h0 * (size_t) N;
+                if (HT <= 8) {
+                    strata::kernels::bf16_gemv_fp32_mmvf_multi(hm, N, static_cast<const uint16_t*>(head_->weights()),
+                                                               hl, n_vocab_, N, n_vocab_, HT, cs_);
+                } else {
+                    strata::kernels::bf16_gemv_fp32_mmvf_cols(hm, static_cast<const uint16_t*>(head_->weights()),
+                                                              hl, N, n_vocab_, HT, cs_);
+                }
             } else {
-                strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, hl, N, (int) n_vocab_, HT, cs_);
+                strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, N, HT, cs_);
+                if (head_->bitplane_inplace()) {
+                    strata::kernels::q80_bp_mmvq_inplace(head_->weights(), xq_, hl, N, (int) n_vocab_, HT, cs_);
+                } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), HT, (int) n_vocab_)) {
+                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, N, HT, cs_);
+                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, N,
+                                                    (int) n_vocab_, HT, cs_);
+                } else {
+                    strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, hl, N, (int) n_vocab_, HT, cs_);
+                }
             }
 #if defined(STRATA_HAVE_LORA)
             if (lora_ && lora_->output_weight() && lora_h_) {
