@@ -69,6 +69,11 @@ void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stre
 struct Batch {
     int e0 = 0, e1 = 0;
     const uint8_t* blob[kMaxBatch] = {};
+    // Optional F01 direct weighted-scatter-add: when scatter_acc != nullptr, Down GEMM epilogue accumulates
+    // `val * scatter_w[row]` directly into `scatter_acc[scatter_tok[row] * N_EMBD + col]` (bypasses m.Dm).
+    float* scatter_acc = nullptr;
+    const int32_t* scatter_tok = nullptr;
+    const float* scatter_w = nullptr;
 };
 static_assert(sizeof(Batch) <= 3800, "Batch must fit well inside CUDA's 4096-byte kernel parameter limit");
 /// Batch with room for kBatchRoom experts (e1 - e0 <= kBatchRoom): only the opt-in launches of STRATA_PF_BATCH above
@@ -77,6 +82,9 @@ static_assert(sizeof(Batch) <= 3800, "Batch must fit well inside CUDA's 4096-byt
 struct WideBatch {
     int e0 = 0, e1 = 0;
     const uint8_t* blob[kBatchRoom] = {};
+    float* scatter_acc = nullptr;
+    const int32_t* scatter_tok = nullptr;
+    const float* scatter_w = nullptr;
 };
 /// The batch's products: gate/up from `xa` (quantize_act of the layer's input, [tokens][2560]) through the rows
 /// `src` of `group`, SwiGLU, H as int8 into `ha` (act_bytes(n, 640)), down into `dm` [n][2560] FP32 at the rows of
