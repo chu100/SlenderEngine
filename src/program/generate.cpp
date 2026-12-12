@@ -10454,6 +10454,30 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "slenderengine: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
+#if STRATA_P2P_PREFILL_POOL_ENABLED
+    // MG16: probe P2P links for --peer-device / --expert-cache-device / --prefill-gpu before xcache sizing
+    // so Prefill::fused_ring() keeps fused layout sizing when P2pPrefillPool will handle peer prefill.
+    if (!multi_gpu && stages.empty() && !strata::prefill::P2pPrefillPool::env_disabled() &&
+        !(o.peer_prefill_rows_given && o.peer_prefill_rows == 0)) {
+        std::vector<int> pf_p2p_devs;
+        pf_p2p_devs.push_back(primary_device);
+        if (peer_enabled) pf_p2p_devs.push_back(o.peer_device);
+        for (int r = 0; r < 3; ++r) {
+            if (o.expert_cache_remote[(size_t) r] > 0 &&
+                std::find(pf_p2p_devs.begin(), pf_p2p_devs.end(), remote_dev[r]) == pf_p2p_devs.end()) {
+                pf_p2p_devs.push_back(remote_dev[r]);
+            }
+        }
+        if (pf_p2p_devs.size() >= 2) {
+            auto p2p_mat = strata::core::enable_p2p_matrix(pf_p2p_devs, /*probe_bw=*/false);
+            bool any_p2p = false;
+            for (size_t i = 1; i < pf_p2p_devs.size(); ++i) {
+                if (p2p_mat.can(0, (int) i)) { any_p2p = true; break; }
+            }
+            strata::prefill::Prefill::set_p2p_peer_hint(any_p2p);
+        }
+    }
+#endif
 
     // ---- the CPU expert pool
     //
@@ -11320,6 +11344,20 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+#if STRATA_P2P_PREFILL_POOL_ENABLED
+        if (strata::prefill::Prefill::p2p_peer_hint() && !o.vram_reserve_given &&
+            !multi_gpu && stages.empty() && free_b >= (6ull << 30)) {
+            // Reserve extra VRAM on GPU 0 so P2pPrefillPool runs owned ring=16 chunks (up to 8192 tokens on
+            // >=16 GB GPUs) with ZERO borrowed cache slots and ZERO host-streamed experts, shifting overflow
+            // experts onto the P2P peer GPU(s) and balancing 2-GPU compute ~50/50.
+            const int p2p_add_mib = (free_b >= (10ull << 30)) ? 1792 : 1152;
+            o.vram_reserve_mib += p2p_add_mib;
+            std::fprintf(stderr,
+                         "slenderengine: P2P prefill active: +%d MiB GPU0 reserve for zero-borrow owned chunks "
+                         "(total reserve %d MiB; --vram-reserve-mib overrides)\n",
+                         p2p_add_mib, o.vram_reserve_mib);
+        }
+#endif
         const int64_t prefill_mib = owned_prefill_mib();
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -12555,6 +12593,22 @@ int main(int argc, char** argv) {
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
     }
 
+    std::vector<strata::prefill::P2pPeerSource> p2p_prefill_peers;
+#if STRATA_P2P_PREFILL_POOL_ENABLED
+    if (!multi_gpu && stages.empty() && !strata::prefill::P2pPrefillPool::env_disabled() &&
+        !(o.peer_prefill_rows_given && o.peer_prefill_rows == 0)) {
+        if (peer.valid() && strata::core::p2p_verified(primary_device, peer.device())) {
+            p2p_prefill_peers.push_back({peer.device(), &peer, nullptr});
+        }
+        for (int r = 0; r < 3; ++r) {
+            if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].resident() > 0 &&
+                strata::core::p2p_verified(primary_device, remote_experts[(size_t) r].device())) {
+                p2p_prefill_peers.push_back({remote_experts[(size_t) r].device(), nullptr, &remote_experts[(size_t) r]});
+            }
+        }
+    }
+#endif
+
     // ---- Heterogeneous Cold-Expert GPU Co-Processor (e.g. CUDA primary + HIP sidecar over POSIX SHM)
     strata::core::CoprocClient coproc;
     if (!o.coproc_shm.empty()) {
@@ -12591,9 +12645,20 @@ int main(int argc, char** argv) {
             if (drive.d.remote[r]->holds(l, e)) return true;
         return false;
     };
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-        drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
-    drive.d.peer = peer.valid() ? &peer : nullptr;
+    // Legacy PeerExperts / RemoteExperts decode kernels assume Flash-Next geometry (H=2560, K=10).
+    // Keep peer & remote_experts open for P2pPrefillPool on all models, and only attach them to the
+    // legacy decode Drive when geometry matches (MG15 generalizes multi-GPU decode).
+    const bool legacy_peer_decode_ok = (g.n_embd == strata::kernels::cpu::H && g.n_expert_used == 10);
+    if (legacy_peer_decode_ok) {
+        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+            drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
+        drive.d.peer = peer.valid() ? &peer : nullptr;
+    } else if (peer.valid() || o.expert_cache_remote[0] > 0) {
+        std::fprintf(stderr,
+                     "slenderengine: note: legacy peer/remote decode skipped for n_embd=%lld k=%lld "
+                     "(expects H=%lld K=10); peer VRAM stays active for P2P prefill\n",
+                     (long long) g.n_embd, (long long) g.n_expert_used, (long long) strata::kernels::cpu::H);
+    }
     drive.d.coproc = coproc.valid() ? &coproc : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
@@ -13547,7 +13612,7 @@ int main(int argc, char** argv) {
         const bool user_forced_chunk = (chunk_env_lm != nullptr && chunk_env_lm[0] != '\0');
         const bool eligible_scope =
             lend_cap_lm_env != 0 && o.prefill_auto && auto_ceiling > target_cap && !multi_gpu && stages.empty() &&
-            !peer.valid() && xcache.slots() > 0 &&
+            !peer.valid() && !strata::prefill::Prefill::p2p_peer_hint() && xcache.slots() > 0 &&
             (lend_cap_lm_env > 0 || (o.prefill_auto_bare && o.prefill_auto_cap == 0 && !user_forced_chunk));
         if (eligible_scope) {
             const auto& lay_lm = strata::kernels::cpu::expert_layout();
@@ -16375,7 +16440,17 @@ int main(int argc, char** argv) {
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
         auto arm_prompt_helpers = [&]() {
-            if (peer.valid() && o.peer_prefill_rows != 0) {
+            bool p2p_armed = false;
+            if (!p2p_prefill_peers.empty()) {
+                if (sp.set_p2p_peers(p2p_prefill_peers, err)) {
+                    p2p_armed = true;
+                } else if (!err.empty()) {
+                    std::fprintf(stderr, "slenderengine serve: %s - falling back\n", err.c_str());
+                    err.clear();
+                    (void) cudaGetLastError();
+                }
+            }
+            if (!p2p_armed && peer.valid() && o.peer_prefill_rows != 0) {
                 const int64_t rows = o.peer_prefill_rows > 0 ? o.peer_prefill_rows : o.prefill_chunk * K / 2;
                 if (!sp.set_peer(&peer, rows, err)) {
                     std::fprintf(stderr, "slenderengine serve: %s - the prompt path stays on the primary GPU\n", err.c_str());
@@ -27056,6 +27131,73 @@ int main(int argc, char** argv) {
                         k = 0;
                         owned_free_skip = true;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    } else if (have_mem && !multi_gpu && !p2p_prefill_peers.empty() && !host_res.empty()) {
+                        // When 100% of the model's experts are resident across GPU 0 + verified P2P peers,
+                        // an owned prompt pass streams ZERO experts from host RAM: ring=16 saves ~1 GiB on
+                        // GPU 0, avoiding cache-slot borrowing and PCIe ingress contention with PLX P2P.
+                        bool all_p2p_res = true;
+                        const int64_t ne_chk = g.n_expert;
+                        for (size_t idx = 0; idx < host_res.size(); ++idx) {
+                            if (host_res[idx] >= 0) continue;
+                            const int64_t l_chk = (int64_t) idx / ne_chk;
+                            const int64_t e_chk = (int64_t) idx % ne_chk;
+                            bool on_peer = false;
+                            for (const auto& ps : p2p_prefill_peers) {
+                                if ((ps.peer && ps.peer->slot_ptr(l_chk, e_chk) != nullptr) ||
+                                    (ps.remote && ps.remote->slot_ptr(l_chk, e_chk) != nullptr)) {
+                                    on_peer = true;
+                                    break;
+                                }
+                            }
+                            if (!on_peer) { all_p2p_res = false; break; }
+                        }
+                        if (all_p2p_res) {
+                            constexpr uint64_t kP2pOwnedHeadroom = 384ull << 20;
+                            strata::prefill::Prefill::set_ring_override(16);
+                            int64_t picked = 0;
+                            auto try_p2p_chunk = [&](int64_t cand) -> bool {
+                                if (cand <= 0) return false;
+                                const uint64_t p2p_sum_b = (uint64_t) cand * (uint64_t) g.n_embd * sizeof(float);
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed_owned(g, ss, cand, srcp != nullptr) + p2p_sum_b;
+                                if (fb > need + kP2pOwnedHeadroom) {
+                                    picked = cand;
+                                    return true;
+                                }
+                                return false;
+                            };
+                            const int64_t start_c = (o.prefill_auto && o.prefill_chunk > 8192)
+                                                        ? equal_chunk(n_batched, 8192)
+                                                        : o.prefill_chunk;
+                            if (!try_p2p_chunk(start_c) && o.prefill_auto) {
+                                const int64_t min_c = (std::min<int64_t>)(n_batched, 2048);
+                                for (int64_t nchunks = 2; nchunks <= 16; ++nchunks) {
+                                    int64_t cand = (n_batched + nchunks - 1) / nchunks;
+                                    cand = ((cand + 127) / 128) * 128;
+                                    if (cand > n_batched) cand = n_batched;
+                                    if (cand < min_c) break;
+                                    if (try_p2p_chunk(cand)) break;
+                                }
+                            }
+                            if (picked > 0) {
+                                if (picked != o.prefill_chunk) {
+                                    std::fprintf(stderr,
+                                                 "slenderengine: all experts GPU-resident across P2P peers (%.2f GiB free): "
+                                                 "owned chunk %lld -> %lld tokens (ring=16, 0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                                    o.prefill_chunk = picked;
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "slenderengine: all experts GPU-resident across P2P peers (%.2f GiB free): "
+                                                 "owned chunk %lld tokens (ring=16, 0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) picked);
+                                }
+                                k = 0;
+                                owned_ring16_fast_path = true;
+                            } else {
+                                strata::prefill::Prefill::set_ring_override(0);
+                            }
+                        }
                     } else if (have_mem && !multi_gpu && !peer.valid() && !host_res.empty()) {
                         // When 100% of the model's experts are already resident in VRAM, an owned prompt pass streams
                         // ZERO experts over PCIe: a 16-slot ring (STAGE_GRP, keeping fused_layout active) saves ~1 GiB
@@ -27167,6 +27309,13 @@ int main(int argc, char** argv) {
                               borrow_bytes)) {
                 std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
+            }
+        }
+        if (!p2p_prefill_peers.empty()) {
+            if (!prefill.set_p2p_peers(p2p_prefill_peers, err) && !err.empty()) {
+                std::fprintf(stderr, "slenderengine: %s - the prompt path stays on the primary GPU\n", err.c_str());
+                err.clear();
+                (void) cudaGetLastError();
             }
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());

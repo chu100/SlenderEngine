@@ -41,6 +41,11 @@ public:
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
+    int device() const { return device_; }
+    const uint8_t* slot_ptr(int64_t layer, int64_t expert) const {
+        const int32_t sl = cache_.slot_of(layer, expert);
+        return sl >= 0 ? cache_.device_slot(sl) : nullptr;
+    }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return cache_.resident(); }

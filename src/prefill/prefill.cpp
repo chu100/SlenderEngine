@@ -659,12 +659,13 @@ inline bool layer_all_exl3(const strata::kernels::cpu::ExpertLayout& lay, int64_
 }
 
 // True only when EVERY expert layer uses EXL3 and the fused EXL3 Tensor-Core prefill kernel is enabled and
-// supported on the target device (false on HIP, pre-sm_80 CUDA, SLENDER_EXL3_FUSED_PF=0, LoRA MoE, peer mode,
+// supported on the target device (false on HIP, pre-sm_80 CUDA, SLENDER_EXL3_FUSED_PF=0, LoRA MoE,
 // or Hadamard-folded layers). Allows omitting legacy FP16 staging buffers (m.Xs, m.dq_gu, m.dq_d) and sizing
 // m.GU tightly to the fused EXL3 tile tables.
+// Note (MG16): EXL3 never uses legacy MMQ PeerPrefill, so peer_portable() must NOT disable fused EXL3
+// (which broke --prefill-gpu / --peer-device on EXL3 packs).
 inline bool all_exl3_fused(int device = -1) {
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;
-    if (core::peer_portable()) return false;
 #if defined(STRATA_HAVE_LORA)
     if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) return false;
 #endif
@@ -698,10 +699,12 @@ inline bool all_exl3_fused(int device = -1) {
     return ok;
 }
 
+static std::atomic<bool> g_p2p_peer_hint{false};
+
 inline bool fused_ring() {
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path decided on MMQ's layout
-    if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     if (all_exl3_fused()) return true;
+    if (core::peer_portable() && !g_p2p_peer_hint.load(std::memory_order_relaxed)) return false;   // multi-GPU: legacy non-P2P --peer-device keeps MMQ buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     const int64_t n_embd = (lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0) ? lay.fmt[0].n_embd : N;
     const int64_t n_ff = (lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0) ? lay.fmt[0].n_ff : FF;
@@ -1866,6 +1869,7 @@ struct Prefill::Impl {
     // (nullptr: identity signs or not folded), resolved once in init so a prompt chunk reads a pointer
     std::vector<const float*> had_sx, had_sh;
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+    std::unique_ptr<P2pPrefillPool> p2p_pool; // multi-GPU (MG16): GPU-direct P2P parallel peer prefill pool
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
@@ -2021,6 +2025,10 @@ void Prefill::release() {
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
+    }
+    if (impl_->p2p_pool) {
+        impl_->p2p_pool->close();
+        impl_->p2p_pool.reset();
     }
     if (impl_->p2p_dst_dev >= 0) {
         const core::OnDevice on_dst(impl_->p2p_dst_dev);
@@ -2412,7 +2420,7 @@ bool pf_group_scratch(int device = -1) {
     if (!mp.any || fp16_bufs(mp, device)) why = "the prompt path runs the FP16 path or pf_wmma here, not MMQ";   // the FP16 path's or pf_wmma's buffers
     else for (char c : mp.layer) if (!c) { why = "a layer does not take MMQ"; break; }
     if (why == nullptr && ws::mode() != 0) why = "STRATA_MMQ_WS is on (needs chunk-sized GU/Hq)";
-    if (why == nullptr && !core::peer_portable()) {
+    if (why == nullptr && (!core::peer_portable() || g_p2p_peer_hint.load(std::memory_order_relaxed))) {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         if (lay.native) {
             const bool nat_geom = fused_nat_geom(N, FF);
@@ -3661,7 +3669,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     if (pp->sums) {
         const char* v = std::getenv("STRATA_PF_PEER_F16");
-        pp->f16 = (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
+        // Strict FP32 on P2P-verified links (retire lossy FP16 truncation on P2P; non-P2P host route unchanged).
+        pp->f16 = !pp->p2p && (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
         if (pp->f16) pp->sum16 = (uint16_t*) take((size_t) m.T_max * N * 2);
         const char* gv = std::getenv("STRATA_PF_PEER_GATHER");
         pp->gather = gv == nullptr || std::atoi(gv) != 0;
@@ -3737,6 +3746,28 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         std::fprintf(stderr, "slenderengine prefill: warning: prompt processing on a P2P peer GPU is not validated end to end "
                              "with Hadamard-folded experts yet\n");
     m.pp = std::move(pp);
+    return true;
+}
+
+void Prefill::set_p2p_peer_hint(bool on) { g_p2p_peer_hint.store(on, std::memory_order_relaxed); }
+bool Prefill::p2p_peer_hint() { return g_p2p_peer_hint.load(std::memory_order_relaxed); }
+
+bool Prefill::set_p2p_peers(const std::vector<P2pPeerSource>& peers, std::string& err) {
+    Impl& m = *impl_;
+    if (m.p2p_pool) {
+        m.p2p_pool->close();
+        m.p2p_pool.reset();
+    }
+    if (peers.empty() || m.g == nullptr || m.device < 0 || m.T_max <= 0) return false;
+    if (P2pPrefillPool::env_disabled()) return false;
+    if (strata::kernels::cpu::hadamard_spec().any()) return false;
+    auto pool = std::make_unique<P2pPrefillPool>();
+    if (!pool->init(m.device, peers, m.g->n_layers, m.g->n_expert, m.T_max, K, N, FF, err)) {
+        return false;
+    }
+    m.p2p_pool = std::move(pool);
+    // Supersede legacy host-staged/MMQ PeerPrefill when P2pPrefillPool is active.
+    m.pp.reset();
     return true;
 }
 
@@ -5049,6 +5080,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
+        const bool p2p_pool_active = (m.p2p_pool != nullptr && m.p2p_pool->active());
+        if (p2p_pool_active) {
+            if (!m.p2p_pool->refresh_residency(m.host_res, g.n_layers, m.g->n_expert, m.cs, err)) return false;
+        }
+        auto p2p_layer_mode = [&](int64_t l) -> P2pLayerMode {
+            if (!p2p_pool_active || m.group_cap != 0 || !m.p2p_pool->layer_has_peer(l)) return P2pLayerMode::None;
+            if (!lay0.native || l < 0 || (size_t) l >= lay0.fmt.size()) return P2pLayerMode::None;
+            const auto& f = lay0.fmt[(size_t) l];
+            if (f.had_gu || f.had_d) return P2pLayerMode::None;
+#if defined(STRATA_HAVE_LORA)
+            if (lora_ != nullptr) {
+                const core::LoraLayer* ll = lora_->layer((int) l);
+                if (ll != nullptr && (ll->moe.gate != nullptr || ll->moe.up != nullptr)) return P2pLayerMode::None;
+            }
+#endif
+            if (layer_all_exl3(lay0, l) && strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
+                m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
+                m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert)) {
+                return P2pLayerMode::Exl3Fused;
+            }
+            const bool use_mmq_l = mmq_plan(m.device).any && mmq_plan(m.device).layer[(size_t) l];
+            const bool fo_l = mmq_plan(m.device).any && mmq_plan(m.device).fo[(size_t) l];
+            if (!f.mixed_gu() && (use_mmq_l || fo_l) && fused_nat_geom(N, FF) &&
+                layer_fused_native_ok(lay0, l, (int) N, (int) FF) &&
+                m.Xq != nullptr && m.GU != nullptr && m.H != nullptr && m.Dm != nullptr &&
+                m.xq_bytes >= fused::act_bytes(T, N) &&
+                m.gu_bytes >= fused::group_bytes(T * K, (int) m.g->n_expert) &&
+                m.h_bytes >= fused::act_bytes(T * K, FF)) {
+                return P2pLayerMode::GgufFusedNative;
+            }
+            return P2pLayerMode::None;
+        };
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
@@ -5100,9 +5163,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
                 if (kva_skips_layer(l)) continue;   // no transfer for a layer whose MoE half is skipped
+                const P2pLayerMode p2p_seq_mode = p2p_layer_mode(l);
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                    if (p2p_pool_active && m.p2p_pool->has_peer_expert(l, e)) {
+                        if (p2p_seq_mode != P2pLayerMode::None) continue;        // MG16: computed directly on peer GPU over P2P
+                        seq.push_back({(int32_t) l, e, nullptr, -2});            // MG16: non-fused layer direct P2P blob pull
+                        continue;
+                    }
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -5146,7 +5215,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                if (en.job < 0) {
+                if (en.job == -2 && m.p2p_pool && m.p2p_pool->copy_blob_p2p(en.l, en.e, m.stage_dev[sl], bytes, m.copy)) {
+                    ++stats_.experts_dma;
+                } else if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                     ++stats_.experts_dma;
                 } else {
@@ -5256,7 +5327,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const auto th = Clock::now();
                             const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                            if (en.job < 0) {
+                            if (en.job == -2 && m.p2p_pool && m.p2p_pool->copy_blob_p2p(en.l, en.e, m.stage_dev[sl], bytes, m.copy)) {
+                                ++iss_dma;
+                            } else if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                                 ++iss_dma;
                             } else {
@@ -5356,6 +5429,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         prev_rel = -1;
                     }
+                    if (en.job == -2 && m.p2p_pool && m.p2p_pool->copy_blob_p2p(en.l, en.e, m.stage_dev[sl], bytes, m.copy)) {
+                        ++iss_dma;
+                        m.stage_live[sl] = true;
+                        if (!sparse_copied) {
+                            cudaEventRecord(m.copied[sl], m.copy);
+                            push_pace(idx, sl);
+                        } else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) {
+                            record(idx);
+                        }
+                        iss_ms += ms_since(th);
+                        ++iss_streamed;
+                        ++idx;
+                        a_issued.store(idx, std::memory_order_release);
+                        continue;
+                    }
                     if (en.job < 0) {
                         size_t run = 1;
                         if (batch_mode != 0 && sparse_copied) {
@@ -5373,7 +5461,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (k >= cons_snap + (size_t) m.ring) break;
                                 if (pace_win > 0 && k >= completed_idx + pace_win) break;
                                 const StreamEntry& ek = seq[k];
-                                if (ek.job >= 0) break;
+                                if (ek.job != -1) break;
                                 const int ksl = (int) (k % (size_t) m.ring);
                                 if (m.stage_live[ksl]) {
                                     const int rel = m.used_of[ksl];
@@ -6404,9 +6492,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const float* had_sh = had_d ? m.had_sh[(size_t) l] : nullptr;
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-                    // --peer-device: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
-                    // fused_ring() sized the ring and the buffers for it
-                    const bool no_peer = !core::peer_portable();
+                    // --peer-device: MMQ only on legacy non-P2P PeerPrefill; with P2pPrefillPool (MG16), fused EXL3 &
+                    // fused native GGUF stay enabled on GPU 0 and run in parallel on peer GPUs over PLX P2P.
+                    const P2pLayerMode p2p_mode_l = p2p_layer_mode(l);
+                    const bool p2p_all_res_l = (p2p_mode_l != P2pLayerMode::None) && m.p2p_pool->layer_all_gpu_resident(l);
+                    const bool no_peer = !core::peer_portable() || p2p_pool_active;
                     const bool fused_only = mmq_plan(m.device).any && mmq_plan(m.device).fo[(size_t) l];
                     const bool fused_geom = (N == 2560 && FF == 640);
 #if defined(STRATA_HAVE_LORA)
@@ -6421,8 +6511,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool allow_fused = (m.group_cap == 0);
                     const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
-                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_gu && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused_nat_geom(N, FF) && layer_fused_native_ok(lay, l, (int) N, (int) FF);
+                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_gu && (use_mmq || fused_only) &&
+                                           (stream_all || p2p_all_res_l) && no_peer && lay.native && !had_gu && !had_d &&
+                                           fused_nat_geom(N, FF) && layer_fused_native_ok(lay, l, (int) N, (int) FF) &&
+                                           m.Xq != nullptr && m.GU != nullptr && m.H != nullptr && m.Dm != nullptr &&
+                                           m.xq_bytes >= fused::act_bytes(T, N) &&
+                                           m.gu_bytes >= fused::group_bytes(T * K, (int) m.g->n_expert) &&
+                                           m.h_bytes >= fused::act_bytes(T * K, FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                     const bool nvfp4_tc_l = allow_fused && !mixed_gu && !lay.has_cold(l) && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                             nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
@@ -6433,7 +6528,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool nvfp4_tc_l = false;
 #endif
-                    const bool exl3_fused_l = allow_fused && !moe_lora_gu && stream_all && no_peer && lay.native &&
+                    const bool exl3_fused_l = allow_fused && !moe_lora_gu && (stream_all || p2p_all_res_l) && !m.pp && lay.native &&
                                               !had_gu && !had_d && layer_all_exl3(lay, l) &&
                                               strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                               m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
@@ -6465,6 +6560,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+                    bool p2p_layer_active = false;        // multi-GPU (MG16): P2pPrefillPool dispatched peer experts on this layer
                     bool fz_staged_l = false;             // P4-SMALL: staged chunk ran on fused int8 kernels (GU/H hold tables & int8 rows)
                     bool cpu_x_async = false;             // async D2H of mixed -> cpu_x on m.cpu_x_stream
                     // set_cpu_pool: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm), computed on a thread
@@ -6505,12 +6601,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         }
+                        // MG16: launch parallel P2P peer expert execution right after activations + ids are ready,
+                        // overlapping peer compute & strict-FP32 tree reduction with GPU 0's local experts below.
+                        if (p2p_mode_l != P2pLayerMode::None && (exl3_fused_l || fused_nat)) {
+                            const void* p2p_act = exl3_fused_l ? static_cast<const void*>(m.mixed_h) : m.Xq;
+                            if (!m.p2p_pool->launch_layer(l, p2p_mode_l, T, p2p_act, m.ids, m.w, m.cs, err)) return false;
+                            p2p_layer_active = true;
+                        }
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
                         const size_t per = (size_t) std::max(1, m.ring / 3);
-                        size_t k = seq_start[(size_t) l];
-                        const size_t kend = seq_start[(size_t) l + 1];
+                        size_t k = stream_all ? seq_start[(size_t) l] : 0;
+                        const size_t kend = stream_all ? seq_start[(size_t) l + 1] : 0;
                         // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
                         // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
                         // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
@@ -6529,13 +6632,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uint8_t** blob = wb ? wb->blob : b.blob;
                             b.e0 = e;
                             const size_t k0 = k;
+                            bool any_local = false;
                             for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
+                                if (p2p_layer_active && m.p2p_pool->has_peer_expert(l, e)) {
+                                    blob[e - b.e0] = nullptr;   // MG16: computed in parallel on peer GPU
+                                    continue;
+                                }
                                 if (k < kend && seq[k].e == e) {
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
+                                    any_local = true;
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
                                     blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    any_local = true;
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -6549,7 +6659,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
-                            if (exl3_fused_l) {
+                            if (!any_local) {
+                                // All experts in [b.e0, b.e1) are owned by P2P peers; nothing for GPU 0 to compute.
+                            } else if (exl3_fused_l) {
                                 strata::kernels::Exl3PrefillBatch eb;
                                 eb.e0 = b.e0;
                                 eb.e1 = b.e1;
@@ -6661,7 +6773,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !lay.mixed_experts && !lay.is_exl3_layer(l) && !m.pp && !lay.fmt.empty() && !moe_lora_l;
+                                         lay.native && !lay.mixed_experts && !lay.is_exl3_layer(l) && !m.pp && !p2p_pool_active && !lay.fmt.empty() && !moe_lora_l;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -6836,9 +6948,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
                         const bool pre_mmq = mmq_plan(m.device).any && mmq_plan(m.device).layer[(size_t) l];
+                        const bool p2p_staged_gguf_ok =
+                            (p2p_mode_l == P2pLayerMode::GgufFusedNative) && !stream_all && !moe_lora_l && !m.pp &&
+                            strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
+                            !lay.fmt[(size_t) l].tail_off && ws::mode() == 0 &&
+                            staged_group_gather() && staged_group_entry_on() &&
+                            MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
+#if STRATA_EXPERT_NIBBLE_BUILT
+                            !nib_l.on &&
+#endif
+                            !(use_mmq && pf_wmma_on(m.device) && wmma_layer_fits(mmq_gt, mmq_dt, N, FF, lay.fmt[(size_t) l].tail_off));
+                        const bool p2p_staged_exl3_ok =
+                            (p2p_mode_l == P2pLayerMode::Exl3Fused) && !stream_all && !moe_lora_l && !m.pp &&
+                            m.g->n_expert <= 1024 &&
+                            m.gu_bytes >= (((strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert) + 255u) & ~size_t(255u)) +
+                                           (((size_t) m.g->n_expert + 1u) * sizeof(int32_t) + 255u));
+                        const bool p2p_staged_l = p2p_staged_gguf_ok || p2p_staged_exl3_ok;
                         std::vector<char> on_peer;
                         int64_t rows_local = T * K, rows_peer = 0;
-                        if (m.pp && pre_mmq && !moe_lora_l) {
+                        if (p2p_staged_l) {
+                            on_peer.assign((size_t) m.g->n_expert, 0);
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                const int32_t c = m.cnt[(size_t) e];
+                                if (c > 0 && m.p2p_pool->has_peer_expert(l, e)) {
+                                    on_peer[(size_t) e] = 1;
+                                    rows_peer += c;
+                                }
+                            }
+                            rows_local = T * K - rows_peer;
+                        } else if (m.pp && pre_mmq && !moe_lora_l) {
                             on_peer.assign((size_t) m.g->n_expert, 0);
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                 const int32_t c = m.cnt[(size_t) e];
@@ -7068,7 +7206,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
                                                lay.native && !fused_l && !wmma_l && !had_gu && !had_d &&
                                                share_keeps_own_kernels(rows_cpu) &&
-                                               on_peer.empty() && !m.pp &&
+                                               (on_peer.empty() || p2p_staged_l) && !m.pp &&
                                                !lay.fmt[(size_t) l].tail_off && ws::mode() == 0 &&
                                                staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
@@ -7085,7 +7223,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             rows_local, (int) (std::max)((size_t) 1, order.size())) + 255u) & ~size_t(255u);
                         const size_t exl3_bnd_b = ((order.size() + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
                         const bool exl3_staged = !moe_lora_gu && !stream_all && lay.native && !fused_l && !fz_staged &&
-                                                 !had_gu && !had_d && on_peer.empty() && !m.pp && rows_cpu == 0 &&
+                                                 !had_gu && !had_d && (on_peer.empty() || p2p_staged_l) && !m.pp && rows_cpu == 0 &&
                                                  layer_all_exl3(lay, l) &&
                                                  strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                                  order.size() <= 1024u &&
@@ -7099,6 +7237,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         } else if (exl3_staged) {
                             fz_staged_l = true;
+                        }
+                        // MG16: launch parallel P2P peer execution on staged chunks (`!stream_all` with misses).
+                        if (p2p_staged_l && !order_peer.empty() && ((p2p_mode_l == P2pLayerMode::Exl3Fused && exl3_staged) ||
+                                                                    (p2p_mode_l == P2pLayerMode::GgufFusedNative && fz_staged))) {
+                            const void* p2p_act = (p2p_mode_l == P2pLayerMode::Exl3Fused) ? static_cast<const void*>(m.mixed_h) : m.Xq;
+                            if (!m.p2p_pool->launch_layer(l, p2p_mode_l, T, p2p_act, m.ids, m.w, m.cs, err)) return false;
+                            p2p_layer_active = true;
                         }
                         if (use_mmq || fz_staged) {
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed` (APR:
@@ -7264,7 +7409,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
-                        peer_now = use_mmq && !order_peer.empty();
+                        peer_now = m.pp != nullptr && use_mmq && !order_peer.empty();
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
@@ -7591,6 +7736,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                                if (p2p_pool_active && m.p2p_pool->has_peer_expert(l, e)) continue;   // MG16: direct P2P blob pull
                                 if (m.src->pinned(l, e)) continue;
                                 job_of[j] = (int) js.size();
                                 if (m.src->transient(l, e)) {   // CS-T: copied by the source
@@ -7628,20 +7774,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int sl = stage_next;
                             stage_next = (stage_next + 1) % stage_n;
                             const auto th = Clock::now();
+                            const size_t bsz = (size_t) lay.blob_bytes(l, e);
+                            if (p2p_pool_active && m.p2p_pool->has_peer_expert(l, e)) {
+                                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                                if (!m.p2p_pool->copy_blob_p2p(l, e, m.stage_dev[sl], bsz, m.copy)) {
+                                    err = "prefill: direct P2P peer blob copy failed";
+                                    return false;
+                                }
+                                ++stats_.experts_dma;
+                            } else {
                             const bool pinned = m.src->pinned(l, e);   // pinned: never transient
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
+                                cudaMemcpyAsync(m.stage_dev[sl], b, bsz, cudaMemcpyHostToDevice, m.copy);
                                 ++stats_.experts_dma;
                             } else {
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
+                                cudaMemcpyAsync(m.stage_dev[sl], hb, bsz, cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
+                            }
                             }
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
@@ -8360,12 +8516,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !row_sd_on && !m.xn16_lo && xn16_safe &&
+                        combine_deferred = !peer_now && !p2p_layer_active && !dbg_nan && !row_sd_on && !m.xn16_lo && xn16_safe &&
                                            pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
 #endif
                     if (!combine_deferred) {
-                        if (peer_now && m.pp->sums && m.pp->f16)
+                        if (p2p_layer_active) {
+                            if (!m.p2p_pool->finish_and_combine(l, T, m.Dm, m.ids, m.slot_dev, m.w, m.shared, m.sg,
+                                                                m.bo, m.cs, err)) {
+                                return false;
+                            }
+                        } else if (peer_now && m.pp->sums && m.pp->f16)
                             moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
                             moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
@@ -8876,6 +9037,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              (long long) m.pp->ps_experts, m.pp->layers ? (double) m.pp->ps_experts / m.pp->layers : 0.0);
         }
     }
+    if (m.p2p_pool && m.p2p_pool->active()) {
+        m.p2p_pool->sync_all();
+    }
     if (kva_run || kva.capture) {
         const char* mode = kva.skip == KvaConfig::Skip::Moe ? "moe-skip"
                          : kva.mode == KvaConfig::Mode::Oracle ? "oracle"
@@ -9111,7 +9275,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // no layer-major form
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
-    if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if (m.pp || helper_ != nullptr || (m.p2p_pool && m.p2p_pool->active()) ||
+        (core::peer_portable() && !all_exl3_fused(m.device))) { why = "a peer GPU"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {

@@ -18,6 +18,7 @@
 #include "strata/core/lora.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/prefill/p2p_prefill_pool.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -232,6 +233,15 @@ public:
     /// rows per layer; the rest of the peer's experts are read by this GPU over P2P).  Allocates the peer's buffers for
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
+
+    /// multi-GPU (MG16): attach 1..3 P2P-verified peer GPUs (`PeerExperts` or `RemoteExperts`) for GPU-direct
+    /// parallel prefill (strict FP32 over PLX/NVLink P2P, fused EXL3 & fused native GGUF). Returns true when
+    /// activated; returns false with `err` empty when P2P is unavailable or disabled (caller may fall back).
+    bool set_p2p_peers(const std::vector<P2pPeerSource>& peers, std::string& err);
+    /// Hint set once before `bytes_needed` / `init` when P2P-verified peer prefill will be used instead of legacy
+    /// host-staged MMQ `PeerPrefill`, allowing `fused_ring()` to keep fused buffer sizing alongside `peer_portable()`.
+    static void set_p2p_peer_hint(bool on);
+    static bool p2p_peer_hint();
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
