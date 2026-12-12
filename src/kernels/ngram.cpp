@@ -613,8 +613,7 @@ void ple_try_madvise_hugepage(void* addr, size_t len) {
                 const char* close = open ? std::strchr(open, ']') : nullptr;
                 if (open && close) {
                     const size_t n = (size_t) (close - (open + 1));
-                    if ((n == 6 && std::memcmp(open + 1, "always", 6) == 0) ||
-                        (n == 5 && std::memcmp(open + 1, "never", 5) == 0)) {
+                    if (n == 5 && std::memcmp(open + 1, "never", 5) == 0) {
                         std::fclose(f);
                         return;
                     }
@@ -622,29 +621,6 @@ void ple_try_madvise_hugepage(void* addr, size_t len) {
             }
             std::fclose(f);
         }
-        uint64_t free_2m = 0;
-        if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
-            char line[512];
-            while (std::fgets(line, sizeof line, f) != nullptr) {
-                const char* z = std::strstr(line, "zone");
-                if (z == nullptr) continue;
-                const char* q = z + 4;
-                while (*q == ' ') ++q;
-                while (*q != '\0' && *q != ' ') ++q;
-                unsigned long long c[11] = {0};
-                int n = 0;
-                for (; n < 11; ++n) {
-                    char* e = nullptr;
-                    const unsigned long long v = std::strtoull(q, &e, 10);
-                    if (e == q) break;
-                    c[n] = v;
-                    q = e;
-                }
-                for (int o = 9; o < n; ++o) free_2m += c[o] * (4096ull << o);
-            }
-            std::fclose(f);
-        }
-        if (free_2m < (uint64_t) len / 2u) return;
     }
     (void) ::madvise(addr, len, MADV_HUGEPAGE);
 #else
@@ -1017,6 +993,178 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
 #endif
     }
 
+#if defined(__linux__)
+    uint64_t ple_linux_mem_available_bytes() {
+        std::FILE* f = std::fopen("/proc/meminfo", "r");
+        if (!f) return 0;
+        char line[256];
+        uint64_t kb = 0;
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                unsigned long long v = 0;
+                if (std::sscanf(line + 13, "%llu", &v) == 1) kb = (uint64_t) v;
+                break;
+            }
+        }
+        std::fclose(f);
+        return kb * 1024ull;
+    }
+
+    bool ple_linux_thp_is_never() {
+        std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+        if (!f) return false;
+        char line[128] = {0};
+        bool never = false;
+        if (std::fgets(line, sizeof line, f) != nullptr) {
+            const char* open = std::strchr(line, '[');
+            const char* close = open ? std::strchr(open, ']') : nullptr;
+            if (open && close && (size_t) (close - (open + 1)) == 5 &&
+                std::memcmp(open + 1, "never", 5) == 0) {
+                never = true;
+            }
+        }
+        std::fclose(f);
+        return never;
+    }
+
+    uint64_t ple_linux_vma_anon_huge_kb(const void* base) {
+        if (!base) return 0;
+        std::FILE* f = std::fopen("/proc/self/smaps", "r");
+        if (!f) return 0;
+        char prefix[32];
+        std::snprintf(prefix, sizeof prefix, "%llx-", (unsigned long long) (uintptr_t) base);
+        const size_t plen = std::strlen(prefix);
+        char line[512];
+        bool in_vma = false;
+        uint64_t kb = 0;
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            if (!in_vma) {
+                if (std::strncmp(line, prefix, plen) == 0) in_vma = true;
+            } else {
+                if (std::strncmp(line, "AnonHugePages:", 14) == 0) {
+                    unsigned long long v = 0;
+                    if (std::sscanf(line + 14, "%llu", &v) == 1) kb = (uint64_t) v;
+                    break;
+                }
+                if (std::strchr(line, '-') != nullptr && std::strchr(line, ':') == nullptr) break;
+            }
+        }
+        std::fclose(f);
+        return kb;
+    }
+#endif
+
+    /// Parallel copy from `src_data` into hugepage-backed `dst` in 64 MiB chunks (2 MiB aligned).
+    void ple_parallel_copy(uint8_t* dst, const uint8_t* src_data, uint64_t need) {
+        if (need == 0 || dst == nullptr || src_data == nullptr) return;
+        constexpr uint64_t kChunk = 64ull << 20;
+        if (need <= kChunk) {
+            std::memcpy(dst, src_data, (size_t) need);
+            return;
+        }
+        const uint64_t chunks = (need + kChunk - 1) / kChunk;
+        const unsigned n_threads =
+            std::max(1u, std::min<unsigned>(8u, std::min<unsigned>((unsigned) chunks, std::thread::hardware_concurrency())));
+        std::atomic<uint64_t> next{0};
+        auto worker = [&] {
+            ple_unpin_worker_thread();
+            for (uint64_t c; (c = next.fetch_add(1)) < chunks;) {
+                const uint64_t off = c * kChunk;
+                const size_t len = (size_t) std::min<uint64_t>(kChunk, need - off);
+                std::memcpy(dst + off, src_data + off, len);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(n_threads);
+        for (unsigned t = 0; t < n_threads; ++t) pool.emplace_back(worker);
+        for (auto& t : pool) t.join();
+    }
+
+    /// Pillar F06: Back `--ple-io ram` with true 2 MiB hugepages so random 72B/136B PLE row reads avoid 4 KiB
+    /// dTLB thrashing (MADV_HUGEPAGE on file-backed .gguf mmap is a silent Linux no-op).
+    /// Linux: 2 MiB-aligned MAP_PRIVATE | MAP_ANONYMOUS + MADV_HUGEPAGE (THP).
+    /// Windows: VirtualAlloc(..., MEM_LARGE_PAGES) with SeLockMemoryPrivilege attempt and graceful standard fallback.
+    bool try_alloc_ple_hugepages(const uint8_t* src_data, uint64_t need, const char* fmt_name,
+                                 void*& out_base, uint64_t& out_map_bytes) {
+        out_base = nullptr;
+        out_map_bytes = 0;
+        if (src_data == nullptr || need == 0) return false;
+        if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return false;
+        const char* env = std::getenv("STRATA_PLE_HUGEPAGE");
+        const bool disabled = env != nullptr && env[0] == '0';
+        if (disabled) return false;
+        const bool forced = env != nullptr && (std::strcmp(env, "force") == 0 || std::strcmp(env, "2") == 0);
+        constexpr uint64_t kHuge2M = 2ull << 20;
+        if (!forced && need < kHuge2M) return false;
+        const uint64_t headroom = (std::min<uint64_t>)(4ull << 30, need / 2ull);
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!forced && GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys < need + headroom) return false;
+        {
+            HANDLE tok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+                TOKEN_PRIVILEGES tp{};
+                tp.PrivilegeCount = 1;
+                if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+                    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                    (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+                }
+                CloseHandle(tok);
+            }
+        }
+        const SIZE_T large = GetLargePageMinimum();
+        if (large == 0) return false;
+        if (need > std::numeric_limits<SIZE_T>::max() - (uint64_t) large) return false;
+        const SIZE_T lbytes = (SIZE_T) (((need + (uint64_t) large - 1ull) / (uint64_t) large) * (uint64_t) large);
+        void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (p == nullptr) return false;
+        ple_parallel_copy(static_cast<uint8_t*>(p), src_data, need);
+        DWORD old_prot = 0;
+        (void) VirtualProtect(p, lbytes, PAGE_READONLY, &old_prot);
+        std::fprintf(stderr, "slenderengine: PLE table backed by %llu KiB MEM_LARGE_PAGES (%.2f GiB, %s)\n",
+                     (unsigned long long) ((uint64_t) large >> 10), (double) need / (1ull << 30), fmt_name);
+        out_base = p;
+        out_map_bytes = (uint64_t) lbytes;
+        return true;
+#elif defined(__linux__) && defined(MADV_HUGEPAGE)
+        const char* force_thp = std::getenv("STRATA_PLE_THP");
+        const bool thp_forced = forced || (force_thp != nullptr && force_thp[0] == '1');
+        if (!thp_forced && ple_linux_thp_is_never()) return false;
+        const uint64_t avail = ple_linux_mem_available_bytes();
+        if (!forced && avail > 0 && avail < need + headroom) return false;
+        if (need > std::numeric_limits<size_t>::max() - (2u * kHuge2M)) return false;
+        const size_t aligned_need = (size_t) ((need + kHuge2M - 1ull) & ~(kHuge2M - 1ull));
+        const size_t raw_len = aligned_need + (size_t) kHuge2M;
+        void* raw = ::mmap(nullptr, raw_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return false;
+        const uintptr_t raw_addr = (uintptr_t) raw;
+        const uintptr_t aligned_addr = (raw_addr + (uintptr_t) kHuge2M - 1u) & ~(uintptr_t) (kHuge2M - 1u);
+        if (aligned_addr > raw_addr) {
+            (void) ::munmap(raw, (size_t) (aligned_addr - raw_addr));
+        }
+        const uintptr_t raw_end = raw_addr + raw_len;
+        const uintptr_t aligned_end = aligned_addr + aligned_need;
+        if (raw_end > aligned_end) {
+            (void) ::munmap((void*) aligned_end, (size_t) (raw_end - aligned_end));
+        }
+        void* const base = (void*) aligned_addr;
+        (void) ::madvise(base, aligned_need, MADV_HUGEPAGE);
+        ple_parallel_copy(static_cast<uint8_t*>(base), src_data, need);
+        (void) ::mprotect(base, aligned_need, PROT_READ);
+        const uint64_t ahp_kb = ple_linux_vma_anon_huge_kb(base);
+        std::fprintf(stderr, "slenderengine: PLE table backed by 2 MiB anonymous THP (%.2f GiB, %.0f MiB AnonHugePages, %s)\n",
+                     (double) need / (1ull << 30), (double) ahp_kb / 1024.0, fmt_name);
+        out_base = base;
+        out_map_bytes = (uint64_t) aligned_need;
+        return true;
+#else
+        (void) fmt_name;
+        (void) headroom;
+        return false;
+#endif
+    }
+
     /// Lightweight persistent worker pool for chunk-wide mmap PLE decode/copy (lazy-initialized once per PleTable,
     /// sleeps at 0% CPU on cv_start when idle, cleanly joined on close()/destruction — zero per-chunk thread spawns).
     struct PleGatherPool {
@@ -1160,6 +1308,9 @@ struct PleTable::Impl {
     void* shm_base = nullptr;
     uint64_t shm_map_bytes = 0;
     std::string shm_path;
+    void* huge_base = nullptr;
+    uint64_t huge_map_bytes = 0;
+    bool huge_backed = false;
     PleGatherPool gather_pool;
     std::vector<uint32_t> hint_pages;
     std::vector<uint32_t> hint_tmp;
@@ -1411,7 +1562,26 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
     }
     if ((effective_mode == PleIo::Mmap || effective_mode == PleIo::Shm) && io.lock && impl_->data != nullptr) {
+        if (effective_mode == PleIo::Mmap) {
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            void* huge_base = nullptr;
+            uint64_t huge_bytes = 0;
+            if (try_alloc_ple_hugepages(impl_->data, need, impl_->fmt->name, huge_base, huge_bytes)) {
+                impl_->path = gguf_path;
+                impl_->table_offset = table_offset;
+                delete impl_->file;
+                impl_->file = nullptr;
+                impl_->huge_base = huge_base;
+                impl_->huge_map_bytes = huge_bytes;
+                impl_->huge_backed = true;
+                impl_->data = static_cast<const uint8_t*>(huge_base);
+            }
+        }
 #if defined(_WIN32)
+        if (impl_->huge_backed) {
+            // MEM_LARGE_PAGES allocations are inherently non-pageable / locked in physical RAM by Windows.
+            impl_->locked = true;
+        } else {
         // Windows has no mlock: the platform helper raises the process's minimum working set and
         // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
         // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
@@ -1435,21 +1605,24 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
             (void) sink;
         }
+        }
 #else
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        ple_try_madvise_hugepage((void*) a0, a1 - a0);
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
+        const uintptr_t a1 = impl_->huge_backed ? (a0 + (uintptr_t) impl_->huge_map_bytes)
+                                                : ((uintptr_t) impl_->data + (uintptr_t) need);
+        if (!impl_->huge_backed) {
+            ple_try_madvise_hugepage((void*) a0, a1 - a0);
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
+            // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
+            // and mlock only pins them.
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
             const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
             std::atomic<uintptr_t> next{0};
             auto touch = [&] {
+                ple_unpin_worker_thread();
                 volatile uint8_t sink = 0;
                 for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
                     for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
@@ -1552,7 +1725,19 @@ void PleTable::close() {
         impl_->shm_base = nullptr;
         impl_->shm_map_bytes = 0;
     }
+    if (impl_->huge_base != nullptr) {
+        ::munmap(impl_->huge_base, (size_t) impl_->huge_map_bytes);
+        impl_->huge_base = nullptr;
+        impl_->huge_map_bytes = 0;
+    }
+#else
+    if (impl_->huge_base != nullptr) {
+        (void) VirtualFree(impl_->huge_base, 0, MEM_RELEASE);
+        impl_->huge_base = nullptr;
+        impl_->huge_map_bytes = 0;
+    }
 #endif
+    impl_->huge_backed = false;
     impl_->shm_path.clear();
     delete impl_->file;
     impl_->file = nullptr;
@@ -1567,10 +1752,15 @@ void PleTable::close() {
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::hugepage_backed() const { return impl_->huge_backed; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
-    strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
+#if defined(_WIN32)
+    if (impl_->huge_backed) return false;   // MEM_LARGE_PAGES allocations stay locked until VirtualFree
+#endif
+    const uint64_t unlock_bytes = impl_->huge_backed ? impl_->huge_map_bytes : (impl_->n_rows * (uint64_t) impl_->rb);
+    strata::platform::unlock_resident((void*) impl_->data, unlock_bytes);
     impl_->locked = false;
     return true;
 }

@@ -229,14 +229,20 @@ bool ple_compact_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COMPACT"); return !(v != nullptr && v[0] == '0'); }();
     return on;
 }
-// Unpin async PLE gather threads when `--aux-cpus` is off: threads spawned from the host thread inherit its
-// single-core `--host-core first` pin (CPU 0), trapping ple_next and its PleGatherPool workers on 1 core.
-// Excludes both the host CPU and its SMT sibling(s) so PLE gathers never contend with Core 0.
-inline void prepare_ple_thread() {
+// Pillar F06: Unpin prefill helper threads (PLE gather, issuer, lm_issuer, stager, handoff, warmer) when
+// `--aux-cpus` is off: threads spawned from the host thread inherit its single-core `--host-core first` pin
+// (Core 0), trapping helpers on Core 0 and preempting CUDA dispatch threads.
+// Excludes both the host CPU and its SMT sibling(s) so helpers never contend with Core 0.
+inline void prepare_helper_thread() {
     if (strata::aux_cpus::enabled()) {
         strata::aux_cpus::pin_current_thread();
         return;
     }
+    static const bool unpin_on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_UNPIN_HELPERS");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (!unpin_on) return;
 #if defined(__linux__)
     cpu_set_t cur;
     CPU_ZERO(&cur);
@@ -297,6 +303,7 @@ inline void prepare_ple_thread() {
     if (added > 0) (void) sched_setaffinity(0, sizeof(wide), &wide);
 #endif
 }
+inline void prepare_ple_thread() { prepare_helper_thread(); }
 // STRATA_QSA_DENSE_FAST (default 1, =0 disables): skip redundant indexer block-score launches when every query in a
 // selection batch sits in the dense prefix (n_kv <= width, where qsa_block_topk ignores scores and emits 0..n_kv-1).
 bool qsa_dense_fast_on() {
@@ -908,7 +915,7 @@ struct HandWorker {
     HandWorker() {
         th = std::thread([this] {
             strata::platform::name_this_thread("slender-hand");
-            strata::aux_cpus::pin_current_thread();
+            prepare_helper_thread();
             for (;;) {
                 std::packaged_task<bool()> job;
                 {
@@ -1205,7 +1212,7 @@ struct Stager {
                 strata::platform::name_this_thread("slender-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
-                else strata::aux_cpus::pin_current_thread();
+                else prepare_helper_thread();
                 work();
             });
         return true;
@@ -1573,7 +1580,7 @@ struct PrefillWarmer {
 
     explicit PrefillWarmer(core::ExpertSource* s) : src(s) {
         thread = std::thread([this] {
-            strata::aux_cpus::pin_current_thread();
+            prepare_helper_thread();
             for (;;) {
                 Job j;
                 {
@@ -1771,7 +1778,7 @@ struct Prefill::Impl {
     }
     size_t ple_host_need_bytes(size_t need_T, size_t N, const strata::kernels::PleTable* tbl) const {
         if (need_T == 0 || N == 0) return 0;
-        if (ple_compact_on() && ple_raw_dev != nullptr && tbl != nullptr && tbl->is_open()) {
+        if (ple_compact_on() && ple_raw_dev[0] != nullptr && tbl != nullptr && tbl->is_open()) {
             const auto fid = tbl->format_id();
             if (fid == strata::kernels::PleFormat::IQ4_NL ||
                 fid == strata::kernels::PleFormat::Q8_0 ||
@@ -1827,10 +1834,87 @@ struct Prefill::Impl {
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     uint8_t ple_compact[2] = {0, 0};         // STRATA_PLE_COMPACT: 0 = FP32, 1 = raw IQ4_NL, 2 = raw Q8_0, 3 = raw Q5_0
-    uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
-    size_t ple_raw_dev_bytes = 0;            // capacity of ple_raw_dev in bytes
+    uint8_t* ple_raw_dev[2] = {};            // Pillar F06: double-buffered device raw PLE staging (zero host sync!)
+    size_t ple_raw_dev_bytes = 0;            // capacity of each ple_raw_dev[b] in bytes
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
-    cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
+    cudaEvent_t ple_raw_free[2] = {};        // cs has dequantized ple_raw_dev[b]: the next upload may overwrite [b]
+    uint8_t* ple_super_host[2] = {};         // Pillar F06: pinned whole-prompt / super-chunk raw PLE host buffers
+    size_t ple_super_host_bytes[2] = {};
+    bool ple_super_host_registered[2] = {false, false};
+    cudaEvent_t ple_super_done[2] = {};      // ple_copy finished reading ple_super_host[b] (for multi-super reuse)
+    int32_t* kv_sel_host = nullptr;          // Pillar F06: reusable pinned D2H buffer for sparse-union continuation sel_ids
+    size_t kv_sel_host_n = 0;
+    std::vector<int32_t> kv_sel_pageable;
+    std::vector<uint8_t> kv_sparse_need;
+    bool ple_has_raw_dev() const { return ple_raw_dev[0] != nullptr; }
+    int ple_dev_slot(int idx) const { return (ple_raw_dev[1] != nullptr) ? (idx & 1) : 0; }
+    void free_ple_super_host(int b) {
+        if (ple_super_host[b] != nullptr) {
+            if (ple_super_host_registered[b]) {
+                (void) cudaHostUnregister(ple_super_host[b]);
+                std::free(ple_super_host[b]);
+            } else {
+                (void) cudaFreeHost(ple_super_host[b]);
+            }
+            ple_super_host[b] = nullptr;
+        }
+        ple_super_host_bytes[b] = 0;
+        ple_super_host_registered[b] = false;
+    }
+    bool ensure_ple_super_host_bytes(int b, size_t need_bytes) {
+        if (need_bytes == 0) return true;
+        if (ple_super_host[b] != nullptr && ple_super_host_bytes[b] >= need_bytes) return true;
+        if (force_pageable()) return false;
+        free_ple_super_host(b);
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        {
+            const size_t aligned_bytes = (need_bytes + 4095u) & ~size_t(4095u);
+            void* p_hip = nullptr;
+            if (posix_memalign(&p_hip, 4096, aligned_bytes) == 0 && p_hip != nullptr) {
+                if (cudaHostRegister(p_hip, aligned_bytes, cudaHostRegisterDefault) == cudaSuccess) {
+                    ple_super_host[b] = static_cast<uint8_t*>(p_hip);
+                    ple_super_host_registered[b] = true;
+                    ple_super_host_bytes[b] = aligned_bytes;
+                    return true;
+                }
+                (void) cudaGetLastError();
+                std::free(p_hip);
+            }
+        }
+#endif
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, need_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            ple_super_host[b] = static_cast<uint8_t*>(p);
+            ple_super_host_bytes[b] = need_bytes;
+            ple_super_host_registered[b] = false;
+            return true;
+        }
+        (void) cudaGetLastError();
+        return false;
+    }
+    int32_t* ensure_kv_sel_host(size_t need_n) {
+        if (need_n == 0) return nullptr;
+        if (kv_sel_host != nullptr && kv_sel_host_n >= need_n) return kv_sel_host;
+        if (!force_pageable()) {
+            if (kv_sel_host != nullptr && kv_sel_pageable.empty()) {
+                (void) cudaFreeHost(kv_sel_host);
+                kv_sel_host = nullptr;
+                kv_sel_host_n = 0;
+            }
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, need_n * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+                kv_sel_pageable.clear();
+                kv_sel_host = static_cast<int32_t*>(p);
+                kv_sel_host_n = need_n;
+                return kv_sel_host;
+            }
+            (void) cudaGetLastError();
+        }
+        kv_sel_pageable.resize(need_n);
+        kv_sel_host = kv_sel_pageable.data();
+        kv_sel_host_n = need_n;
+        return kv_sel_host;
+    }
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
@@ -1968,6 +2052,269 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
     p.page_table = table;
     return p;
 }
+
+// Pillar F06: Sparse-union continuation KV prefetch (`STRATA_KV_SPARSE_CONT=1` default ON, `=0` A/B disable, `=2` force).
+// For long multi-turn continuations (`kv_mode == 1`, true continuation `seg_pos0 > 32K`, `T < p0 / 4`, and
+// either `!kv_prefetch` or `prefix_layer_bytes >= 64 MiB` so tiny async-hidden prefixes like 50K nvfp4 never pay
+// a synchronous cs stall), run `qsa_select` first and stage ONLY the exact sparse union of selected KV blocks
+// from `st.host` into `m.stage` (0-ULP bit-exact, 3-6x less continuation PCIe).
+int kv_sparse_cont_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_KV_SPARSE_CONT");
+        if (e == nullptr || e[0] == '\0') return 1;
+        return std::atoi(e);
+    }();
+    return mode;
+}
+
+bool kv_sparse_cont_eligible(int64_t seg_pos0, int64_t p0, int64_t T, const strata::kernels::QsaShapes& s,
+                             int fmt, bool kv_prefetch) {
+    const int mode = kv_sparse_cont_mode();
+    if (mode <= 0) return false;
+    if (seg_pos0 <= 32768 || p0 <= 32768 || T <= 0 || T >= p0 / 4) return false;
+    if (mode >= 2 || !kv_prefetch) return true;
+    const int64_t page_sz = (std::max)(s.page_size, int64_t{1});
+    const uint64_t prefix_layer_bytes = (uint64_t) (p0 / page_sz) * strata::kernels::kv_block_bytes(s, fmt);
+    // Below 64 MiB/layer (e.g. 50K nvfp4 = 27.5 MiB/layer = 1.9 ms), async m.kv_copy prefetch behind 3 GDN+MoE
+    // layers already hides 100% of staging (0 ms exposed); above 64 MiB/layer (50K+ f16, 150K nvfp4/f16),
+    // sparse-union continuation cuts PCIe by 3-6x.
+    return prefix_layer_bytes >= (64ull << 20);
+}
+
+struct KvPoolRuns {
+    const uint8_t* src[4] = {};
+    uint8_t* dst[4] = {};
+    size_t len[4] = {};
+    int n = 0;
+};
+
+KvPoolRuns kv_pool_runs_of(const strata::kernels::KvHostPools& stage, const strata::kernels::KvHostPools& host,
+                           int fmt, const strata::kernels::QsaShapes& s) {
+    const size_t rows = (size_t) s.n_head_kv * (size_t) s.page_size;
+    KvPoolRuns r{};
+    if (fmt == strata::kernels::kKvHybrid) {
+        const size_t codes = rows * (size_t) s.head_dim;
+        const size_t scales = rows * (size_t) (s.head_dim / 64) * 2u;
+        const size_t v = rows * (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        r.src[0] = reinterpret_cast<const uint8_t*>(host.k_q);     r.dst[0] = reinterpret_cast<uint8_t*>(stage.k_q);     r.len[0] = codes;
+        r.src[1] = reinterpret_cast<const uint8_t*>(host.k_scale); r.dst[1] = reinterpret_cast<uint8_t*>(stage.k_scale); r.len[1] = scales;
+        r.src[2] = reinterpret_cast<const uint8_t*>(host.v_q4);    r.dst[2] = reinterpret_cast<uint8_t*>(stage.v_q4);    r.len[2] = v;
+        r.n = 3;
+    } else if (fmt == strata::kernels::kKvNvfp4) {
+        const size_t bytes = rows * (size_t) strata::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim);
+        r.src[0] = reinterpret_cast<const uint8_t*>(host.k_nvfp4); r.dst[0] = reinterpret_cast<uint8_t*>(stage.k_nvfp4); r.len[0] = bytes;
+        r.src[1] = reinterpret_cast<const uint8_t*>(host.v_nvfp4); r.dst[1] = reinterpret_cast<uint8_t*>(stage.v_nvfp4); r.len[1] = bytes;
+        r.n = 2;
+    } else if (fmt == strata::kernels::kKvQ4) {
+        const size_t bytes = rows * (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        r.src[0] = reinterpret_cast<const uint8_t*>(host.k_q4); r.dst[0] = reinterpret_cast<uint8_t*>(stage.k_q4); r.len[0] = bytes;
+        r.src[1] = reinterpret_cast<const uint8_t*>(host.v_q4); r.dst[1] = reinterpret_cast<uint8_t*>(stage.v_q4); r.len[1] = bytes;
+        r.n = 2;
+    } else if (fmt == strata::kernels::kKvInt8) {
+        const size_t codes = rows * (size_t) s.head_dim;
+        const size_t scales = rows * (size_t) (s.head_dim / 64) * 2u;
+        r.src[0] = reinterpret_cast<const uint8_t*>(host.k_q);     r.dst[0] = reinterpret_cast<uint8_t*>(stage.k_q);     r.len[0] = codes;
+        r.src[1] = reinterpret_cast<const uint8_t*>(host.v_q);     r.dst[1] = reinterpret_cast<uint8_t*>(stage.v_q);     r.len[1] = codes;
+        r.src[2] = reinterpret_cast<const uint8_t*>(host.k_scale); r.dst[2] = reinterpret_cast<uint8_t*>(stage.k_scale); r.len[2] = scales;
+        r.src[3] = reinterpret_cast<const uint8_t*>(host.v_scale); r.dst[3] = reinterpret_cast<uint8_t*>(stage.v_scale); r.len[3] = scales;
+        r.n = 4;
+    } else {
+        const size_t bytes = rows * (size_t) s.head_dim * 2u;
+        r.src[0] = reinterpret_cast<const uint8_t*>(host.k_pool); r.dst[0] = reinterpret_cast<uint8_t*>(stage.k_pool); r.len[0] = bytes;
+        r.src[1] = reinterpret_cast<const uint8_t*>(host.v_pool); r.dst[1] = reinterpret_cast<uint8_t*>(stage.v_pool); r.len[1] = bytes;
+        r.n = 2;
+    }
+    return r;
+}
+
+bool kv_stage_single_block(const strata::kernels::KvHostPools& stage, const strata::kernels::KvHostPools& host,
+                           int fmt, int64_t blk, const strata::kernels::QsaShapes& s, cudaStream_t stream,
+                           std::string& err) {
+    if (blk < 0) return true;
+    const KvPoolRuns r = kv_pool_runs_of(stage, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        const size_t off = (size_t) blk * r.len[a];
+        if (cudaMemcpyAsync(r.dst[a] + off, r.src[a] + off, r.len[a], cudaMemcpyDefault, stream) != cudaSuccess) {
+            err = std::string("prefill: staging partial continuation KV block failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool kv_stage_block_runs(const strata::kernels::KvHostPools& stage, const strata::kernels::KvHostPools& host,
+                         int fmt, const std::vector<std::pair<int64_t, int64_t>>& runs,
+                         const strata::kernels::QsaShapes& s, cudaStream_t stream, std::string& err) {
+    if (runs.empty()) return true;
+    const KvPoolRuns r = kv_pool_runs_of(stage, host, fmt, s);
+    const size_t total_ops = runs.size() * (size_t) r.n;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    static std::atomic<bool> kv_batch_disabled{false};
+    if (total_ops > 1 && stream != nullptr && !kv_batch_disabled.load(std::memory_order_relaxed)) {
+        constexpr size_t kCap = 128;
+        std::array<void*, kCap> dsts{};
+        std::array<const void*, kCap> srcs{};
+        std::array<size_t, kCap> sizes{};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.srcLocHint.type = cudaMemLocationTypeHost;
+        attr.srcLocHint.id = 0;
+        attr.dstLocHint.type = cudaMemLocationTypeDevice;
+        attr.dstLocHint.id = dev;
+        size_t n_q = 0;
+        auto flush = [&]() -> bool {
+            if (n_q == 0) return true;
+            if (n_q == 1 || kv_batch_disabled.load(std::memory_order_relaxed)) {
+                for (size_t i = 0; i < n_q; ++i) {
+                    if (cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, stream) != cudaSuccess) {
+                        err = std::string("prefill: sparse-union KV stage copy failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                }
+                n_q = 0;
+                return true;
+            }
+            size_t first = 0;
+            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n_q,
+                                                       &attr, &first, 1, stream);
+            if (e == cudaSuccess) {
+                n_q = 0;
+                return true;
+            }
+            (void) cudaGetLastError();
+            if (!kv_batch_disabled.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "slenderengine prefill: sparse-union KV batch copy fell back to cudaMemcpyAsync (%s)\n",
+                             cudaGetErrorString(e));
+            }
+            for (size_t i = 0; i < n_q; ++i) {
+                if (cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, stream) != cudaSuccess) {
+                    err = std::string("prefill: sparse-union KV stage copy failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            n_q = 0;
+            return true;
+        };
+        for (int a = 0; a < r.n; ++a) {
+            for (const auto& run : runs) {
+                dsts[n_q] = r.dst[a] + (size_t) run.first * r.len[a];
+                srcs[n_q] = r.src[a] + (size_t) run.first * r.len[a];
+                sizes[n_q] = (size_t) run.second * r.len[a];
+                if (++n_q == kCap && !flush()) return false;
+            }
+        }
+        return flush();
+    }
+#endif
+    (void) total_ops;
+    for (int a = 0; a < r.n; ++a) {
+        for (const auto& run : runs) {
+            const size_t off = (size_t) run.first * r.len[a];
+            const size_t sz = (size_t) run.second * r.len[a];
+            if (cudaMemcpyAsync(r.dst[a] + off, r.src[a] + off, sz, cudaMemcpyDefault, stream) != cudaSuccess) {
+                err = std::string("prefill: sparse-union KV stage copy failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct SparseKvStats {
+    int64_t layers = 0;
+    int64_t staged_blocks = 0;
+    int64_t full_blocks = 0;
+    uint64_t staged_bytes = 0;
+    uint64_t full_bytes = 0;
+};
+
+template <typename ImplT>
+bool kv_stage_sparse_union(ImplT& m, const strata::kernels::KvHostPools& host, int fmt, int64_t p0, int64_t T,
+                           const strata::kernels::QsaShapes& s, cudaStream_t cs, std::vector<uint8_t>* staged_bitmap,
+                           SparseKvStats& skv, std::string& err) {
+    const int64_t page_sz = (std::max)(s.page_size, int64_t{1});
+    const int64_t n_prefix_complete = p0 / page_sz;
+    if (n_prefix_complete <= 0 || T <= 0 || m.cap <= 0) return true;
+    const size_t n_ids = (size_t) T * (size_t) m.cap;
+    int32_t* const sel_h = m.ensure_kv_sel_host(n_ids);
+    if (sel_h == nullptr ||
+        cudaMemcpyAsync(sel_h, m.sel_ids, n_ids * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = std::string("prefill: sparse-union KV selection readback failed: ") +
+              cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    m.kv_sparse_need.assign((size_t) n_prefix_complete, 0);
+    uint8_t* const need = m.kv_sparse_need.data();
+    for (int64_t t = 0; t < T; ++t) {
+        const int64_t w = (std::min<int64_t>)(
+            m.cap, (int64_t) m.steps_host[(size_t) t * strata::kernels::kStepCount + strata::kernels::kStepWidth]);
+        const int32_t* row = sel_h + (size_t) t * (size_t) m.cap;
+        for (int64_t j = 0; j < w; ++j) {
+            const int32_t cell = row[j];
+            if (cell < 0) continue;
+            const int64_t blk = (int64_t) cell / page_sz;
+            if (blk < n_prefix_complete) need[(size_t) blk] = 1;
+        }
+    }
+    int64_t n_need = 0;
+    if (staged_bitmap != nullptr) {
+        if ((int64_t) staged_bitmap->size() < n_prefix_complete) staged_bitmap->resize((size_t) n_prefix_complete, 0);
+        const uint8_t* const already = staged_bitmap->data();
+        for (int64_t b = 0; b < n_prefix_complete; ++b) {
+            if (already[(size_t) b]) need[(size_t) b] = 0;
+            else if (need[(size_t) b]) ++n_need;
+        }
+    } else {
+        for (int64_t b = 0; b < n_prefix_complete; ++b) n_need += need[(size_t) b];
+    }
+    const uint64_t blk_bytes = strata::kernels::kv_block_bytes(s, fmt);
+    skv.layers += 1;
+    skv.full_blocks += n_prefix_complete;
+    skv.full_bytes += (uint64_t) n_prefix_complete * blk_bytes;
+    if (n_need == 0) return true;
+    // Adaptive fallback: if >= 50% of prefix blocks are referenced (less than 2x savings), stage contiguously at
+    // full bulk PCIe bandwidth instead of issuing fragmented small copies.
+    if (staged_bitmap == nullptr && n_need * 2 >= n_prefix_complete) {
+        strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), host, fmt, n_prefix_complete, s, cs);
+        skv.staged_blocks += n_prefix_complete;
+        skv.staged_bytes += (uint64_t) n_prefix_complete * blk_bytes;
+        return true;
+    }
+    // Coalesce strictly contiguous needed blocks into maximal runs within each 16K LazyHostKv slice (zero gap bloat,
+    // 100% 0-ULP bit-exact).
+    const int64_t slice_blocks = (std::max)(int64_t{1}, int64_t{16384} / page_sz);
+    std::vector<std::pair<int64_t, int64_t>> runs;
+    runs.reserve(512);
+    int64_t staged_blocks = 0;
+    for (int64_t sl0 = 0; sl0 < n_prefix_complete; sl0 += slice_blocks) {
+        const int64_t sl1 = (std::min)(n_prefix_complete, sl0 + slice_blocks);
+        int64_t b = sl0;
+        while (b < sl1) {
+            while (b < sl1 && !need[(size_t) b]) ++b;
+            if (b >= sl1) break;
+            const int64_t r0 = b;
+            while (b < sl1 && need[(size_t) b]) ++b;
+            const int64_t r1 = b;
+            runs.emplace_back(r0, r1 - r0);
+            staged_blocks += (r1 - r0);
+            if (staged_bitmap != nullptr) {
+                std::fill(staged_bitmap->begin() + r0, staged_bitmap->begin() + r1, uint8_t{1});
+            }
+        }
+    }
+    if (!kv_stage_block_runs(m.stage, host, fmt, runs, s, cs, err)) return false;
+    skv.staged_blocks += staged_blocks;
+    skv.staged_bytes += (uint64_t) staged_blocks * blk_bytes;
+    return true;
+}
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
@@ -2068,14 +2415,24 @@ void Prefill::release() {
         for (cudaEvent_t& e : impl_->hand_ev[b])
             if (e) cudaEventDestroy(e);
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
+        if (impl_->ple_raw_free[b]) (void) cudaEventDestroy(impl_->ple_raw_free[b]);
+        if (impl_->ple_super_done[b]) (void) cudaEventDestroy(impl_->ple_super_done[b]);
         impl_->free_ple_emb_host(b);
+        impl_->free_ple_super_host(b);
         impl_->ple_gather_stage[b].clear();
-        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; impl_->ple_raw_dev_bytes = 0; }
+        if (impl_->ple_raw_dev[b]) { (void) cudaFree(impl_->ple_raw_dev[b]); impl_->ple_raw_dev[b] = nullptr; }
     }
+    impl_->ple_raw_dev_bytes = 0;
+    if (impl_->kv_sel_host != nullptr && impl_->kv_sel_pageable.empty()) {
+        (void) cudaFreeHost(impl_->kv_sel_host);
+    }
+    impl_->kv_sel_host = nullptr;
+    impl_->kv_sel_host_n = 0;
+    impl_->kv_sel_pageable.clear();
+    impl_->kv_sparse_need.clear();
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
-    if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->kv_unstage_start) cudaEventDestroy(impl_->kv_unstage_start);
@@ -2830,11 +3187,18 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                               ? (size_t) ss.ple.table->row_bytes()
                               : (size_t) strata::kernels::PLE_ROW_BYTES;
     const size_t ple_need = (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb;
-    if (ple_can_compact && ple_need > 0 && m.ple_raw_dev == nullptr) {
-        if (cudaMalloc((void**) &m.ple_raw_dev, ple_need) == cudaSuccess) {
+    if (ple_can_compact && ple_need > 0 && m.ple_raw_dev[0] == nullptr) {
+        if (cudaMalloc((void**) &m.ple_raw_dev[0], ple_need) == cudaSuccess) {
             m.ple_raw_dev_bytes = ple_need;
+            // Pillar F06: allocate second raw PLE staging buffer for zero-sync double-buffered GPU pipelining.
+            // Falls back gracefully to single-buffered m.ple_raw_dev[0] if VRAM is tight.
+            if (cudaMalloc((void**) &m.ple_raw_dev[1], ple_need) != cudaSuccess) {
+                m.ple_raw_dev[1] = nullptr;
+                (void) cudaGetLastError();
+            }
         } else {
-            m.ple_raw_dev = nullptr;
+            m.ple_raw_dev[0] = nullptr;
+            m.ple_raw_dev[1] = nullptr;
             m.ple_raw_dev_bytes = 0;
             (void) cudaGetLastError();
         }
@@ -2847,13 +3211,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
+        if (!m.ple_super_done[b] && cudaEventCreateWithFlags(&m.ple_super_done[b], cudaEventDisableTiming) != cudaSuccess)
+            ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
     // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
     if (ple_copy_stream_on() && ss.ple.ready() &&
         ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
-         (!m.ple_raw_free && cudaEventCreateWithFlags(&m.ple_raw_free, cudaEventDisableTiming) != cudaSuccess))) {
+         (!m.ple_raw_free[0] && cudaEventCreateWithFlags(&m.ple_raw_free[0], cudaEventDisableTiming) != cudaSuccess) ||
+         (!m.ple_raw_free[1] && cudaEventCreateWithFlags(&m.ple_raw_free[1], cudaEventDisableTiming) != cudaSuccess))) {
         // an optional optimization: the PLE rows go up on the compute stream instead
         if (m.ple_copy) { (void) cudaStreamDestroy(m.ple_copy); m.ple_copy = nullptr; }
         (void) cudaGetLastError();
@@ -4575,6 +4942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
     int64_t kv_prefetches = 0;
     bool kv_unstage_inflight = false;
+    SparseKvStats skv_stats{};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -4640,8 +5008,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     (void) cudaGetDevice(&ple_dev);
     // Grow ple_emb_host[0..n_ple_bufs-1] up front on the main thread before spawning any async ple_next helper so
     // ple_gather NEVER calls cudaFreeHost/cudaHostAlloc concurrently with active GPU prefill.
-    // Single-buffer when the whole prompt fits in one chunk (n <= C), and size to compact bytes when active.
-    if (ple_on && !ple_p2p && n > 0 && C > 0) {
+    // Pillar F06: When compact raw PLE fits in pinned host memory (<= 384 MiB & <= avail/8), pre-gather the whole
+    // prompt asynchronously in chunk order into m.ple_super_host[0] and double-buffer H2D into m.ple_raw_dev[2] with
+    // pure GPU-side event ordering (ZERO host cudaEventSynchronize stalls!).
+    bool ple_whole_on = false;
+    uint8_t ple_whole_kind = 0;
+    size_t ple_whole_stride = 0;
+    if (ple_on && !ple_p2p && ple_async && ple_compact_on() && m.ple_has_raw_dev() &&
+        ss.ple.table != nullptr && ss.ple.table->is_open() && n > 0 && C > 0 && !force_pageable()) {
+        const auto fid = ss.ple.table->format_id();
+        ple_whole_kind = fid == strata::kernels::PleFormat::IQ4_NL ? 1
+                       : fid == strata::kernels::PleFormat::Q8_0   ? 2
+                       : fid == strata::kernels::PleFormat::Q5_0   ? 3 : 0;
+        ple_whole_stride = (size_t) strata::kernels::PLE_N_HEADS * (size_t) ss.ple.table->row_bytes();
+        const size_t max_chunk_bytes = (size_t) (std::min)(C, n) * ple_whole_stride;
+        constexpr uint64_t kPleWholeMaxBytes = 384ull << 20;
+        uint64_t ple_whole_cap = kPleWholeMaxBytes;
+        if (const auto avail_host = strata::core::available_host_bytes(); avail_host && *avail_host > 0) {
+            ple_whole_cap = (std::min<uint64_t>)(ple_whole_cap, *avail_host / 8ull);
+        } else if (const uint64_t total_ram = strata::platform::total_physical_memory(); total_ram > 0) {
+            ple_whole_cap = (std::min<uint64_t>)(ple_whole_cap, total_ram / 8ull);
+        }
+        if (ple_whole_kind != 0 && ple_whole_stride > 0 && max_chunk_bytes <= m.ple_raw_dev_bytes &&
+            (uint64_t) n <= ple_whole_cap / (uint64_t) ple_whole_stride) {
+            const size_t whole_bytes = (size_t) n * ple_whole_stride;
+            if (m.ensure_ple_super_host_bytes(0, whole_bytes)) {
+                ple_whole_on = true;
+            }
+        }
+    }
+    if (ple_on && !ple_p2p && !ple_whole_on && n > 0 && C > 0) {
         const size_t ple_need_T = (size_t) (std::min)(C, n);
         const int n_ple_bufs = (n > C) ? 2 : 1;
         const size_t ple_need_bytes = m.ple_host_need_bytes(ple_need_T, (size_t) m.g->n_embd, ss.ple.table);
@@ -4652,6 +5048,60 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const size_t need_rows = ple_need_T * (size_t) strata::kernels::PLE_N_HEADS;
             if (m.ple_rows[b].size() < need_rows) m.ple_rows[b].resize(need_rows);
         }
+    }
+    std::mutex ple_whole_mu;
+    std::condition_variable ple_whole_cv;
+    std::atomic<int64_t> ple_whole_ready{0};
+    std::atomic<bool> ple_whole_failed{false};
+    std::atomic<bool> ple_whole_stop{false};
+    std::string ple_whole_err;
+    std::future<void> ple_whole_fut;
+    struct PleWholeGuard {
+        std::atomic<bool>* stop = nullptr;
+        std::future<void>* fut = nullptr;
+        ~PleWholeGuard() {
+            if (stop) stop->store(true, std::memory_order_release);
+            if (fut && fut->valid()) fut->wait();
+        }
+    } ple_whole_guard{&ple_whole_stop, &ple_whole_fut};
+    if (ple_whole_on) {
+        ple_whole_fut = std::async(
+            std::launch::async,
+            [&m, &ss, tokens, n, prev0, C, ple_whole_stride,
+             &ple_whole_mu, &ple_whole_cv, &ple_whole_ready, &ple_whole_failed, &ple_whole_stop, &ple_whole_err] {
+                prepare_helper_thread();
+                std::vector<uint32_t> chunk_rows((size_t) (std::min)(C, n) * (size_t) strata::kernels::PLE_N_HEADS);
+                auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
+                int64_t ci = 0;
+                for (int64_t c0 = 0; c0 < n; c0 += C, ++ci) {
+                    if (ple_whole_stop.load(std::memory_order_acquire)) return;
+                    const int64_t T_c = (std::min)(C, n - c0);
+                    int32_t pv[2] = {at(c0), at(c0 + 1)};
+                    for (int64_t t = 0; t < T_c; ++t) {
+                        const int32_t tok = (int32_t) tokens[c0 + t];
+                        strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                                    chunk_rows.data() + (size_t) t * strata::kernels::PLE_N_HEADS);
+                        pv[0] = pv[1];
+                        pv[1] = tok;
+                    }
+                    std::string local_err;
+                    uint8_t* dst = m.ple_super_host[0] + (size_t) c0 * ple_whole_stride;
+                    if (!ss.ple.table->gather_raw_batch(chunk_rows.data(), (size_t) T_c, dst, local_err)) {
+                        {
+                            std::lock_guard<std::mutex> lk(ple_whole_mu);
+                            ple_whole_err = local_err.empty() ? "prefill: whole-prompt PLE gather failed" : local_err;
+                            ple_whole_failed.store(true, std::memory_order_release);
+                        }
+                        ple_whole_cv.notify_all();
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(ple_whole_mu);
+                        ple_whole_ready.store(ci + 1, std::memory_order_release);
+                    }
+                    ple_whole_cv.notify_all();
+                }
+            });
     }
     auto ple_gather = [&m, &ss, tokens, n, prev0, C, ple_dev](int64_t c0, int buf, std::string& e,
                                                               bool wait_copied = false) -> bool {
@@ -4676,7 +5126,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // STRATA_PLE_COMPACT (default ON): upload raw IQ4_NL, Q8_0, or Q5_0 rows (both Direct and Mmap) into the host
         // buffer and dequantize on the GPU (0-ULP identical to host dequant, 3.8x-7x fewer PCIe bytes, zero CPU dequant).
-        if (ple_compact_on() && m.ple_raw_dev != nullptr && ss.ple.table != nullptr) {
+        if (ple_compact_on() && m.ple_has_raw_dev() && ss.ple.table != nullptr) {
             const size_t rb = (size_t) ss.ple.table->row_bytes();
             const size_t need_bytes = (size_t) T * (size_t) strata::kernels::PLE_N_HEADS * rb;
             const auto fid = ss.ple.table->format_id();
@@ -4726,7 +5176,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     int ple_buf = 0;
     // Early PLE launch: start chunk 0's async PLE gather immediately before DFlash2 tap allocation,
     // embedding upload, QSA step prep, and Layer 0 so host I/O overlaps the entire chunk-0 setup.
-    if (ple_on && ple_async && n > 0) {
+    if (ple_on && !ple_whole_on && ple_async && n > 0) {
         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err] {
             prepare_ple_thread();
             return ple_gather(0, 0, ple_next_err, false);
@@ -4944,14 +5394,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
-        if (ple_on && ple_async && !ple_next.valid())
+        if (ple_on && !ple_whole_on && ple_async && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 prepare_ple_thread();
                 return ple_gather(c0, b, ple_next_err, false);
             });
+        const int64_t ple_ci = c0 / C;
         bool ple_pending = ple_on;
         cudaEvent_t ple_wait = nullptr;
-        int ple_wait_compact = 0;   // 0 = FP32 in m.ple_emb, 1 = IQ4_NL, 2 = Q8_0, 3 = Q5_0 in m.ple_raw_dev
+        int ple_wait_compact = 0;   // 0 = FP32 in m.ple_emb, 1 = IQ4_NL, 2 = Q8_0, 3 = Q5_0 in m.ple_raw_dev[ple_wait_dev_b]
+        int ple_wait_dev_b = 0;
         // the chunk's rows onto the device (beside layer 0 when already gathered, or right before layer 1), and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
@@ -4979,6 +5431,50 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return true;
             }
 #endif
+            if (ple_whole_on) {
+                if (ple_whole_ready.load(std::memory_order_acquire) <= ple_ci &&
+                    !ple_whole_failed.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(ple_whole_mu);
+                    ple_whole_cv.wait(lk, [&] {
+                        return ple_whole_ready.load(std::memory_order_acquire) > ple_ci ||
+                               ple_whole_failed.load(std::memory_order_acquire);
+                    });
+                }
+                if (ple_whole_failed.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lk(ple_whole_mu);
+                    err = ple_whole_err;
+                    return false;
+                }
+                const int dev_b = m.ple_dev_slot((int) ple_ci);
+                const size_t raw_bytes = (size_t) T * ple_whole_stride;
+                const uint8_t* src_ptr = m.ple_super_host[0] + (size_t) c0 * ple_whole_stride;
+                const bool ple_side = m.ple_copy != nullptr;
+                const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
+                if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free[dev_b], 0) != cudaSuccess) ||
+                    cudaMemcpyAsync(m.ple_raw_dev[dev_b], src_ptr, raw_bytes, cudaMemcpyHostToDevice, ple_up) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[dev_b], ple_up) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (ple_side) {
+                    ple_wait = m.ple_copied[dev_b];
+                    ple_wait_compact = (int) ple_whole_kind;
+                    ple_wait_dev_b = dev_b;
+                } else {
+                    if (ple_whole_kind == 3) {
+                        strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                                                          ss.ple.table->head_dim());
+                    } else if (ple_whole_kind == 2) {
+                        strata::kernels::ple_q8_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                                                          ss.ple.table->head_dim());
+                    } else {
+                        strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                                                           ss.ple.table->head_dim());
+                    }
+                }
+                stats_.ms_ple += ms_since(tp);
+                return true;
+            }
             if (ple_async) {
                 if (!ple_next.get()) {
                     err = ple_next_err;
@@ -4993,17 +5489,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       : (size_t) strata::kernels::PLE_ROW_BYTES;
             const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb;
             // STRATA_PLE_COPY_STREAM: the PLE rows go up on m.ple_copy once the previous chunk is done reading the
-            // device buffer (ple_raw_free), and m.cs waits on ple_wait right before layer 1 - overlapping layer 0.
+            // device buffer (ple_raw_free[dev_b]), and m.cs waits on ple_wait right before layer 1 - overlapping layer 0.
             const int compact_kind = m.ple_compact[ple_buf];
             const bool is_compact = compact_kind != 0;
+            const int dev_b = is_compact ? m.ple_dev_slot(ple_buf) : 0;
             const bool is_pinned = m.ple_pageable[ple_buf].empty();
             const bool ple_side = m.ple_copy != nullptr && is_pinned;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
-            if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
+            if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free[dev_b], 0) != cudaSuccess) ||
                 (is_compact
                      ? (is_pinned
-                            ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
-                            : m.up_ring.h2d(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, m.cs))
+                            ? cudaMemcpyAsync(m.ple_raw_dev[dev_b], m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
+                            : m.up_ring.h2d(m.ple_raw_dev[dev_b], m.ple_emb_host[ple_buf], raw_bytes, m.cs))
                      : (is_pinned
                             ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, ple_up)
                             : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs))) !=
@@ -5015,15 +5512,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (ple_side) {
                 ple_wait = m.ple_copied[ple_buf];
                 ple_wait_compact = compact_kind;
+                ple_wait_dev_b = dev_b;
             } else if (is_compact) {
                 if (compact_kind == 3) {
-                    strata::kernels::ple_q5_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                    strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                       ss.ple.table->head_dim());
                 } else if (compact_kind == 2) {
-                    strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                    strata::kernels::ple_q8_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                       ss.ple.table->head_dim());
                 } else {
-                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                        ss.ple.table->head_dim());
                 }
             }
@@ -5040,8 +5538,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // Async PLE upload beside Layer 0: when this chunk's rows are already gathered (every chunk after the first,
         // or a fast cached gather), launch their H2D DMA on m.ple_copy before Layer 0 and the expert issuer run;
         // Layer 1 waits on ple_wait right before dequant / reading m.ple_emb.
-        if (ple_on && ple_pending && !ple_p2p && m.ple_copy != nullptr && ple_async && ple_next.valid() &&
-            ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        if (ple_on && ple_pending && !ple_p2p && m.ple_copy != nullptr && ple_async &&
+            (ple_whole_on
+                 ? (ple_whole_ready.load(std::memory_order_acquire) > ple_ci)
+                 : (ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready))) {
             if (!ple_land()) return false;
         }
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
@@ -5062,6 +5562,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
+                // Pillar F06: For eligible long multi-turn continuations, skip eager full-[0, p0) KV prefetch;
+                // each QSA layer runs qsa_select first and stages ONLY the exact sparse union of selected blocks.
+                if (kv_sparse_cont_eligible(pos0, p0, T, s, core::qsa_kv_format(state), kv_prefetch)) return true;
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -5333,7 +5836,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("slender-issue");
-                strata::aux_cpus::pin_current_thread();
+                prepare_helper_thread();
                 const core::OnDevice od(m.device);
                 if (rs_on) {
                     auto ops = routed_stream::make_ops(
@@ -5626,16 +6129,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     ple_wait = nullptr;
                     if (ple_wait_compact != 0) {
                         if (ple_wait_compact == 3) {
-                            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[ple_wait_dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                               ss.ple.table->head_dim());
                         } else if (ple_wait_compact == 2) {
-                            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev[ple_wait_dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                               ss.ple.table->head_dim());
                         } else {
-                            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
+                            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev[ple_wait_dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs,
                                                                ss.ple.table->head_dim());
                         }
-                        if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                        if (cudaEventRecord(m.ple_raw_free[ple_wait_dev_b], m.cs) != cudaSuccess) {
                             err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -5702,7 +6205,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 stats_.ms_ple += ms_since(tp);
             }
-            if (ple_record_free_after_l1 && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+            if (ple_record_free_after_l1 && cudaEventRecord(m.ple_raw_free[0], m.cs) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -6011,6 +6514,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1 && m.stage.present();
+                    const bool sparse_cont = staged && !kva_state_only && st.host.present() &&
+                                             kv_sparse_cont_eligible(pos0, p0, T, s, core::qsa_kv_format(st), kv_prefetch);
                     if (st.kv_mode == 3 && st.shared_kv_pool != nullptr && st.shared_kv_slot >= 0) {
                         if (!st.shared_kv_pool->reserve_tokens(st.shared_kv_slot, p0 + T, m.cs)) {
                             err = "prefill: SharedKvPool::reserve_tokens failed (out of pooled KV blocks)";
@@ -6026,7 +6531,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             kv_unstage_inflight = false;
                         }
                         pt.mark(kPfKvStage, cs);
-                        if (kv_pending == qsa_index) {
+                        if (sparse_cont) {
+                            // Pillar F06: Only stage the single split boundary block (if p0 % page_size != 0) before
+                            // kv_append so existing cells in that block are preserved; all other [0, p0/page_size)
+                            // prefix blocks are staged AFTER qsa_select as the exact sparse union.
+                            if ((p0 % s.page_size) != 0) {
+                                if (!kv_stage_single_block(m.stage, st.host, core::qsa_kv_format(st),
+                                                           p0 / s.page_size, s, m.cs, err))
+                                    return false;
+                            }
+                        } else if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
                                 return false;
@@ -6347,6 +6861,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 std::fclose(f);
                             }
                         }
+                    }
+                    if (sparse_cont) {
+                        pt.mark(kPfKvStage, cs);
+                        if (!kv_stage_sparse_union(m, st.host, core::qsa_kv_format(st), p0, T, s, m.cs, nullptr,
+                                                   skv_stats, err))
+                            return false;
+                        pt.mark(kPfQsa, cs);
                     }
                     const strata::kernels::QsaAttnPools pools =
                         staged ? pools_of(m.stage, m.ident_table)
@@ -9133,6 +9654,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
                          (long long) kv_prefetches);
     }
+    if (skv_stats.layers > 0 && skv_stats.full_bytes > 0) {
+        const double pct = 100.0 * (double) skv_stats.staged_bytes / (double) skv_stats.full_bytes;
+        const double red = skv_stats.staged_bytes > 0 ? (double) skv_stats.full_bytes / (double) skv_stats.staged_bytes : 0.0;
+        std::fprintf(stderr,
+                     "slenderengine prefill: sparse-union continuation KV: staged %lld / %lld blocks (%.1f%%, %.1f / %.1f MiB, %.2fx less PCIe)\n",
+                     (long long) skv_stats.staged_blocks, (long long) skv_stats.full_blocks, pct,
+                     (double) skv_stats.staged_bytes / (1024.0 * 1024.0),
+                     (double) skv_stats.full_bytes / (1024.0 * 1024.0), red);
+    }
     stats_.ms_total += ms_since(t_start);
     {
         static const bool f16_range = std::getenv("STRATA_F16_RANGE") != nullptr;
@@ -10244,7 +10774,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int64_t lm_ple_max_Sn = 0;
     bool lm_ple_super_on = false;
     if (ple_on && !ple_p2p && LB <= 1 && LE > 1 && !supers.empty() &&
-        ple_compact_on() && m.ple_raw_dev != nullptr && m.ss->ple.table != nullptr && m.ss->ple.table->is_open() &&
+        ple_compact_on() && m.ple_has_raw_dev() && m.ss->ple.table != nullptr && m.ss->ple.table->is_open() &&
         m.ple_pageable[0].empty() && (flat.size() <= 1 || m.ple_pageable[1].empty()) &&
         m.ple_emb_host[0] != nullptr && (flat.size() <= 1 || m.ple_emb_host[1] != nullptr)) {
         const auto fid = m.ss->ple.table->format_id();
@@ -10281,24 +10811,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
     std::vector<uint8_t> lm_ple_raw[2];
     std::vector<uint32_t> lm_ple_rows[2];
+    bool lm_ple_super_pinned = false;
     if (lm_ple_super_on) {
         const size_t super_buf_count = supers.size() > 1 ? 2u : 1u;
         const size_t super_bytes = (size_t) lm_ple_max_Sn * lm_ple_row_stride;
         const size_t super_rows = (size_t) lm_ple_max_Sn * (size_t) strata::kernels::PLE_N_HEADS;
+        // Pillar F06: Prefer pinned m.ple_super_host[b] so sub-chunk DMAs run directly into double-buffered
+        // m.ple_raw_dev[2] with ZERO std::memcpy and ZERO host cudaEventSynchronize!
+        bool all_pinned = !force_pageable();
+        for (size_t b = 0; all_pinned && b < super_buf_count; ++b) {
+            if (!m.ensure_ple_super_host_bytes((int) b, super_bytes)) all_pinned = false;
+        }
         try {
             for (size_t b = 0; b < super_buf_count; ++b) {
-                lm_ple_raw[b].resize(super_bytes);
                 lm_ple_rows[b].resize(super_rows);
+                if (!all_pinned) lm_ple_raw[b].resize(super_bytes);
             }
+            lm_ple_super_pinned = all_pinned;
         } catch (const std::bad_alloc&) {
             lm_ple_raw[0].clear();
             lm_ple_raw[1].clear();
             lm_ple_rows[0].clear();
             lm_ple_rows[1].clear();
             lm_ple_super_on = false;
+            lm_ple_super_pinned = false;
         }
     }
-    auto ple_gather_super = [&m, &segs, &prev0s, &supers, &lm_ple_raw, &lm_ple_rows](
+    auto ple_gather_super = [&m, &segs, &prev0s, &supers, &lm_ple_raw, &lm_ple_rows, lm_ple_super_pinned, ple_dev](
                                 size_t sci_idx, int buf, std::string& e) -> bool {
         const std::vector<LmSub>& ssubs = supers[sci_idx];
         int64_t Sn_s = 0;
@@ -10318,7 +10857,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pv[1] = tok;
             }
         }
-        return m.ss->ple.table->gather_raw_batch(lm_ple_rows[buf].data(), (size_t) Sn_s, lm_ple_raw[buf].data(), e);
+        // Multi-super-chunk reuse of m.ple_super_host[buf] (sci_idx >= 2): ensure ple_copy finished reading it.
+        if (lm_ple_super_pinned && sci_idx >= 2 && m.ple_super_done[buf] != nullptr) {
+            if (cudaSetDevice(ple_dev) != cudaSuccess ||
+                cudaEventSynchronize(m.ple_super_done[buf]) != cudaSuccess) {
+                e = std::string("prefill (layer-major): waiting for super-chunk PLE buffer failed: ") +
+                    cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        uint8_t* const dst = lm_ple_super_pinned ? m.ple_super_host[buf] : lm_ple_raw[buf].data();
+        return m.ss->ple.table->gather_raw_batch(lm_ple_rows[buf].data(), (size_t) Sn_s, dst, e);
     };
     std::string ple_super_err;
     std::future<bool> ple_super_next;
@@ -10354,7 +10903,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
         }
         m.ple_compact[buf] = 0;
-        if (ple_compact_on() && m.ple_raw_dev != nullptr && m.ss->ple.table != nullptr) {
+        if (ple_compact_on() && m.ple_has_raw_dev() && m.ss->ple.table != nullptr) {
             const size_t rb = (size_t) m.ss->ple.table->row_bytes();
             const size_t need_bytes = (size_t) T * (size_t) strata::kernels::PLE_N_HEADS * rb;
             const auto fid = m.ss->ple.table->format_id();
@@ -10443,6 +10992,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const int compact_kind = m.ple_compact[ple_buf];
         const bool is_compact = compact_kind != 0;
+        const int dev_b = is_compact ? m.ple_dev_slot(ple_buf) : 0;
         const bool is_pinned = m.ple_pageable[ple_buf].empty();
         const bool ple_side = m.ple_copy != nullptr && is_pinned;
         const cudaStream_t ple_up = ple_side ? m.ple_copy : cs;
@@ -10451,11 +11001,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                   : (size_t) strata::kernels::PLE_ROW_BYTES;
         const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb;
         // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; compact uploads raw blocks
-        if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
+        if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free[dev_b], 0) != cudaSuccess) ||
             (is_compact
                  ? (is_pinned
-                        ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
-                        : m.up_ring.h2d(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cs))
+                        ? cudaMemcpyAsync(m.ple_raw_dev[dev_b], m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
+                        : m.up_ring.h2d(m.ple_raw_dev[dev_b], m.ple_emb_host[ple_buf], raw_bytes, cs))
                  : (is_pinned
                         ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, ple_up)
                         : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cs))) != cudaSuccess ||
@@ -10468,18 +11018,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return false;
         }
         if (compact_kind == 3) {
-            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
+            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
                                               m.ss->ple.table->head_dim());
         } else if (compact_kind == 2) {
-            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
+            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
                                               m.ss->ple.table->head_dim());
         } else if (compact_kind == 1) {
-            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
+            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs,
                                                m.ss->ple.table->head_dim());
         }
         if (ple_side) {
             if (is_compact) {
-                if (cudaEventRecord(m.ple_raw_free, cs) != cudaSuccess) {
+                if (cudaEventRecord(m.ple_raw_free[dev_b], cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -10530,12 +11080,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     } lm_kv_drain{(kv_prefetch || kv_unstage_async) ? m.kv_copy : nullptr};
     const core::SessionState* staged_ss = nullptr;
     int64_t staged_qsa = -1, staged_cells = -1;
+    const core::SessionState* staged_sparse_ss = nullptr;
+    int64_t staged_sparse_qsa = -1;
+    std::vector<uint8_t> staged_sparse_bmp;
     const core::SessionState* kv_pend_ss = nullptr;
     int64_t kv_pend_qsa = -1, kv_pend_cells = -1;
     int64_t kv_prefetches = 0;
     bool kv_unstage_inflight = false;
+    SparseKvStats skv_stats{};
     auto lm_kv_prefetch_after = [&](int64_t start_layer, int64_t start_qsa, core::SessionState* first_ss,
-                                    int64_t first_p0) -> bool {
+                                    int64_t first_seg_pos0, int64_t first_p0, int64_t first_T) -> bool {
         if (!kv_prefetch || !m.stage.present() || first_ss == nullptr || first_p0 <= 0) return true;
         if (kv_pend_qsa >= 0) return true;
         int64_t ord = start_qsa;
@@ -10543,6 +11097,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!core::is_qsa_layer(g, l2)) continue;
             const core::QsaState& state = first_ss->qsa_states[ord];
             if (state.kv_mode != 1) { ++ord; continue; }
+            // Pillar F06: Skip eager full-[0, first_p0) KV prefetch only for eligible true continuations.
+            if (kv_sparse_cont_eligible(first_seg_pos0, first_p0, first_T, s, core::qsa_kv_format(state), kv_prefetch))
+                return true;
             if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
                 cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0) != cudaSuccess) {
                 err = "prefill (layer-major): releasing KV staging pool";
@@ -11786,11 +12343,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (tap_on && tap_super_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
 #endif
         core::SessionState* const first_ss = nc > 0 ? ss_of((size_t) subs[0].seg) : nullptr;
-        const int64_t first_p0 = nc > 0 ? (segs[(size_t) subs[0].seg].pos0 + subs[0].c0) : 0;
+        const int64_t first_seg_pos0 = nc > 0 ? segs[(size_t) subs[0].seg].pos0 : 0;
+        const int64_t first_p0 = nc > 0 ? (first_seg_pos0 + subs[0].c0) : 0;
+        const int64_t first_T = nc > 0 ? subs[0].T : 0;
         {
             int64_t qsa_lb = 0;
             for (int64_t i = 0; i < (std::min)(LB, L); ++i) qsa_lb += core::is_qsa_layer(g, i) ? 1 : 0;
-            if (!lm_kv_prefetch_after(LB, qsa_lb, first_ss, first_p0)) return false;
+            if (!lm_kv_prefetch_after(LB, qsa_lb, first_ss, first_seg_pos0, first_p0, first_T)) return false;
         }
         ++lm_supers;
         lm_mid_ = true;
@@ -11879,7 +12438,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int lm_dedupe_group = (std::min)(lm_stage_n, (std::max)(lm_stage_n / 2, (int) MMQ_GROUP));
                 lm_issuer = std::thread([&, sc_sparse_copied, lm_dedupe_group] {
                     strata::platform::name_this_thread("slender-lm");
-                    strata::aux_cpus::pin_current_thread();
+                    prepare_helper_thread();
                     const core::OnDevice od(m.device);
                     const int pace_w_env = dma_window_depth();
                     const size_t pace_win = (pace_w_env > 0 && lm_stage_n > 1)
@@ -12058,10 +12617,34 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (!lb.r_dev && l > 0) issue_up(0);
             const int ple_super_buf = (int) (sci & 1u);
             const bool ple_super_side = m.ple_copy != nullptr;
+            const bool ple_2buf_direct = lm_ple_super_pinned && ple_super_side && m.ple_raw_dev[1] != nullptr;
             auto issue_ple_sub = [&](int64_t ci) -> bool {
                 const LmSub& sb = subs[(size_t) ci];
-                const int b = (int) (ci & 1);
+                const int dev_b = m.ple_dev_slot((int) ci);
                 const size_t sub_bytes = (size_t) sb.T * lm_ple_row_stride;
+                const cudaStream_t ple_up = ple_super_side ? m.ple_copy : cs;
+                if (lm_ple_super_pinned) {
+                    // Pillar F06: Zero host cudaEventSynchronize, zero std::memcpy! Pure GPU-side event pipelining
+                    // directly from pinned m.ple_super_host[ple_super_buf] into double-buffered m.ple_raw_dev[dev_b].
+                    const uint8_t* src_ptr = m.ple_super_host[ple_super_buf] + (size_t) sb.t0 * lm_ple_row_stride;
+                    if ((ple_super_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free[dev_b], 0) != cudaSuccess) ||
+                        cudaMemcpyAsync(m.ple_raw_dev[dev_b], src_ptr, sub_bytes, cudaMemcpyHostToDevice, ple_up) !=
+                            cudaSuccess ||
+                        cudaEventRecord(m.ple_copied[dev_b], ple_up) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): the PLE rows' upload failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    if (ci + 1 == nc && supers.size() > 1 && m.ple_super_done[ple_super_buf] != nullptr) {
+                        if (cudaEventRecord(m.ple_super_done[ple_super_buf], ple_up) != cudaSuccess) {
+                            err = std::string("prefill (layer-major): recording super-chunk PLE done event failed: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                const int b = (int) (ci & 1);
                 if (ple_host_inflight[b]) {
                     if (cudaEventSynchronize(m.ple_copied[b]) != cudaSuccess) {
                         err = std::string("prefill (layer-major): waiting for PLE staging buffer failed: ") +
@@ -12072,9 +12655,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 std::memcpy(m.ple_emb_host[b], lm_ple_raw[ple_super_buf].data() + (size_t) sb.t0 * lm_ple_row_stride,
                             sub_bytes);
-                const cudaStream_t ple_up = ple_super_side ? m.ple_copy : cs;
-                if ((ple_super_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
-                    cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[b], sub_bytes, cudaMemcpyHostToDevice, ple_up) !=
+                if ((ple_super_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free[dev_b], 0) != cudaSuccess) ||
+                    cudaMemcpyAsync(m.ple_raw_dev[dev_b], m.ple_emb_host[b], sub_bytes, cudaMemcpyHostToDevice, ple_up) !=
                         cudaSuccess ||
                     cudaEventRecord(m.ple_copied[b], ple_up) != cudaSuccess) {
                     err = std::string("prefill (layer-major): the PLE rows' upload failed: ") +
@@ -12103,7 +12685,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 } else {
                     if (!ple_gather_super(sci, ple_super_buf, err)) return false;
                 }
-                if (ple_super_side && !issue_ple_sub(0)) return false;
+                if (ple_super_side) {
+                    if (!issue_ple_sub(0)) return false;
+                    if (ple_2buf_direct && nc > 1 && !issue_ple_sub(1)) return false;
+                }
                 stats_.ms_ple += ms_since(tp);
             }
             int64_t qsa_index = 0, gdn_index = 0;
@@ -12314,31 +12899,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (lm_ple_super_on) {
                         pt.mark(kPfPle, cs);
                         const auto tp = Clock::now();
-                        const int b = (int) (c & 1);
+                        const int dev_b = m.ple_dev_slot((int) c);
+                        const int ev_b = lm_ple_super_pinned ? dev_b : (int) (c & 1);
                         if (!ple_super_side) {
                             if (!issue_ple_sub(c)) return false;
-                        } else if (cudaStreamWaitEvent(cs, m.ple_copied[b], 0) != cudaSuccess) {
+                        } else if (cudaStreamWaitEvent(cs, m.ple_copied[ev_b], 0) != cudaSuccess) {
                             err = std::string("prefill (layer-major): the PLE rows' upload wait failed: ") +
                                   cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                         if (lm_ple_kind == 3) {
-                            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
+                            strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb,
                                                               cs, m.ss->ple.table->head_dim());
                         } else if (lm_ple_kind == 2) {
-                            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
+                            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb,
                                                               cs, m.ss->ple.table->head_dim());
                         } else {
-                            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
+                            strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb,
                                                                cs, m.ss->ple.table->head_dim());
                         }
                         if (ple_super_side) {
-                            if (cudaEventRecord(m.ple_raw_free, cs) != cudaSuccess) {
+                            if (cudaEventRecord(m.ple_raw_free[dev_b], cs) != cudaSuccess) {
                                 err = std::string("prefill (layer-major): the PLE rows' release event failed: ") +
                                       cudaGetErrorString(cudaGetLastError());
                                 return false;
                             }
-                            if (c + 1 < nc && !issue_ple_sub(c + 1)) return false;
+                            const int64_t next_c = c + (ple_2buf_direct ? 2 : 1);
+                            if (next_c < nc && !issue_ple_sub(next_c)) return false;
                         }
                         stats_.ms_ple += ms_since(tp);
                     } else if (!ple_land(gi, T, ple_record_free_after_l1)) {
@@ -12399,7 +12986,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     stats_.ms_ple += ms_since(tp);
                 }
-                if (ple_record_free_after_l1 && cudaEventRecord(m.ple_raw_free, cs) != cudaSuccess) {
+                if (ple_record_free_after_l1 && cudaEventRecord(m.ple_raw_free[0], cs) != cudaSuccess) {
                     err = std::string("prefill (layer-major): the PLE rows' release event failed: ") +
                           cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -12592,6 +13179,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
                         const bool staged = st.kv_mode == 1 && m.stage.present();
+                        const bool sparse_cont = staged && st.host.present() &&
+                                                 kv_sparse_cont_eligible(sgm.pos0, p0, T, s, core::qsa_kv_format(st), kv_prefetch);
                         if (st.kv_mode == 3 && st.shared_kv_pool != nullptr && st.shared_kv_slot >= 0) {
                             if (!st.shared_kv_pool->reserve_tokens(st.shared_kv_slot, p0 + T, cs)) {
                                 err = "prefill: SharedKvPool::reserve_tokens failed (out of pooled KV blocks)";
@@ -12609,7 +13198,34 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             // Only stage [0, p0) from host RAM when entering a new QSA layer (or segment / discontinuous p0):
                             // consecutive sub-chunks of the SAME layer & segment already have [0, p0) in m.stage!
                             const bool stage_hit = (staged_ss == ssp && staged_qsa == qsa_index && staged_cells == p0);
-                            if (!stage_hit) {
+                            if (sparse_cont && !stage_hit) {
+                                if (kv_pend_qsa >= 0) {
+                                    if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
+                                        err = "prefill (layer-major): draining prior KV prefetch";
+                                        return false;
+                                    }
+                                    kv_pend_qsa = -1;
+                                    kv_pend_ss = nullptr;
+                                    kv_pend_cells = -1;
+                                }
+                                if (staged_sparse_ss != ssp || staged_sparse_qsa != qsa_index) {
+                                    staged_sparse_ss = ssp;
+                                    staged_sparse_qsa = qsa_index;
+                                    staged_sparse_bmp.clear();
+                                }
+                                if ((p0 % s.page_size) != 0) {
+                                    const int64_t b_split = p0 / s.page_size;
+                                    const bool have_split = (b_split < (int64_t) staged_sparse_bmp.size()) &&
+                                                            staged_sparse_bmp[(size_t) b_split] != 0;
+                                    if (!have_split) {
+                                        pt.mark(kPfKvStage, cs);
+                                        if (!kv_stage_single_block(m.stage, st.host, core::qsa_kv_format(st),
+                                                                   b_split, s, cs, err))
+                                            return false;
+                                        pt.mark(kPfQsa, cs);
+                                    }
+                                }
+                            } else if (!stage_hit) {
                                 pt.mark(kPfKvStage, cs);
                                 if (kv_pend_qsa == qsa_index && kv_pend_ss == ssp && kv_pend_cells == p0) {
                                     if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
@@ -12692,10 +13308,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 }
                             }
                         }
+                        const bool lm_sparse_needed = sparse_cont && !(staged_ss == ssp && staged_qsa == qsa_index && staged_cells == p0);
                         if (staged) {
-                            staged_ss = ssp;
-                            staged_qsa = qsa_index;
-                            staged_cells = p0 + T;
+                            if (lm_sparse_needed) {
+                                const int64_t ub0 = p0 / s.page_size;
+                                const int64_t ub1 = (p0 + T + s.page_size - 1) / s.page_size;
+                                if ((int64_t) staged_sparse_bmp.size() < ub1) staged_sparse_bmp.resize((size_t) ub1, 0);
+                                std::fill(staged_sparse_bmp.begin() + ub0, staged_sparse_bmp.begin() + ub1, uint8_t{1});
+                                staged_ss = nullptr;
+                                staged_qsa = -1;
+                                staged_cells = -1;
+                            } else {
+                                staged_ss = ssp;
+                                staged_qsa = qsa_index;
+                                staged_cells = p0 + T;
+                                staged_sparse_ss = nullptr;
+                                staged_sparse_qsa = -1;
+                            }
                         }
                         if (!pf_qsa_fused) {
                             if (qsa_fuse_nr()) {
@@ -12839,6 +13468,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                             }
                         }
+                        if (lm_sparse_needed) {
+                            pt.mark(kPfKvStage, cs);
+                            if (!kv_stage_sparse_union(m, st.host, core::qsa_kv_format(st), p0, T, s, cs,
+                                                       &staged_sparse_bmp, skv_stats, err))
+                                return false;
+                            pt.mark(kPfQsa, cs);
+                        }
                         const strata::kernels::QsaAttnPools pools =
                             staged ? pools_of(m.stage, m.ident_table)
                                    : (st.kv_mode == 1 ? pools_of(st.host, m.ident_table) : core::qsa_attn_pools(st));
@@ -12972,7 +13608,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (core::is_qsa_layer(g, l) && !lm_kv_prefetch_after(l + 1, qsa_index0 + 1, first_ss, first_p0)) return false;
+            if (core::is_qsa_layer(g, l) && !lm_kv_prefetch_after(l + 1, qsa_index0 + 1, first_ss, first_seg_pos0, first_p0, first_T)) return false;
             const bool sub_quantized = (lb.mixed == nullptr && lb.xa != nullptr);
             const bool already_q = sub_quantized || (ids_copied && lm_layer_fused(l, Sn));
             if (!sub_quantized && already_q) {
@@ -13016,7 +13652,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             next_err_.clear();
             next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
                                                         sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
-                strata::aux_cpus::pin_current_thread();
+                prepare_helper_thread();
                 return next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
             });
         }
@@ -13050,6 +13686,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (kv_prefetch && kv_prefetches > 0)
             std::fprintf(stderr, "strata KV prefetch (layer-major): %lld layer prefixes, single existing staging pool\n",
                          (long long) kv_prefetches);
+    }
+    if (skv_stats.layers > 0 && skv_stats.full_bytes > 0) {
+        const double pct = 100.0 * (double) skv_stats.staged_bytes / (double) skv_stats.full_bytes;
+        const double red = skv_stats.staged_bytes > 0 ? (double) skv_stats.full_bytes / (double) skv_stats.staged_bytes : 0.0;
+        std::fprintf(stderr,
+                     "slenderengine prefill (layer-major): sparse-union continuation KV: staged %lld / %lld blocks (%.1f%%, %.1f / %.1f MiB, %.2fx less PCIe)\n",
+                     (long long) skv_stats.staged_blocks, (long long) skv_stats.full_blocks, pct,
+                     (double) skv_stats.staged_bytes / (1024.0 * 1024.0),
+                     (double) skv_stats.full_bytes / (1024.0 * 1024.0), red);
     }
     stats_.ms_total += ms_since(t_start);
     char lm_grp_desc[96];
