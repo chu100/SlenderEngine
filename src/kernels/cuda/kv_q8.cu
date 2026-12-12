@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -31,12 +32,19 @@ void validate(const QsaShapes& s, const char* what) {
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
 template <bool MULTI = false>
-__global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
-                                    uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                    const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                                    int cur_stride = 0) {
+__global__ void __launch_bounds__(KV_Q8_GROUP) kv_append_q8_kernel(
+    int8_t* k_q_, int8_t* v_q_, uint16_t* k_scale_, uint16_t* v_scale_,
+    const int32_t* table_, const int32_t* step_,
+    const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+    int head_dim, int page_size, int8_t* host_kq_, int8_t* host_vq_,
+    uint16_t* host_ks_, uint16_t* host_vs_, bool vram_only, int step_stride = 0, int cur_stride = 0) {
+    pdl_wait();
+    int8_t* STRATA_PDL_RESTRICT k_q = k_q_;
+    int8_t* STRATA_PDL_RESTRICT v_q = v_q_;
+    uint16_t* STRATA_PDL_RESTRICT k_scale = k_scale_;
+    uint16_t* STRATA_PDL_RESTRICT v_scale = v_scale_;
+    const int32_t* STRATA_PDL_RESTRICT table = table_;
+    const int32_t* STRATA_PDL_RESTRICT step = step_;
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
@@ -60,18 +68,22 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         q = __float2int_rn(x / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
-    const long long page = (long long) table[pos / page_size];
+    const long long blk = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long off = (page_size == 4) ? (pos & 3) : (pos % page_size);
+    // L03 write-head mode (`vram_only=true`): writes ONLY to VRAM when resident (`page >= 0`),
+    // falling back to host UVA ONLY on cold unmapped blocks (`page < 0`).
+    const long long page = (long long) table[blk];
     if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const long long row = (page * kv_heads + h) * page_size + off;
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    if (host_kq_ != nullptr && (!vram_only || page < 0)) {
+        const long long row = (blk * kv_heads + h) * page_size + off;
+        (is_v ? host_vq_ : host_kq_)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? host_vs_ : host_ks_)[row * groups + g] = sbits;
     }
+    pdl_trigger();
 }
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
@@ -185,9 +197,14 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
-    kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
-        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+    int8_t* hkq = host ? host->k_q : nullptr;
+    int8_t* hvq = host ? host->v_q : nullptr;
+    uint16_t* hks = host ? host->k_scale : nullptr;
+    uint16_t* hvs = host ? host->v_scale : nullptr;
+    const bool vram_only = host != nullptr && host->writehead_vram_only;
+    launch_pdl(kv_append_q8_kernel<false>, grid, dim3(KV_Q8_GROUP), 0, (cudaStream_t) stream,
+               k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+               (int) s.page_size, hkq, hvq, hks, hvs, vram_only, 0, 0);
     check("kv_append_q8 launch");
 }
 
@@ -197,9 +214,14 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
-    kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
-        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
+    int8_t* hkq = host ? host->k_q : nullptr;
+    int8_t* hvq = host ? host->v_q : nullptr;
+    uint16_t* hks = host ? host->k_scale : nullptr;
+    uint16_t* hvs = host ? host->v_scale : nullptr;
+    const bool vram_only = host != nullptr && host->writehead_vram_only;
+    launch_pdl(kv_append_q8_kernel<true>, grid, dim3(KV_Q8_GROUP), 0, (cudaStream_t) stream,
+               k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+               (int) s.page_size, hkq, hvq, hks, hvs, vram_only, step_stride, cur_stride);
     check("kv_append_q8 (steps) launch");
 }
 
