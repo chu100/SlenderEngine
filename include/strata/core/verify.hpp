@@ -817,6 +817,9 @@ private:
     int32_t* sel_ = nullptr;
     int32_t* phys_slots_ = nullptr;                           // Queue 6.15: pre-translated physical KV base-row slots [max_t, cap_]
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
+    uint8_t* wht_scratch_ = nullptr;    // L01: WHT-128 progressive decode select scratch (self-reset per call)
+    uint64_t wht_scratch_bytes_ = 0;
+    void* wht_stats_dev_ = nullptr;     // L01: optional QsaWhtStats device accumulator (STRATA_IDX_WHT_STATS=1)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

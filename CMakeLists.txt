@@ -620,7 +620,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/vhead_bitplane.cu
-      src/kernels/cuda/dense_i8_tc.cu)
+      src/kernels/cuda/dense_i8_tc.cu
+      src/kernels/cuda/qsa_wht_indexer.cu)
   endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
@@ -751,6 +752,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
+  endif()
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    add_executable(qsa_wht_decode_parity src/kernels/qsa_wht_decode_parity.cpp)
+    target_include_directories(qsa_wht_decode_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_wht_decode_parity PRIVATE strata_kernels CUDA::cudart)
+    if(STRATA_BUILD_TESTS)
+      add_test(NAME qsa_wht_decode_parity COMMAND qsa_wht_decode_parity --no-bench)
+      set_tests_properties(qsa_wht_decode_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
   endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a

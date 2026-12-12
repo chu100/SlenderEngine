@@ -3,6 +3,7 @@
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
+#include "strata/kernels/qsa_wht_indexer.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include <cuda_runtime.h>
@@ -592,6 +593,17 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (st.idx_wht && st.idx_wht_q8 != nullptr && st.idx_wht_meta != nullptr && !st.idx_fp16 &&
+        st.idx_pooled != nullptr && upto > 0) {
+        const auto shapes = strata::kernels::qsa_real_shapes();
+        const int64_t n_blocks = std::min<int64_t>(upto / shapes.idx_block + 1, st.idx_pooled_rows);
+        if (n_blocks > 0) {
+            const strata::kernels::QsaWhtPlane plane{st.idx_wht_q8, st.idx_wht_meta, st.idx_pooled_rows};
+            strata::kernels::qsa_wht_pack_plane(st.idx_pooled, n_blocks, plane, shapes, nullptr);
+        }
+    }
+#endif
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
@@ -686,7 +698,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
-    if (queued && to.kv_mode != 0) {
+    if (queued && (to.kv_mode != 0 || to.idx_wht)) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }

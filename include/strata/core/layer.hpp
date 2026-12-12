@@ -262,10 +262,14 @@ struct QsaState {
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
     bool idx_fp16 = false;           ///< true when `idx_pooled` stores FP16 (2 B/elem, halves 262K indexer VRAM)
+    bool idx_wht = false;            ///< L01: true when VRAM WHT-128 INT8 plane (`idx_wht_q8`/`idx_wht_meta`) is allocated
+    bool idx_pooled_on_host = false; ///< L01: true when canonical FP32 `idx_pooled` lives in UVA pinned host RAM (12 GB mode)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) FP32 (VRAM or UVA pinned host RAM)
+    int8_t* idx_wht_q8 = nullptr;    ///< L01: (idx_pooled_rows, idx_dim) INT8 WHT-128 plane in VRAM (128 B/blk)
+    float* idx_wht_meta = nullptr;   ///< L01: (idx_pooled_rows, 2) float2 {scale, rho8_up} in VRAM (8 B/blk)
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64 (null when rope_skipped)
@@ -348,6 +352,14 @@ uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells);
 /// Store QSA `idx_pooled` in FP16 (2 B/elem instead of 4 B/elem, saving 160 MiB VRAM at 262K).
 void qsa_set_idx_fp16(bool enabled);
 bool qsa_idx_fp16();
+/// L01: Allocate and maintain the 0-ULP WHT-128 INT8 indexer plane (`136 B/blk` in VRAM).
+void qsa_set_idx_wht(bool enabled);
+bool qsa_idx_wht();
+/// L01: 12 GB VRAM-saving mode (`STRATA_IDX_WHT_UVA=1` / auto when total VRAM <= 12.5 GiB at >= 131K):
+/// keep ONLY the WHT-128 INT8 plane (`136 B/blk`) in VRAM and canonical exact FP32 `idx_pooled` in
+/// UVA pinned host RAM (replaces lossy `STRATA_IDX_FP16` with 0-ULP exact FP32 top-K while saving 45-141 MiB VRAM).
+void qsa_set_idx_wht_uva(bool enabled);
+bool qsa_idx_wht_uva();
 /// Control whether QSA RoPE cos/sin tables may be placed in UVA-mapped pinned host memory (low-VRAM <= 6 GiB cards).
 void qsa_set_rope_on_host(bool enabled);
 /// Control whether QSA RoPE cos/sin table allocation is skipped (0-ULP exact under native RoPE/indexer; saves 64-256 MiB).
@@ -441,6 +453,8 @@ struct QsaBuffers {
     float* attn32 = nullptr;
     uint8_t* attn_q8k = nullptr;
     float* attn_scratch = nullptr;   ///< plan v0.3 P3: split-K decode attention partials
+    uint8_t* wht_scratch = nullptr;  ///< L01: WHT-128 decode select scratch (zeroed on init, self-reset per call)
+    uint64_t wht_scratch_bytes = 0;
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);
