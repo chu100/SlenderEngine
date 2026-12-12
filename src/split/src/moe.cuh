@@ -466,15 +466,8 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
 // PRE: the pairs' h made by k_moe_h or fused gu (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own.
 // Uses dynamic SMEM for hq (T * nb * 36 B = 144 B at T=1, ffs=128 vs 8,080 B static) + optional dn_part when nb != 4.
 template <ggml_type TA, bool PRE>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const float* __restrict__ gu, float* __restrict__ out,
-                                                        int T_cap, const block_q8_1* __restrict__ hq_in = nullptr) {
-    const int ji = blockIdx.y;
-    if (ji >= *njobs) return;
-    __shared__ Job jb;
-    extern __shared__ char dn_smem[];
-    if (threadIdx.x == 0) jb = jobs[ji];
-    __syncthreads();
+__device__ __forceinline__ void moe_down_body(MoeW w, const Job& jb, const float* __restrict__ gu, float* __restrict__ out,
+                                              int T_cap, const block_q8_1* __restrict__ hq_in, char* dn_smem, int bx) {
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
     block_q8_1* hq = reinterpret_cast<block_q8_1*>(dn_smem);
     const size_t hq_bytes = ((size_t) T_cap * nb * sizeof(block_q8_1) + 15u) & ~15u;
@@ -500,7 +493,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     }
     __syncthreads();
     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
-    const int row = blockIdx.x * rpb + r;
+    const int row = bx * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     if (nb == 4) {
         // Fast path for ffs == 128 (4 32-element units): 4 adjacent lanes own the 4 units of a row.
@@ -621,13 +614,26 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         }
         __syncthreads();
         for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
-            const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+            const int j = e / rpb, rr = e % rpb, orow = bx * rpb + rr;
             if (orow >= w.nrows) continue;
             float s = 0.f;
             for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
             out[(size_t) jb.out[j] * w.nrows + orow] = s;
         }
     }
+}
+
+template <ggml_type TA, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                        const float* __restrict__ gu, float* __restrict__ out,
+                                                        int T_cap, const block_q8_1* __restrict__ hq_in = nullptr) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    extern __shared__ char dn_smem[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_body<TA, PRE>(w, jb, gu, out, T_cap, hq_in, dn_smem, blockIdx.x);
 }
 
 // 0-ULP bit-exact 128-element half-superblock dot helper (4 lanes per row: u = 0..3):
@@ -709,15 +715,8 @@ __device__ __forceinline__ float dot_blk128_lane(const char* blk, int u, const b
 // 0-ULP down kernel for 128-element half-superblocks (T_Q4_K_128, T_Q5_K_128, T_IQ4_XS_128).
 // Uses dynamic SMEM for hq (144 B at T=1, ffs=128!), hoists weights across all j < n tokens when ffs == 128, 0 B STACK.
 template <int TYPE128, bool PRE>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                             const float* __restrict__ gu, float* __restrict__ out,
-                                                             const block_q8_1* __restrict__ hq_in = nullptr) {
-    const int ji = blockIdx.y;
-    if (ji >= *njobs) return;
-    __shared__ Job jb;
-    extern __shared__ block_q8_1 hq_dyn[];
-    if (threadIdx.x == 0) jb = jobs[ji];
-    __syncthreads();
+__device__ __forceinline__ void moe_down_128_body(MoeW w, const Job& jb, const float* __restrict__ gu, float* __restrict__ out,
+                                                  const block_q8_1* __restrict__ hq_in, block_q8_1* hq_dyn, int bx) {
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
@@ -741,7 +740,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* 
     __syncthreads();
     constexpr int RPB = DN_THREADS / 4;   // 64 rows per CTA, 4 adjacent lanes per row
     const int r = threadIdx.x >> 2, u = threadIdx.x & 3;
-    const int row = (int) blockIdx.x * RPB + r;
+    const int row = bx * RPB + r;
     const bool live = row < w.nrows;
     const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
     constexpr size_t blk_bytes = (TYPE128 == T_Q4_K_128) ? 80u : (TYPE128 == T_Q5_K_128 ? 96u : 72u);
@@ -853,8 +852,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* 
                 if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
             }
         }
-        return;
-    }
+    } else {
     // Multi-block (ffs = 256, 384, ...): loop over 128-element half-superblocks cleanly with 0 B STACK
     const int nb128 = ffs / 128;
     for (int j = 0; j < n; ++j) {
@@ -868,6 +866,20 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* 
         const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
         if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
     }
+    }
+}
+
+template <int TYPE128, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_128(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                             const float* __restrict__ gu, float* __restrict__ out,
+                                                             const block_q8_1* __restrict__ hq_in = nullptr) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_128_body<TYPE128, PRE>(w, jb, gu, out, hq_in, hq_dyn, blockIdx.x);
 }
 
 template <int TYPE128>
@@ -1030,14 +1042,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
 // down for 256-value super-block types (Q4_K, Q5_K, IQ4_XS, etc., e.g. Qwen4 TP2 ffs=256):
 // uses dynamic SMEM for hq (T * nb * 36 B = 288 B at T=1 vs 6,912 B static) and ID_YS=true (0 B STACK).
 template <ggml_type TA, int G, int TT, bool PRE = false>
-__global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                              const float* __restrict__ gu, float* __restrict__ out) {
-    const int ji = blockIdx.y;
-    if (ji >= *njobs) return;
-    __shared__ Job jb;
-    extern __shared__ block_q8_1 hq_dyn[];
-    if (threadIdx.x == 0) jb = jobs[ji];
-    __syncthreads();
+__device__ __forceinline__ void moe_down_q256_body(MoeW w, const Job& jb, const float* __restrict__ gu, float* __restrict__ out,
+                                                   block_q8_1* hq_dyn, int bx) {
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
@@ -1059,7 +1065,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job*
         }
     }
     __syncthreads();
-    const int row = blockIdx.x * (DN_THREADS / G) + threadIdx.x / G;
+    const int row = bx * (DN_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
     const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
@@ -1078,6 +1084,158 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job*
         job_store<G, TT>(tmp, n, live, row, jb.out, out, w.nrows);
     }
 }
+
+template <ggml_type TA, int G, int TT, bool PRE = false>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                              const float* __restrict__ gu, float* __restrict__ out) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_q256_body<TA, G, TT, PRE>(w, jb, gu, out, hq_dyn, blockIdx.x);
+}
+
+#if FNX_KPART == 0 && FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// MG11: Per-row-tile atomic completion -> exact 0-ULP ring_x4 combine (routed TOPK + gated shared expert)
+// -> local r.pk[set][g] write + direct float4 P2P push (st.relaxed.sys) to XOR-staggered peers
+// -> single last-tile fence + parallel peer doorbells (zero extra kernel launches!).
+// Grid is launched as dim3(njobs_max, n_row_tiles) so all `nj` experts of tile `bx` execute together in early waves,
+// keeping `part` 100% L2-hot and truly pipelining P2P pushes across the full duration of moe_down!
+template <int RPB>
+__device__ __forceinline__ void moe_down_tile_epilogue_push(int bx, int n_tiles, int nj, int T, const RingMoe& m, const ProdRing& pr) {
+    static_assert(RPB % 4 == 0 && N % RPB == 0, "RPB must be 4-aligned and divide N");
+    const unsigned tag = *pr.tagp * 256u + (unsigned) pr.call + 1u;
+    const int set = (int) (tag & 1u);
+    const int tid = threadIdx.x;
+    unsigned* sync_ext = reinterpret_cast<unsigned*>(
+        reinterpret_cast<char*>(pr.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES + RING_PK_SYNC_BYTES);
+    unsigned* prod_done = sync_ext + (size_t) set * RING_PK_FLAG_STRIDE_U32;
+    constexpr size_t MAX_MOE_TILES = (size_t) ((N + 31) / 32);
+    unsigned* tile_done = sync_ext + (size_t) (4u + (size_t) set * MAX_MOE_TILES + (size_t) bx) * RING_PK_FLAG_STRIDE_U32;
+
+    __shared__ int is_tile_last;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned prev = local_atomic_add_acq_rel_gpu(tile_done, 1u);
+        const int last = (prev == (unsigned) (nj - 1)) ? 1 : 0;
+        if (last) local_st_relaxed_gpu_u32(tile_done, 0u);
+        is_tile_last = last;
+    }
+    __syncthreads();
+    if (!is_tile_last) return;
+
+    constexpr int NVEC32 = N / 4;
+    constexpr int TILE_V4 = RPB / 4;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+    const int g = pr.card;
+    const int total_v4 = T * TILE_V4;
+
+    for (int e = tid; e < total_v4; e += DN_THREADS) {
+        const int t = e / TILE_V4;
+        const int lv = e - t * TILE_V4;
+        const int gv = bx * TILE_V4 + lv;
+        const int col = gv * 4;
+        float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+        const float* topw_t = m.topw + t * TOPK;
+        const float* part_t = m.part + (size_t) t * TOPK * N + col;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const float w = topw_t[k];
+            const float4 p0 = __ldcg(reinterpret_cast<const float4*>(part_t + (size_t) k * N));
+            a.x = fmaf(w, p0.x, a.x);
+            a.y = fmaf(w, p0.y, a.y);
+            a.z = fmaf(w, p0.z, a.z);
+            a.w = fmaf(w, p0.w, a.w);
+        }
+        const float sw = sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]);
+        const float4 s0 = __ldcg(reinterpret_cast<const float4*>(m.part + ((size_t) T * TOPK + t) * N + col));
+        a.x = fmaf(sw, s0.x, a.x);
+        a.y = fmaf(sw, s0.y, a.y);
+        a.z = fmaf(sw, s0.z, a.z);
+        a.w = fmaf(sw, s0.w, a.w);
+
+        if (!(isfinite(a.x) && isfinite(a.y) && isfinite(a.z) && isfinite(a.w))) {
+            atomicOr(pr.err, 2u);
+        }
+        const uint4 pk = f4_to_u4(a);
+        const size_t my_off = (size_t) set * set_v32 + (size_t) g * slot_v32 + (size_t) t * NVEC32 + (size_t) gv;
+        *(reinterpret_cast<uint4*>(pr.pk) + my_off) = pk;
+#pragma unroll
+        for (int s = 0; s < NCARD - 1; ++s) {
+            peer_st_v4_u32(reinterpret_cast<uint4*>(pr.dst_pk[s]) + my_off, pk);
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned arrived = local_atomic_add_acq_rel_gpu(prod_done, 1u);
+        if (arrived == (unsigned) (n_tiles - 1)) {
+            local_st_relaxed_gpu_u32(prod_done, 0u);
+            auto flag_ptr = [&](void* base, int src) -> unsigned* {
+                return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+                       + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
+            };
+            peer_emit_doorbells_pr(pr, g, tag, flag_ptr);
+        }
+    }
+}
+
+template <int TYPE128, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS)
+k_moe_down_128_push(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                    const float* __restrict__ gu, float* __restrict__ out, int T,
+                    const RingMoe m, const ProdRing pr, const block_q8_1* __restrict__ hq_in = nullptr) {
+    const int ji = blockIdx.x;
+    const int bx = blockIdx.y;
+    const int nj = *njobs;
+    if (ji >= nj) return;
+    __shared__ Job jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_128_body<TYPE128, PRE>(w, jb, gu, out, hq_in, hq_dyn, bx);
+    moe_down_tile_epilogue_push<DN_THREADS / 4>(bx, (int) gridDim.y, nj, T, m, pr);
+}
+
+template <ggml_type TA, int G, int TT, bool PRE = false>
+__global__ void __launch_bounds__(DN_THREADS)
+k_moe_down_q256_push(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                     const float* __restrict__ gu, float* __restrict__ out,
+                     const RingMoe m, const ProdRing pr) {
+    const int ji = blockIdx.x;
+    const int bx = blockIdx.y;
+    const int nj = *njobs;
+    if (ji >= nj) return;
+    __shared__ Job jb;
+    extern __shared__ block_q8_1 hq_dyn[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_q256_body<TA, G, TT, PRE>(w, jb, gu, out, hq_dyn, bx);
+    moe_down_tile_epilogue_push<DN_THREADS / G>(bx, (int) gridDim.y, nj, TT, m, pr);
+}
+
+template <ggml_type TA, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS)
+k_moe_down_push(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                const float* __restrict__ gu, float* __restrict__ out, int T_cap,
+                const RingMoe m, const ProdRing pr, const block_q8_1* __restrict__ hq_in = nullptr) {
+    const int ji = blockIdx.x;
+    const int bx = blockIdx.y;
+    const int nj = *njobs;
+    if (ji >= nj) return;
+    __shared__ Job jb;
+    extern __shared__ char dn_smem[];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    moe_down_body<TA, PRE>(w, jb, gu, out, T_cap, hq_in, dn_smem, bx);
+    const int nb = w.ncols / DN_U;
+    if (nb == 4) moe_down_tile_epilogue_push<64>(bx, (int) gridDim.y, nj, T_cap, m, pr);
+    else moe_down_tile_epilogue_push<32>(bx, (int) gridDim.y, nj, T_cap, m, pr);
+}
+#endif
 
 template <ggml_type TA, int G>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big_q256(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,

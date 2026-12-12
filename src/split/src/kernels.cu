@@ -259,6 +259,188 @@ __global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq_pdl(const char* __rest
     fnx_pdl::pdl_trigger();
 }
 
+#if (FNX_KPART == 0 || FNX_KPART == 5) && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// System-scoped coherent peer mailbox load/store helpers for CUDA PLX P2P (sm_70+ / sm_86 / sm_89 / sm_120):
+// bypasses L1 cache and maintains strict cross-device visibility.
+__device__ __forceinline__ void peer_st_u64(unsigned long long* p, unsigned long long w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(w) : "memory");
+#else
+    *(volatile unsigned long long*) p = w;
+#endif
+}
+__device__ __forceinline__ unsigned long long peer_ld_u64(const unsigned long long* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned long long w;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(w) : "l"(p) : "memory");
+    return w;
+#else
+    return *(const volatile unsigned long long*) p;
+#endif
+}
+__device__ __forceinline__ void peer_st_v4_u32(uint4* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *p = v;
+#endif
+}
+__device__ __forceinline__ uint4 peer_ld_v4_u32(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ void peer_st_f32_sys(float* p, float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
+#else
+    *(volatile float*) p = v;
+#endif
+}
+__device__ __forceinline__ float peer_ld_f32_sys(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float v;
+    asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile float*) p;
+#endif
+}
+__device__ __forceinline__ void peer_st_release_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    __threadfence_system();
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ unsigned peer_ld_acquire_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile unsigned*) p;
+#endif
+}
+__device__ __forceinline__ void peer_fence_acq_rel_sys() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+#else
+    __threadfence_system();
+#endif
+}
+__device__ __forceinline__ void peer_st_relaxed_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ unsigned peer_ld_relaxed_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile unsigned*) p;
+#endif
+}
+__device__ __forceinline__ int peer_step_dst(int g, int s) {
+    if constexpr ((NCARD & (NCARD - 1)) == 0) return g ^ s;
+    else return (g + s) % NCARD;
+}
+__device__ __forceinline__ unsigned local_atomic_add_acq_rel_gpu(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(p, v);
+#endif
+}
+__device__ __forceinline__ void local_st_relaxed_gpu_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ void local_st_release_gpu_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    __threadfence();
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ unsigned local_ld_acquire_gpu_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    const unsigned v = *(const volatile unsigned*) p;
+    __threadfence();
+    return v;
+#endif
+}
+__device__ __forceinline__ uint4 f4_to_u4(float4 f) {
+    return make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w));
+}
+__device__ __forceinline__ float4 u4_to_f4(uint4 u) {
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+// Unified Ring::pk layout for CUDA PLX P2P (matches ring_pk_total_bytes() in kernels.hpp):
+//   [0, RING_PK_BASE_BYTES): 2 sets x NCARD slots x MAXT x N x 4 B (full exact-FP32 payload capacity)
+//   [RING_PK_BASE_BYTES, +RING_PK_FLAG_BYTES): 2 sets x NCARD x MAXT x 128 B cacheline-isolated doorbells
+//   [+RING_PK_FLAG_BYTES, +RING_PK_SYNC_BYTES): 2 halves x 2 sets x 3 phases x (local_done, local_go) x 128 B
+//   [+RING_PK_SYNC_BYTES, ...): MG11 sync_ext = prod_done[2], recv_ready[2], moe_tile_done[2][MAX_MOE_TILES] x 128 B
+constexpr size_t RING_PK_BASE_BYTES = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+constexpr size_t RING_PK_FLAG_STRIDE_U32 = 32u;  // 128-byte cacheline per flag/counter
+constexpr size_t RING_PK_FLAG_BYTES = (size_t) 2 * NCARD * MAXT * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+constexpr size_t RING_PK_SYNC_BYTES = (size_t) 2 * 2 * 3 * 2 * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+
+struct ProdRing {
+    int card;
+    int call;
+    void* pk;
+    void* dst_pk[NCARD > 1 ? NCARD - 1 : 1];  // peer_pk pre-ordered in XOR step order s=1..NCARD-1 (const-indexed -> 0 B STACK!)
+    const unsigned* tagp;
+    unsigned* err;
+};
+
+template <typename FlagPtrFn>
+__device__ __forceinline__ void peer_emit_doorbells_pr(const ProdRing& pr, int g, unsigned tag, FlagPtrFn flag_ptr) {
+    if constexpr (NCARD == 2) {
+        peer_st_release_u32(flag_ptr(pr.dst_pk[0], g), tag);
+    } else {
+        peer_fence_acq_rel_sys();
+#pragma unroll
+        for (int s = 0; s < NCARD - 1; ++s) {
+            peer_st_relaxed_u32(flag_ptr(pr.dst_pk[s], g), tag);
+        }
+    }
+}
+
+inline int peer_hotspin_iters() {
+    static const int n = [] {
+        const long long v = env_int("FNX_PEER_HOTSPIN", FNX_QWEN4 ? 64 : 4);
+        if (v < 0) throw std::runtime_error("FNX_PEER_HOTSPIN: want >= 0, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return n;
+}
+#endif
+
 #if FNX_KPART == 0 || FNX_KPART == 2 || FNX_KPART == 6 || FNX_KPART == 7 || FNX_KPART == 8 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 #include "dense.cuh"
 #endif
@@ -884,152 +1066,6 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
 }
 #endif
 
-#if FNX_KPART == 0 || FNX_KPART == 5
-#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-// System-scoped coherent peer mailbox load/store helpers for CUDA PLX P2P (sm_70+ / sm_86 / sm_89 / sm_120):
-// bypasses L1 cache and maintains strict cross-device visibility.
-__device__ __forceinline__ void peer_st_u64(unsigned long long* p, unsigned long long w) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(w) : "memory");
-#else
-    *(volatile unsigned long long*) p = w;
-#endif
-}
-__device__ __forceinline__ unsigned long long peer_ld_u64(const unsigned long long* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    unsigned long long w;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(w) : "l"(p) : "memory");
-    return w;
-#else
-    return *(const volatile unsigned long long*) p;
-#endif
-}
-__device__ __forceinline__ void peer_st_v4_u32(uint4* p, uint4 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-#else
-    *p = v;
-#endif
-}
-__device__ __forceinline__ uint4 peer_ld_v4_u32(const uint4* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    uint4 v;
-    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-    return v;
-#else
-    return *p;
-#endif
-}
-__device__ __forceinline__ void peer_st_f32_sys(float* p, float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.sys.global.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
-#else
-    *(volatile float*) p = v;
-#endif
-}
-__device__ __forceinline__ float peer_ld_f32_sys(const float* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    float v;
-    asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *(const volatile float*) p;
-#endif
-}
-__device__ __forceinline__ void peer_st_release_u32(unsigned* p, unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    __threadfence_system();
-    *(volatile unsigned*) p = v;
-#endif
-}
-__device__ __forceinline__ unsigned peer_ld_acquire_u32(const unsigned* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    unsigned v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *(const volatile unsigned*) p;
-#endif
-}
-__device__ __forceinline__ void peer_fence_acq_rel_sys() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("fence.acq_rel.sys;" ::: "memory");
-#else
-    __threadfence_system();
-#endif
-}
-__device__ __forceinline__ void peer_st_relaxed_u32(unsigned* p, unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    *(volatile unsigned*) p = v;
-#endif
-}
-__device__ __forceinline__ unsigned peer_ld_relaxed_u32(const unsigned* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    unsigned v;
-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *(const volatile unsigned*) p;
-#endif
-}
-__device__ __forceinline__ int peer_step_dst(int g, int s) {
-    if constexpr ((NCARD & (NCARD - 1)) == 0) return g ^ s;
-    else return (g + s) % NCARD;
-}
-__device__ __forceinline__ unsigned local_atomic_add_acq_rel_gpu(unsigned* p, unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    unsigned old;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
-    return old;
-#else
-    __threadfence();
-    return atomicAdd(p, v);
-#endif
-}
-__device__ __forceinline__ void local_st_relaxed_gpu_u32(unsigned* p, unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    *(volatile unsigned*) p = v;
-#endif
-}
-__device__ __forceinline__ void local_st_release_gpu_u32(unsigned* p, unsigned v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    __threadfence();
-    *(volatile unsigned*) p = v;
-#endif
-}
-__device__ __forceinline__ unsigned local_ld_acquire_gpu_u32(const unsigned* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    unsigned v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#else
-    const unsigned v = *(const volatile unsigned*) p;
-    __threadfence();
-    return v;
-#endif
-}
-
-inline int peer_hotspin_iters() {
-    static const int n = [] {
-        const long long v = env_int("FNX_PEER_HOTSPIN", FNX_QWEN4 ? 64 : 4);
-        if (v < 0) throw std::runtime_error("FNX_PEER_HOTSPIN: want >= 0, got " + std::to_string(v));
-        return (int) v;
-    }();
-    return n;
-}
-#endif
-#endif
-
 #if FNX_KPART == 5
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 // One-hop attention merge v2 (CUDA PLX P2P): packs all ATT_OWN heads of row `t` into ONE block (<<<T, HD>>>),
@@ -1618,12 +1654,6 @@ __device__ __forceinline__ float4 ring_x4(const float* x, const RingMoe& m, int 
     return a;
 }
 
-__device__ __forceinline__ uint4 f4_to_u4(float4 f) {
-    return make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w));
-}
-__device__ __forceinline__ float4 u4_to_f4(uint4 u) {
-    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
-}
 __device__ __forceinline__ float4 add4(float4 a, float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
@@ -1645,15 +1675,6 @@ __device__ __forceinline__ uint4 pack_f32x8_to_u4(float2 s0, float2 s1, float2 s
     out.w = *reinterpret_cast<const unsigned*>(&h3);
     return out;
 }
-
-// Unified Ring::pk layout for CUDA PLX P2P (matches engine.cu allocation & clear_rings):
-//   [0, RING_PK_BASE_BYTES): 2 sets x NCARD slots x MAXT x N x 4 B (full exact-FP32 payload capacity)
-//   [RING_PK_BASE_BYTES, +RING_PK_FLAG_BYTES): 2 sets x NCARD x MAXT x 128 B cacheline-isolated doorbells
-//   [+RING_PK_FLAG_BYTES, +RING_PK_SYNC_BYTES): 2 halves x 2 sets x 3 phases x (local_done, local_go) x 128 B
-constexpr size_t RING_PK_BASE_BYTES = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-constexpr size_t RING_PK_FLAG_STRIDE_U32 = 32u;  // 128-byte cacheline per flag/counter
-constexpr size_t RING_PK_FLAG_BYTES = (size_t) 2 * NCARD * MAXT * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
-constexpr size_t RING_PK_SYNC_BYTES = (size_t) 2 * 2 * 3 * 2 * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
 
 // Vectorized float4 local addend for 2-chunk packed MoE part (MG14):
 //   half == 0: routed pairs [0..P) at m.part + (t*TOPK + k) * (N/2) + i_half
@@ -1683,7 +1704,6 @@ __device__ __forceinline__ float4 ring_x4_half(const RingMoe& m, int T, int t, i
     a.w = fmaf(sw, s0.w, a.w);
     return a;
 }
-
 // Emit peer doorbells with minimal fences:
 //   - NCARD == 2 (1 peer): single st.release.sys (1 fence, ZERO CCTL.IVALL on send!).
 //   - NCARD > 2  (3+ peers): ONE fence.acq_rel.sys followed by (NCARD-1) parallel st.relaxed.sys in XOR order.
@@ -4994,6 +5014,207 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);
     ck_launch("add_streams");
 }
+
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+namespace {
+ProdRing make_prod_ring(const Ring& r, const unsigned* tag, int call) {
+    ProdRing pr{};
+    pr.card = r.card;
+    pr.call = call;
+    pr.pk = r.pk;
+    for (int s = 1; s < NCARD; ++s) {
+        const int d = ((NCARD & (NCARD - 1)) == 0) ? (r.card ^ s) : ((r.card + s) % NCARD);
+        pr.dst_pk[s - 1] = r.peer_pk[d];
+    }
+    pr.tagp = tag;
+    pr.err = r.err;
+    return pr;
+}
+
+template <int R, bool SPLIT>
+void q8s_push_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td,
+                     const ProdRing& pr, int T, cudaStream_t s) {
+    const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
+    const bool use_pdl = fnx_pdl::pdl_scope() && fnx_pdl::pdl_supported();
+#define FNX_Q8SP(t) do { \
+        if (use_pdl) fnx_pdl::launch_pdl(k_q8s_push_pdl<t, R, SPLIT>, grid, dim3(Q8S_THREADS), 0, s, g, rows, cols, y, tq, td, pr); \
+        else k_q8s_push<t, R, SPLIT><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td, pr); \
+    } while (0)
+    switch (T) {
+        case 1: FNX_Q8SP(1); break;
+        case 2: FNX_Q8SP(2); break;
+        case 3: FNX_Q8SP(3); break;
+        case 4: FNX_Q8SP(4); break;
+        case 5: FNX_Q8SP(5); break;
+        case 6: FNX_Q8SP(6); break;
+        case 7: FNX_Q8SP(7); break;
+        case 8: FNX_Q8SP(8); break;
+        default: throw std::runtime_error("q8s_gemv_push: T out of range (1..8)");
+    }
+#undef FNX_Q8SP
+}
+
+template <int TYPE128>
+void moe_down_128_push_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
+                              const RingMoe& m, const ProdRing& pr, cudaStream_t s, int T, bool pre_hq) {
+    const int nb = w.ncols / DN_U;
+    constexpr int RPB = DN_THREADS / 4;
+    const dim3 grid(njobs_max, (w.nrows + RPB - 1) / RPB);
+    const size_t smem = (size_t) T * nb * sizeof(block_q8_1);
+    if (pre_hq) {
+        k_moe_down_128_push<TYPE128, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr, (const block_q8_1*) in);
+    } else if (T >= 8) {
+        k_moe_h<<<(njobs_max * nb + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+        k_moe_down_128_push<TYPE128, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr);
+    } else {
+        k_moe_down_128_push<TYPE128, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr);
+    }
+}
+
+template <ggml_type TA>
+void moe_down_q256_push_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
+                               const RingMoe& m, const ProdRing& pr, cudaStream_t s, int T, bool pre_hq) {
+    constexpr int G = down_q256_g<TA>();
+    const int nb = w.ncols / DN_U;
+    const size_t smem = (size_t) T * nb * sizeof(block_q8_1);
+    const dim3 grid(njobs_max, (w.nrows + DN_THREADS / G - 1) / (DN_THREADS / G));
+    if (pre_hq) {
+#define FNX_DQ256PP(t) case t: k_moe_down_q256_push<TA, G, t, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, m, pr); break;
+        switch (T) {
+            FNX_DQ256PP(1) FNX_DQ256PP(2) FNX_DQ256PP(3) FNX_DQ256PP(4)
+            FNX_DQ256PP(5) FNX_DQ256PP(6) FNX_DQ256PP(7) FNX_DQ256PP(8)
+            default: throw std::runtime_error("moe_down_q256_push (pre): T out of range (1..8)");
+        }
+#undef FNX_DQ256PP
+    } else {
+#define FNX_DQ256P0(t) case t: k_moe_down_q256_push<TA, G, t, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, m, pr); break;
+        switch (T) {
+            FNX_DQ256P0(1) FNX_DQ256P0(2) FNX_DQ256P0(3) FNX_DQ256P0(4)
+            FNX_DQ256P0(5) FNX_DQ256P0(6) FNX_DQ256P0(7) FNX_DQ256P0(8)
+            default: throw std::runtime_error("moe_down_q256_push: T out of range (1..8)");
+        }
+#undef FNX_DQ256P0
+    }
+}
+
+template <ggml_type TA>
+void moe_down_unit_push_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
+                               const RingMoe& m, const ProdRing& pr, cudaStream_t s, int T, bool pre_hq) {
+    const int nb = w.ncols / DN_U;
+    const int rpb = DN_THREADS / nb, nh = njobs_max * nb;
+    const dim3 grid(njobs_max, (w.nrows + rpb - 1) / rpb);
+    const size_t hq_bytes = (size_t) T * nb * sizeof(block_q8_1);
+    const size_t smem = (nb == 4) ? hq_bytes : (((hq_bytes + 15u) & ~15u) + sizeof(float) * T * DN_THREADS);
+    if (pre_hq) {
+        k_moe_down_push<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr, (const block_q8_1*) in);
+    } else if (T >= 8) {
+        k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+        k_moe_down_push<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr);
+    } else {
+        k_moe_down_push<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T, m, pr);
+    }
+}
+}  // namespace
+
+void q8s_gemv_push(const Q8S& w, int rows, int cols, const void* y, int T, const Ring& r, const unsigned* tag, int call, void* st) {
+    ring_call_check(call, "q8s_gemv_push");
+    if (rows != N || cols % 16 != 0) throw std::runtime_error("q8s_gemv_push: shape mismatch");
+    Q8Segs g{};
+    for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = nullptr, g.end[s] = rows, g.stride[s] = rows;
+    int8_t* tq;
+    float* td;
+    twin_of(y, cols, tq, td);
+    const ProdRing pr = make_prod_ring(r, tag, call);
+    const block_q8_1* yq = (const block_q8_1*) y;
+    cudaStream_t s = (cudaStream_t) st;
+    if (tq) q8s_push_launch<2, true>(g, rows, cols, yq, tq, td, pr, T, s);
+    else q8s_push_launch<2, false>(g, rows, cols, yq, nullptr, nullptr, pr, T, s);
+    ck_launch("q8s_gemv_push");
+}
+
+bool moe_down_push_supported(const DW& A, int T) {
+    if (T < 1 || T > 8 || A.n_out != N) return false;
+    switch (A.type) {
+        case T_Q4_K_128:
+        case T_Q5_K_128:
+        case T_IQ4_XS_128:
+            return (A.n_in % 128 == 0) && (A.n_in / DN_U <= DN_MAXB);
+        case T_Q4_K:
+        case T_Q5_K:
+        case T_IQ4_XS:
+            return (A.n_in % 256 == 0) && (A.n_in / DN_U <= DN_MAXB);
+        case T_Q8_0:
+        case T_Q4_1:
+        case T_Q5_1:
+        case T_Q4_0:
+            return (A.n_in == 128 || A.n_in == 256);
+        default:
+            return false;
+    }
+}
+
+void moe_down_push(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part,
+                   const Ring& r, const unsigned* tag, int call, const RingMoe& m, void* st, bool pre_hq) {
+    ring_call_check(call, "moe_down_push");
+    const int T = njobs_max / TOPK;
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const ProdRing pr = make_prod_ring(r, tag, call);
+    cudaStream_t s = (cudaStream_t) st;
+    switch (A.type) {
+        case T_Q4_K_128:   moe_down_128_push_launch<T_Q4_K_128>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q5_K_128:   moe_down_128_push_launch<T_Q5_K_128>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_IQ4_XS_128: moe_down_128_push_launch<T_IQ4_XS_128>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q4_K:       moe_down_q256_push_launch<GGML_TYPE_Q4_K>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q5_K:       moe_down_q256_push_launch<GGML_TYPE_Q5_K>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_IQ4_XS:     moe_down_q256_push_launch<GGML_TYPE_IQ4_XS>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q8_0:       moe_down_unit_push_launch<GGML_TYPE_Q8_0>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q4_1:       moe_down_unit_push_launch<GGML_TYPE_Q4_1>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q5_1:       moe_down_unit_push_launch<GGML_TYPE_Q5_1>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        case T_Q4_0:       moe_down_unit_push_launch<GGML_TYPE_Q4_0>(w, jobs, njobs, njobs_max, gu, part, m, pr, s, T, pre_hq); break;
+        default: throw std::runtime_error("moe_down_push: unsupported expert type " + std::to_string(A.type));
+    }
+    ck_launch("moe_down_push");
+}
+
+void hc_read_fused_ring(float* R, float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down,
+                        const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch,
+                        const Ring& r, const unsigned* tag, int call, int T, void* st, void* q8) {
+    ring_call_check(call, "hc_read_fused_ring");
+    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, r.err,
+             (block_q8_1*) q8};
+    a.part = scratch;
+    a.ssp = a.part + (size_t) H_NS * T * H_ROWS;
+    a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
+    a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 4;
+    a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
+    if (q8) twin_of(q8, N, a.tq, a.td);
+    HcRing hr{r.card, r.pix_peer, r.pxb_peer, call, peer_hotspin_iters(), r.pk, tag, r.err, bo};
+    cudaStream_t s = (cudaStream_t) st;
+    const bool one = T <= hc1_rows();
+    const int grid = hc_grid();
+    if (hc_v3_on() && T <= 2) {
+        switch (T) {
+            case 1: hc_v3_ring_launch<1>(a, hr, s, one, grid); break;
+            case 2: hc_v3_ring_launch<2>(a, hr, s, one, grid); break;
+            default: throw std::runtime_error("hc_read_fused_ring (v3): T out of range");
+        }
+        ck_launch("hc_read_v3_ring");
+        return;
+    }
+    switch (T) {
+        case 1: hc_v2_ring_launch<1>(a, hr, s, one, grid); break;
+        case 2: hc_v2_ring_launch<2>(a, hr, s, one, grid); break;
+        case 3: hc_v2_ring_launch<3>(a, hr, s, one, grid); break;
+        case 4: hc_v2_ring_launch<4>(a, hr, s, one, grid); break;
+        case 5: hc_v2_ring_launch<5>(a, hr, s, one, grid); break;
+        case 6: hc_v2_ring_launch<6>(a, hr, s, one, grid); break;
+        case 7: hc_v2_ring_launch<7>(a, hr, s, one, grid); break;
+        case 8: hc_v2_ring_launch<8>(a, hr, s, one, grid); break;
+        default: throw std::runtime_error("hc_read_fused_ring (v2): T out of range (1..8)");
+    }
+    ck_launch("hc_read_v2_ring");
+}
+#endif
 
 namespace {
 

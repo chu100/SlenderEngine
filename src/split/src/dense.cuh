@@ -48,8 +48,9 @@ template <typename F> __device__ __forceinline__ F q8s_pick(int s, F a, F b, F c
 // loops as before (held per row in registers they cost the 16-row path ~30-80%)
 // block bx of the launch (a kernel of its own, or part of a launch shared with other work: k_q8s_ab)
 template <int T, int Q8S_R, bool SPLIT, bool SEG>
-__device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
-                                          const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
+__device__ __forceinline__ void q8s_accum(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                          const int8_t* __restrict__ tq, const float* __restrict__ td, int bx,
+                                          float (&acc)[Q8S_R][T]) {
     constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
@@ -72,7 +73,6 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         if constexpr (SEG) return dr[r];
         else return g.d[0] + (size_t) min(row0 + r, rows - 1) * nb;
     };
-    float acc[Q8S_R][T];
 #pragma unroll
     for (int r = 0; r < Q8S_R; ++r)
 #pragma unroll
@@ -168,6 +168,16 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         }
     }
     }
+}
+
+template <int T, int Q8S_R, bool SPLIT, bool SEG>
+__device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                          const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
+    constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * Q8S_ROWS + warp * Q8S_R;
+    float acc[Q8S_R][T];
+    q8s_accum<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, bx, acc);
 #pragma unroll
     for (int r = 0; r < Q8S_R; ++r)
 #pragma unroll
@@ -182,6 +192,116 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             }
         }
 }
+
+#if FNX_KPART == 0 && FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// MG11: Producer-epilogue direct exact-FP32 P2P push for ssm_out / wo (0-ULP identical dot products to k_q8s).
+// Each CTA writes its Q8S_ROWS output elements into local r.pk[set][g] and directly pushes float4s (st.relaxed.sys)
+// into XOR-staggered peers' r.peer_pk[d][set][g]; ONLY the last CTA emits one fence + parallel peer doorbells.
+template <int T, int Q8S_R, bool SPLIT>
+__device__ __forceinline__ void q8s_block_push(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                               const int8_t* __restrict__ tq, const float* __restrict__ td,
+                                               const ProdRing& pr, int bx) {
+    constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+    static_assert(Q8S_ROWS % 4 == 0 && N % Q8S_ROWS == 0, "Q8S_ROWS must be 4-aligned and divide N");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * Q8S_ROWS + warp * Q8S_R;
+    float acc[Q8S_R][T];
+    q8s_accum<T, Q8S_R, SPLIT, false>(g, rows, cols, y, tq, td, bx, acc);
+
+    __shared__ __align__(16) float sh_out[T][Q8S_ROWS];
+#pragma unroll
+    for (int r = 0; r < Q8S_R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0 && row0 + r < rows) sh_out[t][warp * Q8S_R + r] = v;
+        }
+    __syncthreads();
+
+    constexpr int NVEC32 = N / 4;
+    constexpr int CTA_V4 = Q8S_ROWS / 4;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+    const unsigned tag = *pr.tagp * 256u + (unsigned) pr.call + 1u;
+    const int set = (int) (tag & 1u);
+    const int g_id = pr.card;
+    const int tid = threadIdx.x;
+    const int nv_total = T * CTA_V4;
+    for (int e = tid; e < nv_total; e += Q8S_THREADS) {
+        const int t = e / CTA_V4;
+        const int lv = e - t * CTA_V4;
+        const int gv = bx * CTA_V4 + lv;
+        const float4 f = *reinterpret_cast<const float4*>(&sh_out[t][lv * 4]);
+        if (!(isfinite(f.x) && isfinite(f.y) && isfinite(f.z) && isfinite(f.w))) {
+            atomicOr(pr.err, 2u);
+        }
+        const uint4 pk = f4_to_u4(f);
+        const size_t my_off = (size_t) set * set_v32 + (size_t) g_id * slot_v32 + (size_t) t * NVEC32 + (size_t) gv;
+        *(reinterpret_cast<uint4*>(pr.pk) + my_off) = pk;
+#pragma unroll
+        for (int s = 0; s < NCARD - 1; ++s) {
+            peer_st_v4_u32(reinterpret_cast<uint4*>(pr.dst_pk[s]) + my_off, pk);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned* sync_ext = reinterpret_cast<unsigned*>(
+            reinterpret_cast<char*>(pr.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES + RING_PK_SYNC_BYTES);
+        unsigned* prod_done = sync_ext + (size_t) set * RING_PK_FLAG_STRIDE_U32;
+        const unsigned arrived = local_atomic_add_acq_rel_gpu(prod_done, 1u);
+        if (arrived == (unsigned) (gridDim.x - 1)) {
+            local_st_relaxed_gpu_u32(prod_done, 0u);
+            auto flag_ptr = [&](void* base, int src) -> unsigned* {
+                return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+                       + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
+            };
+            peer_emit_doorbells_pr(pr, g_id, tag, flag_ptr);
+        }
+    }
+}
+
+template <int T, int Q8S_R, bool SPLIT>
+__global__ void __launch_bounds__(Q8S_THREADS, 2) k_q8s_push(const Q8Segs g, int rows, int cols,
+                                                             const block_q8_1* __restrict__ y,
+                                                             const int8_t* __restrict__ tq, const float* __restrict__ td,
+                                                             const ProdRing pr) {
+    q8s_block_push<T, Q8S_R, SPLIT>(g, rows, cols, y, tq, td, pr, blockIdx.x);
+}
+
+template <int T, int Q8S_R, bool SPLIT>
+__global__ void __launch_bounds__(Q8S_THREADS) k_q8s_push_pdl(const Q8Segs g, int rows, int cols,
+                                                              const block_q8_1* y,
+                                                              const int8_t* tq, const float* td,
+                                                              const ProdRing pr) {
+#if !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    {
+        constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int row0 = blockIdx.x * Q8S_ROWS + warp * Q8S_R;
+        const int c = lane * 16;
+        if (c < cols) {
+            const int b = c >> 5, nb = cols >> 5;
+#pragma unroll
+            for (int r = 0; r < Q8S_R; ++r) {
+                const int row = min(row0 + r, rows - 1);
+                const char* pq = reinterpret_cast<const char*>(g.q[0] + (size_t) row * cols + c);
+                const char* pd = reinterpret_cast<const char*>(g.d[0] + (size_t) row * nb + b);
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(pq));
+                if ((lane & 1) == 0) asm volatile("prefetch.global.L1 [%0];" :: "l"(pd));
+            }
+        }
+    }
+#endif
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(y);
+    fnx_pdl::pdl_barrier_ptr(tq);
+    fnx_pdl::pdl_barrier_ptr(td);
+    q8s_block_push<T, Q8S_R, SPLIT>(g, rows, cols, y, tq, td, pr, blockIdx.x);
+    // Intentionally NO pdl_trigger(): next kernel is resident k_hc_v3/v2 which needs all SMs free.
+}
+#endif
 
 template <int T, int Q8S_R, bool SPLIT, bool SEG>
 __global__ void __launch_bounds__(Q8S_THREADS, 2) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,

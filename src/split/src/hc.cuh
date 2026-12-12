@@ -65,6 +65,209 @@ __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
     return r;
 }
 
+__device__ __forceinline__ float rprime_cg(const HcArgs& a, int t, int c, int i) {
+    float r = a.R[(size_t) t * D + c * N + i];
+    if (a.bo) r = fmaf(__ldcg(a.bo + (size_t) t * N + i), 2.0f * sigm(a.inj_prev[t * HC + c] / (float) HC), r);
+    return r;
+}
+
+struct HcRing {
+    int card = 0;
+    int pix_peer = -1;
+    int pxb_peer = -1;
+    int call = 0;
+    int hotspin = 64;
+    void* pk = nullptr;
+    const unsigned* tagp = nullptr;
+    unsigned* err = nullptr;
+    float* bo_out = nullptr;
+};
+
+#if FNX_KPART == 0 && FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// MG11 (T<=2, k_hc_v3_ring): Zero-serialization peer doorbell poll — CTA 0 immediately releases recv_ready
+// as soon as peer doorbells arrive, and all 64 CTAs read L2-hot r.pk[set] directly in parallel during Phase 1!
+__device__ __forceinline__ void hc_ring_wait_only(const HcRing& hr, int set, unsigned tag) {
+    if (threadIdx.x == 0) {
+        unsigned* sync_ext = reinterpret_cast<unsigned*>(
+            reinterpret_cast<char*>(hr.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES + RING_PK_SYNC_BYTES);
+        unsigned* recv_ready = sync_ext + (size_t) (2 + set) * RING_PK_FLAG_STRIDE_U32;
+        if (blockIdx.x == 0) {
+            const int g = hr.card;
+            const unsigned* flag_base = reinterpret_cast<const unsigned*>(
+                reinterpret_cast<const char*>(hr.pk) + RING_PK_BASE_BYTES);
+            const long long t0 = clock64();
+            unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+            int spin = 0;
+            while (pending) {
+#pragma unroll
+                for (int s = 1; s < NCARD; ++s) {
+                    const int src = peer_step_dst(g, s);
+                    const unsigned* fp = flag_base + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
+                    if ((pending & (1u << src)) && peer_ld_acquire_u32(fp) == tag) {
+                        pending &= ~(1u << src);
+                    }
+                }
+                if (!pending) break;
+                if (clock64() - t0 > 4000000000LL) {
+                    atomicOr(hr.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hr.hotspin) __nanosleep(32);
+#endif
+            }
+            if (gridDim.x > 1) local_st_release_gpu_u32(recv_ready, tag);
+        } else {
+            const long long t0 = clock64();
+            int spin = 0;
+            while (local_ld_acquire_gpu_u32(recv_ready) != tag) {
+                if (clock64() - t0 > 4500000000LL) {
+                    atomicOr(hr.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hr.hotspin) __nanosleep(32);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Exact balanced pairwise FP32 sum matching MG01 peer_reduce_f32 (0-ULP bit-exact on TP2 & TP4).
+__device__ __forceinline__ float hc_ring_reduce_f32(const HcRing& hr, int set, int k, int i) {
+    constexpr size_t slot_f32 = (size_t) MAXT * N;
+    constexpr size_t set_f32 = (size_t) NCARD * slot_f32;
+    const float* mine_set = reinterpret_cast<const float*>(hr.pk) + (size_t) set * set_f32;
+    const size_t idx = (size_t) k * N + (size_t) i;
+    const int g = hr.card;
+    const float my_f = __ldcg(mine_set + (size_t) g * slot_f32 + idx);
+    if constexpr (NCARD == 4) {
+        const int p = (hr.pix_peer >= 0) ? hr.pix_peer : (g ^ 1);
+        const int q = (hr.pxb_peer >= 0) ? hr.pxb_peer : (g ^ 2);
+        const int o = 6 - g - p - q;
+        const float fp = peer_ld_f32_sys(mine_set + (size_t) p * slot_f32 + idx);
+        const float fq = peer_ld_f32_sys(mine_set + (size_t) q * slot_f32 + idx);
+        const float fo = peer_ld_f32_sys(mine_set + (size_t) o * slot_f32 + idx);
+        const float s_gp = (g < p) ? (my_f + fp) : (fp + my_f);
+        const float s_qo = (q < o) ? (fq + fo) : (fo + fq);
+        return (g < q) ? (s_gp + s_qo) : (s_qo + s_gp);
+    } else if constexpr (NCARD == 2) {
+        const int p = g ^ 1;
+        const float fp = peer_ld_f32_sys(mine_set + (size_t) p * slot_f32 + idx);
+        return (g == 0) ? (my_f + fp) : (fp + my_f);
+    } else {
+        float sum = 0.f;
+#pragma unroll
+        for (int src = 0; src < NCARD; ++src) {
+            const float w = (src == g) ? my_f : peer_ld_f32_sys(mine_set + (size_t) src * slot_f32 + idx);
+            sum = (src == 0) ? w : (sum + w);
+        }
+        return sum;
+    }
+}
+
+// MG11 (T>=3, k_hc_v2_ring): Single-CTA peer doorbell poll + 128-bit vectorized float4 exact-FP32 reduce BEFORE recv_ready!
+template <int T>
+__device__ __forceinline__ void hc_ring_wait_and_reduce(const HcRing& hr, int set, unsigned tag) {
+    unsigned* sync_ext = reinterpret_cast<unsigned*>(
+        reinterpret_cast<char*>(hr.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES + RING_PK_SYNC_BYTES);
+    unsigned* recv_ready = sync_ext + (size_t) (2 + set) * RING_PK_FLAG_STRIDE_U32;
+    if (blockIdx.x == 0) {
+        if (threadIdx.x == 0) {
+            const int g = hr.card;
+            const unsigned* flag_base = reinterpret_cast<const unsigned*>(
+                reinterpret_cast<const char*>(hr.pk) + RING_PK_BASE_BYTES);
+            const long long t0 = clock64();
+            unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+            int spin = 0;
+            while (pending) {
+#pragma unroll
+                for (int s = 1; s < NCARD; ++s) {
+                    const int src = peer_step_dst(g, s);
+                    const unsigned* fp = flag_base + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
+                    if ((pending & (1u << src)) && peer_ld_acquire_u32(fp) == tag) {
+                        pending &= ~(1u << src);
+                    }
+                }
+                if (!pending) break;
+                if (clock64() - t0 > 4000000000LL) {
+                    atomicOr(hr.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hr.hotspin) __nanosleep(32);
+#endif
+            }
+        }
+        __syncthreads();
+        if (!(*(const volatile unsigned*) hr.err & 1u)) {
+            constexpr int NVEC32 = N / 4;
+            constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+            constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+            constexpr int total = T * NVEC32;
+            const uint4* mine_set = reinterpret_cast<const uint4*>(hr.pk) + (size_t) set * set_v32;
+            const int g = hr.card;
+            for (int e = threadIdx.x; e < total; e += blockDim.x) {
+                const float4 my_f = u4_to_f4(__ldcg(mine_set + (size_t) g * slot_v32 + (size_t) e));
+                float4 sum;
+                if constexpr (NCARD == 4) {
+                    const int p = (hr.pix_peer >= 0) ? hr.pix_peer : (g ^ 1);
+                    const int q = (hr.pxb_peer >= 0) ? hr.pxb_peer : (g ^ 2);
+                    const int o = 6 - g - p - q;
+                    const float4 fp = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) p * slot_v32 + (size_t) e));
+                    const float4 fq = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) q * slot_v32 + (size_t) e));
+                    const float4 fo = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) o * slot_v32 + (size_t) e));
+                    const float4 s_gp = (g < p) ? make_float4(my_f.x + fp.x, my_f.y + fp.y, my_f.z + fp.z, my_f.w + fp.w)
+                                                : make_float4(fp.x + my_f.x, fp.y + my_f.y, fp.z + my_f.z, fp.w + my_f.w);
+                    const float4 s_qo = (q < o) ? make_float4(fq.x + fo.x, fq.y + fo.y, fq.z + fo.z, fq.w + fo.w)
+                                                : make_float4(fo.x + fq.x, fo.y + fq.y, fo.z + fq.z, fo.w + fq.w);
+                    sum = (g < q) ? make_float4(s_gp.x + s_qo.x, s_gp.y + s_qo.y, s_gp.z + s_qo.z, s_gp.w + s_qo.w)
+                                  : make_float4(s_qo.x + s_gp.x, s_qo.y + s_gp.y, s_qo.z + s_gp.z, s_qo.w + s_gp.w);
+                } else if constexpr (NCARD == 2) {
+                    const int p = g ^ 1;
+                    const float4 fp = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) p * slot_v32 + (size_t) e));
+                    sum = (g == 0) ? make_float4(my_f.x + fp.x, my_f.y + fp.y, my_f.z + fp.z, my_f.w + fp.w)
+                                   : make_float4(fp.x + my_f.x, fp.y + my_f.y, fp.z + my_f.z, fp.w + my_f.w);
+                } else {
+                    sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                    for (int src = 0; src < NCARD; ++src) {
+                        const float4 w = (src == g) ? my_f : u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) src * slot_v32 + (size_t) e));
+                        sum = (src == 0) ? w : make_float4(sum.x + w.x, sum.y + w.y, sum.z + w.z, sum.w + w.w);
+                    }
+                }
+                *reinterpret_cast<float4*>(hr.bo_out + (size_t) e * 4) = sum;
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0 && gridDim.x > 1) {
+            local_st_release_gpu_u32(recv_ready, tag);
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            const long long t0 = clock64();
+            int spin = 0;
+            while (local_ld_acquire_gpu_u32(recv_ready) != tag) {
+                if (clock64() - t0 > 4500000000LL) {
+                    atomicOr(hr.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hr.hotspin) __nanosleep(32);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+#else
+__device__ __forceinline__ void hc_ring_wait_only(const HcRing&, int, unsigned) {}
+__device__ __forceinline__ float hc_ring_reduce_f32(const HcRing&, int, int, int) { return 0.f; }
+template <int T>
+__device__ __forceinline__ void hc_ring_wait_and_reduce(const HcRing&, int, unsigned) {}
+#endif
+
 // 8 int8 weights (uint2) . 8 int8 activations (two ints)
 __device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return fnx_dp4a((int) w.y, x.y, fnx_dp4a((int) w.x, x.x, 0)); }
 
@@ -422,8 +625,8 @@ template <int T> struct HcV2Up {
     float gs[T][HC][H2_UPC];
 };
 
-template <int T, bool ONE, bool WALK>
-__global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
+template <int T, bool ONE, bool WALK, bool FUSED_RING = false>
+__device__ __forceinline__ void hc_v2_body(HcArgs a, HcRing hr) {
     __shared__ __align__(16) union {
         HcV2Down<T> dn;
         HcV2Up<T> up;
@@ -432,6 +635,12 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
     auto& up = smem.up;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const unsigned grid = WALK ? gridDim.x : (unsigned) H2_BLOCKS;
+    if constexpr (FUSED_RING) {
+        const unsigned tag = (*hr.tagp) * 256u + (unsigned) hr.call + 1u;
+        const int set = (int) (tag & 1u);
+        hc_ring_wait_and_reduce<T>(hr, set, tag);
+        if (*(const volatile unsigned*) hr.err & 1u) return;
+    }
 
     // ---------------- Phase 1: down (16 slices x 4 row groups = 64 blocks)
     int vb = blockIdx.x;
@@ -446,9 +655,8 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
             const int blk = p * (H2_DT / 32) + warp;
             const float wn = __ldg(a.w_norm + col0 + col);
             const float wi = do_inj ? bf(__ldg(a.w_inj + (size_t) grp * D + col0 + col)) : 0.f;
-#pragma unroll
-            for (int k = 0; k < T; ++k) {
-                const float rv = rprime(a, k, c, i0 + col);
+            auto do_k = [&](int k) {
+                const float rv = FUSED_RING ? rprime_cg(a, k, c, i0 + col) : rprime(a, k, c, i0 + col);
                 if (grp == 0) {
                     const float vs = wsum(rv * rv);
                     if (lane == 0) dn.red_ss[k][warp] = p == 0 ? vs : (dn.red_ss[k][warp] + vs);
@@ -459,6 +667,13 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
                     if (lane == 0) dn.red_inj[k][warp] = p == 0 ? vi : (dn.red_inj[k][warp] + vi);
                 }
                 q8_block(xv, &dn.xq[k][blk * 32], &dn.xd[k][blk]);
+            };
+            if constexpr (FUSED_RING && T >= 8) {
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) do_k(k);
+            } else {
+#pragma unroll
+                for (int k = 0; k < T; ++k) do_k(k);
             }
         }
         __syncthreads();
@@ -478,7 +693,7 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
         const int j = t & 7, rlocal = t >> 3;
         const int r0 = grp * H2_RPG + rlocal;
         const int r1 = r0 + 32;
-        if constexpr (T <= 8) {
+        if constexpr (T <= (FUSED_RING ? 7 : 8)) {
             const uint4* w0 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) r0 * D + col0);
             const uint4* w1 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) r1 * D + col0);
             const uint16_t* wd0 = a.w_down.d + ((size_t) r0 * D + col0) / 32;
@@ -624,7 +839,7 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
             const uint4 w1 = __ldg(wp + 8 + uj);       // bytes [128..255]: 128B coalesced across uj=0..7
             const float sc0 = f16(__ldg(a.w_up.d + urow * (LR / 32) + (uj >> 1)));
             const float sc1 = f16(__ldg(a.w_up.d + urow * (LR / 32) + 4 + (uj >> 1)));
-            if constexpr (T <= 8) {
+            if constexpr (T <= (FUSED_RING ? 7 : 8)) {
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
                     const int4 x0 = *reinterpret_cast<const int4*>(&up.lq[k][uj * 16]);
@@ -652,7 +867,7 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
         const int b = vb;
         for (int e = t; e < T * HC * H2_UPC; e += H2_DT) {
             const int col = e & (H2_UPC - 1), cc = (e / H2_UPC) & (HC - 1), k = e / (H2_UPC * HC), dc = b * H2_UPC + col;
-            const float rv = rprime(a, k, cc, dc);
+            const float rv = FUSED_RING ? rprime_cg(a, k, cc, dc) : rprime(a, k, cc, dc);
             if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
             up.gs[k][cc][col] = sigm(up.gs[k][cc][col]) * (rv * __ldg(a.w_norm + cc * N + dc) * up.rs[k][cc]);
         }
@@ -681,6 +896,30 @@ __global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
         }
     } while (WALK && (vb += grid) < H2_BLOCKS);
 }
+
+template <int T, bool ONE, bool WALK>
+__global__ void __launch_bounds__(H2_DT, 2) k_hc_v2(HcArgs a) {
+    hc_v2_body<T, ONE, WALK, false>(a, HcRing{});
+}
+
+#if FNX_KPART == 0 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+template <int T, bool ONE, bool WALK>
+__global__ void __launch_bounds__(H2_DT, 2) k_hc_v2_ring(HcArgs a, HcRing hr) {
+    hc_v2_body<T, ONE, WALK, true>(a, hr);
+}
+
+template <int T> void hc_v2_ring_launch(const HcArgs& a, const HcRing& hr, cudaStream_t st, bool one, int grid) {
+    if constexpr (T <= 8) {
+        if (one) {
+            if (grid < H2_BLOCKS) k_hc_v2_ring<T, true, true><<<grid, H2_DT, 0, st>>>(a, hr);
+            else k_hc_v2_ring<T, true, false><<<grid, H2_DT, 0, st>>>(a, hr);
+            return;
+        }
+    }
+    if (grid < H2_BLOCKS) k_hc_v2_ring<T, false, true><<<grid, H2_DT, 0, st>>>(a, hr);
+    else k_hc_v2_ring<T, false, false><<<grid, H2_DT, 0, st>>>(a, hr);
+}
+#endif
 
 template <int T> void hc_v2_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
     if constexpr (T <= 8) {
@@ -765,8 +1004,8 @@ template <int T> struct HcV3Up {
     float mx[T][H3_UPC];                //  T * 128 B (all 32 cols for 0-atomic in-CTA q8_1!)
 };
 
-template <int T, bool ONE>
-__global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
+template <int T, bool ONE, bool FUSED_RING = false>
+__device__ __forceinline__ void hc_v3_body(HcArgs a, HcRing hr) {
     __shared__ __align__(16) union {
         HcV3Down<T> dn;
         HcV3Up<T> up;
@@ -776,6 +1015,40 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const unsigned grid = gridDim.x;
     const uint64_t l2_ef_dn = hc_l2_evict_first_policy();
+    unsigned tag = 0u;
+    int set = 0;
+    if constexpr (FUSED_RING) {
+        tag = (*hr.tagp) * 256u + (unsigned) hr.call + 1u;
+        set = (int) (tag & 1u);
+        // Cycle-0 L2::evict_first preload of stage 0 overlapped directly behind peer doorbell wait!
+        if ((int) blockIdx.x < H3_BLOCKS) {
+            const int s0 = (int) blockIdx.x >> 2, grp0 = (int) blockIdx.x & 3;
+            const int col0_init = s0 * H3_SL;
+            const int r0 = grp0 * H3_RPG;
+            const int rb = r0 + warp * 2;
+            const uint4* w0 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 0) * D + col0_init);
+            const uint4* w1 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) (rb + 1) * D + col0_init);
+            hc_cp16_evict(&dn.s_wq[0][warp][0][lane], w0 + lane, l2_ef_dn);
+            hc_cp16_evict(&dn.s_wq[0][warp][1][lane], w1 + lane, l2_ef_dn);
+            if (warp == 0) {
+                const int dr = lane >> 1, dh = lane & 1;
+                const uint16_t* wd_src = a.w_down.d + ((size_t) (r0 + dr) * D + col0_init) / 32 + dh * 8;
+                hc_cp16_evict(&dn.s_wd[0][dr][dh * 8], wd_src, l2_ef_dn);
+            }
+            hc_cp_commit();
+        }
+        if constexpr (NCARD == 4) {
+            // TP4 T<=2: zero CTA-0 serialization stall -> parallel in-Phase-1 L2 reduce (-0.50 us faster than CTA-0 reduce!).
+            hc_ring_wait_only(hr, set, tag);
+        } else {
+            // TP2 T<=2: single-peer CTA-0 float4 reduce is faster (2x fewer loads, tiny 8-16 KB).
+            hc_ring_wait_and_reduce<T>(hr, set, tag);
+        }
+        if (*(const volatile unsigned*) hr.err & 1u) {
+            if ((int) blockIdx.x < H3_BLOCKS) hc_cp_wait0();
+            return;
+        }
+    }
 
     // ---------------- Phase 1: Down (64 tiles = 16 slices x 4 row-groups of 64 rows, 4-stage ping-pong L2::evict_first)
     for (int vb = (int) blockIdx.x; vb < H3_BLOCKS; vb += (int) grid) {
@@ -814,7 +1087,7 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
         };
 
         // Cycle-0 L2::evict_first async preload of stage 0 (rows 0..15) overlapped with R load + q8_block + ss + w_inj!
-        preload_dn_0(0);
+        if (!FUSED_RING || vb != (int) blockIdx.x) preload_dn_0(0);
 
         const bool do_inj = (a.w_inj != nullptr);
 #pragma unroll
@@ -825,7 +1098,14 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
             const float wi = do_inj ? bf(__ldg(a.w_inj + (size_t) grp * D + col0 + col)) : 0.f;
 #pragma unroll 1
             for (int k = 0; k < T; ++k) {
-                const float rv = rprime(a, k, c, i0 + col);
+                float rv;
+                if constexpr (FUSED_RING && NCARD == 4) {
+                    const float bo_val = hc_ring_reduce_f32(hr, set, k, i0 + col);
+                    if (c == 0 && grp == 0) hr.bo_out[(size_t) k * N + i0 + col] = bo_val;
+                    rv = fmaf(bo_val, 2.0f * sigm(a.inj_prev[k * HC + c] / (float) HC), a.R[(size_t) k * D + c * N + i0 + col]);
+                } else {
+                    rv = FUSED_RING ? rprime_cg(a, k, c, i0 + col) : rprime(a, k, c, i0 + col);
+                }
                 if (grp == 0) {
                     const float vs = wsum(rv * rv);
                     if (lane == 0) dn.red_ss[k][warp] = (p == 0) ? vs : (dn.red_ss[k][warp] + vs);
@@ -1020,7 +1300,7 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
                     for (int o = 1; o < 8; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
                     if (uj == 0) {
                         const int dc = d0 + col_off + r_dd;
-                        const float rv = rprime(a, k, r_cc, dc);
+                        const float rv = FUSED_RING ? rprime_cg(a, k, r_cc, dc) : rprime(a, k, r_cc, dc);
                         if (a.bo) a.R[(size_t) k * D + r_cc * N + dc] = rv;
                         up.gs[k][r_cc][r_dd] = sigm(v) * (rv * __ldg(a.w_norm + r_cc * N + dc) * up.rs[k][r_cc]);
                     }
@@ -1036,7 +1316,7 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
                     for (int o = 1; o < 8; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
                     if (uj == 0) {
                         const int dc = d0 + col_off + r_dd;
-                        const float rv = rprime(a, k, r_cc, dc);
+                        const float rv = FUSED_RING ? rprime_cg(a, k, r_cc, dc) : rprime(a, k, r_cc, dc);
                         if (a.bo) a.R[(size_t) k * D + r_cc * N + dc] = rv;
                         up.gs[k][r_cc][r_dd] = sigm(v) * (rv * __ldg(a.w_norm + r_cc * N + dc) * up.rs[k][r_cc]);
                     }
@@ -1075,6 +1355,28 @@ __global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
         if (vb + (int) grid < H3_BLOCKS) __syncthreads();
     }
 }
+
+template <int T, bool ONE>
+__global__ void __launch_bounds__(H3_DT, 2) k_hc_v3(HcArgs a) {
+    hc_v3_body<T, ONE, false>(a, HcRing{});
+}
+
+#if FNX_KPART == 0 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+template <int T, bool ONE>
+__global__ void __launch_bounds__(H3_DT, 2) k_hc_v3_ring(HcArgs a, HcRing hr) {
+    hc_v3_body<T, ONE, true>(a, hr);
+}
+
+template <int T> void hc_v3_ring_launch(const HcArgs& a, const HcRing& hr, cudaStream_t st, bool one, int grid) {
+    if constexpr (T <= 8) {
+        if (one) {
+            k_hc_v3_ring<T, true><<<grid, H3_DT, 0, st>>>(a, hr);
+            return;
+        }
+    }
+    k_hc_v3_ring<T, false><<<grid, H3_DT, 0, st>>>(a, hr);
+}
+#endif
 
 template <int T> void hc_v3_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
     if constexpr (T <= 8) {

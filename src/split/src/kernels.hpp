@@ -85,6 +85,9 @@ int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs the
 // counter of scratch, the card's one hc scratch (the counter counts in generations of the grid it ran with); returns the
 // grid. cap > 0: at most cap blocks, as a card with that many SMs would run (kbench)
 int hc_prepare(float* scratch, int cap = 0);
+int hc_grid();
+bool hc_v2_on();
+bool hc_v3_on();
 int hc1_rows();   // FNX_HC1: windows of up to this many rows take the read's one-barrier form (read once; throws if bad)
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
              const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
@@ -157,6 +160,9 @@ using FNX_SHARED_NS::gemv_f32;
 using FNX_SHARED_NS::hc_scratch_floats;
 using FNX_SHARED_NS::hc_blocks;
 using FNX_SHARED_NS::hc_prepare;
+using FNX_SHARED_NS::hc_grid;
+using FNX_SHARED_NS::hc_v2_on;
+using FNX_SHARED_NS::hc_v3_on;
 using FNX_SHARED_NS::hc1_rows;
 using FNX_SHARED_NS::hc_read;
 using FNX_SHARED_NS::hc_preset_barrier;
@@ -552,6 +558,27 @@ bool hc_down_shard_on(int T);
 void hc_read_sharded(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
                      const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch,
                      const Ring& r, const unsigned* tag, int hc_call, int T, void* st, void* q8 = nullptr);
+
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// Total bytes for Ring::pk (exact-FP32 payload + per-src doorbells + multi-CTA sync + MG11 producer/HC-fusion counters)
+constexpr size_t ring_pk_max_moe_tiles() { return (size_t) ((N + 31) / 32); }
+constexpr size_t ring_pk_total_bytes() {
+    constexpr size_t base = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+    constexpr size_t flags_and_sync = ((size_t) 2 * NCARD * MAXT + 24u + 4u + (size_t) 2 * ring_pk_max_moe_tiles()) * 32u * sizeof(unsigned);
+    return base + flags_and_sync;
+}
+#endif
+
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// MG11: Producer-epilogue direct exact-FP32 P2P push + fused receive-reduce into k_hc_v3 / k_hc_v2 prologue
+void q8s_gemv_push(const Q8S& w, int rows, int cols, const void* y, int T, const Ring& r, const unsigned* tag, int call, void* st);
+bool moe_down_push_supported(const DW& A, int T);
+void moe_down_push(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part,
+                   const Ring& r, const unsigned* tag, int call, const RingMoe& m, void* st, bool pre_hq = false);
+void hc_read_fused_ring(float* R, float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down,
+                        const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch,
+                        const Ring& r, const unsigned* tag, int call, int T, void* st, void* q8 = nullptr);
+#endif
 
 // Row-sharded exact FP32 router + 1-hop P2P AllGather (dedicated mailbox r.rtr_pk, 0-ULP bit-exact with full FP32)
 size_t rtr_mailbox_bytes();

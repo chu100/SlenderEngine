@@ -1340,11 +1340,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const size_t rtr_bytes = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
-            constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 24u) * 32u * sizeof(unsigned);
+            constexpr size_t pk_bytes = ring_pk_total_bytes();
 #else
-            constexpr size_t pk_bytes = pk_base_bytes;
+            constexpr size_t pk_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #endif
             b->ring.pk = try_pxalloc(pk_bytes);
             if (!b->ring.pk) peer_alloc_ok = false;
@@ -1448,6 +1447,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const int m2c_mint = (int) env_int("FNX_MOE_2CHUNK_MINT", (NCARD == 4) ? 6 : 16);
             std::fprintf(stderr, "slenderengine: MG14 PLX P2P: sharded-hc_down ON (T<=%d, %d stream%s/card), 2-chunk moe_down<->ring %s (T>=%d)\n",
                          hc_maxt, HC / NCARD, (HC / NCARD) > 1 ? "s" : "", m2c_on ? "ON" : "OFF", m2c_mint);
+        }
+#endif
+#if FNX_QWEN4
+        if (cb_[0]->ring.f32 && env_int("FNX_RING_FUSE_HC", 1) != 0 && hc_v2_on()) {
+            const long long def_dmin = (NCARD == 4) ? 1 : 2;
+            const long long def_d = (NCARD == 4) ? 2 : 8;
+            const long long def_m = (NCARD == 4) ? 4 : 0;
+            const int mdmin = (int) std::max<long long>(1, std::min<long long>(env_int("FNX_RING_FUSE_MINT", def_dmin), 8));
+            const int md = (int) std::max<long long>(0, std::min<long long>(env_int("FNX_RING_FUSE_MAXT", def_d), 8));
+            const int mm = (env_int("FNX_RING_FUSE_MOE", NCARD == 4 ? 1 : 0) == 0)
+                               ? 0
+                               : (int) std::max<long long>(0, std::min<long long>(env_int("FNX_RING_FUSE_MOE_MAXT", def_m), 8));
+            if (md >= mdmin || mm > 0)
+                std::fprintf(stderr, "slenderengine: MG11 producer-P2P + HC-prologue fusion: ON (exact-FP32, dense T=%d..%d, moe T<=%d)\n", mdmin, md, mm);
         }
 #endif
     }
@@ -1785,11 +1798,10 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         if (b.ring.pk) {
-            constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 24u) * 32u * sizeof(unsigned);
+            constexpr size_t pk_bytes = ring_pk_total_bytes();
 #else
-            constexpr size_t pk_bytes = pk_base_bytes;
+            constexpr size_t pk_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #endif
             ck(cudaMemset(b.ring.pk, 0, pk_bytes), "ring clear");
         }
@@ -2641,6 +2653,102 @@ void Engine::attach_lora(const SplitLoraSet& lora) {
     prefill_alloc_lora(lora.max_rank());
 }
 
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+namespace {
+int mg11_ring_fuse_dense_mint() {
+    static const int v = [] {
+        const long long def_mt = (NCARD == 4) ? 1 : 2;
+        const long long mt = env_int("FNX_RING_FUSE_MINT", def_mt);
+        return (int) std::max<long long>(1, std::min<long long>(mt, (long long) 8));
+    }();
+    return v;
+}
+int mg11_ring_fuse_dense_maxt() {
+    static const int v = [] {
+        if (env_int("FNX_RING_FUSE_HC", 1) == 0) return 0;
+        if (!hc_v2_on()) return 0;
+        const long long def_mt = (NCARD == 4) ? 2 : 8;
+        const long long mt = env_int("FNX_RING_FUSE_MAXT", def_mt);
+        return (int) std::max<long long>(0, std::min<long long>(mt, (long long) 8));
+    }();
+    return v;
+}
+int mg11_ring_fuse_moe_maxt() {
+    static const int v = [] {
+        if (env_int("FNX_RING_FUSE_HC", 1) == 0) return 0;
+        if (!hc_v2_on()) return 0;
+        if (env_int("FNX_RING_FUSE_MOE", NCARD == 4 ? 1 : 0) == 0) return 0;
+        const long long def_mt = (NCARD == 4) ? 4 : 0;
+        const long long mt = env_int("FNX_RING_FUSE_MOE_MAXT", def_mt);
+        return (int) std::max<long long>(0, std::min<long long>(mt, (long long) 8));
+    }();
+    return v;
+}
+struct Mg11FuseCtx {
+    int attn_in_call = -1;
+    bool fuse_attn_prod = false;
+    int attn_prod_call = -1;
+    bool fuse_ffn_prod = false;
+};
+thread_local Mg11FuseCtx g_mg11_fuse{};
+struct Mg11FuseReset {
+    ~Mg11FuseReset() { g_mg11_fuse = Mg11FuseCtx{}; }
+};
+
+bool mg11_rings_ok(const std::vector<CardBuf*>& cb, int T, bool dumps) {
+    const bool dense_ok = (T >= mg11_ring_fuse_dense_mint() && T <= mg11_ring_fuse_dense_maxt());
+    const bool moe_ok = (T >= 1 && T <= mg11_ring_fuse_moe_maxt());
+    if (dumps || (!dense_ok && !moe_ok)) return false;
+    for (int c = 0; c < NCARD; ++c) {
+        if (!(cb[c]->ring.peer && cb[c]->ring.f32)) return false;
+    }
+    return true;
+}
+
+bool mg11_can_fuse_attn(const Model& m, const SplitLoraSet* lora, int l, int T, bool base_ok) {
+    if (!base_ok || T < mg11_ring_fuse_dense_mint() || T > mg11_ring_fuse_dense_maxt()) return false;
+    for (int c = 0; c < NCARD; ++c) {
+        const LayerW& L = m.cards[c].L[l];
+        const strata::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
+        if (!is_attn(l)) {
+            if (!L.ssm_out.s.q || L.ssm_out.n_out != N || (ll && ll->ssm_out)) return false;
+        } else {
+            if (!L.wo.s.q || L.wo.n_out != N || (ll && ll->attn_output)) return false;
+        }
+    }
+    return true;
+}
+
+bool mg11_can_fuse_ffn(const Model& m, const SplitLoraSet* lora, int l, int T, bool base_ok,
+                       bool df2_output_tap_layer, bool df2_overlap) {
+    if (!base_ok || T > mg11_ring_fuse_moe_maxt()) return false;
+    if (l + 1 == PLE_LAYER) return false;
+    if (df2_output_tap_layer) return false;
+    if (l == NL - 1 && df2_overlap) return false;
+    if (m.exl3_pack != nullptr) return false;
+    static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
+    for (int c = 0; c < NCARD; ++c) {
+        const CardW& w = m.cards[c];
+        const LayerW& L = w.L[l];
+        const int ffs = w.ff1 - w.ff0;
+        const strata::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
+        if (ll && ll->moe.down) return false;
+        const bool sh_lora = (ll != nullptr && ll->shexp.any());
+        const bool sh_in = !sh_lora &&
+                           (L.gu_e.type == T_Q4_K ||
+                            (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 ||
+                                        L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL ||
+                                        L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS ||
+                                        L.gu_e.type == T_IQ2_S))) &&
+                           L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+        if (!sh_in && !sh_lora) return false;
+        if (!moe_down_push_supported(L.down_e, T)) return false;
+    }
+    return true;
+}
+}  // namespace
+#endif
+
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
@@ -2704,9 +2812,16 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
              use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
         quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     }
-    dense(L.wo, b.xq, b.bo_a, b, T);
-    if (ll && ll->attn_output) {
-        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (g_mg11_fuse.fuse_attn_prod) {
+        q8s_gemv_push(L.wo.s, L.wo.n_out, L.wo.n_in, b.xq, T, b.ring, (const unsigned*) (ctl + 1), g_mg11_fuse.attn_prod_call, b.st);
+    } else
+#endif
+    {
+        dense(L.wo, b.xq, b.bo_a, b, T);
+        if (ll && ll->attn_output) {
+            strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+        }
     }
 }
 
@@ -2720,6 +2835,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool sh_lora = (ll != nullptr && ll->shexp.any());
     const bool moe_lora = (ll != nullptr && ll->moe.any());
     const bool router_lora = (ll != nullptr && ll->router != nullptr);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (g_mg11_fuse.attn_in_call >= 0) {
+        hc_read_fused_ring(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs,
+                           b.ring, (const unsigned*) (ctl + 1), g_mg11_fuse.attn_in_call, T, b.st, b.xq);
+    } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
     if (lyr >= 0 && lyr < NL && b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
         hc_read_sharded(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f,
@@ -2801,6 +2922,18 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (ll && ll->moe.up) {
             lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.up, b.gu + ffs, N, 2 * ffs, b.st);
         }
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (g_mg11_fuse.fuse_ffn_prod) {
+            if (!sh_in && !sh_lora) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+            RingMoe m;
+            m.part = b.part;
+            m.topw = b.topw;
+            m.logits = b.logits;
+            moe_down_push(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part,
+                          b.ring, (const unsigned*) (ctl + 1), call, m, b.st, fuse_act);
+            return;
+        }
+#endif
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         {
             static const bool moe_2chunk_en = env_int("FNX_MOE_2CHUNK", 1) != 0;
@@ -2836,12 +2969,17 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
 #endif
-        moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
-        if (ll && ll->moe.down) {
-            lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
+        {
+            moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
+            if (ll && ll->moe.down) {
+                lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
+            }
         }
     }
     if (!sh_in && !sh_lora) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (g_mg11_fuse.fuse_ffn_prod) return;
+#endif
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;
@@ -2873,8 +3011,20 @@ void Engine::enqueue(int T, bool dumps) {
         });
     }
     int rec_idx = 0;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    Mg11FuseReset mg11_reset{};
+    const bool mg11_base_ok = mg11_rings_ok(cb_, T, dumps);
+    int pending_ffn_call = -1;
+#endif
     for (int l = 0; l < NL; ++l) {
         const bool pending = l > 0;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool fuse_a = mg11_can_fuse_attn(m_, lora_, l, T, mg11_base_ok);
+        g_mg11_fuse.fuse_attn_prod = fuse_a;
+        g_mg11_fuse.attn_prod_call = fuse_a ? call : -1;
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+#endif
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
@@ -2892,6 +3042,12 @@ void Engine::enqueue(int T, bool dumps) {
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (apply && pending_ffn_call >= 0) {
+                hc_read_fused_ring(b.R, b.bo_f, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                   b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+            } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
             if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
                 hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
@@ -2940,21 +3096,49 @@ void Engine::enqueue(int T, bool dumps) {
                     gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                              b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, y32);
                 }
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
-                if (ll && ll->ssm_out) {
-                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (fuse_a) {
+                    q8s_gemv_push(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, T, b.ring, (const unsigned*) (b.ctl + 1), call, b.st);
+                } else
+#endif
+                {
+                    dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                    if (ll && ll->ssm_out) {
+                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                    }
                 }
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, l);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (!fuse_a)
+#endif
+                ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         if (!is_attn(l)) ++rec_idx;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        pending_ffn_call = -1;
+        g_mg11_fuse.fuse_attn_prod = false;
+        g_mg11_fuse.attn_prod_call = -1;
+        const int attn_call = call;
+#endif
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool df2_out_tap = (df2_ && !df2_->block_input_tap() && l < (int) df2_slot_.size() && df2_slot_[(size_t) l] >= 0);
+        const bool df2_ov = (df2_ && df2_->overlap_on() && !dumps);
+        const bool fuse_f = mg11_can_fuse_ffn(m_, lora_, l, T, mg11_base_ok, df2_out_tap, df2_ov);
+        g_mg11_fuse.attn_in_call = fuse_a ? attn_call : -1;
+        g_mg11_fuse.fuse_ffn_prod = fuse_f;
+#endif
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+        pending_ffn_call = fuse_f ? call : -1;
+#endif
 #if FNX_DF2
         if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -2979,6 +3163,12 @@ void Engine::enqueue(int T, bool dumps) {
 #endif
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (pending_ffn_call >= 0) {
+            hc_read_fused_ring(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs,
+                               b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+        } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
         if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
             hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
@@ -3023,7 +3213,19 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             f(c, *cb_[c], m_.cards[c]);
         }
     };
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    Mg11FuseReset mg11_reset{};
+    const bool mg11_base_ok = mg11_rings_ok(cb_, T, false);
+    int pending_ffn_call = -1;
+#endif
     for (int l = 0; l < NL; ++l) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool fuse_a = mg11_can_fuse_attn(m_, lora_, l, T, mg11_base_ok);
+        g_mg11_fuse.fuse_attn_prod = false;
+        g_mg11_fuse.attn_prod_call = -1;
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+#endif
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
             bool apply = l > 0;
@@ -3042,6 +3244,12 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
                              b.ple_key + (size_t) MAXT * D);
             }
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (apply && pending_ffn_call >= 0) {
+                hc_read_fused_ring(b.R, b.bo_f, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                   b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+            } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
             if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
                 hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
@@ -3072,9 +3280,16 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
                 float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, y32);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
-                if (ll && ll->ssm_out) {
-                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (fuse_a) {
+                    q8s_gemv_push(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, T, b.ring, (const unsigned*) (b.ctl + 1), call, b.st);
+                } else
+#endif
+                {
+                    dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                    if (ll && ll->ssm_out) {
+                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                    }
                 }
             } else {
                 const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
@@ -3145,15 +3360,40 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 }
-                dense(L.wo, b.xq, b.bo_a, b, T);
-                if (ll && ll->attn_output) {
-                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (fuse_a) {
+                    q8s_gemv_push(L.wo.s, L.wo.n_out, L.wo.n_in, b.xq, T, b.ring, (const unsigned*) (b.ctl + 1), call, b.st);
+                } else
+#endif
+                {
+                    dense(L.wo, b.xq, b.bo_a, b, T);
+                    if (ll && ll->attn_output) {
+                        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                    }
                 }
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (!fuse_a)
+#endif
+                ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        pending_ffn_call = -1;
+        const int attn_call = call;
+#endif
         ++call;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool df2_ov = (df2_ && df2_->overlap_on());
+        const bool fuse_f = mg11_can_fuse_ffn(m_, lora_, l, T, mg11_base_ok, false, df2_ov);
+        g_mg11_fuse.attn_in_call = fuse_a ? attn_call : -1;
+        g_mg11_fuse.fuse_ffn_prod = fuse_f;
+#endif
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+        pending_ffn_call = fuse_f ? call : -1;
+#endif
         ++call;
     }
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
@@ -3168,6 +3408,12 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     }
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (pending_ffn_call >= 0) {
+            hc_read_fused_ring(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs,
+                               b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+        } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
         if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
             hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
@@ -3210,7 +3456,19 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             f(c, *cb_[c], m_.cards[c]);
         }
     };
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    Mg11FuseReset mg11_reset{};
+    const bool mg11_base_ok = mg11_rings_ok(cb_, T, false);
+    int pending_ffn_call = -1;
+#endif
     for (int l = 0; l < NL; ++l) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool fuse_a = mg11_can_fuse_attn(m_, lora_, l, T, mg11_base_ok);
+        g_mg11_fuse.fuse_attn_prod = false;
+        g_mg11_fuse.attn_prod_call = -1;
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+#endif
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
             bool apply = l > 0;
@@ -3231,6 +3489,12 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                              b.ple_key + (size_t) MAXT * D);
                 }
             }
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (apply && pending_ffn_call >= 0) {
+                hc_read_fused_ring(b.R, b.bo_f, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                   b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+            } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
             if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
                 hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
@@ -3270,9 +3534,16 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st, y32);
                 }
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
-                if (ll && ll->ssm_out) {
-                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (fuse_a) {
+                    q8s_gemv_push(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, T, b.ring, (const unsigned*) (b.ctl + 1), call, b.st);
+                } else
+#endif
+                {
+                    dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                    if (ll && ll->ssm_out) {
+                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                    }
                 }
             } else {
                 const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
@@ -3344,15 +3615,41 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 }
-                dense(L.wo, b.xq, b.bo_a, b, T);
-                if (ll && ll->attn_output) {
-                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (fuse_a) {
+                    q8s_gemv_push(L.wo.s, L.wo.n_out, L.wo.n_in, b.xq, T, b.ring, (const unsigned*) (b.ctl + 1), call, b.st);
+                } else
+#endif
+                {
+                    dense(L.wo, b.xq, b.bo_a, b, T);
+                    if (ll && ll->attn_output) {
+                        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                    }
                 }
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (!fuse_a)
+#endif
+                ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        pending_ffn_call = -1;
+        const int attn_call = call;
+#endif
         ++call;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool df2_out_tap = (df2_ && !df2_->block_input_tap() && l < (int) df2_slot_.size() && df2_slot_[(size_t) l] >= 0);
+        const bool df2_ov = (df2_ && df2_->overlap_on());
+        const bool fuse_f = mg11_can_fuse_ffn(m_, lora_, l, T, mg11_base_ok, df2_out_tap, df2_ov);
+        g_mg11_fuse.attn_in_call = fuse_a ? attn_call : -1;
+        g_mg11_fuse.fuse_ffn_prod = fuse_f;
+#endif
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        g_mg11_fuse.attn_in_call = -1;
+        g_mg11_fuse.fuse_ffn_prod = false;
+        pending_ffn_call = fuse_f ? call : -1;
+#endif
 #if FNX_DF2
         if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -3370,6 +3667,12 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (pending_ffn_call >= 0) {
+            hc_read_fused_ring(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs,
+                               b.ring, (const unsigned*) (b.ctl + 1), pending_ffn_call, T, b.st, b.xq);
+        } else
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
         if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
             hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
