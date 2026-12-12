@@ -57,8 +57,11 @@ public:
     bool run_argmax_bitplane(const float* mixed, int ncols, int32_t* out_ids, float* out_logits,
                              void* stream, std::string& err) const;
     /// Same as run_argmax_bitplane, accepting pre-quantized Q8_1 activations `x_q8_1` ([ncols, n_in/32] blocks).
+    /// Optional `out_nonfinite` / `nonfinite_stride` forward per-column nonfinite flags cleanly to BOTH Q8_0 WHT
+    /// and Q4_K/Q5_K/Q6_K vhead_bitplane paths.
     bool run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t* out_ids, float* out_logits,
-                                  void* stream, std::string& err) const;
+                                  void* stream, std::string& err,
+                                  uint32_t* out_nonfinite = nullptr, int nonfinite_stride = 0) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.

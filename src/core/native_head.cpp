@@ -2,6 +2,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
@@ -329,12 +330,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);
         const strata::GgufFile& gguf = model.shard(at);
-        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        const bool is_bf16 = tensor != nullptr && (int) tensor->type == 30;
+        if (!tensor || (!is_bf16 && !strata::kernels::native_mmvq_supported((int) tensor->type)) ||
+            tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = is_bf16
+            ? ((uint64_t) n_in * (uint64_t) n_out * 2u)
+            : strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -367,7 +372,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 (void) cudaGetLastError();
             }
         }
-        if (status == cudaSuccess)
+        if (status == cudaSuccess && !is_bf16)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
         if (!head_fast_load()) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
 #if defined(_WIN32)
@@ -721,7 +726,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (bp_inplace_) {
+        if (type_ == 30) {
+            strata::kernels::bf16_gemv_fp32_mmvf(mixed, static_cast<const uint16_t*>(weights_), logits, n_in_, n_out_, stream);
+        } else if (bp_inplace_) {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
             strata::kernels::q80_bp_mmvq_inplace(weights_, scratch_, logits, n_in_, n_out_, 1, stream);
         } else if (head_mmvq_il_on() && strata::kernels::native_mmvq_il_supported(type_, 1, n_out_)) {
@@ -823,9 +830,23 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
     }
     try {
         strata::kernels::q80_bp_set_planned_wht_bits(bp_planned_wht_bits_);
-        strata::kernels::q80_bp_pack_inplace(weights_, n_in_, n_out_, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            err = std::string("native head bitplane inplace: pack sync failed: ") + cudaGetErrorString(cudaGetLastError());
+        // Use a dedicated non-blocking stream so WHT build + bit-plane repack overlap cleanly with any
+        // concurrent post-prefill async_lent H2D copies instead of stalling the whole device.
+        cudaStream_t pack_stream = nullptr;
+        const bool own_stream = (cudaStreamCreateWithFlags(&pack_stream, cudaStreamNonBlocking) == cudaSuccess);
+        if (!own_stream) {
+            (void) cudaGetLastError();
+            pack_stream = nullptr;
+        }
+        struct StreamGuard {
+            cudaStream_t s;
+            bool own;
+            ~StreamGuard() { if (own && s != nullptr) (void) cudaStreamDestroy(s); }
+        } s_guard{pack_stream, own_stream};
+        strata::kernels::q80_bp_pack_inplace(weights_, n_in_, n_out_, pack_stream);
+        const cudaError_t sync_err = own_stream ? cudaStreamSynchronize(pack_stream) : cudaDeviceSynchronize();
+        if (sync_err != cudaSuccess) {
+            err = std::string("native head bitplane inplace: pack sync failed: ") + cudaGetErrorString(sync_err);
             return false;
         }
     } catch (const std::exception& e) {
@@ -870,7 +891,8 @@ bool NativeHead::run_argmax_bitplane(const float* mixed, int ncols, int32_t* out
 }
 
 bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t* out_ids, float* out_logits,
-                                          void* stream, std::string& err) const {
+                                          void* stream, std::string& err,
+                                          uint32_t* out_nonfinite, int nonfinite_stride) const {
     if (!loaded() || !bitplane_ready() || !x_q8_1 || !out_ids || !stream) {
         err = "native head bitplane: requires loaded bit-plane head, device buffers, and an explicit stream";
         return false;
@@ -885,7 +907,7 @@ bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t
             return false;
         }
         if (!strata::kernels::vhead_bitplane_argmax(vhead_bp_, x_q8_1, ncols, out_ids, stream,
-                                                    nullptr, 0, out_logits)) {
+                                                    out_nonfinite, nonfinite_stride, out_logits)) {
             err = "native head bitplane launch: vhead_bitplane_argmax failed";
             return false;
         }
@@ -899,10 +921,10 @@ bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t
     try {
         if (bp_inplace_) {
             strata::kernels::q80_bp_argmax_inplace(weights_, x_q8_1, n_in_, n_out_, ncols, bp_scratch_,
-                                                   out_ids, out_logits, stream);
+                                                   out_ids, out_logits, stream, out_nonfinite, nonfinite_stride);
         } else {
             strata::kernels::q80_bp_argmax_with_q80(bp_hi_, weights_, x_q8_1, n_in_, n_out_, ncols, bp_scratch_,
-                                                    out_ids, out_logits, stream);
+                                                    out_ids, out_logits, stream, out_nonfinite, nonfinite_stride);
         }
     } catch (const std::exception& error) {
         err = std::string("native head bitplane launch: ") + error.what();

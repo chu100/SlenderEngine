@@ -129,4 +129,22 @@ std::size_t q80_bp_meta_vram_bytes(int n_out) noexcept;
 void q80_bp_set_planned_wht_bits(int wht_bits) noexcept;
 int q80_bp_planned_wht_bits() noexcept;
 
+/// Pillar S08: WDDM TDR-safe device-side WHILE_T1 persistent decode helpers (CUDA 12.4+ cudaGraphCondTypeWhile).
+struct alignas(64) WhileT1HostOut {
+    uint32_t seq;
+    int32_t tok;
+    uint32_t nf;
+    uint32_t plan_err;
+};
+
+/// Returns the device kernel pointer for `k_while_t1_init` (for cudaGraphAddKernelNode) or nullptr if unavailable.
+void* while_t1_init_kernel_ptr() noexcept;
+
+/// Enqueues the body-tail publish + bounded WDDM-safe host-doorbell poll kernel inside a captured WHILE graph body.
+/// `cond_handle_bits` holds the raw `cudaGraphConditionalHandle` value.
+void while_t1_launch_step_and_poll(const int32_t* m_out, const uint32_t* m_nf, const uint32_t* m_plan_err,
+                                   WhileT1HostOut* h_out, const uint32_t* h_go, uint32_t* d_state,
+                                   uint32_t max_chunk, unsigned long long watchdog_cycles,
+                                   uint64_t cond_handle_bits, void* stream);
+
 }  // namespace strata::kernels
