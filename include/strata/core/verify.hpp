@@ -838,18 +838,22 @@ private:
     const float* had_sh_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
-    uint8_t* d_expert_tier_ = nullptr;                            // mixed-quant [n_layers * n_expert] tier IDs (0/1/2)
+    uint8_t* d_expert_tier_ = nullptr;                            // mixed-quant [n_layers * n_expert] tier IDs (0/1/2/3)
+    uint32_t* d_tier_bytes_ = nullptr;                            // mixed-quant [n_layers * kMaxExpertTiers] exact tier blob bytes LUT
     void* mixed_bucket_scratch_ = nullptr;                        // bucket-partition scratch for native_expert_grouped_mixed
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
+    uint32_t* pcie_done_cnt_ = nullptr; ///< device {0}: last-block barrier counter for fused fetch_blobs in-place rebase
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 
     // Queue 9 (Items 9.1, 9.2, 9.4, 9.5): narrow-grid PCIe side-stream, lookahead pre-copy, GPU hit plan, zero-doorbell paging
     int sm_count_ = 0;
+    int cc_major_ = 0;
+    int cc_minor_ = 0;
     cudaStream_t pcie_cs_ = nullptr;
     cudaEvent_t ev_pcie_fork_ = nullptr, ev_pcie_join_ = nullptr;
     int32_t* hit_pl_ = nullptr;                                   ///< Item 9.4: separate device hit-plan buffer (2 groups)
@@ -877,12 +881,18 @@ private:
     uint8_t* la_stage_[2] = {};                                   ///< Item 9.2: 2-buffer ping-pong lookahead staging
     void* la_meta_ = nullptr;                                     ///< Item 9.2: device metadata (la_src_, la_n_, fetch_*_tmp_, la_stats_)
     unsigned long long* la_src_[2] = {};
+    uint32_t* la_bytes_[2] = {};
     int32_t* la_n_[2] = {};
     unsigned long long* fetch_src_tmp_ = nullptr;
     unsigned long long* fetch_dst_tmp_ = nullptr;
+    uint32_t* fetch_bytes_tmp_ = nullptr;
     int32_t* fetch_n_tmp_ = nullptr;
     float* la_logits_ = nullptr;                                  ///< [8 * 512] logits scratch for multi-CTA lookahead_gemv
     unsigned long long* la_stats_ = nullptr;                      ///< [0]=precopied, [1]=hits, [2]=actual_pcie, [3]=d2d_admits
+    int32_t* d_la_cap_ = nullptr;                                 ///< L2-cached VRAM dynamic lookahead gate: 0=off, else (k_vote<<16)|(min_miss<<8)|cap
+    int32_t la_cap_cached_ = -1;                                  ///< host shadow of d_la_cap_ to avoid redundant H2D writes
+    bool lookahead_used_ = false;                                 ///< true once any captured graph enables lookahead
+    int la_sync_counter_ = 0;                                     ///< rate-limits PcieModel lookahead stats readback
     cudaEvent_t ev_la_fork_ = nullptr;
     cudaEvent_t ev_la_done_[2] = {};
     cudaEvent_t ev_la_plan_done_ = nullptr;

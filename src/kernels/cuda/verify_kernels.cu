@@ -1577,10 +1577,29 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
         dst[i] = src[(size_t) idx * stride + i];
 }
 
-__global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
-                                   uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
+__global__ void __launch_bounds__(256) fetch_blobs_kernel(
+    const unsigned long long* src, const int32_t* __restrict__ n,
+    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2,
+    unsigned long long* __restrict__ unify_ptr, int32_t* __restrict__ unify_start,
+    int32_t* __restrict__ unify_counts, const int32_t* __restrict__ unify_start2,
+    unsigned long long* rebase_ptr, uint32_t* done_cnt) {
     const int nb = *n;
     if (nb <= 0 || per <= 0) return;
+    if (blockIdx.x == 0 && unify_ptr != nullptr && unify_counts != nullptr) {
+        const int k = (int) threadIdx.x;
+        const int n_hit = unify_counts[0];
+        const unsigned long long base = (unsigned long long) (uintptr_t) dst;
+        const unsigned long long bbytes = (unsigned long long) per << 4;
+        if (k < nb) {
+            const unsigned long long fp = (dst2 != nullptr && dst2[k] != 0ull)
+                                              ? dst2[k]
+                                              : (base + (unsigned long long) k * bbytes);
+            unify_ptr[n_hit + k] = fp;
+            unify_start[n_hit + 1 + k] = unify_start2[k + 1];
+        }
+        __syncthreads();
+        if (k == 0) unify_counts[0] = n_hit + nb;
+    }
     const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long stride = (long long) gridDim.x * blockDim.x;
     long long k, off, k_step, off_step;
@@ -1612,18 +1631,58 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
             ++k;
         }
     }
+    if (rebase_ptr != nullptr && done_cnt != nullptr) {
+        __syncthreads();
+        __shared__ int s_last;
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned int prev = atomicAdd(done_cnt, 1u);
+            s_last = (prev == (unsigned int) gridDim.x - 1u) ? 1 : 0;
+            if (s_last) atomicExch(done_cnt, 0u);
+        }
+        __syncthreads();
+        if (s_last) {
+            const unsigned long long base = (unsigned long long) (uintptr_t) dst;
+            const unsigned long long bbytes = (unsigned long long) per << 4;
+            for (int rk = (int) threadIdx.x; rk < nb; rk += (int) blockDim.x) {
+                rebase_ptr[rk] = (dst2 != nullptr && dst2[rk] != 0ull)
+                                     ? dst2[rk]
+                                     : (base + (unsigned long long) rk * bbytes);
+            }
+        }
+    }
 }
 
-__global__ void fetch_blobs_sized_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
-                                         uint4* __restrict__ dst, long long stride_u4,
-                                         const unsigned long long* __restrict__ dst2,
-                                         const uint32_t* __restrict__ bytes_per) {
+__global__ void __launch_bounds__(256) fetch_blobs_sized_kernel(
+    const unsigned long long* src, const int32_t* __restrict__ n,
+    uint4* __restrict__ dst, long long stride_u4,
+    const unsigned long long* __restrict__ dst2,
+    const uint32_t* __restrict__ bytes_per,
+    unsigned long long* __restrict__ unify_ptr, int32_t* __restrict__ unify_start,
+    int32_t* __restrict__ unify_counts, const int32_t* __restrict__ unify_start2,
+    unsigned long long* rebase_ptr, uint32_t* done_cnt) {
     const int nb = *n;
     if (nb <= 0 || stride_u4 <= 0) return;
+    if (blockIdx.x == 0 && unify_ptr != nullptr && unify_counts != nullptr) {
+        const int k = (int) threadIdx.x;
+        const int n_hit = unify_counts[0];
+        const unsigned long long base = (unsigned long long) (uintptr_t) dst;
+        const unsigned long long bbytes = (unsigned long long) stride_u4 << 4;
+        if (k < nb) {
+            const unsigned long long fp = (dst2 != nullptr && dst2[k] != 0ull)
+                                              ? dst2[k]
+                                              : (base + (unsigned long long) k * bbytes);
+            unify_ptr[n_hit + k] = fp;
+            unify_start[n_hit + 1 + k] = unify_start2[k + 1];
+        }
+        __syncthreads();
+        if (k == 0) unify_counts[0] = n_hit + nb;
+    }
     const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long stride = (long long) gridDim.x * blockDim.x;
     for (int k = 0; k < nb; ++k) {
-        const long long nbytes = (long long) bytes_per[k];
+        const uint32_t raw_b = bytes_per[k];
+        const long long nbytes = raw_b > 0u ? (long long) raw_b : (stride_u4 << 4);
         const long long per_k = nbytes >> 4;
         const uint4* s = (const uint4*) (uintptr_t) src[k];
         uint4* d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) (uintptr_t) dst2[k] : dst + (long long) k * stride_u4;
@@ -1633,6 +1692,148 @@ __global__ void fetch_blobs_sized_kernel(const unsigned long long* __restrict__ 
             const uint8_t* sb = (const uint8_t*) s;
             uint8_t* db = (uint8_t*) d;
             for (long long b = tail_off + tid; b < nbytes; b += stride) db[b] = sb[b];
+        }
+    }
+    if (rebase_ptr != nullptr && done_cnt != nullptr) {
+        __syncthreads();
+        __shared__ int s_last;
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned int prev = atomicAdd(done_cnt, 1u);
+            s_last = (prev == (unsigned int) gridDim.x - 1u) ? 1 : 0;
+            if (s_last) atomicExch(done_cnt, 0u);
+        }
+        __syncthreads();
+        if (s_last) {
+            const unsigned long long base = (unsigned long long) (uintptr_t) dst;
+            const unsigned long long bbytes = (unsigned long long) stride_u4 << 4;
+            for (int rk = (int) threadIdx.x; rk < nb; rk += (int) blockDim.x) {
+                rebase_ptr[rk] = (dst2 != nullptr && dst2[rk] != 0ull)
+                                     ? dst2[rk]
+                                     : (base + (unsigned long long) rk * bbytes);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) fetch_blobs_lookahead_unified_kernel(
+    const unsigned long long* p_ptr2, const unsigned long long* __restrict__ p_dst2,
+    const int32_t* __restrict__ p_n2, const unsigned long long* __restrict__ la_src,
+    const int32_t* __restrict__ la_n, unsigned long long la_stage_base, uint4* __restrict__ stage_dst,
+    long long stride_u4, int staging_cap, int la_cap,
+    const uint32_t* __restrict__ p_bytes2, unsigned long long* __restrict__ la_stats,
+    unsigned long long* __restrict__ unify_ptr, int32_t* __restrict__ unify_start,
+    int32_t* __restrict__ unify_counts, const int32_t* __restrict__ unify_start2,
+    const int32_t* __restrict__ la_cap_dev,
+    unsigned long long* rebase_ptr, uint32_t* done_cnt) {
+    const int n2_raw = *p_n2;
+    if (n2_raw <= 0 || stride_u4 <= 0) return;
+    constexpr int kMaxJobs = 64;
+    __shared__ unsigned long long s_src[kMaxJobs];
+    __shared__ unsigned long long s_dst[kMaxJobs];
+    __shared__ unsigned long long s_final[kMaxJobs];
+    __shared__ uint32_t s_bytes[kMaxJobs];
+    __shared__ int s_m;
+    __shared__ int s_n2;
+
+    if (threadIdx.x == 0) {
+        int n2 = n2_raw;
+        if (n2 > staging_cap) n2 = staging_cap;
+        if (n2 > kMaxJobs) n2 = kMaxJobs;
+        int ln = *la_n;
+        if (ln < 0) ln = 0;
+        if (ln > la_cap) ln = la_cap;
+        const unsigned long long blob_bytes = (unsigned long long) stride_u4 << 4;
+        const unsigned long long stage_base = (unsigned long long) (uintptr_t) stage_dst;
+        const bool is_b0 = (blockIdx.x == 0);
+        const int n_hit = (is_b0 && unify_counts != nullptr) ? unify_counts[0] : 0;
+        int m = 0;
+        unsigned long long hits = 0ull;
+        unsigned long long d2d_admits = 0ull;
+        for (int i = 0; i < n2; ++i) {
+            const unsigned long long want = p_ptr2[i];
+            const unsigned long long admit_dst = (p_dst2 != nullptr) ? p_dst2[i] : 0ull;
+            const uint32_t exact_b = (p_bytes2 != nullptr && p_bytes2[i] > 0u)
+                                         ? p_bytes2[i]
+                                         : (uint32_t) blob_bytes;
+            int hit = -1;
+            if (want != 0ull) {
+                for (int s = 0; s < ln; ++s) {
+                    if (la_src[s] == want) { hit = s; break; }
+                }
+            }
+            unsigned long long final_ptr = 0ull;
+            if (hit >= 0) {
+                const unsigned long long la_ptr =
+                    la_stage_base + (unsigned long long) hit * blob_bytes;
+                ++hits;
+                if (admit_dst == 0ull) {
+                    final_ptr = la_ptr;
+                } else {
+                    s_src[m] = la_ptr;
+                    s_dst[m] = admit_dst;
+                    s_bytes[m] = exact_b;
+                    final_ptr = admit_dst;
+                    ++m;
+                    ++d2d_admits;
+                }
+            } else {
+                const unsigned long long dst_addr =
+                    (admit_dst != 0ull) ? admit_dst : (stage_base + (unsigned long long) m * blob_bytes);
+                s_src[m] = want;
+                s_dst[m] = dst_addr;
+                s_bytes[m] = exact_b;
+                final_ptr = dst_addr;
+                ++m;
+            }
+            s_final[i] = final_ptr;
+            if (is_b0 && unify_ptr != nullptr) {
+                unify_ptr[n_hit + i] = final_ptr;
+                unify_start[n_hit + 1 + i] = unify_start2[i + 1];
+            }
+        }
+        if (is_b0 && unify_counts != nullptr) {
+            unify_counts[0] = n_hit + n2;
+        }
+        if (is_b0 && la_stats != nullptr && (la_cap_dev == nullptr || *la_cap_dev > 0)) {
+            if (hits > 0ull) atomicAdd(&la_stats[1], hits);
+            atomicAdd(&la_stats[2], (unsigned long long) n2);
+            if (d2d_admits > 0ull) atomicAdd(&la_stats[3], d2d_admits);
+        }
+        s_m = m;
+        s_n2 = n2;
+    }
+    __syncthreads();
+    const int nb = s_m;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (int k = 0; k < nb; ++k) {
+        const long long nbytes = (long long) s_bytes[k];
+        const long long per_k = nbytes >> 4;
+        const uint4* s = (const uint4*) (uintptr_t) s_src[k];
+        uint4* d = (uint4*) (uintptr_t) s_dst[k];
+        for (long long off = tid; off < per_k; off += stride) d[off] = s[off];
+        const long long tail_off = per_k << 4;
+        if (tail_off < nbytes) {
+            const uint8_t* sb = (const uint8_t*) s;
+            uint8_t* db = (uint8_t*) d;
+            for (long long b = tail_off + tid; b < nbytes; b += stride) db[b] = sb[b];
+        }
+    }
+    if (rebase_ptr != nullptr && done_cnt != nullptr) {
+        __syncthreads();
+        __shared__ int s_last;
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const unsigned int prev = atomicAdd(done_cnt, 1u);
+            s_last = (prev == (unsigned int) gridDim.x - 1u) ? 1 : 0;
+            if (s_last) atomicExch(done_cnt, 0u);
+        }
+        __syncthreads();
+        if (s_last) {
+            for (int rk = (int) threadIdx.x; rk < s_n2; rk += (int) blockDim.x) {
+                rebase_ptr[rk] = s_final[rk];
+            }
         }
     }
 }
@@ -1646,10 +1847,29 @@ __global__ void u64_patch_kernel(unsigned long long* __restrict__ table, const v
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[idx[k]] = vals[k];
 }
 
-__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
-                                   const unsigned long long* dst2) {
-    const int k = threadIdx.x;
-    if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
+__global__ void __launch_bounds__(128) rebase_ptrs_kernel(
+    unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
+    const unsigned long long* dst2,
+    unsigned long long* unify_ptr, int32_t* unify_start,
+    int32_t* unify_counts, const int32_t* unify_start2) {
+    const int n2 = *n;
+    const int k = (int) threadIdx.x;
+    const int n_hit = (unify_counts != nullptr) ? unify_counts[0] : 0;
+    if (k < n2) {
+        const unsigned long long fp =
+            (dst2 != nullptr && dst2[k] != 0ull)
+                ? dst2[k]
+                : base + (unsigned long long) k * (unsigned long long) bytes;
+        ptr[k] = fp;
+        if (unify_ptr != nullptr) {
+            unify_ptr[n_hit + k] = fp;
+            unify_start[n_hit + 1 + k] = unify_start2[k + 1];
+        }
+    }
+    __syncthreads();
+    if (k == 0 && unify_counts != nullptr && n2 > 0) {
+        unify_counts[0] = n_hit + n2;
+    }
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -1797,9 +2017,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 #endif
     if (bytes_per != nullptr) {
         fetch_blobs_sized_kernel<<<kFetchBlocks, 256, 0, (cudaStream_t) stream>>>(
-            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per);
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     } else {
-        fetch_blobs_kernel<<<kFetchBlocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+        fetch_blobs_kernel<<<kFetchBlocks, 256, 0, (cudaStream_t) stream>>>(
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     check("fetch_blobs");
 }
@@ -1809,17 +2032,42 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 }
 
 void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                        int grid_blocks, void* stream, const unsigned long long* dst2, const uint32_t* bytes_per) {
+                        int grid_blocks, void* stream, const unsigned long long* dst2, const uint32_t* bytes_per,
+                        unsigned long long* unify_ptr, int32_t* unify_start,
+                        int32_t* unify_counts, const int32_t* unify_start2,
+                        unsigned long long* rebase_ptr, uint32_t* done_cnt) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_narrow: blob size must be a multiple of 16\n"); std::exit(1); }
     const int blocks = grid_blocks > 0 ? grid_blocks : 16;
     if (bytes_per != nullptr) {
         fetch_blobs_sized_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per);
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per,
+            unify_ptr, unify_start, unify_counts, unify_start2, rebase_ptr, done_cnt);
     } else {
-        fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+        fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2,
+            unify_ptr, unify_start, unify_counts, unify_start2, rebase_ptr, done_cnt);
     }
     check("fetch_blobs_narrow");
+}
+
+void fetch_blobs_lookahead_unified(const unsigned long long* p_ptr2, const unsigned long long* p_dst2,
+                                   const int32_t* p_n2, const unsigned long long* la_src, const int32_t* la_n,
+                                   const uint8_t* la_stage, uint8_t* stage, int64_t blob_bytes,
+                                   int staging_cap, int la_cap, int grid_blocks,
+                                   const uint32_t* p_bytes2, unsigned long long* la_stats,
+                                   unsigned long long* unify_ptr, int32_t* unify_start,
+                                   int32_t* unify_counts, const int32_t* unify_start2,
+                                   const int32_t* la_cap_dev, void* stream,
+                                   unsigned long long* rebase_ptr, uint32_t* done_cnt) {
+    if (staging_cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_lookahead_unified: blob size must be a multiple of 16\n"); std::exit(1); }
+    const int blocks = grid_blocks > 0 ? grid_blocks : 8;
+    fetch_blobs_lookahead_unified_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        p_ptr2, p_dst2, p_n2, la_src, la_n, (unsigned long long) (uintptr_t) la_stage, (uint4*) stage,
+        (long long) (blob_bytes / 16), staging_cap, la_cap, p_bytes2, la_stats,
+        unify_ptr, unify_start, unify_counts, unify_start2, la_cap_dev, rebase_ptr, done_cnt);
+    check("fetch_blobs_lookahead_unified");
 }
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
@@ -1835,13 +2083,17 @@ void u64_patch(unsigned long long* table, const int32_t* idx, const unsigned lon
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
-                 const unsigned long long* dst2) {
-    rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes, dst2);
+                 const unsigned long long* dst2,
+                 unsigned long long* unify_ptr, int32_t* unify_start,
+                 int32_t* unify_counts, const int32_t* unify_start2) {
+    rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(
+        ptr, n, (unsigned long long) base, (long long) blob_bytes, dst2,
+        unify_ptr, unify_start, unify_counts, unify_start2);
     check("rebase_ptrs");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
-    rebase_ptrs(ptr, n, base, blob_bytes, stream, nullptr);
+    rebase_ptrs(ptr, n, base, blob_bytes, stream, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
@@ -3711,7 +3963,9 @@ __global__ void __launch_bounds__(256) resident_hits_plan_kernel(
 // la_logits[t * n_expert + e] for n_tok <= 8, n_expert <= 512 (full-GPU memory BW, ~5 us, 0 register spills).
 __global__ void __launch_bounds__(256, 2) lookahead_gemv_kernel(
     const float* __restrict__ x, const void* __restrict__ w_router_next, int w_dtype,
-    int n_tok, int n_embd, int n_expert, float* __restrict__ la_logits) {
+    int n_tok, int n_embd, int n_expert, float* __restrict__ la_logits,
+    const int32_t* __restrict__ la_cap_dev) {
+    if (la_cap_dev != nullptr && *la_cap_dev <= 0) return;
     constexpr int kMaxT = 8;
     constexpr int kWarps = 8;
     const int tid = (int) threadIdx.x;
@@ -3840,14 +4094,16 @@ __global__ void __launch_bounds__(256, 2) lookahead_gemv_kernel(
     }
 }
 
-// Queue 9.2 + Wave 2D: Phase 2 & 3 1-CTA 256-thread exact per-token Top-K_eff voting + pcie_num_hint cap scaling
-// (~18 KiB SMEM, 0 register spills).
+// Queue 9.2 + Wave 2D + S04: Phase 2 & 3 1-CTA 256-thread exact per-token Top-K_eff voting + dynamic la_cap_dev
+// gate (0=off instant 0.2 us exit; else (k_vote<<16)|(min_miss<<8)|cap) + per-tier exact blob bytes (~18 KiB SMEM, STACK:0).
 __global__ void __launch_bounds__(256) lookahead_plan_kernel(
     const float* __restrict__ la_logits, const int32_t* __restrict__ res_next,
     const unsigned long long* __restrict__ host_ptrs_next,
     int n_tok, int n_expert, int k_eff, int cap, int pcie_num_hint, int min_votes,
     unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n,
-    unsigned long long* __restrict__ la_stats) {
+    unsigned long long* __restrict__ la_stats,
+    const uint8_t* __restrict__ expert_tier_next, const uint32_t* __restrict__ tier_bytes_next,
+    uint32_t* __restrict__ la_bytes, const int32_t* __restrict__ la_cap_dev) {
     constexpr int kMaxT = 8;
     constexpr int kMaxNE = 512;
     __shared__ float s_logits[kMaxT * kMaxNE];
@@ -3856,11 +4112,29 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    if (n_tok <= 0 || n_tok > kMaxT || cap <= 0 || n_expert <= 0 || n_expert > kMaxNE || k_eff <= 0) {
+    int eff_cap_in = cap;
+    int eff_min_miss = 1;
+    int k_vote = 0;
+    if (la_cap_dev != nullptr) {
+        const int packed = *la_cap_dev;
+        if (packed <= 0) {
+            if (tid == 0) *la_n = 0;
+            return;
+        }
+        const int dyn_cap = packed & 0xff;
+        const int dyn_mm = (packed >> 8) & 0xff;
+        const int dyn_kv = (packed >> 16) & 0xff;
+        if (dyn_cap < eff_cap_in) eff_cap_in = dyn_cap;
+        if (dyn_mm > 1) eff_min_miss = dyn_mm;
+        if (dyn_kv > 0) k_vote = dyn_kv;
+    }
+    if (n_tok <= 0 || n_tok > kMaxT || eff_cap_in <= 0 || n_expert <= 0 || n_expert > kMaxNE ||
+        k_eff <= 0 || pcie_num_hint <= 0) {
         if (tid == 0) *la_n = 0;
         return;
     }
-    const int ke = k_eff < n_expert ? k_eff : n_expert;
+    int ke = k_eff < n_expert ? k_eff : n_expert;
+    if (k_vote > 0 && k_vote < ke) ke = k_vote;
     const int mv = min_votes > 1 ? min_votes : 1;
 
     const int total = n_tok * n_expert;
@@ -3903,19 +4177,19 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
     }
     __syncthreads();
 
-    // Phase 3: Scale cap by pcie_num_hint and emit top eff_cap host pointers (zero PCIe traffic when n_pred_miss == 0).
+    // Phase 3: Apply min-miss gate & emit top eff_cap host pointers + exact per-tier byte counts.
     if (tid == 0) {
         int n_pred_miss = 0;
         for (int e = 0; e < n_expert; ++e) {
             if ((s_score[e] >> 16) >= (uint32_t) mv) ++n_pred_miss;
         }
-        if (n_pred_miss == 0) {
+        if (n_pred_miss < eff_min_miss) {
             *la_n = 0;
             return;
         }
         int pcie_est = (n_pred_miss * pcie_num_hint + 128) >> 8;
-        if (pcie_est < 1 && n_pred_miss >= 2) pcie_est = 1;
-        int eff_cap = cap < pcie_est ? cap : pcie_est;
+        if (pcie_est < 1) pcie_est = 1;
+        int eff_cap = eff_cap_in < pcie_est ? eff_cap_in : pcie_est;
         if (eff_cap > n_pred_miss) eff_cap = n_pred_miss;
         int out_n = 0;
         for (int c = 0; c < eff_cap; ++c) {
@@ -3931,6 +4205,12 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
             }
             if (best_e < 0) break;
             s_score[best_e] = 0u;
+            if (la_bytes != nullptr) {
+                const uint32_t nb_e = (expert_tier_next != nullptr && tier_bytes_next != nullptr)
+                                          ? tier_bytes_next[expert_tier_next[best_e] & 3u]
+                                          : 0u;
+                la_bytes[out_n] = nb_e;
+            }
             la_src[out_n++] = host_ptrs_next[best_e];
         }
         *la_n = out_n;
@@ -3946,7 +4226,9 @@ __global__ void __launch_bounds__(256, 1) lookahead_plan_large_kernel(
     const int32_t* __restrict__ res_next, const unsigned long long* __restrict__ host_ptrs_next,
     int n_tok, int n_embd, int n_expert, int cap,
     unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n,
-    unsigned long long* __restrict__ la_stats) {
+    unsigned long long* __restrict__ la_stats,
+    const uint8_t* __restrict__ expert_tier_next, const uint32_t* __restrict__ tier_bytes_next,
+    uint32_t* __restrict__ la_bytes) {
     constexpr int kMaxT = 8;
     constexpr int kLocalK = 8;
     constexpr int kWarps = 8;
@@ -4121,6 +4403,12 @@ __global__ void __launch_bounds__(256, 1) lookahead_plan_large_kernel(
             }
             if (best_idx < 0) break;
             s_id[best_idx] = -1;
+            if (la_bytes != nullptr) {
+                const uint32_t nb_e = (expert_tier_next != nullptr && tier_bytes_next != nullptr)
+                                          ? tier_bytes_next[expert_tier_next[bid] & 3u]
+                                          : 0u;
+                la_bytes[out_n] = nb_e;
+            }
             la_src[out_n++] = host_ptrs_next[bid];
         }
         *la_n = out_n;
@@ -4133,13 +4421,16 @@ __global__ void __launch_bounds__(256, 1) lookahead_plan_large_kernel(
 // Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD): match layer's PCIe UVA pointers against pre-copied lookahead blobs.
 // Exact 64-bit UVA pointer match -> zero PCIe copy (direct la_stage when admit_dst == 0, or fast VRAM D2D copy to
 // admit_dst when ADAPT_FETCH admits into a cache slot); miss -> compact into fetch_src_tmp / fetch_dst_tmp.
-__global__ void lookahead_match_kernel(
+__global__ void __launch_bounds__(32) lookahead_match_kernel(
     unsigned long long* __restrict__ p_ptr2, const unsigned long long* __restrict__ p_dst2,
     const int32_t* __restrict__ p_n2, const unsigned long long* __restrict__ la_src,
     const int32_t* __restrict__ la_n, unsigned long long la_stage_base, unsigned long long stage_base,
     long long blob_bytes, int staging_cap, int la_cap,
     unsigned long long* __restrict__ fetch_src_tmp, unsigned long long* __restrict__ fetch_dst_tmp,
-    int32_t* __restrict__ fetch_n_tmp, unsigned long long* __restrict__ la_stats) {
+    int32_t* __restrict__ fetch_n_tmp, unsigned long long* __restrict__ la_stats,
+    const uint32_t* __restrict__ p_bytes2, uint32_t* __restrict__ fetch_bytes_tmp,
+    unsigned long long* __restrict__ unify_ptr, int32_t* __restrict__ unify_start,
+    int32_t* __restrict__ unify_counts, const int32_t* __restrict__ unify_start2) {
     if (threadIdx.x != 0) return;
     int n2 = *p_n2;
     if (n2 < 0) n2 = 0;
@@ -4150,6 +4441,7 @@ __global__ void lookahead_match_kernel(
     int m = 0;
     unsigned long long hits = 0ull;
     unsigned long long d2d_admits = 0ull;
+    const int n_hit = (unify_counts != nullptr) ? unify_counts[0] : 0;
     for (int i = 0; i < n2; ++i) {
         const unsigned long long want = p_ptr2[i];
         const unsigned long long admit_dst = (p_dst2 != nullptr) ? p_dst2[i] : 0ull;
@@ -4159,27 +4451,38 @@ __global__ void lookahead_match_kernel(
                 if (la_src[s] == want) { hit = s; break; }
             }
         }
+        unsigned long long final_ptr = 0ull;
         if (hit >= 0) {
             const unsigned long long la_ptr =
                 la_stage_base + (unsigned long long) hit * (unsigned long long) blob_bytes;
             ++hits;
             if (admit_dst == 0ull) {
-                p_ptr2[i] = la_ptr;
+                final_ptr = la_ptr;
             } else {
                 fetch_src_tmp[m] = la_ptr;
                 fetch_dst_tmp[m] = admit_dst;
-                p_ptr2[i] = admit_dst;
+                if (fetch_bytes_tmp != nullptr && p_bytes2 != nullptr) fetch_bytes_tmp[m] = p_bytes2[i];
+                final_ptr = admit_dst;
                 ++m;
                 ++d2d_admits;
             }
         } else {
             fetch_src_tmp[m] = want;
             fetch_dst_tmp[m] = admit_dst;
-            p_ptr2[i] = (admit_dst != 0ull)
+            if (fetch_bytes_tmp != nullptr && p_bytes2 != nullptr) fetch_bytes_tmp[m] = p_bytes2[i];
+            final_ptr = (admit_dst != 0ull)
                             ? admit_dst
                             : (stage_base + (unsigned long long) m * (unsigned long long) blob_bytes);
             ++m;
         }
+        p_ptr2[i] = final_ptr;
+        if (unify_ptr != nullptr) {
+            unify_ptr[n_hit + i] = final_ptr;
+            unify_start[n_hit + 1 + i] = unify_start2[i + 1];
+        }
+    }
+    if (unify_counts != nullptr && n2 > 0) {
+        unify_counts[0] = n_hit + n2;
     }
     *fetch_n_tmp = m;
     if (la_stats != nullptr) {
@@ -4196,7 +4499,9 @@ __global__ void __launch_bounds__(256) device_paged_plan_kernel(
     const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
     const unsigned long long* __restrict__ host_ptrs, int n_expert,
     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
-    int32_t* __restrict__ pl, long long capx, int staging_cap, uint32_t* skip, uint32_t ring) {
+    int32_t* __restrict__ pl, long long capx, int staging_cap, uint32_t* skip, uint32_t ring,
+    const uint8_t* __restrict__ expert_tier, const uint32_t* __restrict__ tier_bytes,
+    uint32_t* __restrict__ bytes2) {
     constexpr int NT = 256;
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
@@ -4307,6 +4612,9 @@ __global__ void __launch_bounds__(256) device_paged_plan_kernel(
         const int ent_start = hit_entries + (tot >> 16);
         ptr2[grp_idx] = hptr;
         start2[grp_idx] = ent_start;
+        if (bytes2 != nullptr && expert_tier != nullptr && tier_bytes != nullptr) {
+            bytes2[grp_idx] = tier_bytes[expert_tier[eid] & 3u];
+        }
     }
     if (tid < n) {
         const int fj_warp = first_j >> 5;
@@ -4416,19 +4724,22 @@ void lookahead_plan(const float* x, const void* w_router_next, int w_dtype, cons
                     const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert,
                     int k_eff, int cap, int pcie_num_hint, int min_votes,
                     float* la_logits, unsigned long long* la_src, int32_t* la_n,
-                    unsigned long long* la_stats, void* stream) {
+                    unsigned long long* la_stats, void* stream,
+                    const uint8_t* expert_tier_next, const uint32_t* tier_bytes_next,
+                    uint32_t* la_bytes, const int32_t* la_cap_dev) {
     if (n_expert <= 512 && la_logits != nullptr) {
         const int blocks = (n_expert + 7) / 8;
         const int g = blocks > 64 ? 64 : (blocks < 1 ? 1 : blocks);
         lookahead_gemv_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(
-            x, w_router_next, w_dtype, n_tok, n_embd, n_expert, la_logits);
+            x, w_router_next, w_dtype, n_tok, n_embd, n_expert, la_logits, la_cap_dev);
         lookahead_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
             la_logits, res_next, host_ptrs_next, n_tok, n_expert,
-            k_eff, cap, pcie_num_hint, min_votes, la_src, la_n, la_stats);
+            k_eff, cap, pcie_num_hint, min_votes, la_src, la_n, la_stats,
+            expert_tier_next, tier_bytes_next, la_bytes, la_cap_dev);
     } else {
         lookahead_plan_large_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
             x, w_router_next, w_dtype, res_next, host_ptrs_next, n_tok, n_embd, n_expert,
-            cap, la_src, la_n, la_stats);
+            cap, la_src, la_n, la_stats, expert_tier_next, tier_bytes_next, la_bytes);
     }
     check("lookahead_plan");
 }
@@ -4437,24 +4748,29 @@ void lookahead_match(unsigned long long* p_ptr2, const unsigned long long* p_dst
                      const unsigned long long* la_src, const int32_t* la_n, const uint8_t* la_stage,
                      uint8_t* stage, int64_t blob_bytes, int staging_cap, int la_cap,
                      unsigned long long* fetch_src_tmp, unsigned long long* fetch_dst_tmp,
-                     int32_t* fetch_n_tmp, unsigned long long* la_stats, void* stream) {
+                     int32_t* fetch_n_tmp, unsigned long long* la_stats, void* stream,
+                     const uint32_t* p_bytes2, uint32_t* fetch_bytes_tmp,
+                     unsigned long long* unify_ptr, int32_t* unify_start,
+                     int32_t* unify_counts, const int32_t* unify_start2) {
     lookahead_match_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
         p_ptr2, p_dst2, p_n2, la_src, la_n, (unsigned long long) la_stage, (unsigned long long) stage,
-        (long long) blob_bytes, staging_cap, la_cap, fetch_src_tmp, fetch_dst_tmp, fetch_n_tmp, la_stats);
+        (long long) blob_bytes, staging_cap, la_cap, fetch_src_tmp, fetch_dst_tmp, fetch_n_tmp, la_stats,
+        p_bytes2, fetch_bytes_tmp, unify_ptr, unify_start, unify_counts, unify_start2);
     check("lookahead_match");
 }
 
 void device_paged_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
                        const unsigned long long* host_ptrs_layer, int n_expert, const uint8_t* cache_base,
                        const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
-                       int staging_cap, uint32_t* skip, uint32_t ring, void* stream) {
+                       int staging_cap, uint32_t* skip, uint32_t ring, void* stream,
+                       const uint8_t* expert_tier, const uint32_t* tier_bytes, uint32_t* bytes2) {
     if (n_entries <= 0 || n_entries > 256) {
         std::fprintf(stderr, "device_paged_plan: %d entries out of range (1..256)\n", n_entries);
         std::exit(1);
     }
     device_paged_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         ids, n_entries, k, res_layer, host_ptrs_layer, n_expert, cache_base, slot_off, blob,
-        plan, capx, staging_cap, skip, ring);
+        plan, capx, staging_cap, skip, ring, expert_tier, tier_bytes, bytes2);
     check("device_paged_plan");
 }
 

@@ -7663,12 +7663,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (pm.ready()) {
                 auto t_cpu = [&](int p) -> double {
                     const int nc = nmiss - p;
-                    return nc > 0 ? (pm.a + pm.c * (double) nc + pm.d * (double) p) : pm.p0;
+                    const double p_exp = (std::max)(0.0, (double) p - pm.la_expected_free(p));
+                    return nc > 0 ? (pm.a + pm.c * (double) nc + pm.d * p_exp) : pm.p0;
                 };
                 auto t_pcie = [&](int p) -> double {
                     if (p == 0) return pm.g0;
-                    return pm.gpu_fit_pos ? (std::max)(pm.g0, pm.g1 + pm.g * (double) p)
-                                          : (pm.g0 + pm.g * (double) p);
+                    const double p_exp = (std::max)(0.0, (double) p - pm.la_expected_free(p));
+                    if (p_exp <= 1e-6) return pm.g0;
+                    return pm.gpu_fit_pos ? (std::max)(pm.g0, pm.g1 + pm.g * p_exp)
+                                          : (pm.g0 + pm.g * p_exp);
                 };
                 const double t_cpu_all = t_cpu(0);
                 const double t_pcie_1 = t_pcie(1);
@@ -7690,9 +7693,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (mk1 <= mk0 + 1e-3) p_star = 1;
                 }
                 m = p_star;
-                // Lightweight 1-in-64 probe so calibration stays fresh without stalling fast CPU pools.
+                // Lightweight 1-in-64 probe so calibration stays fresh without stalling fast CPU pools
+                // (faster 1-in-4 warmup while lookahead hit rate has < 16 observations).
                 if (m == 0) {
-                    if ((++pm.explore_zero & 63u) == 0) m = 1;
+                    const uint32_t mask = (pm.la_cap > 0 && pm.la_prev_checked < 16) ? 3u : 63u;
+                    if ((++pm.explore_zero & mask) == 0) m = 1;
                 } else if (m == nmiss) {
                     if ((++pm.explore & 63u) == 0) m = nmiss - 1;
                 } else if (!pm.gpu_fit_pos && m == 1 && (++pm.explore & 63u) == 0) {

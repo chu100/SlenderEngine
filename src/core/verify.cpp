@@ -774,12 +774,52 @@ bool all_hit_bypass_on() {
 #endif
 }
 
-// Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD, default 0 on CUDA): L->L+1 lookahead expert pre-copy into a
+// S04 (STRATA_MIXED_LOOKAHEAD, default 1 ON on CUDA, =0 disables mixed LUT, =2 also opts in to Mode-2 lookahead):
+// unlocks mixed-expert per-tier blob-byte LUT (d_expert_tier_ + d_tier_bytes_) for cross-layer lookahead and
+// zero-doorbell paging on mixed-expert packs (e.g. EXL3-16.5G). Speculative Mode-2 cross-layer prefetch itself
+// remains opt-in via SLENDER_EXPERT_LOOKAHEAD=1|2, STRATA_LOOKAHEAD_PRECOPY=1, or STRATA_MIXED_LOOKAHEAD=2
+// because linear L->L+1 router prediction only reaches ~10-17% precision on Qwen4 (net-negative on PCIe 4x8).
+int mixed_lookahead_mode() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mode = [] {
+        const char* v = slender::env_get("MIXED_LOOKAHEAD");
+        return (v == nullptr || v[0] == '\0') ? 1 : std::atoi(v);
+    }();
+    return mode;
+#endif
+}
+
+bool mixed_lookahead_on() {
+    return mixed_lookahead_mode() != 0;
+}
+
+// S04 (STRATA_UNIFIED_MOE_DISPATCH: -1=auto, 1=force ON, 0=OFF): appends PCIe-staged expert pointers directly onto
+// the routed VRAM hit list so ONE grouped MoE launch computes both VRAM hits and PCIe-landed experts (eliminating
+// 120 empty PCIe grouped + rebase + resident_hits_plan nodes per window). In auto mode, enables on non-sh9 layers
+// with inline Q8_0 shared expert (where run_sh_inline() hides 100% of m_flagA_ latency, e.g. EXL3-16.5G) when demand
+// PCIe is infrequent; otherwise preserves full VRAM-hit/PCIe overlap while fused fetch_blobs_narrow still eliminates
+// 40 rebase_ptrs nodes via last-block in-place rebase.
+int unified_moe_dispatch_mode() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mode = [] {
+        const char* v = slender::env_get("UNIFIED_MOE_DISPATCH");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    return mode;
+#endif
+}
+
+// Queue 9.2 + Wave 2D + S04 (SLENDER_EXPERT_LOOKAHEAD, default 0 opt-in): L->L+1 lookahead expert pre-copy into a
 // 2-buffer ping-pong VRAM staging region on `pcie_cs_`, matched by exact 64-bit UVA pointer equality.
 //   0 = off
 //   1 = post-MoE pre-attn (fork in pre(l) right after gr_read_group(0), overlap with layer l attention/GDN)
 //   2 = post-attn (fork in post(l) right after ev_pcie_join_, overlap with layer l combine + layer l+1 attention/GDN)
-// Falls back to legacy STRATA_LOOKAHEAD_PRECOPY (!= 0 -> mode 2).
+// Falls back to legacy STRATA_LOOKAHEAD_PRECOPY (!= 0 -> mode 2) or STRATA_MIXED_LOOKAHEAD=2.
 int expert_lookahead_mode() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return 0;
@@ -792,7 +832,7 @@ int expert_lookahead_mode() {
         if (const char* leg = std::getenv("STRATA_LOOKAHEAD_PRECOPY"); leg != nullptr && leg[0] != '\0') {
             return std::atoi(leg) != 0 ? 2 : 0;
         }
-        return 0;
+        return mixed_lookahead_mode() >= 2 ? 2 : 0;
     }();
     return mode;
 #endif
@@ -806,7 +846,7 @@ int expert_lookahead_cap() {
         if (const char* v = slender::env_get("EXPERT_LOOKAHEAD_CAP"); v != nullptr && v[0] != '\0') {
             return std::clamp(std::atoi(v), 1, 8);
         }
-        return 4;
+        return -1;   // auto-sized from PCIe link bandwidth & SM count
     }();
     return cap;
 #endif
@@ -1861,9 +1901,19 @@ void Verifier::ensure_lookahead_alloc() {
     la_cap_ = 0;
     const size_t max_blob = (size_t) strata::kernels::cpu::expert_layout().max_blob;
     if (max_blob == 0 || (max_blob % 16) != 0) return;
-    const int req_cap = expert_lookahead_cap();
-    const int try_caps[3] = {req_cap, 4, 2};
-    constexpr size_t kMinFreeAfter = 128ull << 20;
+    int req_cap = expert_lookahead_cap();
+    if (req_cap < 0) {
+        // S04: size lookahead capacity to PCIe link bandwidth (pcie_frac_hint_ >= 0.52 implies >= ~19-22+ GB/s PCIe 4x16)
+        // and SM count so prefetched blobs hide inside the ~130-160 us attention/GDN window:
+        //   - PCIe 4x8 14.4 GB/s / 36-SM 5060 Ti -> la_cap = 1 (1.7-2.0 MB in ~118-138 us)
+        //   - PCIe 4x16 >= 22 GB/s / 60-SM 4070 Ti -> la_cap = 2 (3.5 MB in ~137 us)
+        //   - PCIe 4x16/5x16 + >= 80 SMs -> la_cap = 3
+        if (pcie_frac_hint_ >= 0.52 && sm_count_ >= 80) req_cap = 3;
+        else if (pcie_frac_hint_ >= 0.52 && sm_count_ >= 48) req_cap = 2;
+        else req_cap = 1;
+    }
+    const int try_caps[3] = {req_cap, 2, 1};
+    constexpr size_t kMinFreeAfter = 64ull << 20;
     int last_tried = -1;
     for (int tc : try_caps) {
         if (tc <= 0 || tc > req_cap || tc == last_tried) continue;
@@ -1879,13 +1929,17 @@ void Verifier::ensure_lookahead_alloc() {
         auto carve_meta = [&](Bump& b) {
             la_src_[0] = b.take<unsigned long long>((uint64_t) tc);
             la_src_[1] = b.take<unsigned long long>((uint64_t) tc);
+            la_bytes_[0] = b.take<uint32_t>((uint64_t) tc);
+            la_bytes_[1] = b.take<uint32_t>((uint64_t) tc);
             la_n_[0] = b.take<int32_t>(4);
             la_n_[1] = b.take<int32_t>(4);
             fetch_src_tmp_ = b.take<unsigned long long>((uint64_t) staging_blobs_);
             fetch_dst_tmp_ = b.take<unsigned long long>((uint64_t) staging_blobs_);
+            fetch_bytes_tmp_ = b.take<uint32_t>((uint64_t) staging_blobs_);
             fetch_n_tmp_ = b.take<int32_t>(4);
             la_logits_ = b.take<float>(8u * 512u);
             la_stats_ = b.take<unsigned long long>(4);
+            d_la_cap_ = b.take<int32_t>(4);
         };
         carve_meta(mb);
         bool ok = cudaMalloc((void**) &la_stage_[0], buf_bytes) == cudaSuccess &&
@@ -1905,18 +1959,32 @@ void Verifier::ensure_lookahead_alloc() {
             for (uint8_t*& p : la_stage_) { if (p) { cudaFree(p); p = nullptr; } }
             if (la_meta_) { cudaFree(la_meta_); la_meta_ = nullptr; }
             la_src_[0] = la_src_[1] = nullptr;
+            la_bytes_[0] = la_bytes_[1] = nullptr;
             la_n_[0] = la_n_[1] = nullptr;
             fetch_src_tmp_ = nullptr;
             fetch_dst_tmp_ = nullptr;
+            fetch_bytes_tmp_ = nullptr;
             fetch_n_tmp_ = nullptr;
             la_logits_ = nullptr;
             la_stats_ = nullptr;
+            d_la_cap_ = nullptr;
+            la_cap_cached_ = -1;
             continue;
         }
         Bump real_mb;
         real_mb.base = (uint8_t*) la_meta_;
         carve_meta(real_mb);
         la_cap_ = tc;
+        if (d_la_cap_ != nullptr) {
+            const int init_mm = (pcie_frac_hint_ >= 0.52) ? 1 : 2;
+            const int init_kv = (pcie_frac_hint_ >= 0.52) ? 6 : 4;
+            const int32_t init_packed = (init_kv << 16) | (init_mm << 8) | la_cap_;
+            if (cudaMemcpy(d_la_cap_, &init_packed, sizeof(init_packed), cudaMemcpyHostToDevice) == cudaSuccess) {
+                la_cap_cached_ = init_packed;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         la_ready_ = true;
         std::fprintf(stderr, "strata verify: lookahead pre-copy staging allocated (mode=%d, 2 x %d blobs, %.1f MiB)\n",
                      expert_lookahead_mode(), la_cap_, (double) (2 * buf_bytes) / 1048576.0);
@@ -2432,6 +2500,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             d_expert_tier_ = (lay_m.mixed_experts && !lay_m.expert_class.empty())
                                  ? b.take<uint8_t>((uint64_t) lay_m.expert_class.size())
                                  : nullptr;
+            d_tier_bytes_ = (lay_m.mixed_experts && g.n_layers > 0)
+                                ? b.take<uint32_t>((uint64_t) g.n_layers * (uint64_t) strata::kernels::cpu::kMaxExpertTiers)
+                                : nullptr;
             mixed_bucket_scratch_ = lay_m.mixed_experts
                                         ? b.take<uint8_t>(strata::kernels::native_expert_mixed_bucket_bytes(
                                               (int64_t) (T * K), (int64_t) (T * K)))
@@ -2443,6 +2514,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
+        pcie_done_cnt_ = b.take<uint32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
     };
@@ -2530,6 +2602,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (lay_m.mixed_experts && d_expert_tier_ != nullptr && !lay_m.expert_class.empty()) {
             if (cudaMemcpy(d_expert_tier_, lay_m.expert_class.data(), lay_m.expert_class.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "verify: the mixed expert tier table could not be uploaded";
+                return false;
+            }
+        }
+        if (lay_m.mixed_experts && d_tier_bytes_ != nullptr && g.n_layers > 0) {
+            constexpr int kTiers = strata::kernels::cpu::kMaxExpertTiers;
+            std::vector<uint32_t> tb_h((size_t) g.n_layers * (size_t) kTiers, 0u);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int ti = 0; ti < kTiers; ++ti) {
+                    tb_h[(size_t) l * (size_t) kTiers + (size_t) ti] =
+                        (uint32_t) lay_m.tier_format(l, ti).bytes;
+                }
+            }
+            if (cudaMemcpy(d_tier_bytes_, tb_h.data(), tb_h.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "verify: the mixed expert tier-bytes LUT could not be uploaded";
                 return false;
             }
         }
@@ -2653,11 +2739,25 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: event create failed";
         return false;
     }
-    // Queue 9 (Items 9.1 / 9.2): SM count + non-blocking PCIe overlap side-stream and fork/join/lookahead events.
+    // Queue 9 (Items 9.1 / 9.2): SM count + arch CC + non-blocking PCIe overlap side-stream and fork/join/lookahead events.
     if (cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, device_) != cudaSuccess || sm_count_ <= 0) {
         (void) cudaGetLastError();
         sm_count_ = 32;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess) {
+            cc_major_ = strata::cc_major_of(maj);
+            cc_minor_ = strata::cc_minor_of(mnr);
+        } else {
+            (void) cudaGetLastError();
+            cc_major_ = 0;
+            cc_minor_ = 0;
+        }
+    }
+#endif
     if ((gprio ? make_stream(&pcie_cs_, gp_hi) : cudaStreamCreateWithFlags(&pcie_cs_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pcie_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pcie_join_, cudaEventDisableTiming) != cudaSuccess ||
@@ -2885,16 +2985,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool dres_coherent = hits_.d_res != nullptr && hits_.cache_base != nullptr && hits_.blob > 0 &&
                                !always_publish_ && adapt_gate_ == nullptr && !foresight_slots_on() &&
                                !adapt_evict_sync_disabled() && slot_off_ready;
-    const int narrow_blocks = std::clamp(sm_count_ > 0 ? sm_count_ / 4 : 16, 8, 16);
-    const int la_blocks = std::clamp(sm_count_ > 0 ? sm_count_ / 8 : 4, 4, 8);
+    // S04: arch-specific narrow_blocks (6 on sm_120 36-SM 5060 Ti, 8 on sm_89 60-SM 4070 Ti, sm_count/8 elsewhere)
+    // and ultra-light la_blocks (2 on sm_120 -> 94.5% SMs free for attn, 4 on sm_89 -> 93.3% SMs free).
+    const int narrow_blocks = (cc_major_ == 12 && sm_count_ > 0 && sm_count_ <= 48)
+                                  ? 6
+                                  : ((cc_major_ == 8 && cc_minor_ == 9 && sm_count_ > 0 && sm_count_ <= 72)
+                                         ? 8
+                                         : std::clamp(sm_count_ > 0 ? sm_count_ / 8 : 8, 6, 16));
+    const int la_blocks = (cc_major_ == 12 && sm_count_ > 0 && sm_count_ <= 48)
+                              ? 2
+                              : std::clamp(sm_count_ > 0 ? sm_count_ / 12 : 4, 2, 6);
     const int la_mode = expert_lookahead_mode();
     const int la_min_votes = expert_lookahead_min_votes();
     const int la_pcie_hint = pcie_frac_hint_ > 0.0
                                  ? (std::max)(1, (std::min)(256, (int) (pcie_frac_hint_ * 256.0 + 0.5)))
                                  : 128;
-    unsigned long long* const la_stats_ptr = expert_lookahead_stats() ? la_stats_ : nullptr;
+    unsigned long long* const la_stats_ptr = (expert_lookahead_stats() || bal_ != nullptr) ? la_stats_ : nullptr;
     const int zd_env = zero_doorbell_mode();
-    const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && !lay_win.mixed_experts && dres_coherent &&
+    const bool mixed_lut_ready = !lay_win.mixed_experts ||
+                                 (mixed_lookahead_on() && d_expert_tier_ != nullptr && d_tier_bytes_ != nullptr &&
+                                  bytes2_off_ > 0);
+    const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && mixed_lut_ready && dres_coherent &&
                              d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
                              staging_ != nullptr && sink_.pcie_mode == 2 && !ar_on() && !p2p_ar && !p2p_partial && !remote_opt_ && !prof_on_ &&
                              !device_plan_ && !batch_rec_ && G == 1 && skip_ != nullptr &&
@@ -2962,7 +3073,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() && !p2p_ar &&
                               (!gpu_hit_plan || la_mode != 0) &&
                               pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
-    const bool lookahead_on = la_mode != 0 && !lay_win.mixed_experts && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
+    const bool mixed_la_ready = !lay_win.mixed_experts ||
+                                (mixed_lut_ready && la_bytes_[0] != nullptr && la_bytes_[1] != nullptr &&
+                                 fetch_bytes_tmp_ != nullptr);
+    const bool lookahead_on = la_mode != 0 && mixed_la_ready && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
                               la_ready_ && la_cap_ > 0 &&
                               d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
                               (pcie_frac_hint_ > 0.0 || bal_ != nullptr) &&
@@ -2973,6 +3087,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               lay_win.max_blob > 0;
     if (gpu_hit_plan || gpu_hit_overlap) gpu_hit_plan_used_ = true;
     if (zero_doorbell) zero_doorbell_used_ = true;
+    if (lookahead_on) {
+        lookahead_used_ = true;
+        if (bal_ != nullptr) bal_->set_lookahead_cap(la_cap_);
+    } else if (bal_ != nullptr && !lookahead_used_) {
+        bal_->set_lookahead_cap(0);
+    }
     bool la_pending = false;
     int la_buf = 0;
     (void) narrow_blocks; (void) la_blocks; (void) la_mode; (void) la_min_votes; (void) la_pcie_hint;
@@ -2996,13 +3116,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_la_fork_, cs);
                 cudaStreamWaitEvent(pcie_cs_, ev_la_fork_, 0);
             }
+            const bool mixed_l = lay_win.mixed_experts && d_expert_tier_ != nullptr && d_tier_bytes_ != nullptr &&
+                                 la_bytes_[nb] != nullptr;
+            const uint8_t* tier_tgt = mixed_l ? (d_expert_tier_ + (size_t) target_l * (size_t) g.n_expert) : nullptr;
+            const uint32_t* tbytes_tgt =
+                mixed_l ? (d_tier_bytes_ + (size_t) target_l * (size_t) strata::kernels::cpu::kMaxExpertTiers) : nullptr;
+            uint32_t* la_b_tgt = mixed_l ? la_bytes_[nb] : nullptr;
             lookahead_plan(mixed_ + tb_cur * N, wr_tgt->data, w_dtype,
                            hits_.d_res + target_l * g.n_expert,
                            d_host_ptrs_ + target_l * g.n_expert,
                            n_cur, (int) N, (int) NE, (int) K, la_cap_, la_pcie_hint, la_min_votes,
-                           la_logits_, la_src_[nb], la_n_[nb], la_stats_ptr, pcie_cs_);
+                           la_logits_, la_src_[nb], la_n_[nb], la_stats_ptr, pcie_cs_,
+                           tier_tgt, tbytes_tgt, la_b_tgt, d_la_cap_);
             cudaEventRecord(ev_la_plan_done_, pcie_cs_);
-            fetch_blobs_narrow(la_src_[nb], la_n_[nb], la_stage_[nb], bb_tgt, la_cap_, la_blocks, pcie_cs_);
+            fetch_blobs_narrow(la_src_[nb], la_n_[nb], la_stage_[nb], bb_tgt, la_cap_, la_blocks, pcie_cs_,
+                               nullptr, la_b_tgt);
             note_prio_tail(pcie_cs_, +1);
             cudaEventRecord(ev_la_done_[nb], pcie_cs_);
             la_pending = true;
@@ -4785,10 +4913,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
             const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
             const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
+            int32_t* zd_pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+            const bool zd_mixed = lay_win.mixed_experts && d_expert_tier_ != nullptr && d_tier_bytes_ != nullptr &&
+                                  bytes2_off_ > 0;
             device_paged_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
                               d_host_ptrs_ + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_,
-                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
-                              (long long) max_t_ * K, (int) per, skip_ + grp, ring, cs);
+                              (long long) hits_.blob, zd_pl, (long long) max_t_ * K, (int) per, skip_ + grp, ring, cs,
+                              zd_mixed ? (d_expert_tier_ + (size_t) l * (size_t) g.n_expert) : nullptr,
+                              zd_mixed ? (d_tier_bytes_ + (size_t) l * (size_t) strata::kernels::cpu::kMaxExpertTiers)
+                                       : nullptr,
+                              zd_mixed ? (uint32_t*) (zd_pl + bytes2_off_) : nullptr);
             doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
                                   m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, m_gpu_handled_, ring, cs);
 #endif
@@ -5074,6 +5208,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                            bool vram, cudaStream_t gcs = nullptr) {
             grouped_with(gp, gs, gn, p_dst, p_tok, gy, dst_buf, vram, gcs);
         };
+#if STRATA_EXPERT_NIBBLE_BUILT
+        const bool nibble_l = lay.native && strata::core::nibble::layer(l).on;
+#else
+        const bool nibble_l = false;
+#endif
+        const int umd_mode = unified_moe_dispatch_mode();
+        const bool heavy_demand_pcie =
+            (bal_ == nullptr && pcie_frac_hint_ >= 0.45) ||
+            (pcie_frac_hint_ >= 0.52 && hits_.n_slots > 0 &&
+             hits_.n_slots * 2 < g.n_layers * g.n_expert);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // S04: When sh_inline is active and sh9 is NOT active (e.g. EXL3-16.5G), run_sh_inline() (~25 us) runs on cs_
+        // BEFORE ev_pcie_join_, hiding 100% of the ~14 us host doorbell m_flagA_ latency while unified_moe eliminates
+        // 120 empty PCIe grouped + rebase + resident_hits_plan nodes! When sh9 IS active (UD-Q4_K_M) or under heavy
+        // demand PCIe, keeping VRAM hits overlapped on h_ptr avoids exposing m_flagA_/PCIe stall while fused
+        // fetch_blobs_narrow/lookahead still eliminates 40-80 rebase_ptrs / lookahead_match nodes via last-block rebase!
+        const bool uni_hidden_sh = !sh9_[grp].active && sh9_[grp].inline_q8;
+#else
+        const bool uni_hidden_sh = false;
+#endif
+        const bool auto_uni = !heavy_demand_pcie && uni_hidden_sh;
+        const bool unified_moe = (umd_mode == 1 || (umd_mode < 0 && auto_uni)) &&
+                                 gpu_hit_overlap && !nibble_l &&
+                                 !prof_on_ && !remote_opt_ && !device_plan_ && !ar_on();
 #if !defined(STRATA_GPU_METAL)
         const unsigned long long* p_dst2 = (adapt_fetch_ && G == 1)
                                                ? (const unsigned long long*) (pl + dst2_off_)
@@ -5081,6 +5239,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const uint32_t* p_bytes2 = (lay.mixed_experts && bytes2_off_ > 0)
                                        ? (const uint32_t*) (pl + bytes2_off_)
                                        : nullptr;
+        uint32_t* const la_fetch_bytes = (p_bytes2 != nullptr && fetch_bytes_tmp_ != nullptr) ? fetch_bytes_tmp_ : nullptr;
         auto launch_pcie_overlap = [&](const unsigned long long* dst2) {
             const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -5092,8 +5251,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaStreamWaitEvent(pcie_cs_, ev_la_done_[la_buf], 0);
                 lookahead_match(const_cast<unsigned long long*>(p_ptr2), dst2, p_counts + 2, la_src_[la_buf], la_n_[la_buf],
                                 la_stage_[la_buf], stage, bb, (int) per, la_cap_,
-                                fetch_src_tmp_, fetch_dst_tmp_, fetch_n_tmp_, la_stats_ptr, pcie_cs_);
-                fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_, fetch_dst_tmp_);
+                                fetch_src_tmp_, fetch_dst_tmp_, fetch_n_tmp_, la_stats_ptr, pcie_cs_,
+                                p_bytes2, la_fetch_bytes);
+                fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_,
+                                   fetch_dst_tmp_, la_fetch_bytes);
                 la_pending = false;
             } else {
                 fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, dst2, p_bytes2);
@@ -5235,7 +5396,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // are published before fetch_blobs reads mapped host memory, so wait_flag_ge_or(m_flagB_) is redundant.
                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, nullptr);
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, nullptr, p_bytes2);
                 rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, nullptr);
             }
             stamp(l, 21, grp);
@@ -5268,6 +5429,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const int64_t bb = (int64_t) lay.blob_bytes(l);
+                unsigned long long* const u_ptr = unified_moe ? const_cast<unsigned long long*>(p_ptr) : nullptr;
+                int32_t* const u_start = unified_moe ? const_cast<int32_t*>(p_start) : nullptr;
+                int32_t* const u_counts = unified_moe ? const_cast<int32_t*>(p_counts) : nullptr;
+                const int32_t* const u_start2 = unified_moe ? p_start2 : nullptr;
+                unsigned long long* const rb_ptr = unified_moe ? nullptr : const_cast<unsigned long long*>(p_ptr2);
+                uint32_t* const rb_cnt = unified_moe ? nullptr : pcie_done_cnt_;
                 note_prio_fork(cs);
                 cudaEventRecord(ev_pcie_fork_, cs);
                 cudaStreamWaitEvent(pcie_cs_, ev_pcie_fork_, 0);
@@ -5286,8 +5453,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const cudaError_t qe = cudaStreamGetCaptureInfo_v2(pcie_cs_, &cst, nullptr, &cap_graph_pcie, nullptr, nullptr);
 #endif
                     if (qe == cudaSuccess && cst == cudaStreamCaptureStatusActive && cap_graph_pcie != nullptr) {
-                        if (cudaGraphConditionalHandleCreate(&h_pcie_fetch, cap_graph_pcie, 0, cudaGraphCondAssignDefault) == cudaSuccess &&
-                            cudaGraphConditionalHandleCreate(&h_pcie_run_grp, cap_graph_pcie, 0, cudaGraphCondAssignDefault) == cudaSuccess) {
+                        if (unified_moe) {
+                            if (cudaGraphConditionalHandleCreate(&h_pcie_fetch, cap_graph_pcie, 0, cudaGraphCondAssignDefault) == cudaSuccess) {
+                                cond_pcie_here = true;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        } else if (cudaGraphConditionalHandleCreate(&h_pcie_fetch, cap_graph_pcie, 0, cudaGraphCondAssignDefault) == cudaSuccess &&
+                                   cudaGraphConditionalHandleCreate(&h_pcie_run_grp, cap_graph_pcie, 0, cudaGraphCondAssignDefault) == cudaSuccess) {
                             cond_pcie_here = true;
                             cond_pcie_run_active = true;
                         } else {
@@ -5302,19 +5475,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const uint32_t* skip_ptr = hit_bypass_ready_[grp] ? (skip_ + grp) : nullptr;
                     wait_copy_i32_unless_cond(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_,
                                               skip_ptr, t_out, (unsigned long long) h_pcie_fetch,
-                                              (unsigned long long) h_pcie_run_grp, pcie_cs_);
+                                              unified_moe ? 0ull : (unsigned long long) h_pcie_run_grp, pcie_cs_);
                     if (la_pending) cudaStreamWaitEvent(pcie_cs_, ev_la_done_[la_buf], 0);
                     if (!add_cond_if(pcie_cs_, p06_st->cond_pcie_cs, h_pcie_fetch, [&](cudaStream_t bs) {
                             if (la_pending) {
-                                lookahead_match(const_cast<unsigned long long*>(p_ptr2), p_dst2, p_counts + 2,
-                                                la_src_[la_buf], la_n_[la_buf], la_stage_[la_buf], stage, bb, (int) per,
-                                                la_cap_, fetch_src_tmp_, fetch_dst_tmp_, fetch_n_tmp_, la_stats_ptr, bs);
-                                fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, bs,
-                                                   fetch_dst_tmp_);
+                                fetch_blobs_lookahead_unified(p_ptr2, p_dst2, p_counts + 2,
+                                                              la_src_[la_buf], la_n_[la_buf], la_stage_[la_buf],
+                                                              stage, bb, (int) per, la_cap_, narrow_blocks,
+                                                              p_bytes2, la_stats_ptr, u_ptr, u_start, u_counts,
+                                                              u_start2, d_la_cap_, bs, rb_ptr, rb_cnt);
                             } else {
-                                fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, bs, p_dst2,
-                                                   p_bytes2);
-                                rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, bs, p_dst2);
+                                fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, bs,
+                                                   p_dst2, p_bytes2, u_ptr, u_start, u_counts, u_start2,
+                                                   rb_ptr, rb_cnt);
                             }
                         }))
                         return false;
@@ -5338,14 +5511,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     if (la_pending) {
                         cudaStreamWaitEvent(pcie_cs_, ev_la_done_[la_buf], 0);
-                        lookahead_match(const_cast<unsigned long long*>(p_ptr2), p_dst2, p_counts + 2, la_src_[la_buf], la_n_[la_buf],
-                                        la_stage_[la_buf], stage, bb, (int) per, la_cap_,
-                                        fetch_src_tmp_, fetch_dst_tmp_, fetch_n_tmp_, la_stats_ptr, pcie_cs_);
-                        fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_, fetch_dst_tmp_);
+                        fetch_blobs_lookahead_unified(p_ptr2, p_dst2, p_counts + 2,
+                                                      la_src_[la_buf], la_n_[la_buf], la_stage_[la_buf],
+                                                      stage, bb, (int) per, la_cap_, narrow_blocks,
+                                                      p_bytes2, la_stats_ptr, u_ptr, u_start, u_counts,
+                                                      u_start2, d_la_cap_, pcie_cs_, rb_ptr, rb_cnt);
                         la_pending = false;
                     } else {
-                        fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, p_dst2, p_bytes2);
-                        rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, pcie_cs_, p_dst2);
+                        fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_,
+                                           p_dst2, p_bytes2, u_ptr, u_start, u_counts, u_start2,
+                                           rb_ptr, rb_cnt);
                     }
                 }
                 note_prio_tail(pcie_cs_, +1);
@@ -5354,40 +5529,75 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     launch_lookahead(l + 1, (int) (l & 1), n, tb, /*need_fork=*/false);
                 }
 
-                int32_t* hpl = hit_pl_ + (size_t) grp * (size_t) (plan_i32_ + 16);
-                const int32_t* h_counts = hpl;
-                const int32_t* h_start = hpl + 4;
-                const int32_t* h_dst = h_start + capx + 1;
-                const int32_t* h_tok = h_dst + capx;
-                const unsigned long long* h_ptr = (const unsigned long long*) (hpl + ptr_off);
-                stamp(l, 19, grp);
-                if (!hit_pl_ready_[grp])
-                    resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob, hpl, capx, cs);
+                if (unified_moe) {
+                    // S04: Unified Routed+PCIe MoE dispatch — overlap inline Q8_0 shared expert (when active) with
+                    // pcie_cs_ plan copy/match, then join ev_pcie_join_ and compute ALL VRAM hits + PCIe-landed
+                    // experts in ONE single grouped dispatch (eliminating 40-80 empty PCIe grouped nodes per window).
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (sh9_[grp].active) {
-                    bool sh9_ran = false;
-                    if (lay.native) {
-                        const auto& f = lay.fmt[(size_t) l];
-                        NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-                        sh9_ran = native_expert_grouped_sh9(L, h_ptr, h_start, h_counts, h_dst, h_tok, cap, cap,
-                                                            nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out,
-                                                            sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
-                                                            xq_, shared_ + tb * N, n, cs);
+                    if (!sh9_[grp].active && sh9_[grp].inline_q8) {
+                        if (!run_sh_inline()) return false;
                     }
-                    if (!sh9_ran) {
-                        err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
-                        return false;
-                    }
-                } else {
-                    if (!run_sh_inline()) return false;
-                    grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
-                }
-#else
-                grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
 #endif
-                stamp(l, 20, grp);
-                cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+                    cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+                    stamp(l, 19, grp);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (sh9_[grp].active) {
+                        bool sh9_ran = false;
+                        if (lay.native) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                            sh9_ran = native_expert_grouped_sh9(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap,
+                                                                nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out,
+                                                                sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                                xq_, shared_ + tb * N, n, cs);
+                        }
+                        if (!sh9_ran) {
+                            err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                            return false;
+                        }
+                    } else {
+                        grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                    }
+#else
+                    grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+#endif
+                    stamp(l, 20, grp);
+                } else {
+                    int32_t* hpl = hit_pl_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    const int32_t* h_counts = hpl;
+                    const int32_t* h_start = hpl + 4;
+                    const int32_t* h_dst = h_start + capx + 1;
+                    const int32_t* h_tok = h_dst + capx;
+                    const unsigned long long* h_ptr = (const unsigned long long*) (hpl + ptr_off);
+                    stamp(l, 19, grp);
+                    if (!hit_pl_ready_[grp])
+                        resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                           hits_.cache_base, slot_off_d_, (long long) hits_.blob, hpl, capx, cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (sh9_[grp].active) {
+                        bool sh9_ran = false;
+                        if (lay.native) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                            sh9_ran = native_expert_grouped_sh9(L, h_ptr, h_start, h_counts, h_dst, h_tok, cap, cap,
+                                                                nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out,
+                                                                sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                                xq_, shared_ + tb * N, n, cs);
+                        }
+                        if (!sh9_ran) {
+                            err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                            return false;
+                        }
+                    } else {
+                        if (!run_sh_inline()) return false;
+                        grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
+                    }
+#else
+                    grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
+#endif
+                    stamp(l, 20, grp);
+                    cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+                }
             } else
 #endif
             {
@@ -5492,19 +5702,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
             stamp(l, 21, grp);
-            // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is pcie_gy (8 when staging_blobs_ >= 8, else 4) block rows striding over the groups
-            const int64_t pcie_gy = staging_blobs_ >= 8 ? kPcieGroupRowsWide : kPcieGroupRows;
+            if (!unified_moe) {
+                // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
+                // pcie_frac 0), so its launch is pcie_gy (8 when staging_blobs_ >= 8, else 4) block rows striding over the groups
+                const int64_t pcie_gy = staging_blobs_ >= 8 ? kPcieGroupRowsWide : kPcieGroupRows;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-            if (cond_pcie_run_active) {
-                VerifierP06State* p06_st = p06_get(this);
-                if (!add_cond_if(cs, p06_st->cond_cs, h_pcie_run_grp, [&](cudaStream_t bs) {
-                        grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false, bs);
-                    }))
-                    return false;
-            } else
+                if (cond_pcie_run_active) {
+                    VerifierP06State* p06_st = p06_get(this);
+                    if (!add_cond_if(cs, p06_st->cond_cs, h_pcie_run_grp, [&](cudaStream_t bs) {
+                            grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false, bs);
+                        }))
+                        return false;
+                } else
 #endif
-            grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false);
+                grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false);
+            }
             stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -7267,6 +7479,52 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 void Verifier::pcie_balance_window(int64_t steps, int G) {
     const volatile unsigned long long* st = h_bal_;
     PcieModel& M = *bal_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (lookahead_used_ && la_ready_ && la_stats_ != nullptr) {
+        int win_pcie = 0;
+        for (int64_t k = 0; k < steps; ++k) {
+            const size_t i = (size_t) ((k / G) * 2 + k % G);
+            if (bal_ok_[i]) win_pcie += bal_np_[i];
+        }
+        M.la_pcie_ema = (la_sync_counter_ == 0) ? (double) win_pcie : (0.80 * M.la_pcie_ema + 0.20 * (double) win_pcie);
+        if (la_sync_counter_ < 8 || (la_sync_counter_ & 3) == 0) {
+            unsigned long long lst[4] = {};
+            if (cudaMemcpy(lst, la_stats_, sizeof(lst), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                M.update_lookahead(la_cap_, lst[0], lst[1], lst[2]);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (d_la_cap_ != nullptr) {
+            // S04 self-protecting dynamic lookahead gate (stored in L2-cached VRAM d_la_cap_ so
+            // lookahead_gemv_kernel / lookahead_plan_kernel exit in 0.03 us with zero PCIe read traffic!):
+            //   1. Pause lookahead (0 PCIe/GDDR7 reads) when PcieModel rarely dispatches PCIe experts
+            //      (< 2.5/window), OR when observed precision after >= 24 precopies falls below the
+            //      link's break-even threshold (30% on PCIe 4x8, 15% on PCIe 4x16) so we never flood PCIe!
+            //   2. Engage immediately when PCIe is active and precision pays off (or user forced LA_CAP).
+            const bool user_forced = (expert_lookahead_cap() > 0);
+            const double min_prec = (pcie_frac_hint_ >= 0.52) ? 0.15 : 0.30;
+            const bool prec_ok = (M.la_prev_precopied < 24ull) ||
+                                 ((double) M.la_prev_hits >= min_prec * (double) M.la_prev_precopied);
+            const bool pcie_active = user_forced || (((win_pcie >= 3) || (M.la_pcie_ema >= 2.5)) && prec_ok);
+            int32_t dyn_packed = 0;
+            if (pcie_active) {
+                const int min_miss = (pcie_frac_hint_ >= 0.52 || M.la_pcie_ema >= 12.0) ? 1 : 2;
+                const int k_vote = (pcie_frac_hint_ >= 0.52) ? 6 : 4;
+                dyn_packed = (k_vote << 16) | (min_miss << 8) | la_cap_;
+            }
+            if (dyn_packed != la_cap_cached_) {
+                if (cudaMemcpy(d_la_cap_, &dyn_packed, sizeof(dyn_packed), cudaMemcpyHostToDevice) == cudaSuccess) {
+                    la_cap_cached_ = dyn_packed;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            M.set_lookahead_cap(pcie_active ? la_cap_ : 0);
+        }
+    }
+    ++la_sync_counter_;
+#endif
     for (int64_t k = 0; k < steps; ++k) {
         const size_t i = (size_t) ((k / G) * 2 + k % G);
         if (!bal_ok_[i]) continue;

@@ -482,6 +482,39 @@ struct PcieModel {
     uint32_t explore = 0;
     uint32_t explore_all = 0;
     uint32_t explore_zero = 0;
+    // S04: cross-layer lookahead overlap accounting (lookahead-landed experts count as 0 us exposed PCIe stall).
+    int la_cap = 0;                 ///< active lookahead pre-copy capacity per layer (0 = off)
+    double la_hit_rate = 0.0;       ///< EMA of observed fraction of lookahead-covered PCIe misses that hit (0..1)
+    double la_pcie_ema = 0.0;       ///< EMA of total PCIe experts dispatched per window (for dynamic lookahead gate)
+    uint64_t la_prev_hits = 0;      ///< previous cumulative lookahead hits (for window delta)
+    uint64_t la_prev_checked = 0;   ///< previous cumulative actual_pcie checked (for window delta)
+    uint64_t la_prev_precopied = 0; ///< previous cumulative precopied count
+    double la_expected_free(int p) const {
+        if (la_cap <= 0 || p <= 0 || la_hit_rate <= 0.0) return 0.0;
+        return (double) ((std::min)(p, la_cap)) * la_hit_rate;
+    }
+    void set_lookahead_cap(int cap) {
+        la_cap = cap > 0 ? cap : 0;
+        if (la_cap <= 0) {
+            la_hit_rate = 0.0;
+        } else if (la_prev_checked == 0 && la_hit_rate <= 0.0) {
+            la_hit_rate = 0.50;
+        }
+    }
+    void update_lookahead(int cap, uint64_t precopied, uint64_t hits, uint64_t checked) {
+        la_cap = cap > 0 ? cap : 0;
+        if (la_cap <= 0) {
+            la_hit_rate = 0.0;
+        } else if (checked > la_prev_checked) {
+            const uint64_t dh = hits >= la_prev_hits ? (hits - la_prev_hits) : 0ull;
+            const uint64_t dc = checked - la_prev_checked;
+            const double obs = std::clamp((double) dh / (double) dc, 0.0, 1.0);
+            la_hit_rate = (la_prev_checked == 0) ? obs : (0.85 * la_hit_rate + 0.15 * obs);
+        }
+        la_prev_precopied = precopied;
+        la_prev_hits = hits;
+        la_prev_checked = checked;
+    }
     static void mean(double& v, int& n, double x) {   // the first 16 evenly, then 1/20 each
         if (n < 16) v += (x - v) / ++n;
         else v += 0.05 * (x - v);
@@ -490,6 +523,7 @@ struct PcieModel {
     void sample(int n_c, int n_p, double p, double gpu) {
         constexpr double lam = 0.995;   // ~200 layers' memory: a few windows
         if (p < 0.0 || p > 25.0 || gpu < 0.0 || gpu > 25.0) return;   // ignore OS preemption / page-fault stalls
+        const double np_exp = (std::max)(0.0, (double) n_p - la_expected_free(n_p));
         if (n_c == 0) {
             mean(p0, np0, p);
             // Keep stale CPU normal equations gently decaying while n_c == 0 so a transient spike cannot lock out CPU forever.
@@ -503,18 +537,18 @@ struct PcieModel {
         } else {
             double p_use = p;
             if (ncpu >= 8) {
-                const double pred = a + c * (double) n_c + d * (double) n_p;
+                const double pred = a + c * (double) n_c + d * np_exp;
                 const double cap = (std::max)(2.0, 5.0 * pred);
                 if (p_use > cap) p_use = cap;
             }
-            const double x[3] = {1.0, (double) n_c, (double) n_p};
+            const double x[3] = {1.0, (double) n_c, np_exp};
             for (int i = 0; i < 3; ++i) {
                 B[i] = lam * B[i] + x[i] * p_use;
                 for (int j = 0; j < 3; ++j) A[i][j] = lam * A[i][j] + x[i] * x[j];
             }
             ++ncpu;
         }
-        const double y[2] = {1.0, (double) n_p};
+        const double y[2] = {1.0, np_exp};
         for (int i = 0; i < 2; ++i) {
             D[i] = lam * D[i] + y[i] * gpu;
             for (int j = 0; j < 2; ++j) C[i][j] = lam * C[i][j] + y[i] * y[j];
@@ -598,7 +632,9 @@ struct PcieModel {
             int m = fixed;
             if (ready()) {
                 const double t0 = (std::max)(g0, a + c);
-                const double gpu1 = gpu_fit_pos ? (std::max)(g0, g1 + g) : g0 + g;
+                const double p1_exp = (std::max)(0.0, 1.0 - la_expected_free(1));
+                const double gpu1 = (p1_exp <= 1e-6) ? g0
+                                                     : (gpu_fit_pos ? (std::max)(g0, g1 + g * p1_exp) : g0 + g * p1_exp);
                 const double t1 = (std::max)(gpu1, p0);
                 // Favor PCIe on ties (e.g. 1 PCIe miss hides behind VRAM hits `g0`, avoiding CPU wakeup and
                 // enabling the `all_gpu_pcie` fast path), and within a small 5% + 10 us margin when ADAPT_FETCH
@@ -628,8 +664,11 @@ struct PcieModel {
         if (ready()) {
             double best = 1e300;
             for (int k = k0; k <= nmiss; ++k) {
-                const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k : p0;
-                const double gpu = k == 0 ? g0 : (gpu_fit_pos ? (std::max)(g0, g1 + g * k) : g0 + g * k);
+                const double k_exp = (std::max)(0.0, (double) k - la_expected_free(k));
+                const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k_exp : p0;
+                const double gpu = (k == 0 || k_exp <= 1e-6)
+                                       ? g0
+                                       : (gpu_fit_pos ? (std::max)(g0, g1 + g * k_exp) : g0 + g * k_exp);
                 const double t = (std::max)(gpu, cpu);
                 if (t < best - 1e-6) { best = t; m = k; }
             }
