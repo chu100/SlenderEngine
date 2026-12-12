@@ -58,8 +58,11 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
@@ -632,6 +635,9 @@ struct LazyHostKv {
 std::mutex g_lazy_host_mu;
 std::vector<std::unique_ptr<LazyHostKv>> g_lazy_host_kv;
 std::atomic<int64_t> g_lazy_host_min_cells{(std::numeric_limits<int64_t>::max)()};
+std::atomic<int64_t> g_lazy_host_max_cells{0};
+std::atomic<int64_t> g_lazy_prereg_requested{0};
+std::atomic<uint64_t> g_lazy_prereg_bg_chunks{0};
 
 bool lazy_host_kv_enabled() {
 #if defined(STRATA_GPU_METAL)
@@ -653,6 +659,26 @@ bool kv_host_shrink_enabled() {
     }();
     return on;
 #endif
+}
+
+bool kv_host_prereg_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = slender::env_get("KV_HOST_PREREG");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+bool kv_host_prereg_log_enabled() {
+    static const bool on = [] {
+        const char* v = slender::env_get("KV_PREREG_LOG");
+        return (v != nullptr && v[0] != '\0' && std::atoi(v) != 0) || slender::env_verbose();
+    }();
+    return on;
 }
 
 bool lazy_host_kv_grow_step(LazyHostKv& lk, int64_t step_pages) {
@@ -698,6 +724,173 @@ bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
         if (!lazy_host_kv_grow_step(lk, next_step)) return false;
     }
     return true;
+}
+
+// Background 16K host-KV pre-register worker: commits and cudaHostRegisters the next 16K UVA chunk
+// 4,096 tokens ahead of each 16K boundary (pos % 16384 >= 12288) so Verifier::run() crosses the
+// boundary with zero mid-decode stall on both Linux and Win11 WDDM.
+// Lock discipline: NEVER hold `mu` while acquiring `g_lazy_host_mu` (and vice versa) -> deadlock-free.
+struct LazyHostPreregWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable done_cv;
+    std::thread worker;
+    bool stop = false;
+    bool in_flight = false;
+    int64_t pending_target = 0;
+    uint64_t gen = 0;
+    int device = 0;
+    std::once_flag atexit_once;
+
+    ~LazyHostPreregWorker() { shutdown(); }
+
+    void shutdown() {
+        std::thread t;
+        {
+            std::lock_guard<std::mutex> ul(mu);
+            stop = true;
+            ++gen;
+            pending_target = 0;
+            cv.notify_all();
+            t = std::move(worker);
+        }
+        if (t.joinable()) t.join();
+    }
+
+    void cancel_and_wait() {
+        std::unique_lock<std::mutex> ul(mu);
+        ++gen;
+        pending_target = 0;
+        done_cv.wait(ul, [&] { return !in_flight; });
+    }
+
+    void kick(int64_t target_cells, int dev) {
+        std::lock_guard<std::mutex> ul(mu);
+        if (stop) return;
+        if (!worker.joinable()) {
+            std::call_once(atexit_once, [] {
+                std::atexit([] { g_lazy_prereg_shutdown(); });
+            });
+            worker = std::thread([this] { worker_loop(); });
+        }
+        if (target_cells > pending_target) {
+            pending_target = target_cells;
+            device = dev;
+            cv.notify_one();
+        }
+    }
+
+    static void g_lazy_prereg_shutdown();
+
+private:
+    void worker_loop() {
+        for (;;) {
+            int64_t target_cells = 0;
+            uint64_t run_gen = 0;
+            int dev = 0;
+            {
+                std::unique_lock<std::mutex> ul(mu);
+                cv.wait(ul, [&] { return stop || pending_target > 0; });
+                if (stop) break;
+                target_cells = pending_target;
+                pending_target = 0;
+                run_gen = gen;
+                dev = device;
+                in_flight = true;
+            }
+#if !defined(STRATA_GPU_METAL)
+            if (dev >= 0) {
+                (void) cudaSetDevice(dev);
+                (void) cudaGetLastError();
+            }
+#endif
+            const auto t0 = std::chrono::steady_clock::now();
+            bool grew_any = false;
+            size_t n_states = 0;
+            {
+                std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+                n_states = g_lazy_host_kv.size();
+            }
+            for (size_t i = 0; i < n_states; ++i) {
+                {
+                    std::lock_guard<std::mutex> pl(mu);
+                    if (stop || gen != run_gen) break;
+                }
+                std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+                if (i >= g_lazy_host_kv.size() || g_lazy_host_kv[i] == nullptr) continue;
+                LazyHostKv& lk = *g_lazy_host_kv[i];
+                constexpr int64_t kChunkCells = 16384;
+                const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / (std::max)(lk.page_size, int64_t{1}));
+                const int64_t req_pages = (target_cells + lk.page_size - 1) / lk.page_size;
+                if (req_pages <= lk.committed_pages) continue;
+                const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
+                const int64_t target_pages = (std::min)(lk.total_pages, rounded);
+                if (!lazy_host_kv_grow_one(lk, target_pages)) {
+                    break;
+                }
+                grew_any = true;
+            }
+            int64_t new_min = (std::numeric_limits<int64_t>::max)();
+            {
+                std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+                for (const auto& e : g_lazy_host_kv) {
+                    if (e == nullptr) continue;
+                    const int64_t cov = e->committed_pages * e->page_size;
+                    if (cov < new_min) new_min = cov;
+                }
+                if (!g_lazy_host_kv.empty()) {
+                    g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+                }
+            }
+            if (grew_any) {
+                g_lazy_prereg_bg_chunks.fetch_add(1, std::memory_order_relaxed);
+                if (kv_host_prereg_log_enabled()) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "slenderengine: lazy host KV async pre-register committed %lld cells in %.2f ms (bg)\n",
+                                 (long long) new_min, ms);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> ul(mu);
+                in_flight = false;
+                done_cv.notify_all();
+            }
+        }
+    }
+};
+
+LazyHostPreregWorker g_lazy_prereg;
+
+void LazyHostPreregWorker::g_lazy_prereg_shutdown() {
+    g_lazy_prereg.shutdown();
+}
+
+void maybe_kick_lazy_host_prereg(int64_t need_cells) {
+    if (!kv_host_prereg_enabled() || need_cells <= 0) return;
+    constexpr int64_t kChunkCells = 16384;
+    constexpr int64_t kLeadCells  = 4096;   // triggers when pos % 16384 >= 12288 (4,096 tokens ahead)
+    const int64_t cur_min = g_lazy_host_min_cells.load(std::memory_order_acquire);
+    const int64_t max_cov = g_lazy_host_max_cells.load(std::memory_order_acquire);
+    if (cur_min >= max_cov) return;
+    if (need_cells + kLeadCells < cur_min) return;
+    const int64_t next_target = (std::min)(max_cov, cur_min + kChunkCells);
+    int64_t prev = g_lazy_prereg_requested.load(std::memory_order_acquire);
+    while (next_target > prev) {
+        if (g_lazy_prereg_requested.compare_exchange_weak(prev, next_target,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+            int dev = 0;
+#if !defined(STRATA_GPU_METAL)
+            if (cudaGetDevice(&dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev = 0;
+            }
+#endif
+            g_lazy_prereg.kick(next_target, dev);
+            break;
+        }
+    }
 }
 
 uint64_t lazy_host_kv_shrink_one(LazyHostKv& lk, int64_t keep_pages) {
@@ -816,57 +1009,96 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 #endif
 }
 
-// ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
+// ---- the elastic K/V (--kv-grow): unified VMM virtual range across all QSA layers.
+// Large arrays (>= 2 MiB full span) sit on 2 MiB chunk boundaries for zero-straddle grow/shrink;
+// sub-chunk arrays (< 2 MiB full span, e.g. INT8/K8V4 k_scale/v_scale) pack contiguously (256B aligned)
+// into a shared tail zone inside the same VmmRange to eliminate per-layer 2 MiB rounding waste.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
-struct ElasticPool {
+struct UnifiedElasticArena {
     strata::core::VmmRange range;
-    std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
+    int64_t max_layers = 0;
+    int64_t used_layers = 0;
+    int64_t n_slots = 0;
+    int64_t page_size = 0;
+    std::vector<uint64_t> per_slot;
+    uint64_t large_cursor = 0;
+    uint64_t small_cursor = 0;
+    uint64_t small_limit = 0;
+};
+struct ElasticPool {
+    UnifiedElasticArena* arena = nullptr;
+    std::vector<uint64_t> off, per_slot;   // each array's byte offset in arena->range and bytes per page slot
+    std::vector<int64_t> zeroed_slots;     // slots already zeroed per array (tracks shared-chunk sub-ranges)
     int64_t n_slots = 0, page_size = 0;
 };
+std::vector<std::unique_ptr<UnifiedElasticArena>> g_elastic_arenas;
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
-int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
-    const uint64_t G = strata::core::vmm_granularity();
-    return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
-}
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
-    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
+    return (std::min)(p.n_slots, (std::max)((cells + p.page_size - 1) / p.page_size, int64_t{1}));
+}
+void pool_array_chunks(const ElasticPool& p, size_t a, int64_t slots, int64_t& c0, int64_t& c1) {
+    const uint64_t G = strata::core::vmm_granularity();
+    const uint64_t start = p.off[a];
+    const uint64_t end = start + (uint64_t) slots * p.per_slot[a];
+    c0 = (int64_t) (start / G);
+    c1 = (int64_t) ((end + G - 1) / G);
 }
 /// Whole page slots every array of the pool has mapped.
 int64_t pool_slots_mapped(const ElasticPool& p) {
     const uint64_t G = strata::core::vmm_granularity();
+    const strata::core::VmmRange& range = p.arena->range;
     int64_t slots = p.n_slots;
     for (size_t a = 0; a < p.off.size(); ++a) {
-        const int64_t c0 = (int64_t) (p.off[a] / G);
-        const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-        int64_t c = 0;
-        while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
-        slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
+        const uint64_t start = p.off[a];
+        const uint64_t max_end = start + (uint64_t) p.n_slots * p.per_slot[a];
+        const int64_t c0 = (int64_t) (start / G);
+        const int64_t cmax = (std::min)(range.chunks(), (int64_t) ((max_end + G - 1) / G));
+        int64_t c = c0;
+        while (c < cmax && range.mapped(c)) ++c;
+        const uint64_t avail = (c == c0) ? 0ull : ((std::min)(max_end, (uint64_t) c * G) - start);
+        slots = (std::min)(slots, (int64_t) (avail / p.per_slot[a]));
     }
     return slots;
 }
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
+    strata::core::VmmRange& range = p.arena->range;
     const int64_t slots = pool_slots(p, cells);
     for (size_t a = 0; a < p.off.size(); ++a) {
-        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
+        int64_t c0 = 0, c1 = 0;
+        pool_array_chunks(p, a, slots, c0, c1);
         std::vector<int64_t> fresh;
         for (int64_t c = c0; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.push_back(c);
-        if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
-            std::fprintf(stderr, "slenderengine: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
-                         fresh.size());
-            return false;
+            if (!range.mapped(c)) fresh.push_back(c);
+        const bool had_existing = (int64_t) fresh.size() < (c1 - c0);
+        if (!fresh.empty()) {
+            if (!range.map_range(c0, c1, take)) {
+                std::fprintf(stderr, "slenderengine: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
+                             fresh.size());
+                return false;
+            }
+            // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
+            for (const int64_t c : fresh)
+                if (cudaMemset(range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+                    std::fprintf(stderr, "slenderengine: the elastic K/V could not clear a chunk: %s\n",
+                                 cudaGetErrorString(cudaGetLastError()));
+                    return false;
+                }
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "slenderengine: the elastic K/V could not clear a chunk: %s\n",
+        // For arrays sharing a sub-chunk with sibling arrays, zero any newly exposed delta bytes
+        // in already-mapped chunks (never touches already-live [0, zeroed_slots[a]) bytes).
+        if (had_existing && slots > p.zeroed_slots[a]) {
+            const uint64_t z0 = p.off[a] + (uint64_t) p.zeroed_slots[a] * p.per_slot[a];
+            const uint64_t z1 = p.off[a] + (uint64_t) slots * p.per_slot[a];
+            if (z1 > z0 && cudaMemset(range.base() + z0, 0, (size_t) (z1 - z0)) != cudaSuccess) {
+                std::fprintf(stderr, "slenderengine: the elastic K/V could not clear a shared sub-chunk: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+        }
+        if (slots > p.zeroed_slots[a]) p.zeroed_slots[a] = slots;
     }
     return true;
 }
@@ -878,19 +1110,25 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
 int64_t qsa_kv_elastic_cells() {
-    int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    int64_t cells = (std::numeric_limits<int64_t>::max)();
+    for (const auto& p : g_pools) cells = (std::min)(cells, pool_slots_mapped(*p) * p->page_size);
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
-    const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
-    for (const auto& p : g_pools) {
-        const int64_t slots = pool_slots(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+    for (const auto& arena : g_elastic_arenas) {
+        std::vector<uint8_t> want((size_t) arena->range.chunks(), 0);
+        for (const auto& p : g_pools) {
+            if (p->arena != arena.get()) continue;
+            const int64_t slots = pool_slots(*p, cells);
+            for (size_t a = 0; a < p->off.size(); ++a) {
+                int64_t c0 = 0, c1 = 0;
+                pool_array_chunks(*p, a, slots, c0, c1);
+                for (int64_t c = c0; c < c1 && c < arena->range.chunks(); ++c) want[(size_t) c] = 1;
+            }
         }
+        for (int64_t c = 0; c < arena->range.chunks(); ++c)
+            if (want[(size_t) c] && !arena->range.mapped(c)) ++n;
     }
     return n;
 }
@@ -900,27 +1138,35 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
-    const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
-    for (auto& p : g_pools) {
-        const int64_t slots = pool_slots(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
-            for (int64_t c = c1; c < end; ++c)
-                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
+    for (auto& arena : g_elastic_arenas) {
+        std::vector<uint8_t> keep((size_t) arena->range.chunks(), 0);
+        for (auto& p : g_pools) {
+            if (p->arena != arena.get()) continue;
+            const int64_t slots = pool_slots(*p, cells);
+            for (size_t a = 0; a < p->off.size(); ++a) {
+                if (slots < p->zeroed_slots[a]) p->zeroed_slots[a] = slots;
+                int64_t c0 = 0, c1 = 0;
+                pool_array_chunks(*p, a, slots, c0, c1);
+                for (int64_t c = c0; c < c1 && c < arena->range.chunks(); ++c) keep[(size_t) c] = 1;
+            }
+        }
+        for (int64_t c = 0; c < arena->range.chunks(); ++c) {
+            if (!keep[(size_t) c] && arena->range.mapped(c)) {
+                if (const strata::core::VmmChunk h = arena->range.unmap(c)) { give(h); ++n; }
+            }
         }
     }
     return n;
 }
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+    for (const auto& arena : g_elastic_arenas) n += (uint64_t) arena->range.mapped_count() * strata::core::vmm_granularity();
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
+    for (const auto& arena : g_elastic_arenas) n += (uint64_t) arena->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
 namespace {
@@ -1011,27 +1257,41 @@ uint64_t qsa_kv_host_reserved_bytes() {
 }
 
 bool qsa_kv_host_ensure(int64_t need_cells) {
-    if (need_cells <= g_lazy_host_min_cells.load(std::memory_order_acquire)) return true;
-    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
-    if (g_lazy_host_kv.empty() || need_cells <= g_lazy_host_min_cells.load(std::memory_order_relaxed)) return true;
-    constexpr int64_t kChunkCells = 16384;
-    int64_t new_min = (std::numeric_limits<int64_t>::max)();
-    for (auto& lk : g_lazy_host_kv) {
-        const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / lk->page_size);
-        const int64_t req_pages = (need_cells + lk->page_size - 1) / lk->page_size;
-        if (req_pages > lk->committed_pages) {
-            const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
-            const int64_t target = (std::min)(lk->total_pages, rounded);
-            if (!lazy_host_kv_grow_one(*lk, target)) {
-                std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
-                             (long long) (target * lk->page_size), (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
-                return false;
-            }
-        }
-        const int64_t cov = lk->committed_pages * lk->page_size;
-        if (cov < new_min) new_min = cov;
+    if (need_cells <= g_lazy_host_min_cells.load(std::memory_order_acquire)) {
+        maybe_kick_lazy_host_prereg(need_cells);
+        return true;
     }
-    g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+        if (g_lazy_host_kv.empty() || need_cells <= g_lazy_host_min_cells.load(std::memory_order_relaxed)) {
+            // Re-check after lock: background pre-register may have already finished this chunk.
+        } else {
+            constexpr int64_t kChunkCells = 16384;
+            int64_t new_min = (std::numeric_limits<int64_t>::max)();
+            for (auto& lk : g_lazy_host_kv) {
+                const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / lk->page_size);
+                const int64_t req_pages = (need_cells + lk->page_size - 1) / lk->page_size;
+                if (req_pages > lk->committed_pages) {
+                    const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
+                    const int64_t target = (std::min)(lk->total_pages, rounded);
+                    if (!lazy_host_kv_grow_one(*lk, target)) {
+                        std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
+                                     (long long) (target * lk->page_size), (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
+                        return false;
+                    }
+                }
+                const int64_t cov = lk->committed_pages * lk->page_size;
+                if (cov < new_min) new_min = cov;
+            }
+            g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+            int64_t prev_req = g_lazy_prereg_requested.load(std::memory_order_relaxed);
+            while (new_min > prev_req &&
+                   !g_lazy_prereg_requested.compare_exchange_weak(prev_req, new_min,
+                                                                  std::memory_order_release,
+                                                                  std::memory_order_relaxed)) {}
+        }
+    }
+    maybe_kick_lazy_host_prereg(need_cells);
     return true;
 }
 
@@ -1066,6 +1326,7 @@ bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells) {
 
 uint64_t qsa_kv_host_shrink(int64_t keep_cells) {
     if (!kv_host_shrink_enabled()) return 0;
+    g_lazy_prereg.cancel_and_wait();
     std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
     if (g_lazy_host_kv.empty()) return 0;
     uint64_t total_freed = 0;
@@ -1078,11 +1339,13 @@ uint64_t qsa_kv_host_shrink(int64_t keep_cells) {
         if (cov < new_min) new_min = cov;
     }
     g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+    g_lazy_prereg_requested.store(new_min, std::memory_order_release);
     return total_freed;
 }
 
 uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells) {
     if (st.kv_mode != 1 || st.kv_host_lazy < 0 || !kv_host_shrink_enabled()) return 0;
+    g_lazy_prereg.cancel_and_wait();
     std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
     const size_t idx = (size_t) st.kv_host_lazy;
     if (idx >= g_lazy_host_kv.size() || g_lazy_host_kv[idx] == nullptr) return 0;
@@ -1097,6 +1360,7 @@ uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells) {
             if (cov < new_min) new_min = cov;
         }
         g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+        g_lazy_prereg_requested.store(new_min, std::memory_order_release);
     }
     return freed;
 }
@@ -1203,11 +1467,20 @@ void qsa_state_detach_shared_pool(QsaState& st, bool release_slot) {
     st.shared_kv_layer_ordinal = -1;
 }
 
+int64_t kv_vmm_live_cells(int64_t max_cells) {
+    const char* e = slender::env_get("KV_VMM_LIVE_CELLS");
+    if (e == nullptr || e[0] == '\0') return 0;
+    const int64_t n = std::atoll(e);
+    return (n > 0 && n < max_cells) ? n : 0;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const bool use_vmm = (g_kv_elastic || kv_vmm_live_cells(max_cells) > 0) &&
+                         p.mode == 0 && strata::core::vmm_available();
     uint64_t n = 0;
-    if (p.mode != 3 && !(g_kv_elastic && p.mode == 0))   // mode 3 lives in SharedKvPool; elastic in its VMM range
+    if (p.mode != 3 && !use_vmm)   // mode 3 lives in SharedKvPool; elastic/live-commit in unified VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -1249,6 +1522,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const uint64_t nvfp4_row = strata::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim);
+    const int64_t live_vmm = (!g_kv_elastic && p.mode == 0) ? kv_vmm_live_cells(max_cells) : 0;
+    const bool use_vmm = (g_kv_elastic || live_vmm > 0) && p.mode == 0 && strata::core::vmm_available();
     st.kv_elastic = -1;
     if (p.mode == 3) {
         // Queue 6 Item 6.14: Shared Paged INT8 KV Pool (strictly --kv int8 floor).
@@ -1269,8 +1544,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.k_scale = nullptr;
         st.v_scale = nullptr;
         st.shared_kv_pool = g_shared_kv_pool;
-    } else if (g_kv_elastic && p.mode == 0) {
-        // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
+    } else if (use_vmm) {
+        // Unified VMM elastic K/V: all QSA layers share one contiguous VmmRange; large arrays (>= G)
+        // align to G for zero-straddle grow/shrink, while sub-chunk arrays (< G, e.g. scale planes)
+        // pack contiguously (256B aligned) in the shared tail zone to avoid per-layer 2 MiB waste.
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
@@ -1279,21 +1556,73 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
         else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
         else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
-        auto pool = std::make_unique<ElasticPool>();
         const uint64_t G = strata::core::vmm_granularity();
-        uint64_t at = 0;
-        for (const uint64_t b : per) {
-            pool->off.push_back(at);
-            at += ((uint64_t) p.slots * b + G - 1) / G * G;
+        constexpr uint64_t kSmallAlign = 256ull;
+        UnifiedElasticArena* arena = nullptr;
+        if (!g_elastic_arenas.empty()) {
+            UnifiedElasticArena* cand = g_elastic_arenas.back().get();
+            if (cand->used_layers < cand->max_layers && cand->n_slots == p.slots &&
+                cand->page_size == s.page_size && cand->per_slot == per) {
+                arena = cand;
+            }
         }
+        if (arena == nullptr) {
+            const int64_t n_qsa = (std::max)(int64_t{1}, g.n_qsa_layers());
+            uint64_t large_per_layer = 0;
+            uint64_t small_per_layer = 0;
+            for (const uint64_t b : per) {
+                const uint64_t span = (uint64_t) p.slots * b;
+                if (span < G) {
+                    small_per_layer += (span + kSmallAlign - 1ull) & ~(kSmallAlign - 1ull);
+                } else {
+                    large_per_layer += ((span + G - 1ull) / G) * G;
+                }
+            }
+            const uint64_t large_total = (uint64_t) n_qsa * large_per_layer;
+            const uint64_t small_total = small_per_layer > 0
+                                             ? ((((uint64_t) n_qsa * small_per_layer) + G - 1ull) / G) * G
+                                             : 0ull;
+            auto new_arena = std::make_unique<UnifiedElasticArena>();
+            if (!new_arena->range.reserve(large_total + small_total)) {
+                std::fprintf(stderr, "slenderengine: the elastic K/V could not reserve its unified VMM range\n");
+                return 0;
+            }
+            new_arena->max_layers = n_qsa;
+            new_arena->used_layers = 0;
+            new_arena->n_slots = p.slots;
+            new_arena->page_size = s.page_size;
+            new_arena->per_slot = per;
+            new_arena->large_cursor = 0;
+            new_arena->small_cursor = large_total;
+            new_arena->small_limit = large_total + small_total;
+            arena = new_arena.get();
+            g_elastic_arenas.push_back(std::move(new_arena));
+        }
+        auto pool = std::make_unique<ElasticPool>();
+        pool->arena = arena;
         pool->per_slot = per;
+        pool->zeroed_slots.assign(per.size(), 0);
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
-        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
-            std::fprintf(stderr, "slenderengine: the elastic K/V could not reserve or map its pools\n");
+        for (const uint64_t b : per) {
+            const uint64_t span = (uint64_t) p.slots * b;
+            if (span < G) {
+                const uint64_t aligned = (span + kSmallAlign - 1ull) & ~(kSmallAlign - 1ull);
+                pool->off.push_back(arena->small_cursor);
+                arena->small_cursor += aligned;
+            } else {
+                const uint64_t aligned = ((span + G - 1ull) / G) * G;
+                pool->off.push_back(arena->large_cursor);
+                arena->large_cursor += aligned;
+            }
+        }
+        ++arena->used_layers;
+        const int64_t vmm_init_cells = g_kv_elastic ? g_kv_elastic_init : live_vmm;
+        if (!pool_grow(*pool, vmm_init_cells, [] { return (strata::core::VmmChunk) 0; })) {
+            std::fprintf(stderr, "slenderengine: the elastic K/V could not map its initial chunks\n");
             return 0;
         }
-        uint8_t* b = pool->range.base();
+        uint8_t* b = arena->range.base();
         const uint64_t* o = pool->off.data();
         if (st.kv_hybrid) { st.k_q = (int8_t*) (b + o[0]); st.k_scale = (uint16_t*) (b + o[1]); st.v_q4 = b + o[2]; }
         else if (st.kv_nvfp4) { st.k_nvfp4 = b + o[0]; st.v_nvfp4 = b + o[1]; }
@@ -1453,8 +1782,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     {
                         std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
                         const int64_t cov = lk->committed_pages * lk->page_size;
+                        const int64_t tot = lk->total_pages * lk->page_size;
                         const int64_t cur_min = g_lazy_host_min_cells.load(std::memory_order_relaxed);
                         if (cov < cur_min) g_lazy_host_min_cells.store(cov, std::memory_order_release);
+                        const int64_t cur_max = g_lazy_host_max_cells.load(std::memory_order_relaxed);
+                        if (tot > cur_max) g_lazy_host_max_cells.store(tot, std::memory_order_release);
+                        const int64_t cur_req = g_lazy_prereg_requested.load(std::memory_order_relaxed);
+                        if (cur_req == 0 || cov < cur_req) g_lazy_prereg_requested.store(cov, std::memory_order_release);
                         st.kv_host_lazy = (int32_t) g_lazy_host_kv.size();
                         g_lazy_host_kv.push_back(std::move(lk));
                     }
