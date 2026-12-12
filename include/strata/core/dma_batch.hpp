@@ -179,6 +179,31 @@ inline void dma_unregister_host_range(const void* host) {
     detail::host_range_table().unregister_range(host);
 }
 
+/// Optional post-H2D and pre-D2H hooks (e.g. Pillar S02 transparent EXL3-LA GPU repack / safe D2H unpack).
+/// Default nullptr (zero overhead and zero link dependency for callers like dma_batch_parity).
+using DmaH2dPostHook = cudaError_t (*)(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                       cudaStream_t stream);
+using DmaD2hInterceptHook = bool (*)(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                     cudaStream_t stream, cudaError_t& out_err);
+
+namespace detail {
+inline std::atomic<DmaH2dPostHook>& dma_h2d_post_hook() {
+    static std::atomic<DmaH2dPostHook> fn{nullptr};
+    return fn;
+}
+inline std::atomic<DmaD2hInterceptHook>& dma_d2h_intercept_hook() {
+    static std::atomic<DmaD2hInterceptHook> fn{nullptr};
+    return fn;
+}
+}  // namespace detail
+
+inline void dma_set_h2d_post_hook(DmaH2dPostHook fn) noexcept {
+    detail::dma_h2d_post_hook().store(fn, std::memory_order_release);
+}
+inline void dma_set_d2h_intercept_hook(DmaD2hInterceptHook fn) noexcept {
+    detail::dma_d2h_intercept_hook().store(fn, std::memory_order_release);
+}
+
 /// `n` independent H2D copies, dst[i] <- src[i] (bytes[i] each), on `stream`.  The sources are immutable pinned host
 /// blobs and the destinations disjoint; the caller keeps them alive until the stream completes.  Ordering with
 /// earlier and later work on the stream is that of the copies one by one.  Returns the first error (the loop
@@ -248,6 +273,9 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
         const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return e;
     }
+    if (const DmaH2dPostHook hook = detail::dma_h2d_post_hook().load(std::memory_order_acquire); hook != nullptr) {
+        return hook(dst, src, bytes, n, stream);
+    }
     return cudaSuccess;
 }
 
@@ -256,6 +284,10 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
 inline cudaError_t copy_blobs_d2h(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
                                   cudaStream_t stream, int batch_mode) {
     if (n == 0) return cudaSuccess;
+    if (const DmaD2hInterceptHook hook = detail::dma_d2h_intercept_hook().load(std::memory_order_acquire); hook != nullptr) {
+        cudaError_t hook_err = cudaSuccess;
+        if (hook(dst, src, bytes, n, stream, hook_err)) return hook_err;
+    }
     size_t off = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
     defined(CUDART_VERSION) && CUDART_VERSION >= 13000

@@ -1,6 +1,7 @@
 // src/split/src/exl3_pack.cpp - Native v8 EXL3 pack loader, 0-ULP H_128-aligned TP2/TP4/EP2/EP4
 // slicer, and strata_kernels decode/prefill adapter for strata-split.
 #include "exl3_pack.hpp"
+#include "strata/kernels/exl3_la.hpp"
 
 #include "env.hpp"
 #include "strata/kernels/exl3_common.hpp"
@@ -744,6 +745,33 @@ std::unique_ptr<Exl3SplitPack> Exl3SplitPack::load(const std::string& pack_dir,
             ck_exl3(cudaStreamSynchronize(up_st[c]), "cudaStreamSynchronize final");
         }
         cleanup_stage();
+
+        // Transparent in-place EXL3-LA super-tile repack across all cards (0 extra bytes, 0-ULP bit-exact).
+        if (strata::kernels::exl3_la_enabled()) {
+            std::vector<std::thread> repack_th;
+            repack_th.reserve(NCARD);
+            for (int c = 0; c < NCARD; ++c) {
+                repack_th.emplace_back([&, c]() {
+                    const CardData& cd = pack->cards[c];
+                    if (cd.d_arena == nullptr || cd.arena_bytes == 0) return;
+                    if (cudaSetDevice(cd.dev) != cudaSuccess) return;
+                    std::vector<uint64_t> offs;
+                    offs.reserve(total_exps + 1u);
+                    for (size_t idx = 0; idx < total_exps; ++idx) {
+                        if (exp_dst_bytes[c][idx] > 0) {
+                            offs.push_back(static_cast<uint64_t>(exp_dst_off[c][idx]));
+                        }
+                    }
+                    if (!offs.empty()) {
+                        offs.push_back(static_cast<uint64_t>(cd.arena_bytes));
+                        (void) strata::kernels::exl3_la_repack_cache_slots_gpu(
+                            static_cast<uint8_t*>(cd.d_arena), offs.data(), 0,
+                            static_cast<int64_t>(offs.size() - 1u), nullptr);
+                    }
+                });
+            }
+            for (auto& t : repack_th) t.join();
+        }
     } catch (...) {
         cleanup_stage();
         throw;

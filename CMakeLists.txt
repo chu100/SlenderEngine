@@ -610,6 +610,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/q80_screen.cu
                           src/kernels/cuda/exl3_kernels.cu
+                          src/kernels/cuda/exl3_la_repack.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/iq_kernels_gu.cu
                           src/kernels/cuda/iq_kernels_misc.cu
@@ -2112,6 +2113,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(exl3_cuda_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(exl3_cuda_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME exl3_cuda_parity COMMAND exl3_cuda_parity)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    add_executable(exl3_la_parity tests/exl3_la_parity.cu)
+    target_include_directories(exl3_la_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(exl3_la_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_test(NAME exl3_la_parity COMMAND exl3_la_parity)
+  endif()
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)
@@ -2569,7 +2576,7 @@ if(STRATA_NATIVE_EXPERTS)
   endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
-  target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+  target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/exl3_la_cpu.cpp)
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp

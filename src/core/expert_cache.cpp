@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <cuda_runtime.h>
 #include "strata/core/dma_batch.hpp"
+#include "strata/kernels/exl3_la.hpp"
 #if !defined(STRATA_EC_NO_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
@@ -672,6 +674,108 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 
 namespace {
 bool g_cache_vmm = false;   // set_vmm
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+// Pillar S02: active ExpertCache device arena table for transparent EXL3-LA H2D repack & safe D2H unpack.
+struct CacheArenaEntry {
+    const ExpertCache* owner = nullptr;
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+};
+
+struct CacheArenaTable {
+    std::mutex mu;
+    std::vector<CacheArenaEntry> entries;
+    std::atomic<bool> any_exl3_la{false};
+
+    void add(const ExpertCache* owner, const void* base, uint64_t bytes) {
+        if (owner == nullptr || base == nullptr || bytes == 0) return;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t hi = lo + static_cast<uintptr_t>(bytes);
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.owner == owner) { e.lo = lo; e.hi = hi; return; }
+        }
+        entries.push_back({owner, lo, hi});
+    }
+
+    void remove(const ExpertCache* owner) {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [owner](const CacheArenaEntry& e) { return e.owner == owner; }),
+                      entries.end());
+    }
+
+    bool contains(const void* dev_ptr) {
+        if (dev_ptr == nullptr) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(dev_ptr);
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& e : entries) {
+            if (addr >= e.lo && addr < e.hi) return true;
+        }
+        return false;
+    }
+};
+
+CacheArenaTable& cache_arena_table() {
+    static CacheArenaTable tbl;
+    return tbl;
+}
+
+bool host_blob_needs_exl3_la(const void* host_blob, size_t nbytes) noexcept {
+    strata::kernels::Exl3ExpertHeader hdr{};
+    if (!strata::kernels::exl3_la_is_valid_blob_header(host_blob, nbytes, &hdr)) return false;
+    return (hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u;
+}
+
+cudaError_t exl3_la_dma_h2d_post(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                 cudaStream_t stream) {
+    if (n == 0 || !strata::kernels::exl3_la_enabled()) return cudaSuccess;
+    CacheArenaTable& tbl = cache_arena_table();
+    std::vector<uint8_t*> rep_ptrs;
+    std::vector<size_t> rep_bytes;
+    for (size_t i = 0; i < n; ++i) {
+        if (host_blob_needs_exl3_la(src[i], bytes[i]) && tbl.contains(dst[i])) {
+            rep_ptrs.push_back(static_cast<uint8_t*>(dst[i]));
+            rep_bytes.push_back(bytes[i]);
+        }
+    }
+    if (rep_ptrs.empty()) return cudaSuccess;
+    tbl.any_exl3_la.store(true, std::memory_order_release);
+    if (!strata::kernels::exl3_la_repack_blobs_inplace_gpu(rep_ptrs.data(), rep_bytes.data(), rep_ptrs.size(), stream)) {
+        const cudaError_t e = cudaGetLastError();
+        return e != cudaSuccess ? e : cudaErrorUnknown;
+    }
+    return cudaSuccess;
+}
+
+bool exl3_la_dma_d2h_intercept(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                               cudaStream_t stream, cudaError_t& out_err) {
+    CacheArenaTable& tbl = cache_arena_table();
+    if (n == 0 || !tbl.any_exl3_la.load(std::memory_order_acquire)) return false;
+    bool any_in_cache = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (tbl.contains(src[i])) { any_in_cache = true; break; }
+    }
+    if (!any_in_cache) return false;
+    if (!strata::kernels::exl3_la_d2h_unpack_blobs_gpu(dst, src, bytes, n, stream)) {
+        const cudaError_t e = cudaGetLastError();
+        out_err = (e != cudaSuccess) ? e : cudaErrorUnknown;
+        return true;
+    }
+    out_err = cudaSuccess;
+    return true;
+}
+
+void ensure_exl3_la_dma_hooks() {
+    if (!strata::kernels::exl3_la_enabled()) return;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        dma_set_h2d_post_hook(&exl3_la_dma_h2d_post);
+        dma_set_d2h_intercept_hook(&exl3_la_dma_d2h_intercept);
+    });
+}
+#endif
 }  // namespace
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
@@ -772,6 +876,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    ensure_exl3_la_dma_hooks();
+    cache_arena_table().add(this, base_, want);
+#endif
     return true;
 }
 
@@ -816,6 +924,9 @@ bool flush_queued_refill(const ExpertCache* cache, bool wait_prev, std::string& 
 }  // namespace
 
 void ExpertCache::close() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    cache_arena_table().remove(this);
+#endif
     // Flush any queued refill copies and destroy per-cache batch events before freeing the arena.
     {
         std::string ignored;
@@ -998,8 +1109,47 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+        cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
+        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
+            err = "ExpertCache::fill_slot: EXL3-LA GPU repack failed";
+            return false;
+        }
+    }
+#endif
     ++fills_;
     return true;
+}
+
+void ExpertCache::note_external_fills(int64_t n) {
+    const bool first_startup_fill = (fills_ == 0 && n > 0);
+    fills_ += n;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!first_startup_fill || base_ == nullptr || live_slots_ <= 0 || !strata::kernels::exl3_la_enabled()) return;
+    // Fast 64-byte probe on slot 0 to skip non-EXL3 caches (0.00 ms overhead on Q4_K / IQ4_XS).
+    strata::kernels::Exl3ExpertHeader h0{};
+    if (cudaMemcpy(&h0, device_slot(0), sizeof(h0), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (h0.magic[0] != 'E' || h0.magic[1] != 'X' || h0.magic[2] != 'L' || h0.magic[3] != '3' ||
+        h0.version != strata::kernels::kExl3HeaderVersion ||
+        (h0.flags & strata::kernels::kExl3FlagLaneAligned) != 0u) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = strata::kernels::exl3_la_repack_cache_slots_gpu(
+        base_, slot_offsets(), blob_, live_slots_, nullptr);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok) {
+        cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
+        const double gib = static_cast<double>(bytes()) / 1073741824.0;
+        const double gbps = (ms > 0.0) ? (static_cast<double>(bytes()) / 1e9) / (ms * 1e-3) : 0.0;
+        std::fprintf(stderr, "slenderengine: EXL3-LA repacked %lld slots (%.2f GiB) IN PLACE in %.1f ms (%.1f GB/s)\n",
+                     (long long) live_slots_, gib, ms, gbps);
+    }
+#endif
 }
 
 namespace {
@@ -1300,6 +1450,16 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+        cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
+        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, nullptr) ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            err = "ExpertCache::fill_slot_blocking: EXL3-LA GPU repack failed";
+            return false;
+        }
+    }
+#endif
     ++fills_;
     return true;
 }
@@ -1375,6 +1535,15 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+        cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
+        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
+            err = "ExpertCache::fill_slot_queued: EXL3-LA GPU repack failed";
+            return false;
+        }
+    }
+#endif
     ++fills_;
     return true;
 }
@@ -1419,6 +1588,23 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
             return false;
         }
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::exl3_la_enabled() && parts[0].at == 0 &&
+        parts[0].n >= sizeof(strata::kernels::Exl3ExpertHeader)) {
+        strata::kernels::Exl3ExpertHeader hdr{};
+        std::memcpy(&hdr, parts[0].p, sizeof(hdr));
+        if (hdr.magic[0] == 'E' && hdr.magic[1] == 'X' && hdr.magic[2] == 'L' && hdr.magic[3] == '3' &&
+            hdr.version == strata::kernels::kExl3HeaderVersion &&
+            (hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u &&
+            static_cast<uint64_t>(hdr.total_bytes) <= total) {
+            cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
+            if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, static_cast<size_t>(total), stream)) {
+                err = "ExpertCache::fill_slot_queued_parts: EXL3-LA GPU repack failed";
+                return false;
+            }
+        }
+    }
+#endif
     ++fills_;
     return true;
 }
@@ -1450,9 +1636,25 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);
         return false;
     }
-    if (std::memcmp(got.data(), host_blob, (size_t) nb) != 0) {
+    const uint8_t* expected_ptr = host_blob;
+    std::vector<uint8_t> expected_la;
+    {
+        strata::kernels::Exl3ExpertHeader got_hdr{}, host_hdr{};
+        if (strata::kernels::exl3_la_is_valid_blob_header(got.data(), (size_t) nb, &got_hdr) &&
+            strata::kernels::exl3_la_is_valid_blob_header(host_blob, (size_t) nb, &host_hdr) &&
+            (got_hdr.flags & strata::kernels::kExl3FlagLaneAligned) != 0u &&
+            (host_hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u) {
+            expected_la.resize((size_t) nb);
+            if (!strata::kernels::exl3_la_repack_blob_cpu(host_blob, expected_la.data(), (size_t) nb)) {
+                err = "ExpertCache::verify_slot: CPU EXL3-LA reference repack failed";
+                return false;
+            }
+            expected_ptr = expected_la.data();
+        }
+    }
+    if (std::memcmp(got.data(), expected_ptr, (size_t) nb) != 0) {
         size_t first = 0;
-        while (first < (size_t) nb && got[first] == host_blob[first]) ++first;
+        while (first < (size_t) nb && got[first] == expected_ptr[first]) ++first;
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)",
