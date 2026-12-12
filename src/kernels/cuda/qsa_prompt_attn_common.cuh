@@ -141,6 +141,142 @@ __device__ __forceinline__ uint16_t gate_f16(float a, float g) {
     return __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-g)))));
 }
 
+#if !defined(__HIPCC__)
+__device__ __forceinline__ uint32_t pa_smem_addr(const void* p) {
+#if STRATA_PA_SM80
+    return (uint32_t) __cvta_generic_to_shared(p);
+#else
+    (void) p;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void pa_cp_async16_pred(void* smem, const void* gmem, bool valid) {
+#if STRATA_PA_SM80
+    const uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    (void) smem; (void) gmem; (void) valid;
+#endif
+}
+
+__device__ __forceinline__ void pa_cp_async_commit() {
+#if STRATA_PA_SM80
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void pa_cp_async_wait() {
+#if STRATA_PA_SM80
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+
+__device__ __forceinline__ void pa_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+#if STRATA_PA_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+#else
+    (void) addr;
+    r0 = r1 = r2 = r3 = 0u;
+    __trap();
+#endif
+}
+
+__device__ __forceinline__ void pa_ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+#if STRATA_PA_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+#else
+    (void) addr;
+    r0 = r1 = r2 = r3 = 0u;
+    __trap();
+#endif
+}
+
+__device__ __forceinline__ int pa_lower_bound_ids(const int32_t* __restrict__ ids, int n, int target) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (__ldg(ids + mid) < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// Per-device L2 cache size & reusable L2-stripe accumulator scratch (<= 8.06 MiB for Q_SUPER=1024, G=8).
+inline int pa_device_l2_bytes(int dev) {
+    static int cached[64] = {};
+    if (dev < 0 || dev >= 64) return 32 << 20;
+    if (cached[dev] == 0) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2 <= 0) {
+            cudaGetLastError();
+            l2 = 32 << 20;
+        }
+        cached[dev] = l2;
+    }
+    return cached[dev];
+}
+
+// Compute L2-swizzled KV-stripe width in cells so 1 KV head's K+V stripe stays inside ~62.5% of L2
+// (20 MiB on 5060 Ti 32 MiB L2 -> 20,480 FP16 cells / 72,704 NVFP4 cells;
+//  32 MiB on 4070 Ti 48 MiB L2 -> 32,768 FP16 cells / 114,688 NVFP4 cells).
+inline int pa_l2_stripe_cells(int dev, int bytes_per_cell) {
+    const int64_t l2 = (int64_t) pa_device_l2_bytes(dev);
+    int64_t target_bytes = (l2 * 5LL) / 8LL;
+    if (l2 >= (44LL << 20) && target_bytes < (32LL << 20)) target_bytes = 32LL << 20;
+    if (target_bytes < (16LL << 20)) target_bytes = 16LL << 20;
+    if (target_bytes > (32LL << 20)) target_bytes = 32LL << 20;
+    int cells = (int) (target_bytes / (int64_t) bytes_per_cell);
+    cells &= ~255;
+    if (cells < 8192) cells = 8192;
+    return cells;
+}
+
+struct PaStripeScratch {
+    float* acc = nullptr;    // [Q_SUPER * 8 * 256] = 8.0 MiB
+    float2* ml = nullptr;    // [Q_SUPER * 8]       = 64 KiB
+    int q_cap = 0;
+};
+
+inline bool pa_get_stripe_scratch(int dev, int need_q, PaStripeScratch& out) {
+    static PaStripeScratch pool[64];
+    if (dev < 0 || dev >= 64) return false;
+    PaStripeScratch& s = pool[dev];
+    if (s.q_cap >= need_q && s.acc != nullptr && s.ml != nullptr) {
+        out = s;
+        return true;
+    }
+    const int alloc_q = need_q > 1024 ? need_q : 1024;
+    const size_t acc_bytes = (size_t) alloc_q * 8u * (size_t) HD * sizeof(float);
+    const size_t ml_bytes = (size_t) alloc_q * 8u * sizeof(float2);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < acc_bytes + ml_bytes + (48ull << 20)) {
+        cudaGetLastError();
+        return false;
+    }
+    float* new_acc = nullptr;
+    float2* new_ml = nullptr;
+    if (cudaMalloc(&new_acc, acc_bytes) != cudaSuccess || cudaMalloc(&new_ml, ml_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        if (new_acc) cudaFree(new_acc);
+        if (new_ml) cudaFree(new_ml);
+        return false;
+    }
+    if (s.acc) cudaFree(s.acc);
+    if (s.ml) cudaFree(s.ml);
+    s.acc = new_acc;
+    s.ml = new_ml;
+    s.q_cap = alloc_q;
+    out = s;
+    return true;
+}
+#endif
+
 }  // namespace
 
 namespace qsa_pa_detail {

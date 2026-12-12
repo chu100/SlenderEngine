@@ -26,8 +26,12 @@ namespace strata::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
 /// geometry is not G = 12 (24/2) or G = 8 (16/2) / head_dim 256: the caller then uses the old kernel.
-/// On sm_80+ CUDA with G = 8 and int8 KV, pairs adjacent queries (2 queries/CTA) with block-union KV page grouping
-/// (`prompt_attn_i8v3_2q_kernel`; `STRATA_QSA_PATTN_2Q=0` opts out).
+/// On sm_80+ CUDA with G = 8:
+///   * int8 KV uses 8Q/2Q block-union IMMA (`STRATA_QSA_UNION_8Q=0` / `STRATA_QSA_PATTN_2Q=0` opt out);
+///   * fp16 KV uses 16Q/8Q block-union HMMA + L2-swizzled KV-stripe scheduling (`STRATA_QSA_FP16_UNION=0` /
+///     `STRATA_QSA_L2_STRIPE=0` opt out);
+///   * nvfp4 KV uses lossless 8Q block-union FP4/IMMA + L2-swizzled KV-stripe scheduling (`SLENDER_QSA_NVFP4_8Q=0` /
+///     `STRATA_QSA_L2_STRIPE=0` opt out).
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
