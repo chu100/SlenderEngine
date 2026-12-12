@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gdn_bf16_ops.cuh"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -609,8 +610,335 @@ __device__ __forceinline__ void gdn_q80_warp_decode_chunk(
     }
 }
 
+__device__ __forceinline__ unsigned long long gdn_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ int4 gdn_q8s_ldg_evict_i4(const int4* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    int4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.s32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ int2 gdn_q8s_ldg_evict_i2(const int2* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    int2 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.s32 {%0, %1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint16_t gdn_q8s_ldg_evict_u16(const uint16_t* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    uint16_t v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
+
+// S05: Zero-spill 16B/8B L2::evict_first SoA Q8S fused GDN QKV+Z kernel (STACK:0 LOCAL:0 across all NC=1..8).
+// 100% 0-ULP bitwise identical to AOS gdn_qkv_z_q8_0_coalesced_kernel (exact sv[0..3] quarter-block summation order).
+template <int NB, int NC, int R>
+__launch_bounds__(128, (NC == 1 && R == 2) ? 4 : ((NC <= 4) ? 3 : 2))
+__global__ void gdn_qkv_z_q8s_kernel(const int8_t* __restrict__ q_qkv, const uint16_t* __restrict__ d_qkv,
+                                     const int8_t* __restrict__ q_z, const uint16_t* __restrict__ d_z,
+                                     const GdnQ81Block* x_,
+                                     float* qkv_out_, float* z_out_,
+                                     int n_qkv, int n_z) {
+    static_assert((NB % 16) == 0, "gdn_qkv_z_q8s_kernel requires NB % 16 == 0");
+    constexpr int WPB = 4;
+    constexpr int COLS = NB * 32;
+    constexpr int NP = (NB + 31) / 32;  // 2 for NB=64 (2048), 3 for NB=80 (2560)
+    constexpr bool USE_SMEM = (NC > 1);
+    __shared__ int2 sq[USE_SMEM ? NC : 1][USE_SMEM ? NB * 4 : 1];
+    __shared__ float sd[USE_SMEM ? NC : 1][USE_SMEM ? NB : 1];
+
+    const GdnQ81Block* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT qkv_out = qkv_out_;
+    float* STRATA_PDL_RESTRICT z_out = z_out_;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane & 3;
+    const int b0 = lane >> 2;
+    const unsigned long long l2_ef = gdn_l2_evict_first_policy();
+    bool pdl_waited = false;
+
+    if constexpr (USE_SMEM) {
+        pdl_wait();
+        pdl_waited = true;
+        for (int i = tid; i < NC * NB * 4; i += WPB * 32) {
+            const int c = i / (NB * 4);
+            const int rem = i - c * (NB * 4);
+            const int b = rem >> 2;
+            const int qp = rem & 3;
+            const GdnQ81Block* blk = x + (size_t) c * NB + b;
+            const int* q = reinterpret_cast<const int*>(blk->qs);
+            sq[c][rem] = make_int2(__ldg(q + 2 * qp), __ldg(q + 2 * qp + 1));
+            if (qp == 0) {
+                const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                sd[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+            }
+        }
+        __syncthreads();
+    } else {
+        (void) sq;
+        (void) sd;
+    }
+
+    const int total_rows = n_qkv + n_z;
+    const int grp0 = (int) blockIdx.x * WPB + warp;
+    const int grp_stride = (int) gridDim.x * WPB;
+    const int s0 = lane >> 1;
+    const int s1 = 16 + (lane >> 1);
+    const bool odd = (lane & 1) != 0;
+
+    for (int grp = grp0; grp * R < total_rows; grp += grp_stride) {
+        const int r0 = grp * R;
+        const bool is_z0 = (r0 >= n_qkv);
+        const int lr0 = is_z0 ? (r0 - n_qkv) : r0;
+        const int8_t* qp0 = (is_z0 ? q_z : q_qkv) + (size_t) lr0 * COLS;
+        const uint16_t* dp0 = (is_z0 ? d_z : d_qkv) + (size_t) lr0 * NB;
+
+        int lr1 = lr0;
+        bool is_z1 = is_z0;
+        bool has_r1 = false;
+        const int8_t* qp1 = qp0;
+        const uint16_t* dp1 = dp0;
+        if constexpr (R == 2) {
+            const int r1 = r0 + 1;
+            has_r1 = (r1 < total_rows);
+            if (has_r1) {
+                is_z1 = (r1 >= n_qkv);
+                lr1 = is_z1 ? (r1 - n_qkv) : r1;
+                qp1 = (is_z1 ? q_z : q_qkv) + (size_t) lr1 * COLS;
+                dp1 = (is_z1 ? d_z : d_qkv) + (size_t) lr1 * NB;
+            }
+        }
+
+        float out[R][NC];
+        if constexpr (NC == 1) {
+            float sv[4][R];
+#pragma unroll
+            for (int v = 0; v < 4; ++v)
+#pragma unroll
+                for (int r = 0; r < R; ++r) sv[v][r] = 0.0f;
+
+            // 16B int4 L2::evict_first 2-stage ping-pong across 16-block chunks -> 0-ULP bit-exact with AOS!
+            int4 cur_q0 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp0) + lane, l2_ef);
+            uint16_t cur_d0a = gdn_q8s_ldg_evict_u16(dp0 + b0, l2_ef);
+            uint16_t cur_d0b = gdn_q8s_ldg_evict_u16(dp0 + 8 + b0, l2_ef);
+            int4 cur_q1 = make_int4(0, 0, 0, 0);
+            uint16_t cur_d1a = 0, cur_d1b = 0;
+            if constexpr (R == 2) {
+                cur_q1 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp1) + lane, l2_ef);
+                cur_d1a = gdn_q8s_ldg_evict_u16(dp1 + b0, l2_ef);
+                cur_d1b = gdn_q8s_ldg_evict_u16(dp1 + 8 + b0, l2_ef);
+            }
+            if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+
+            auto dot_pair = [&](int kbx0, int vb0,
+                                const int4& q0, uint16_t d0a_u, uint16_t d0b_u,
+                                const int4& q1, uint16_t d1a_u, uint16_t d1b_u) {
+                const GdnQ81Block* xba = x + (kbx0 + b0);
+                const int* qa = reinterpret_cast<const int*>(xba->qs);
+                const int u0a = __ldg(qa + 2 * p), u1a = __ldg(qa + 2 * p + 1);
+                const unsigned dsba = __ldg(reinterpret_cast<const unsigned*>(&xba->ds));
+                const float d8a = __low2float(*reinterpret_cast<const half2*>(&dsba));
+
+                const GdnQ81Block* xbb = xba + 8;
+                const int* qb = reinterpret_cast<const int*>(xbb->qs);
+                const int u0b = __ldg(qb + 2 * p), u1b = __ldg(qb + 2 * p + 1);
+                const unsigned dsbb = __ldg(reinterpret_cast<const unsigned*>(&xbb->ds));
+                const float d8b = __low2float(*reinterpret_cast<const half2*>(&dsbb));
+
+                {
+                    const int ax = __shfl_sync(0xffffffffu, q0.x, s0);
+                    const int ay = __shfl_sync(0xffffffffu, q0.y, s0);
+                    const int az = __shfl_sync(0xffffffffu, q0.z, s0);
+                    const int aw = __shfl_sync(0xffffffffu, q0.w, s0);
+                    const int v0a = odd ? az : ax;
+                    const int v1a = odd ? aw : ay;
+                    const float d0a = __half2float(__ushort_as_half(d0a_u));
+                    const int bx = __shfl_sync(0xffffffffu, q0.x, s1);
+                    const int by = __shfl_sync(0xffffffffu, q0.y, s1);
+                    const int bz = __shfl_sync(0xffffffffu, q0.z, s1);
+                    const int bw = __shfl_sync(0xffffffffu, q0.w, s1);
+                    const int v0b = odd ? bz : bx;
+                    const int v1b = odd ? bw : by;
+                    const float d0b = __half2float(__ushort_as_half(d0b_u));
+                    int sa = STRATA_DP4A(v0a, u0a, 0); sa = STRATA_DP4A(v1a, u1a, sa);
+                    int sb = STRATA_DP4A(v0b, u0b, 0); sb = STRATA_DP4A(v1b, u1b, sb);
+                    if (vb0 == 0) {
+                        sv[0][0] += d0a * d8a * float(sa);
+                        sv[1][0] += d0b * d8b * float(sb);
+                    } else {
+                        sv[2][0] += d0a * d8a * float(sa);
+                        sv[3][0] += d0b * d8b * float(sb);
+                    }
+                }
+                if constexpr (R == 2) {
+                    const int ax = __shfl_sync(0xffffffffu, q1.x, s0);
+                    const int ay = __shfl_sync(0xffffffffu, q1.y, s0);
+                    const int az = __shfl_sync(0xffffffffu, q1.z, s0);
+                    const int aw = __shfl_sync(0xffffffffu, q1.w, s0);
+                    const int v0a = odd ? az : ax;
+                    const int v1a = odd ? aw : ay;
+                    const float d0a = __half2float(__ushort_as_half(d1a_u));
+                    const int bx = __shfl_sync(0xffffffffu, q1.x, s1);
+                    const int by = __shfl_sync(0xffffffffu, q1.y, s1);
+                    const int bz = __shfl_sync(0xffffffffu, q1.z, s1);
+                    const int bw = __shfl_sync(0xffffffffu, q1.w, s1);
+                    const int v0b = odd ? bz : bx;
+                    const int v1b = odd ? bw : by;
+                    const float d0b = __half2float(__ushort_as_half(d1b_u));
+                    int sa = STRATA_DP4A(v0a, u0a, 0); sa = STRATA_DP4A(v1a, u1a, sa);
+                    int sb = STRATA_DP4A(v0b, u0b, 0); sb = STRATA_DP4A(v1b, u1b, sb);
+                    if (vb0 == 0) {
+                        sv[0][1] += d0a * d8a * float(sa);
+                        sv[1][1] += d0b * d8b * float(sb);
+                    } else {
+                        sv[2][1] += d0a * d8a * float(sa);
+                        sv[3][1] += d0b * d8b * float(sb);
+                    }
+                }
+            };
+
+            constexpr int FULL_32 = NB & ~31;
+#pragma unroll 1
+            for (int kbx_grp = 0; kbx_grp < FULL_32; kbx_grp += 32) {
+                int4 nxt_q0 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp0 + (size_t) (kbx_grp + 16) * 32) + lane, l2_ef);
+                uint16_t nxt_d0a = gdn_q8s_ldg_evict_u16(dp0 + kbx_grp + 16 + b0, l2_ef);
+                uint16_t nxt_d0b = gdn_q8s_ldg_evict_u16(dp0 + kbx_grp + 24 + b0, l2_ef);
+                int4 nxt_q1 = make_int4(0, 0, 0, 0);
+                uint16_t nxt_d1a = 0, nxt_d1b = 0;
+                if constexpr (R == 2) {
+                    nxt_q1 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp1 + (size_t) (kbx_grp + 16) * 32) + lane, l2_ef);
+                    nxt_d1a = gdn_q8s_ldg_evict_u16(dp1 + kbx_grp + 16 + b0, l2_ef);
+                    nxt_d1b = gdn_q8s_ldg_evict_u16(dp1 + kbx_grp + 24 + b0, l2_ef);
+                }
+                dot_pair(kbx_grp, 0, cur_q0, cur_d0a, cur_d0b, cur_q1, cur_d1a, cur_d1b);
+                if (kbx_grp + 32 < NB) {
+                    cur_q0 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp0 + (size_t) (kbx_grp + 32) * 32) + lane, l2_ef);
+                    cur_d0a = gdn_q8s_ldg_evict_u16(dp0 + kbx_grp + 32 + b0, l2_ef);
+                    cur_d0b = gdn_q8s_ldg_evict_u16(dp0 + kbx_grp + 40 + b0, l2_ef);
+                    if constexpr (R == 2) {
+                        cur_q1 = gdn_q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qp1 + (size_t) (kbx_grp + 32) * 32) + lane, l2_ef);
+                        cur_d1a = gdn_q8s_ldg_evict_u16(dp1 + kbx_grp + 32 + b0, l2_ef);
+                        cur_d1b = gdn_q8s_ldg_evict_u16(dp1 + kbx_grp + 40 + b0, l2_ef);
+                    }
+                }
+                dot_pair(kbx_grp + 16, 2, nxt_q0, nxt_d0a, nxt_d0b, nxt_q1, nxt_d1a, nxt_d1b);
+            }
+            if constexpr (FULL_32 < NB) {
+                dot_pair(FULL_32, 0, cur_q0, cur_d0a, cur_d0b, cur_q1, cur_d1a, cur_d1b);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float s = sv[0][r];
+                s += sv[1][r];
+                s += sv[2][r];
+                s += sv[3][r];
+                out[r][0] = s;
+            }
+        } else {
+            // NC = 2..8: exact v=0..3 / iter=0..NP-1 with 100%-coalesced 8B int2 L2::evict_first (lane*8 = 256B, 0 shuffles!).
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) out[r][c] = 0.0f;
+
+#pragma unroll 1
+            for (int v = 0; v < 4; ++v) {
+                float sv[R][NC];
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) sv[r][c] = 0.0f;
+#pragma unroll 1
+                for (int iter = 0; iter < NP; ++iter) {
+                    const int kbx0 = 8 * v + 32 * iter;
+                    if (kbx0 < NB) {
+                        const int kbx = kbx0 + b0;
+                        const int sidx = kbx * 4 + p;
+                        const int2 w0 = gdn_q8s_ldg_evict_i2(reinterpret_cast<const int2*>(qp0 + (size_t) kbx0 * 32) + lane, l2_ef);
+                        const float dw0 = __half2float(__ushort_as_half(gdn_q8s_ldg_evict_u16(dp0 + kbx, l2_ef)));
+                        int2 w1 = make_int2(0, 0);
+                        float dw1 = 0.0f;
+                        if constexpr (R == 2) {
+                            w1 = gdn_q8s_ldg_evict_i2(reinterpret_cast<const int2*>(qp1 + (size_t) kbx0 * 32) + lane, l2_ef);
+                            dw1 = __half2float(__ushort_as_half(gdn_q8s_ldg_evict_u16(dp1 + kbx, l2_ef)));
+                        }
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const int2 qv = sq[c][sidx];
+                            const float dv = sd[c][kbx];
+                            int sumi0 = STRATA_DP4A(w0.x, qv.x, 0);
+                            sumi0 = STRATA_DP4A(w0.y, qv.y, sumi0);
+                            sv[0][c] += dw0 * dv * float(sumi0);
+                            if constexpr (R == 2) {
+                                int sumi1 = STRATA_DP4A(w1.x, qv.x, 0);
+                                sumi1 = STRATA_DP4A(w1.y, qv.y, sumi1);
+                                sv[1][c] += dw1 * dv * float(sumi1);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        out[r][c] = (v == 0) ? sv[r][c] : (out[r][c] + sv[r][c]);
+                    }
+            }
+        }
+
+        if ((grp + grp_stride) * R >= total_rows) pdl_trigger();
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float v0 = out[0][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v0 += __shfl_xor_sync(0xffffffffu, v0, off, 32);
+            if (lane == 0) {
+                if (is_z0) z_out[(size_t) c * n_z + lr0] = v0;
+                else qkv_out[(size_t) c * n_qkv + lr0] = v0;
+            }
+            if constexpr (R == 2) {
+                float v1 = out[1][c];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v1 += __shfl_xor_sync(0xffffffffu, v1, off, 32);
+                if (lane == 0 && has_r1) {
+                    if (is_z1) z_out[(size_t) c * n_z + lr1] = v1;
+                    else qkv_out[(size_t) c * n_qkv + lr1] = v1;
+                }
+            }
+        }
+    }
+    if (grp0 * R >= total_rows) pdl_trigger();
+}
+
 template <int NB, int NC>
-__launch_bounds__(128, (NC <= 4 ? 4 : 2))
+__launch_bounds__(128, (NC <= 4 ? 3 : 2))
 __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ w_qkv,
                                                 const GdnQ80Block* __restrict__ w_z,
                                                 const GdnQ81Block* x_,
@@ -619,6 +947,7 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                                                 int n_qkv, int n_z) {
     static_assert(NB % 8 == 0, "gdn_qkv_z_q8_0_coalesced_kernel requires NB % 8 == 0");
     constexpr int WPB = 4;
+    constexpr int R = (NC <= 4 ? 2 : 1);
     constexpr int NP = (NB + 31) / 32;  // 2 for NB=64 (N=2048), 3 for NB=80 (N=2560)
     constexpr bool USE_SMEM = (NC > 1);
     __shared__ int2 sq[USE_SMEM ? NC : 1][USE_SMEM ? NB * 4 : 1];
@@ -661,45 +990,51 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
     const int p = lane & 3;
     const int b0 = lane >> 2;
 
-    // R = 2 rows/warp sharing activation loads across both rows, exact v = 0..3 / iter = 0..NP-1 order (0-ULP bit-exact).
-    for (int grp = grp0; grp * 2 < total_rows; grp += grp_stride) {
-        const int r0 = grp * 2;
-        const int r1 = r0 + 1;
-        const bool has_r1 = (r1 < total_rows);
-
+    // Zero-spill AOS fallback (R=2 for NC<=4, R=1 for NC=5..8), exact v = 0..3 / iter = 0..NP-1 order (0-ULP bit-exact).
+    for (int grp = grp0; grp * R < total_rows; grp += grp_stride) {
+        const int r0 = grp * R;
         const bool is_z0 = (r0 >= n_qkv);
         const int lr0 = is_z0 ? (r0 - n_qkv) : r0;
         const GdnQ80Block* ptr0 = (is_z0 ? w_z : w_qkv) + (size_t) lr0 * NB;
 
-        const bool is_z1 = has_r1 ? (r1 >= n_qkv) : is_z0;
-        const int lr1 = has_r1 ? (is_z1 ? (r1 - n_qkv) : r1) : lr0;
-        const GdnQ80Block* ptr1 = has_r1 ? ((is_z1 ? w_z : w_qkv) + (size_t) lr1 * NB) : ptr0;
+        bool has_r1 = false;
+        bool is_z1 = is_z0;
+        int lr1 = lr0;
+        const GdnQ80Block* ptr1 = ptr0;
+        if constexpr (R == 2) {
+            const int r1 = r0 + 1;
+            has_r1 = (r1 < total_rows);
+            if (has_r1) {
+                is_z1 = (r1 >= n_qkv);
+                lr1 = is_z1 ? (r1 - n_qkv) : r1;
+                ptr1 = (is_z1 ? w_z : w_qkv) + (size_t) lr1 * NB;
+            }
+        }
 
-        float out[2][NC];
+        float out[R][NC];
 #pragma unroll
-        for (int r = 0; r < 2; ++r)
+        for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int c = 0; c < NC; ++c) out[r][c] = 0.0f;
 
-#pragma unroll
+#pragma unroll 1
         for (int v = 0; v < 4; ++v) {
-            float sv[2][NC];
+            float sv[R][NC];
 #pragma unroll
-            for (int r = 0; r < 2; ++r)
+            for (int r = 0; r < R; ++r)
 #pragma unroll
                 for (int c = 0; c < NC; ++c) sv[r][c] = 0.0f;
 
-            // Preload first chunk for both rows before entering the inner iter pipeline (overlaps PDL wait when NC == 1)
             GdnQ80ChunkRaw cur0, cur1;
             if (8 * v < NB) {
                 cur0 = gdn_q80_load_chunk_raw(ptr0 + 8 * v, lane);
-                cur1 = gdn_q80_load_chunk_raw(ptr1 + 8 * v, lane);
+                if constexpr (R == 2) cur1 = gdn_q80_load_chunk_raw(ptr1 + 8 * v, lane);
             }
             if constexpr (!USE_SMEM) {
                 if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
             }
 
-#pragma unroll
+#pragma unroll 1
             for (int iter = 0; iter < NP; ++iter) {
                 const int kbx0 = 8 * v + 32 * iter;
                 if (kbx0 < NB) {
@@ -707,79 +1042,82 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                     const int nxt_kbx0 = kbx0 + 32;
                     if (iter + 1 < NP && nxt_kbx0 < NB) {
                         nxt0 = gdn_q80_load_chunk_raw(ptr0 + nxt_kbx0, lane);
-                        nxt1 = gdn_q80_load_chunk_raw(ptr1 + nxt_kbx0, lane);
+                        if constexpr (R == 2) nxt1 = gdn_q80_load_chunk_raw(ptr1 + nxt_kbx0, lane);
                     }
                     const int kbx = kbx0 + b0;
-                    int2 qv[NC];
-                    float dv[NC];
+                    int v0_0, v1_0;
+                    float d0_0;
+                    gdn_q80_warp_decode_chunk(cur0, lane, v0_0, v1_0, d0_0);
+                    int v0_1 = 0, v1_1 = 0;
+                    float d0_1 = 0.0f;
+                    if constexpr (R == 2) gdn_q80_warp_decode_chunk(cur1, lane, v0_1, v1_1, d0_1);
+
                     if constexpr (USE_SMEM) {
                         const int sidx = kbx * 4 + p;
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
-                            qv[c] = sq[c][sidx];
-                            dv[c] = sd[c][kbx];
+                            const int2 qv = sq[c][sidx];
+                            const float dv = sd[c][kbx];
+                            int sumi0 = STRATA_DP4A(v0_0, qv.x, 0);
+                            sumi0 = STRATA_DP4A(v1_0, qv.y, sumi0);
+                            sv[0][c] += d0_0 * dv * float(sumi0);
+                            if constexpr (R == 2) {
+                                int sumi1 = STRATA_DP4A(v0_1, qv.x, 0);
+                                sumi1 = STRATA_DP4A(v1_1, qv.y, sumi1);
+                                sv[1][c] += d0_1 * dv * float(sumi1);
+                            }
                         }
                     } else {
                         const GdnQ81Block* blk = x + kbx;
                         const int* q = reinterpret_cast<const int*>(blk->qs);
-                        qv[0] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
+                        const int2 qv = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
                         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
-                        dv[0] = __low2float(*reinterpret_cast<const half2*>(&dsb));
-                    }
-                    int v0_0, v1_0, v0_1, v1_1;
-                    float d0_0, d0_1;
-                    gdn_q80_warp_decode_chunk(cur0, lane, v0_0, v1_0, d0_0);
-                    gdn_q80_warp_decode_chunk(cur1, lane, v0_1, v1_1, d0_1);
-#pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        int sumi0 = STRATA_DP4A(v0_0, qv[c].x, 0);
-                        sumi0 = STRATA_DP4A(v1_0, qv[c].y, sumi0);
-                        sv[0][c] += d0_0 * dv[c] * float(sumi0);
-
-                        int sumi1 = STRATA_DP4A(v0_1, qv[c].x, 0);
-                        sumi1 = STRATA_DP4A(v1_1, qv[c].y, sumi1);
-                        sv[1][c] += d0_1 * dv[c] * float(sumi1);
+                        const float dv = __low2float(*reinterpret_cast<const half2*>(&dsb));
+                        int sumi0 = STRATA_DP4A(v0_0, qv.x, 0);
+                        sumi0 = STRATA_DP4A(v1_0, qv.y, sumi0);
+                        sv[0][0] += d0_0 * dv * float(sumi0);
+                        if constexpr (R == 2) {
+                            int sumi1 = STRATA_DP4A(v0_1, qv.x, 0);
+                            sumi1 = STRATA_DP4A(v1_1, qv.y, sumi1);
+                            sv[1][0] += d0_1 * dv * float(sumi1);
+                        }
                     }
                     if (iter + 1 < NP && nxt_kbx0 < NB) {
                         cur0 = nxt0;
-                        cur1 = nxt1;
+                        if constexpr (R == 2) cur1 = nxt1;
                     }
                 }
             }
 #pragma unroll
-            for (int r = 0; r < 2; ++r)
+            for (int r = 0; r < R; ++r)
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     out[r][c] = (v == 0) ? sv[r][c] : (out[r][c] + sv[r][c]);
                 }
         }
 
+        if ((grp + grp_stride) * R >= total_rows) pdl_trigger();
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             float val0 = out[0][c];
-            float val1 = out[1][c];
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                val0 += __shfl_xor_sync(0xffffffffu, val0, off, 32);
-                val1 += __shfl_xor_sync(0xffffffffu, val1, off, 32);
+            for (int off = 16; off > 0; off >>= 1) val0 += __shfl_xor_sync(0xffffffffu, val0, off, 32);
+            if (lane == 0) {
+                if (is_z0) z_out[(size_t) c * n_z + lr0] = val0;
+                else qkv_out[(size_t) c * n_qkv + lr0] = val0;
             }
-            out[0][c] = val0;
-            out[1][c] = val1;
-        }
-        if ((grp + grp_stride) * 2 >= total_rows) pdl_trigger();
-        if (lane == 0) {
+            if constexpr (R == 2) {
+                float val1 = out[1][c];
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                if (is_z0) z_out[(size_t) c * n_z + lr0] = out[0][c];
-                else qkv_out[(size_t) c * n_qkv + lr0] = out[0][c];
-                if (has_r1) {
-                    if (is_z1) z_out[(size_t) c * n_z + lr1] = out[1][c];
-                    else qkv_out[(size_t) c * n_qkv + lr1] = out[1][c];
+                for (int off = 16; off > 0; off >>= 1) val1 += __shfl_xor_sync(0xffffffffu, val1, off, 32);
+                if (lane == 0 && has_r1) {
+                    if (is_z1) z_out[(size_t) c * n_z + lr1] = val1;
+                    else qkv_out[(size_t) c * n_qkv + lr1] = val1;
                 }
             }
         }
     }
-    if (grp0 * 2 >= total_rows) pdl_trigger();
+    if (grp0 * R >= total_rows) pdl_trigger();
 }
 
 bool gdn_q80_coalesced_on() {
@@ -838,13 +1176,13 @@ __global__ void gdn_qkv_z_q8_0_kernel(const GdnQ80Block* __restrict__ w_qkv,
         for (int c = 0; c < NC; ++c) out[c] = 0.0f;
 
         // Exact virtual-warp order v = 0..3, iter = 0..NP-1 -> (((s0 + s1) + s2) + s3), then warp XOR sum.
-#pragma unroll
+#pragma unroll 1
         for (int v = 0; v < 4; ++v) {
             float sv[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c) sv[c] = 0.0f;
 
-#pragma unroll
+#pragma unroll 1
             for (int iter = 0; iter < NP; ++iter) {
                 const int kbx = 8 * v + b0 + 32 * iter;
                 if (kbx < NB) {
@@ -939,13 +1277,66 @@ void launch_gdn_qkv_z_coalesced(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z
 #endif
 }
 
+template <int NB, int NC>
+void launch_gdn_qkv_z_q8s(const int8_t* q_qkv, const uint16_t* d_qkv,
+                          const int8_t* q_z, const uint16_t* d_z, const GdnQ81Block* x,
+                          float* qkv_out, float* z_out, int n_qkv, int n_z, int sms, cudaStream_t cs) {
+    constexpr int R = (NC <= 4 ? 2 : 1);
+    const int total_blocks = (n_qkv + n_z + (4 * R - 1)) / (4 * R);
+    constexpr int kMaxMult = (NC <= 4 ? 8 : 4);
+    static int occ_per_dev[64] = {};
+    int occ = kMaxMult;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (occ_per_dev[dev] == 0) {
+            int b = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &b, reinterpret_cast<const void*>(gdn_qkv_z_q8s_kernel<NB, NC, R>), 128, 0) != cudaSuccess ||
+                b <= 0) {
+                (void) cudaGetLastError();
+                b = (NC <= 4 ? 4 : 2);
+            }
+            occ_per_dev[dev] = b < kMaxMult ? b : kMaxMult;
+        }
+        occ = occ_per_dev[dev];
+    } else {
+        (void) cudaGetLastError();
+    }
+    const int target = sms * occ;
+    const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
+#if !defined(__HIPCC__)
+    launch_pdl(gdn_qkv_z_q8s_kernel<NB, NC, R>, dim3(grid), dim3(128), 0, cs,
+               q_qkv, d_qkv, q_z, d_z, x, qkv_out, z_out, n_qkv, n_z);
+#else
+    gdn_qkv_z_q8s_kernel<NB, NC, R><<<grid, 128, 0, cs>>>(q_qkv, d_qkv, q_z, d_z, x, qkv_out, z_out, n_qkv, n_z);
+#endif
+}
+
 template <int NB>
 void dispatch_gdn_qkv_z_nb(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z, const GdnQ81Block* x,
                            float* qkv_out, float* z_out, int n_qkv, int n_z, int ncols, cudaStream_t cs) {
     const int sms = gdn_sm_count_cached();
+    Q8SoaView sq{}, sz{};
+    if (gdn_q80_coalesced_on() &&
+        native_q8_0_soa_lookup(w_qkv, sq) && native_q8_0_soa_lookup(w_z, sz) &&
+        sq.n_in == NB * 32 && sq.n_out == n_qkv && sz.n_in == NB * 32 && sz.n_out == n_z &&
+        ((uintptr_t) sq.qs & 15u) == 0 && ((uintptr_t) sz.qs & 15u) == 0) {
+        switch (ncols) {
+            case 1: launch_gdn_qkv_z_q8s<NB, 1>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 2: launch_gdn_qkv_z_q8s<NB, 2>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 3: launch_gdn_qkv_z_q8s<NB, 3>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 4: launch_gdn_qkv_z_q8s<NB, 4>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 5: launch_gdn_qkv_z_q8s<NB, 5>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 6: launch_gdn_qkv_z_q8s<NB, 6>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            case 7: launch_gdn_qkv_z_q8s<NB, 7>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+            default: launch_gdn_qkv_z_q8s<NB, 8>(sq.qs, sq.d, sz.qs, sz.d, x, qkv_out, z_out, n_qkv, n_z, sms, cs); break;
+        }
+        return;
+    }
     const bool aligned4 = (((uintptr_t) w_qkv & 3u) == 0) && (((uintptr_t) w_z & 3u) == 0);
     if (gdn_q80_coalesced_on() && aligned4) {
-        const int total_blocks = (n_qkv + n_z + 7) / 8;
+        const int r_aos = (ncols <= 4 ? 2 : 1);
+        const int total_blocks = (n_qkv + n_z + (4 * r_aos - 1)) / (4 * r_aos);
         switch (ncols) {
             case 1: launch_gdn_qkv_z_coalesced<NB, 1>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
             case 2: launch_gdn_qkv_z_coalesced<NB, 2>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;

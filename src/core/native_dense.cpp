@@ -279,6 +279,7 @@ struct Pending {
     uint64_t bytes;
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+    bool allow_soa = false;
 };
 
 bool dense_fast_load() {
@@ -1152,7 +1153,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             allocated += alloc_bytes(q8.size());
             std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                          label.c_str());
-            pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+            const bool allow_soa = (label != "blk.1.ple_key.weight") &&
+                                   (label.find("_shexp.weight") == std::string::npos);
+            pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr(), allow_soa});
             return true;
         };
         auto upload_native_slice = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, int shard_idx,
@@ -1197,7 +1200,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
             }
-            pending.push_back(Pending{&ref, (int) tensor_type, bytes, std::move(data), std::move(packed)});
+            const bool allow_soa = (tensor_type == 8) &&
+                                   (label != "blk.1.ple_key.weight") &&
+                                   (label.find("_shexp.weight") == std::string::npos);
+            pending.push_back(Pending{&ref, (int) tensor_type, bytes, std::move(data), std::move(packed), allow_soa});
             return true;
         };
         for (size_t si = 0; si < gguf_shards.size(); ++si) {
@@ -1459,11 +1465,42 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         weights_.reserve(pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
-        const bool want_soa_inplace = [] {
-            const char* v = std::getenv("STRATA_Q8_SOA_INPLACE");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
+        const bool want_soa_inplace = strata::kernels::native_q8s_inplace_enabled();
+        const bool want_hc_soa = want_soa_inplace && strata::kernels::fused_gr_hc_v4_enabled();
+        auto hc_soa_eligible = [](const WeightRef& r) -> bool {
+            if (r.hc_q8 == nullptr || ((uintptr_t) r.hc_q8 & 15u) != 0) return false;
+            return (r.ne0 == 8192 && r.ne1 == 256) || (r.ne0 == 256 && r.ne1 == 8192) ||
+                   (r.ne0 == 8192 && r.ne1 == 4);
+        };
+        // S05: Allocate ONE temporary GPU scratch buffer (<= ~18 MiB) for fast in-place AOS->SoA repack, freed
+        // immediately after the loop so persistent VRAM overhead is strictly 0 bytes.
+        void* soa_tmp = nullptr;
+        uint64_t soa_tmp_bytes = 0;
+        if (want_soa_inplace) {
+            for (const auto& item : pending) {
+                if (!item.packed && item.allow_soa && item.type == 8 && item.ref->ne0 >= 256 &&
+                    (item.ref->ne0 % 32) == 0 && item.ref->ne1 >= 256) {
+                    soa_tmp_bytes = (std::max)(soa_tmp_bytes, item.bytes);
+                }
+            }
+            if (want_hc_soa) {
+                for (const WeightRef* hr : hc_published) {
+                    if (hr && hc_soa_eligible(*hr)) {
+                        const uint64_t hb = (uint64_t) (hr->ne0 / 32) * (uint64_t) hr->ne1 * 34ull;
+                        soa_tmp_bytes = (std::max)(soa_tmp_bytes, hb);
+                    }
+                }
+            }
+            if (soa_tmp_bytes > 0) {
+                if (cudaMalloc(&soa_tmp, (size_t) soa_tmp_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    soa_tmp = nullptr;
+                    soa_tmp_bytes = 0;
+                }
+            }
+        }
         size_t soa_inplace_count = 0;
+        size_t soa_hc_count = 0;
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
@@ -1475,19 +1512,51 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 packed_bytes += item.bytes;
                 ++packed_count;
                 weights_.push_back(item.packed.release());
-            } else if (want_soa_inplace && item.type == 8 && item.ref->ne0 >= 256 && (item.ref->ne0 % 32) == 0 &&
-                       item.ref->ne1 >= 256) {
-                if (strata::kernels::native_q8_0_soa_pack_in_place(item.data.get(), (int) item.ref->ne0,
-                                                                   (int) item.ref->ne1)) {
+            } else if (want_soa_inplace && item.allow_soa && item.type == 8 && item.ref->ne0 >= 256 &&
+                       (item.ref->ne0 % 32) == 0 && item.ref->ne1 >= 256) {
+                bool ok_soa = false;
+                if (soa_tmp != nullptr) {
+                    ok_soa = strata::kernels::native_q8_0_soa_pack_in_place_gpu(
+                        item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1, soa_tmp, (size_t) soa_tmp_bytes, nullptr);
+                }
+                if (!ok_soa) {
+                    ok_soa = strata::kernels::native_q8_0_soa_pack_in_place(
+                        item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
+                }
+                if (ok_soa) {
                     packed_keys_.push_back(item.data.get());
                     ++soa_inplace_count;
                 }
             }
             weights_.push_back(item.data.release());
         }
-        if (soa_inplace_count)
-            std::fprintf(stderr, "native dense: STRATA_Q8_SOA_INPLACE=1 repacked %zu Q8_0 matrices in-place (+0 MiB VRAM)\n",
-                         soa_inplace_count);
+        if (want_hc_soa) {
+            for (WeightRef* hr : hc_published) {
+                if (!hr || !hc_soa_eligible(*hr)) continue;
+                void* hc_mut = const_cast<void*>(hr->hc_q8);
+                bool ok_soa = false;
+                if (soa_tmp != nullptr) {
+                    ok_soa = strata::kernels::native_q8_0_soa_pack_in_place_gpu(
+                        hc_mut, (int) hr->ne0, (int) hr->ne1, soa_tmp, (size_t) soa_tmp_bytes, nullptr);
+                }
+                if (!ok_soa) {
+                    ok_soa = strata::kernels::native_q8_0_soa_pack_in_place(
+                        hc_mut, (int) hr->ne0, (int) hr->ne1);
+                }
+                if (ok_soa) {
+                    packed_keys_.push_back(hr->hc_q8);
+                    ++soa_hc_count;
+                }
+            }
+        }
+        if (soa_tmp != nullptr) {
+            (void) cudaStreamSynchronize(nullptr);
+            cudaFree(soa_tmp);
+            soa_tmp = nullptr;
+        }
+        if (soa_inplace_count || soa_hc_count)
+            std::fprintf(stderr, "native dense: STRATA_Q8S_INPLACE=1 repacked %zu dense + %zu HC Q8_0 matrices in-place (+0 MiB VRAM)\n",
+                         soa_inplace_count, soa_hc_count);
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);

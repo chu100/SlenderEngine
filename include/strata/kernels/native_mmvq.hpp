@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::kernels {
 
@@ -108,10 +109,26 @@ bool native_q8_0_packed_eligible(int n_in, int n_out);
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
 void native_q8_0_packed_unregister(const void* gguf_weights);
-/// P07: 0-VRAM in-place SoA repack of a Q8_0 device matrix [n_out, nb, 34 B] ->
-/// [qs: int8[n_out, n_in] | d: half[n_out, nb]] (opt-in STRATA_Q8_SOA_INPLACE=1 for decode-only matrices;
-/// registers `weights` in the SoA decode table so native_q8_0_soa_warp_kernel runs with 128-bit streaming loads).
+/// P07 / S05: 0-VRAM in-place SoA repack of a Q8_0 device matrix [n_out, nb, 34 B] ->
+/// [qs: int8[n_out, n_in] | d: half[n_out, nb]] (STRATA_Q8S_INPLACE=1 default ON on CUDA sm_80+; =0 opts out).
+struct Q8SoaView {
+    const int8_t* qs = nullptr;
+    const uint16_t* d = nullptr;
+    int n_in = 0;
+    int n_out = 0;
+};
+struct Q8SegDesc {
+    const void* weights = nullptr;
+    float* y = nullptr;
+    int n_out = 0;
+};
+bool native_q8s_inplace_enabled();
+bool native_q8_0_soa_lookup(const void* weights, Q8SoaView& out);
 bool native_q8_0_soa_pack_in_place(void* weights, int n_in, int n_out);
+bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
+                                       void* scratch, std::size_t scratch_bytes, void* stream);
+bool native_mmvq_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
+                          int n_in, int ncols, void* stream);
 /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
 /// Q8_0 decode GEMVs run a kernel written for compute capability 6.0 (q8_sm60.cuh; not bitwise the exact kernels).
 /// native_q8_0_sm60_pack packs a device matrix here (the head) and owns the copy until native_q8_0_sm60_release;

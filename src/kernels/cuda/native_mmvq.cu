@@ -2290,11 +2290,56 @@ __device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) {
     asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
+__device__ __forceinline__ unsigned long long q8s_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+__device__ __forceinline__ int4 q8s_ldg_evict_i4(const int4* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.s32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
+__device__ __forceinline__ int2 q8s_ldg_evict_i2(const int2* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int2 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.s32 {%0, %1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
+__device__ __forceinline__ uint16_t q8s_ldg_evict_u16(const uint16_t* p, unsigned long long policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return __ldg(p);
+#endif
+}
 #else
 __device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) { return __ldg(p); }
 __device__ __forceinline__ uint2 ld_cs_v2(const uint2* p) { return __ldg(p); }
 __device__ __forceinline__ uint4 ld_cs_v4(const uint4* p) { return __ldg(p); }
 __device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) { return __ldg(p); }
+__device__ __forceinline__ unsigned long long q8s_l2_evict_first_policy() { return 0ull; }
+__device__ __forceinline__ int4 q8s_ldg_evict_i4(const int4* p, unsigned long long) { return __ldg(p); }
+__device__ __forceinline__ int2 q8s_ldg_evict_i2(const int2* p, unsigned long long) { return __ldg(p); }
+__device__ __forceinline__ uint16_t q8s_ldg_evict_u16(const uint16_t* p, unsigned long long) { return __ldg(p); }
 #endif
 
 __device__ __forceinline__ Q80ChunkRaw q80_load_chunk_raw(const Q80Block* __restrict__ chunk_ptr, int lane) {
@@ -2513,7 +2558,7 @@ struct IlQ80 {
 // - 100%-coalesced 64-bit ld.global.cs.v2.u32 streaming weight loads (zero L2 cache thrashing, activations stay hot!).
 // - High-occupancy launch bounds (8 CTAs/SM for NC<=2 -> single-wave out-proj on 5060 Ti & 4070 Ti) + PDL.
 template <int NC, int R, bool USE_IL>
-__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 4 || R == 1) ? 4 : 2))
+__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 4 : ((NC <= 2 || R == 1) ? 3 : 2))
 __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q81Block* xq8_,
                                         const int* xq_il_, const float* xd_il_, float* y_,
                                         int n_in, int n_out,
@@ -2886,10 +2931,545 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
     if (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5) >= total_groups) pdl_trigger();
 }
 
-// P07: Zero-spill SoA Q8_0 warp kernel reading [qs: int8[n_out, n_in] | d: half[n_out, nb]] with
-// 128-bit ld.global.cs.v4.u32 streaming loads, linear K-walk + sv[4] buckets (0-ULP bit-exact), SM-exact persistent grid & PDL.
+// S05: Zero-spill universal sm_80+ 16B L2::evict_first k_q8s kernel (ported from split/src/dense.cuh).
+// Supports 1..3 fused segments (Q8Segs), dynamic warps-per-row WPR in {1, 2, 4} for SM saturation on N=2048
+// out_proj across 36-SM 5060 Ti and 60-SM 4070 Ti, and 0-ULP bitwise parity across NC=1..16.
+constexpr int Q8S_MAX_SEGS = 3;
+struct Q8Segs {
+    const int8_t* q[Q8S_MAX_SEGS];
+    const uint16_t* d[Q8S_MAX_SEGS];
+    float* out[Q8S_MAX_SEGS];
+    int end[Q8S_MAX_SEGS];
+    int stride[Q8S_MAX_SEGS];
+};
+__device__ __forceinline__ int q8s_seg_of(const Q8Segs& g, int row) {
+    return row < g.end[0] ? 0 : row < g.end[1] ? 1 : 2;
+}
+template <typename F>
+__device__ __forceinline__ F q8s_pick3(int s, F a, F b, F c) {
+    return s == 0 ? a : (s == 1 ? b : c);
+}
+
+// WPR == 1: 4 warps/CTA, R rows/warp (0 __syncthreads()), 16B int4 L2::evict_first loads,
+// 0-ULP bitwise identical to AOS native_q8_0_warp_kernel across all NC=1..8 and SEG={false,true}.
+template <int NC, int R, bool SEG>
+__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 2 || R == 1) ? 4 : 2))
+__global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81Block* xq8_) {
+    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int sub = lane >> 2;
+    const int iqs = 2 * (lane & 3);
+    const int nb = cols >> 5;
+    const int total_groups = (rows + R - 1) / R;
+    const unsigned long long l2_ef = q8s_l2_evict_first_policy();
+    bool pdl_waited = false;
+
+    const int s0 = lane >> 1;
+    const int s1 = 16 + (lane >> 1);
+    const bool odd = (lane & 1) != 0;
+
+    for (int grp = int(blockIdx.x) * 4 + warp; grp < total_groups; grp += int(gridDim.x) * 4) {
+        const int row0 = grp * R;
+        const int8_t* qr[R];
+        const uint16_t* dr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = min(row0 + r, rows - 1);
+            if constexpr (SEG) {
+                const int s = q8s_seg_of(g, rr);
+                const int lr = rr - q8s_pick3(s, 0, g.end[0], g.end[1]);
+                qr[r] = q8s_pick3(s, g.q[0], g.q[1], g.q[2]) + std::size_t(lr) * cols;
+                dr[r] = q8s_pick3(s, g.d[0], g.d[1], g.d[2]) + std::size_t(lr) * nb;
+            } else {
+                qr[r] = g.q[0] + std::size_t(rr) * cols;
+                dr[r] = g.d[0] + std::size_t(rr) * nb;
+            }
+        }
+
+        float out[R][NC];
+        if constexpr (NC <= 2) {
+            float sv[4][R][NC];
+#pragma unroll
+            for (int v = 0; v < 4; ++v)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int t = 0; t < NC; ++t) sv[v][r][t] = 0.0f;
+
+            if ((nb & 15) == 0 && nb >= 16) {
+                int4 cur_q[R];
+                uint16_t cur_d0[R], cur_d1[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    cur_q[r] = q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qr[r]) + lane, l2_ef);
+                    cur_d0[r] = q8s_ldg_evict_u16(dr[r] + sub, l2_ef);
+                    cur_d1[r] = q8s_ldg_evict_u16(dr[r] + 8 + sub, l2_ef);
+                }
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+
+                const int full_32 = nb & ~31;
+                auto dot_pair = [&](int kbx0, int vb0, const int4 (&wq)[R],
+                                    const uint16_t (&wd0)[R], const uint16_t (&wd1)[R]) {
+                    int u0a[NC], u1a[NC], u0b[NC], u1b[NC];
+                    float d8a[NC], d8b[NC];
+#pragma unroll
+                    for (int t = 0; t < NC; ++t) {
+                        const Q81Block* xba = xq8 + std::size_t(t) * nb + (kbx0 + sub);
+                        const int* qa = reinterpret_cast<const int*>(xba->qs);
+                        u0a[t] = __ldg(qa + iqs);
+                        u1a[t] = __ldg(qa + iqs + 1);
+                        d8a[t] = __low2float(__ldg(&xba->ds));
+                        const Q81Block* xbb = xba + 8;
+                        const int* qb = reinterpret_cast<const int*>(xbb->qs);
+                        u0b[t] = __ldg(qb + iqs);
+                        u1b[t] = __ldg(qb + iqs + 1);
+                        d8b[t] = __low2float(__ldg(&xbb->ds));
+                    }
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int ax = __shfl_sync(0xffffffffu, wq[r].x, s0);
+                        const int ay = __shfl_sync(0xffffffffu, wq[r].y, s0);
+                        const int az = __shfl_sync(0xffffffffu, wq[r].z, s0);
+                        const int aw = __shfl_sync(0xffffffffu, wq[r].w, s0);
+                        const int v0a = odd ? az : ax;
+                        const int v1a = odd ? aw : ay;
+                        const float d0a = __half2float(__ushort_as_half(wd0[r]));
+                        const int bx = __shfl_sync(0xffffffffu, wq[r].x, s1);
+                        const int by = __shfl_sync(0xffffffffu, wq[r].y, s1);
+                        const int bz = __shfl_sync(0xffffffffu, wq[r].z, s1);
+                        const int bw = __shfl_sync(0xffffffffu, wq[r].w, s1);
+                        const int v0b = odd ? bz : bx;
+                        const int v1b = odd ? bw : by;
+                        const float d0b = __half2float(__ushort_as_half(wd1[r]));
+#pragma unroll
+                        for (int t = 0; t < NC; ++t) {
+                            int sa = STRATA_DP4A(v0a, u0a[t], 0);
+                            sa = STRATA_DP4A(v1a, u1a[t], sa);
+                            int sb = STRATA_DP4A(v0b, u0b[t], 0);
+                            sb = STRATA_DP4A(v1b, u1b[t], sb);
+                            if (vb0 == 0) {
+                                sv[0][r][t] += d0a * d8a[t] * float(sa);
+                                sv[1][r][t] += d0b * d8b[t] * float(sb);
+                            } else {
+                                sv[2][r][t] += d0a * d8a[t] * float(sa);
+                                sv[3][r][t] += d0b * d8b[t] * float(sb);
+                            }
+                        }
+                    }
+                };
+
+#pragma unroll 1
+                for (int kbx_grp = 0; kbx_grp < full_32; kbx_grp += 32) {
+                    int4 nxt_q[R];
+                    uint16_t nxt_d0[R], nxt_d1[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        nxt_q[r] = q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qr[r] + std::size_t(kbx_grp + 16) * 32) + lane, l2_ef);
+                        nxt_d0[r] = q8s_ldg_evict_u16(dr[r] + kbx_grp + 16 + sub, l2_ef);
+                        nxt_d1[r] = q8s_ldg_evict_u16(dr[r] + kbx_grp + 24 + sub, l2_ef);
+                    }
+                    dot_pair(kbx_grp, 0, cur_q, cur_d0, cur_d1);
+                    if (kbx_grp + 32 < nb) {
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            cur_q[r] = q8s_ldg_evict_i4(reinterpret_cast<const int4*>(qr[r] + std::size_t(kbx_grp + 32) * 32) + lane, l2_ef);
+                            cur_d0[r] = q8s_ldg_evict_u16(dr[r] + kbx_grp + 32 + sub, l2_ef);
+                            cur_d1[r] = q8s_ldg_evict_u16(dr[r] + kbx_grp + 40 + sub, l2_ef);
+                        }
+                    }
+                    dot_pair(kbx_grp + 16, 2, nxt_q, nxt_d0, nxt_d1);
+                }
+                if (full_32 < nb) {
+                    dot_pair(full_32, 0, cur_q, cur_d0, cur_d1);
+                }
+            } else {
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+                for (int kbx_grp = 0; kbx_grp < nb; kbx_grp += 32) {
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int kbx = kbx_grp + 8 * v + sub;
+                        if (kbx < nb) {
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+#pragma unroll
+                            for (int t = 0; t < NC; ++t) {
+                                const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
+                                const int* qa = reinterpret_cast<const int*>(xb->qs);
+                                u0[t] = __ldg(qa + iqs);
+                                u1[t] = __ldg(qa + iqs + 1);
+                                d8[t] = __low2float(__ldg(&xb->ds));
+                            }
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const int2 qv = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(qr[r] + std::size_t(kbx) * 32 + iqs * 4), l2_ef);
+                                const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(dr[r] + kbx, l2_ef)));
+#pragma unroll
+                                for (int t = 0; t < NC; ++t) {
+                                    int sumi = STRATA_DP4A(qv.x, u0[t], 0);
+                                    sumi = STRATA_DP4A(qv.y, u1[t], sumi);
+                                    sv[v][r][t] += d0 * d8[t] * float(sumi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    float s = sv[0][r][t];
+                    s += sv[1][r][t];
+                    s += sv[2][r][t];
+                    s += sv[3][r][t];
+                    out[r][t] = s;
+                }
+        } else {
+            if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int t = 0; t < NC; ++t) out[r][t] = 0.0f;
+
+            // NC = 3..8: v = 0..3 with 100%-coalesced 8B int2 L2::evict_first (lane*8 = 256B = 2 cache lines, 0 shuffles!)
+            // 0-ULP bitwise identical to native_q8_0_warp_kernel, zero stack spills across all NC=3..8.
+#pragma unroll 1
+            for (int v = 0; v < 4; ++v) {
+                float sv[R][NC];
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int t = 0; t < NC; ++t) sv[r][t] = 0.0f;
+#pragma unroll 1
+                for (int kbx0 = 8 * v; kbx0 < nb; kbx0 += 32) {
+                    const int kbx = kbx0 + sub;
+                    if (kbx < nb) {
+                        if constexpr (NC > 4) {
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const int2 qv = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(qr[r] + std::size_t(kbx0) * 32) + lane, l2_ef);
+                                const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(dr[r] + kbx, l2_ef)));
+#pragma unroll
+                                for (int t = 0; t < NC; ++t) {
+                                    const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
+                                    const int* qa = reinterpret_cast<const int*>(xb->qs);
+                                    const float d8 = __low2float(__ldg(&xb->ds));
+                                    int sumi = STRATA_DP4A(qv.x, __ldg(qa + iqs), 0);
+                                    sumi = STRATA_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
+                                    sv[r][t] += d0 * d8 * float(sumi);
+                                }
+                            }
+                        } else {
+                            int u0[NC], u1[NC];
+                            float d8[NC];
+#pragma unroll
+                            for (int t = 0; t < NC; ++t) {
+                                const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
+                                const int* qa = reinterpret_cast<const int*>(xb->qs);
+                                u0[t] = __ldg(qa + iqs);
+                                u1[t] = __ldg(qa + iqs + 1);
+                                d8[t] = __low2float(__ldg(&xb->ds));
+                            }
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const int2 qv = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(qr[r] + std::size_t(kbx0) * 32) + lane, l2_ef);
+                                const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(dr[r] + kbx, l2_ef)));
+#pragma unroll
+                                for (int t = 0; t < NC; ++t) {
+                                    int sumi = STRATA_DP4A(qv.x, u0[t], 0);
+                                    sumi = STRATA_DP4A(qv.y, u1[t], sumi);
+                                    sv[r][t] += d0 * d8[t] * float(sumi);
+                                }
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int t = 0; t < NC; ++t) {
+                        out[r][t] = (v == 0) ? sv[r][t] : (out[r][t] + sv[r][t]);
+                    }
+            }
+        }
+
+        if (grp + int(gridDim.x) * 4 >= total_groups) pdl_trigger();
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                float v = out[r][t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0 && row0 + r < rows) {
+                    const int rr = row0 + r;
+                    if constexpr (SEG) {
+                        const int s = q8s_seg_of(g, rr);
+                        const int lr = rr - q8s_pick3(s, 0, g.end[0], g.end[1]);
+                        q8s_pick3(s, g.out[0], g.out[1], g.out[2])[std::size_t(t) * q8s_pick3(s, g.stride[0], g.stride[1], g.stride[2]) + lr] = v;
+                    } else {
+                        g.out[0][std::size_t(t) * g.stride[0] + rr] = v;
+                    }
+                }
+            }
+        }
+    }
+    if (int(blockIdx.x) * 4 + warp >= total_groups) pdl_trigger();
+}
+
+// WPR == 2 or 4: K-split across WPR warps/row (2 or 1 rows/CTA = 4 warps = 128 threads) to saturate SMs on
+// smaller-N projections like N=2048 out_proj (1024 CTAs on 36-SM 5060 Ti, 2048 CTAs on 60-SM 4070 Ti!).
+// Lane-exact sv[0..3] reduction via SMEM -> 100% 0-ULP bitwise identical to WPR=1 and AOS Q8_0 across NC=1..8!
+template <int NC, int WPR>
+__launch_bounds__(4 * WARP, (NC <= 2) ? 6 : 4)
+__global__ void k_q8s_wpr_split_kernel(const int8_t* __restrict__ qs, const uint16_t* __restrict__ dpl,
+                                       const Q81Block* xq8_, float* y_, int cols, int rows) {
+    static_assert(WPR == 2 || WPR == 4, "k_q8s_wpr_split_kernel expects WPR in {2, 4}");
+    constexpr int RPC = 4 / WPR;
+    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    // WPR=2: warp 1 writes sv[2], sv[3] (2 slots/row); WPR=4: warps 1..3 write sv[1..3] (3 slots/row).
+    constexpr int SLOTS = (WPR == 2) ? 2 : 3;
+    __shared__ float smem_sv[RPC][SLOTS][NC][WARP];
+
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int sub = lane >> 2;
+    const int iqs = 2 * (lane & 3);
+    const int r_loc = warp / WPR;
+    const int w_in = warp - r_loc * WPR;
+    const int row = int(blockIdx.x) * RPC + r_loc;
+    if (row >= rows) {
+        pdl_trigger();
+        return;
+    }
+    const int nb = cols >> 5;
+    const int8_t* wq = qs + std::size_t(row) * cols;
+    const uint16_t* wd = dpl + std::size_t(row) * nb;
+    const unsigned long long l2_ef = q8s_l2_evict_first_policy();
+
+    if constexpr (WPR == 2) {
+        // w_in == 0 owns sv[0], sv[1] (kbx_grp = 0, 32, 64, ...); w_in == 1 owns sv[2], sv[3] (16, 48, 80, ...).
+        const int s0 = lane >> 1;
+        const int s1 = 16 + (lane >> 1);
+        const bool odd = (lane & 1) != 0;
+        float sv0[NC], sv1[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) { sv0[t] = 0.0f; sv1[t] = 0.0f; }
+
+        const int k0_start = w_in * 16;
+        int4 cur_q = make_int4(0, 0, 0, 0);
+        uint16_t cur_d0 = 0, cur_d1 = 0;
+        if (k0_start < nb) {
+            cur_q = q8s_ldg_evict_i4(reinterpret_cast<const int4*>(wq + std::size_t(k0_start) * 32) + lane, l2_ef);
+            cur_d0 = q8s_ldg_evict_u16(wd + k0_start + sub, l2_ef);
+            cur_d1 = q8s_ldg_evict_u16(wd + k0_start + 8 + sub, l2_ef);
+        }
+        pdl_wait();
+
+#pragma unroll 1
+        for (int k0 = k0_start; k0 < nb; k0 += 32) {
+            int4 nxt_q = make_int4(0, 0, 0, 0);
+            uint16_t nxt_d0 = 0, nxt_d1 = 0;
+            if (k0 + 32 < nb) {
+                nxt_q = q8s_ldg_evict_i4(reinterpret_cast<const int4*>(wq + std::size_t(k0 + 32) * 32) + lane, l2_ef);
+                nxt_d0 = q8s_ldg_evict_u16(wd + k0 + 32 + sub, l2_ef);
+                nxt_d1 = q8s_ldg_evict_u16(wd + k0 + 40 + sub, l2_ef);
+            }
+            const int ax = __shfl_sync(0xffffffffu, cur_q.x, s0);
+            const int ay = __shfl_sync(0xffffffffu, cur_q.y, s0);
+            const int az = __shfl_sync(0xffffffffu, cur_q.z, s0);
+            const int aw = __shfl_sync(0xffffffffu, cur_q.w, s0);
+            const int v0a = odd ? az : ax;
+            const int v1a = odd ? aw : ay;
+            const float d0a = __half2float(__ushort_as_half(cur_d0));
+            const int bx = __shfl_sync(0xffffffffu, cur_q.x, s1);
+            const int by = __shfl_sync(0xffffffffu, cur_q.y, s1);
+            const int bz = __shfl_sync(0xffffffffu, cur_q.z, s1);
+            const int bw = __shfl_sync(0xffffffffu, cur_q.w, s1);
+            const int v0b = odd ? bz : bx;
+            const int v1b = odd ? bw : by;
+            const float d0b = __half2float(__ushort_as_half(cur_d1));
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                const Q81Block* xba = xq8 + std::size_t(t) * nb + (k0 + sub);
+                const int* qa = reinterpret_cast<const int*>(xba->qs);
+                const float d8a = __low2float(__ldg(&xba->ds));
+                int sa = STRATA_DP4A(v0a, __ldg(qa + iqs), 0);
+                sa = STRATA_DP4A(v1a, __ldg(qa + iqs + 1), sa);
+                sv0[t] += d0a * d8a * float(sa);
+
+                const Q81Block* xbb = xba + 8;
+                const int* qb = reinterpret_cast<const int*>(xbb->qs);
+                const float d8b = __low2float(__ldg(&xbb->ds));
+                int sb = STRATA_DP4A(v0b, __ldg(qb + iqs), 0);
+                sb = STRATA_DP4A(v1b, __ldg(qb + iqs + 1), sb);
+                sv1[t] += d0b * d8b * float(sb);
+            }
+            if (k0 + 32 < nb) { cur_q = nxt_q; cur_d0 = nxt_d0; cur_d1 = nxt_d1; }
+        }
+
+        if (w_in == 1) {
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                smem_sv[r_loc][0][t][lane] = sv0[t];
+                smem_sv[r_loc][1][t][lane] = sv1[t];
+            }
+        }
+        __syncthreads();
+        pdl_trigger();
+        if (w_in == 0) {
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                float v = sv0[t];
+                v += sv1[t];
+                v += smem_sv[r_loc][0][t][lane];
+                v += smem_sv[r_loc][1][t][lane];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) y[std::size_t(t) * rows + row] = v;
+            }
+        }
+    } else {
+        // WPR == 4: warp w_in in {0..3} owns sv[w_in] via 100%-coalesced 8B int2 L2::evict_first (lane*8 = 256B, 0 shuffles!).
+        float sv[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) sv[t] = 0.0f;
+
+        const int k0_start = w_in * 8;
+        int2 cur_q = make_int2(0, 0);
+        uint16_t cur_d = 0;
+        if (k0_start < nb) {
+            cur_q = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(wq + std::size_t(k0_start) * 32) + lane, l2_ef);
+            cur_d = q8s_ldg_evict_u16(wd + k0_start + sub, l2_ef);
+        }
+        pdl_wait();
+
+#pragma unroll 1
+        for (int k0 = k0_start; k0 < nb; k0 += 32) {
+            int2 nxt_q = make_int2(0, 0);
+            uint16_t nxt_d = 0;
+            if (k0 + 32 < nb) {
+                nxt_q = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(wq + std::size_t(k0 + 32) * 32) + lane, l2_ef);
+                nxt_d = q8s_ldg_evict_u16(wd + k0 + 32 + sub, l2_ef);
+            }
+            const float d0 = __half2float(__ushort_as_half(cur_d));
+            const int kbx = k0 + sub;
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
+                const int* qa = reinterpret_cast<const int*>(xb->qs);
+                const float d8 = __low2float(__ldg(&xb->ds));
+                int sumi = STRATA_DP4A(cur_q.x, __ldg(qa + iqs), 0);
+                sumi = STRATA_DP4A(cur_q.y, __ldg(qa + iqs + 1), sumi);
+                sv[t] += d0 * d8 * float(sumi);
+            }
+            if (k0 + 32 < nb) { cur_q = nxt_q; cur_d = nxt_d; }
+        }
+
+        if (w_in > 0) {
+#pragma unroll
+            for (int t = 0; t < NC; ++t) smem_sv[0][w_in - 1][t][lane] = sv[t];
+        }
+        __syncthreads();
+        pdl_trigger();
+        if (w_in == 0) {
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                float v = sv[t];
+                v += smem_sv[0][0][t][lane];
+                v += smem_sv[0][1][t][lane];
+                v += smem_sv[0][2][t][lane];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) y[std::size_t(t) * rows + row] = v;
+            }
+        }
+    }
+}
+
+// Wide NC = 9..16 single-pass SoA Q8S kernel (R=1, WPR=1, 0-ULP bit-exact, STACK:0).
+template <int MAX_NC, bool SEG>
+__launch_bounds__(4 * WARP, 3)
+__global__ void k_q8s_wide_kernel(const Q8Segs g, int rows, int cols, const Q81Block* xq8_, int nc) {
+    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int sub = lane >> 2;
+    const int iqs = 2 * (lane & 3);
+    const int nb = cols >> 5;
+    const unsigned long long l2_ef = q8s_l2_evict_first_policy();
+    pdl_wait();
+    for (int row = int(blockIdx.x) * 4 + warp; row < rows; row += int(gridDim.x) * 4) {
+        const int s_id = SEG ? q8s_seg_of(g, row) : 0;
+        const int lr = SEG ? (row - q8s_pick3(s_id, 0, g.end[0], g.end[1])) : row;
+        const int8_t* wq = (SEG ? q8s_pick3(s_id, g.q[0], g.q[1], g.q[2]) : g.q[0]) + std::size_t(lr) * cols;
+        const uint16_t* wd = (SEG ? q8s_pick3(s_id, g.d[0], g.d[1], g.d[2]) : g.d[0]) + std::size_t(lr) * nb;
+        float* yo = SEG ? q8s_pick3(s_id, g.out[0], g.out[1], g.out[2]) : g.out[0];
+        const int st = SEG ? q8s_pick3(s_id, g.stride[0], g.stride[1], g.stride[2]) : g.stride[0];
+        float out[MAX_NC];
+#pragma unroll
+        for (int t = 0; t < MAX_NC; ++t) out[t] = 0.0f;
+#pragma unroll 1
+        for (int v = 0; v < 4; ++v) {
+            float sv[MAX_NC];
+#pragma unroll
+            for (int t = 0; t < MAX_NC; ++t) sv[t] = 0.0f;
+#pragma unroll 1
+            for (int kbx0 = 8 * v; kbx0 < nb; kbx0 += 32) {
+                const int kbx = kbx0 + sub;
+                if (kbx < nb) {
+                    const int2 qv = q8s_ldg_evict_i2(reinterpret_cast<const int2*>(wq + std::size_t(kbx0) * 32) + lane, l2_ef);
+                    const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(wd + kbx, l2_ef)));
+#pragma unroll
+                    for (int t = 0; t < MAX_NC; ++t) {
+                        if (t >= nc) break;
+                        const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
+                        const int* qa = reinterpret_cast<const int*>(xb->qs);
+                        const float d8 = __low2float(__ldg(&xb->ds));
+                        int sumi = STRATA_DP4A(qv.x, __ldg(qa + iqs), 0);
+                        sumi = STRATA_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
+                        sv[t] += d0 * d8 * float(sumi);
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MAX_NC; ++t) {
+                if (t >= nc) break;
+                out[t] = (v == 0) ? sv[t] : (out[t] + sv[t]);
+            }
+        }
+        if (row + int(gridDim.x) * 4 >= rows) pdl_trigger();
+#pragma unroll
+        for (int t = 0; t < MAX_NC; ++t) {
+            if (t >= nc) break;
+            float v = out[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) yo[std::size_t(t) * st + lr] = v;
+        }
+    }
+    if (int(blockIdx.x) * 4 + warp >= rows) pdl_trigger();
+}
+
+// Fast GPU AOS->SoA repack kernel (32 Q8_0 blocks/CTA, 8 threads/block -> coalesced 128B writes, 0-ULP exact).
+__global__ void __launch_bounds__(256)
+q8_0_aos_to_soa_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ dst_qs,
+                       uint16_t* __restrict__ dst_d, std::size_t n_blocks) {
+    const std::size_t b = (std::size_t(blockIdx.x) << 5) + (std::size_t(threadIdx.x) >> 3);
+    if (b >= n_blocks) return;
+    const int w = int(threadIdx.x) & 7;
+    const uint8_t* bp = src + b * 34u;
+    const uint16_t lo = *reinterpret_cast<const uint16_t*>(bp + 2 + 4 * w);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(bp + 4 + 4 * w);
+    *reinterpret_cast<uint32_t*>(dst_qs + b * 32u + 4 * w) = uint32_t(lo) | (uint32_t(hi) << 16);
+    if (w == 0) dst_d[b] = *reinterpret_cast<const uint16_t*>(bp);
+}
+
+// P07: Legacy SoA Q8_0 warp kernel retained as fallback for non-16B-aligned or HIP paths.
 template <int NC, int R>
-__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 4 || R == 1) ? 4 : 2))
+__launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 4 : ((NC <= 2 || R == 1) ? 3 : 2))
 __global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                             const Q81Block* xq8_, float* y_, int n_in, int n_out,
                                             const int8_t* __restrict__ qs2 = nullptr,
@@ -4207,21 +4787,48 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
 #if !defined(__HIPCC__)
-    if constexpr (NCOLS <= 8) {
-        if (q80_coalesced_on()) {
-            const int r = (w.n_out >= 2048 && w.n_in / 32 > 16 && w.n_out / 2 >= 2 * il_sms()) ? 2 : 1;
-            if (r == 2) {
-                const int total_groups = (w.n_out + 1) / 2;
-                const unsigned blocks = q8_0_persist_blocks<NCOLS, 2>(total_groups);
-                launch_pdl(native_q8_0_soa_warp_kernel<NCOLS, 2>, dim3(blocks), dim3(4 * WARP), 0, s,
-                           w.qs, w.d, x, y, w.n_in, w.n_out,
-                           (const int8_t*) nullptr, (const half*) nullptr, (float*) nullptr);
-            } else {
-                const unsigned blocks = q8_0_persist_blocks<NCOLS, 1>(w.n_out);
-                launch_pdl(native_q8_0_soa_warp_kernel<NCOLS, 1>, dim3(blocks), dim3(4 * WARP), 0, s,
-                           w.qs, w.d, x, y, w.n_in, w.n_out,
-                           (const int8_t*) nullptr, (const half*) nullptr, (float*) nullptr);
+    if (q80_coalesced_on() && ((reinterpret_cast<std::uintptr_t>(w.qs) & 15u) == 0) && (w.n_in % 32) == 0) {
+        const auto* du = reinterpret_cast<const uint16_t*>(w.d);
+        if constexpr (NCOLS <= 8) {
+            const int sms = il_sms();
+            // Dynamic WPR (1 vs 2 vs 4) scaled to sm_count: N=2048 out_proj (K=4096) gets WPR=4 (2048 CTAs) on
+            // >=48-SM GPUs (60-SM 4070 Ti) and WPR=2 (1024 CTAs) on 36-SM 5060 Ti -> full saturation & minimal wave tail!
+            int wpr = 1;
+            if (w.n_in >= 2048 && (w.n_in % 2048) == 0 && w.n_out <= 2048) {
+                wpr = (sms >= 48) ? 4 : 2;
+            } else if (w.n_in >= 1024 && (w.n_in % 1024) == 0 && w.n_out < 8 * sms) {
+                wpr = 2;
             }
+            if (wpr == 4) {
+                launch_pdl(k_q8s_wpr_split_kernel<NCOLS, 4>, dim3(unsigned(w.n_out)), dim3(4 * WARP), 0, s,
+                           w.qs, du, x, y, w.n_in, w.n_out);
+                return;
+            }
+            if (wpr == 2) {
+                const unsigned blocks = unsigned((w.n_out + 1) / 2);
+                launch_pdl(k_q8s_wpr_split_kernel<NCOLS, 2>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           w.qs, du, x, y, w.n_in, w.n_out);
+                return;
+            }
+            Q8Segs g{};
+            g.q[0] = w.qs; g.d[0] = du; g.out[0] = y; g.end[0] = w.n_out; g.stride[0] = w.n_out;
+            const int r = (NCOLS <= 4 && w.n_out >= 2048 && (w.n_out / 2) >= 2 * sms) ? 2 : 1;
+            if (r == 2) {
+                const unsigned blocks = unsigned(((w.n_out + 1) / 2 + 3) / 4);
+                launch_pdl(k_q8s_wpr1_kernel<NCOLS, 2, false>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           g, w.n_out, w.n_in, x);
+            } else {
+                const unsigned blocks = unsigned((w.n_out + 3) / 4);
+                launch_pdl(k_q8s_wpr1_kernel<NCOLS, 1, false>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           g, w.n_out, w.n_in, x);
+            }
+            return;
+        } else {
+            Q8Segs g{};
+            g.q[0] = w.qs; g.d[0] = du; g.out[0] = y; g.end[0] = w.n_out; g.stride[0] = w.n_out;
+            const unsigned blocks = unsigned((w.n_out + 3) / 4);
+            launch_pdl(k_q8s_wide_kernel<16, false>, dim3(blocks), dim3(4 * WARP), 0, s,
+                       g, w.n_out, w.n_in, x, NCOLS);
             return;
         }
     }
@@ -4547,6 +5154,73 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 }
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+
+bool native_q8s_inplace_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q8S_INPLACE");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        const char* leg = std::getenv("STRATA_Q8_SOA_INPLACE");
+        if (leg != nullptr && leg[0] != '\0') return std::atoi(leg) != 0;
+        if (native_q8_0_packed_enabled()) return false;
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            strata::cc_major_of(maj) >= 8) {
+            return true;
+        }
+        (void) cudaGetLastError();
+        return false;
+    }();
+    return enabled;
+#endif
+}
+
+bool native_q8_0_soa_lookup(const void* weights, Q8SoaView& out) {
+    out = Q8SoaView{};
+    if (!weights) return false;
+    auto& registry = q8_packed_registry();
+    if (registry.empty()) return false;
+    const auto it = registry.find(weights);
+    if (it == registry.end()) return false;
+    out.qs = it->second.qs;
+    out.d = reinterpret_cast<const uint16_t*>(it->second.d);
+    out.n_in = it->second.n_in;
+    out.n_out = it->second.n_out;
+    return true;
+}
+
+bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
+                                       void* scratch, std::size_t scratch_bytes, void* stream) {
+#if defined(__HIPCC__)
+    (void) weights; (void) n_in; (void) n_out; (void) scratch; (void) scratch_bytes; (void) stream;
+    return false;
+#else
+    if (!weights || !scratch || n_in <= 0 || (n_in % 32) != 0 || n_out <= 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(weights) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(scratch) & 15u) != 0) return false;
+    if (q8_packed_registry().count(weights)) return true;
+    const std::size_t n_blocks = std::size_t(n_in / 32) * std::size_t(n_out);
+    const std::size_t bytes = n_blocks * 34u;
+    if (bytes > scratch_bytes) return false;
+    auto* dst_qs = static_cast<int8_t*>(scratch);
+    auto* dst_d = reinterpret_cast<uint16_t*>(dst_qs + std::size_t(n_in) * std::size_t(n_out));
+    const unsigned grid = unsigned((n_blocks + 31u) / 32u);
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    q8_0_aos_to_soa_kernel<<<grid, 256, 0, cs>>>(static_cast<const uint8_t*>(weights), dst_qs, dst_d, n_blocks);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (cudaMemcpyAsync(weights, scratch, bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const auto* qs = static_cast<const int8_t*>(weights);
+    q8_packed_registry()[weights] =
+        Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
+    return true;
+#endif
+}
 
 bool native_q8_0_soa_pack_in_place(void* weights, int n_in, int n_out) {
 #if defined(__HIPCC__)
@@ -5210,6 +5884,74 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
                    w1, x, y1, n_in, n_out, w2, y2);
 }
 
+bool native_mmvq_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
+                          int n_in, int ncols, void* stream) {
+#if defined(__HIPCC__)
+    (void) segs; (void) n_segs; (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
+    return false;
+#else
+    if (!segs || n_segs < 1 || n_segs > Q8S_MAX_SEGS || !x_q8_1 || !stream ||
+        n_in <= 0 || (n_in % 32) != 0 || ncols < 1 || ncols > 16 || !g_multi_exact || !q80_coalesced_on()) {
+        return false;
+    }
+    auto& reg = q8_packed_registry();
+    if (reg.empty()) return false;
+    Q8Segs g{};
+    int total_rows = 0;
+    for (int i = 0; i < n_segs; ++i) {
+        if (!segs[i].weights || !segs[i].y || segs[i].n_out <= 0) return false;
+        const auto it = reg.find(segs[i].weights);
+        if (it == reg.end() || it->second.n_in != n_in || it->second.n_out != segs[i].n_out) return false;
+        if ((reinterpret_cast<std::uintptr_t>(it->second.qs) & 15u) != 0) return false;
+        g.q[i] = it->second.qs;
+        g.d[i] = reinterpret_cast<const uint16_t*>(it->second.d);
+        g.out[i] = segs[i].y;
+        total_rows += segs[i].n_out;
+        g.end[i] = total_rows;
+        g.stride[i] = segs[i].n_out;
+    }
+    for (int i = n_segs; i < Q8S_MAX_SEGS; ++i) {
+        g.q[i] = g.q[n_segs - 1];
+        g.d[i] = g.d[n_segs - 1];
+        g.out[i] = g.out[n_segs - 1];
+        g.end[i] = total_rows;
+        g.stride[i] = g.stride[n_segs - 1];
+    }
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols <= 8) {
+        const int r = (ncols <= 4 && total_rows >= 2048 && (total_rows / 2) >= 2 * il_sms()) ? 2 : 1;
+        auto dispatch_seg = [&]<int NC>() {
+            if (r == 2) {
+                const unsigned blocks = unsigned(((total_rows + 1) / 2 + 3) / 4);
+                launch_pdl(k_q8s_wpr1_kernel<NC, 2, true>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           g, total_rows, n_in, x);
+            } else {
+                const unsigned blocks = unsigned((total_rows + 3) / 4);
+                launch_pdl(k_q8s_wpr1_kernel<NC, 1, true>, dim3(blocks), dim3(4 * WARP), 0, s,
+                           g, total_rows, n_in, x);
+            }
+        };
+        switch (ncols) {
+            case 1: dispatch_seg.template operator()<1>(); break;
+            case 2: dispatch_seg.template operator()<2>(); break;
+            case 3: dispatch_seg.template operator()<3>(); break;
+            case 4: dispatch_seg.template operator()<4>(); break;
+            case 5: dispatch_seg.template operator()<5>(); break;
+            case 6: dispatch_seg.template operator()<6>(); break;
+            case 7: dispatch_seg.template operator()<7>(); break;
+            default: dispatch_seg.template operator()<8>(); break;
+        }
+    } else {
+        const unsigned blocks = unsigned((total_rows + 3) / 4);
+        launch_pdl(k_q8s_wide_kernel<16, true>, dim3(blocks), dim3(4 * WARP), 0, s,
+                   g, total_rows, n_in, x, ncols);
+    }
+    launch_check();
+    return true;
+#endif
+}
+
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
@@ -5237,37 +5979,9 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         const auto it1 = reg.find(w1);
         const auto it2 = reg.find(w2);
         if (it1 != reg.end() || it2 != reg.end()) {
-            if (it1 != reg.end() && it2 != reg.end() && ncols <= 8 &&
-                it1->second.n_in == n_in && it1->second.n_out == n_out &&
-                it2->second.n_in == n_in && it2->second.n_out == n_out) {
-                const auto* x = static_cast<const Q81Block*>(x_q8_1);
-                const int r = (n_out >= 2048 && n_in / 32 > 16 && (2 * n_out) / 2 >= 2 * il_sms()) ? 2 : 1;
-                auto launch_soa_pair = [&]<int NC>() {
-                    if (r == 2) {
-                        const int total_groups = 2 * ((n_out + 1) / 2);
-                        const unsigned blocks = q8_0_persist_blocks<NC, 2>(total_groups);
-                        launch_pdl(native_q8_0_soa_warp_kernel<NC, 2>, dim3(blocks), dim3(4 * WARP), 0, s,
-                                   it1->second.qs, it1->second.d, x, y1, n_in, n_out,
-                                   it2->second.qs, it2->second.d, y2);
-                    } else {
-                        const unsigned blocks = q8_0_persist_blocks<NC, 1>(2 * n_out);
-                        launch_pdl(native_q8_0_soa_warp_kernel<NC, 1>, dim3(blocks), dim3(4 * WARP), 0, s,
-                                   it1->second.qs, it1->second.d, x, y1, n_in, n_out,
-                                   it2->second.qs, it2->second.d, y2);
-                    }
-                };
-                switch (ncols) {
-                    case 1: launch_soa_pair.template operator()<1>(); break;
-                    case 2: launch_soa_pair.template operator()<2>(); break;
-                    case 3: launch_soa_pair.template operator()<3>(); break;
-                    case 4: launch_soa_pair.template operator()<4>(); break;
-                    case 5: launch_soa_pair.template operator()<5>(); break;
-                    case 6: launch_soa_pair.template operator()<6>(); break;
-                    case 7: launch_soa_pair.template operator()<7>(); break;
-                    default: launch_soa_pair.template operator()<8>(); break;
-                }
-                launch_check();
-                return true;
+            if (it1 != reg.end() && it2 != reg.end()) {
+                const Q8SegDesc segs[2] = {{w1, y1, n_out}, {w2, y2, n_out}};
+                return native_mmvq_q8s_segs(segs, 2, x_q8_1, n_in, ncols, stream);
             }
             return false;
         }
