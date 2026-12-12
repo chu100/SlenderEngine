@@ -404,6 +404,23 @@ private:
     // is claimed before any down task, so that wait is only ever on running work.  Same row ranges, kernels and
     // quantization as the two phases: the same bits, without the barrier, the second publish and the serial quantize.
     bool fused_on_ = false;
+    bool exl3_fused_on_ = true;     // STRATA_EXL3_CPU_FUSED (default 1): mode-9 single-barrier EXL3 engine
+    struct Exl3Mode9State {
+        int nb = 0;
+        int K = 0;                  // n_embd
+        int N = 0;                  // n_ff
+        int gu_blocks = 0;          // n_ff / 128
+        int dn_blocks = 0;          // n_embd / 128
+        int k_splits = 1;           // 1 or 2
+        int gu_per_exp = 0;         // gu_blocks * 2 * k_splits
+        int t_gu = 0;               // nb * gu_per_exp
+        int t_dn = 0;               // nb * dn_blocks
+        int xrot_off[kMaxSplitMulti] = {};
+        uint8_t shared_suh[kMaxSplitMulti] = {};
+    } exl3_m9_;
+    std::vector<float> exl3_xrot_g_;
+    std::vector<float> exl3_xrot_u_;
+    std::vector<float> exl3_gu_hi_;
     int64_t r5_ = 0, r6_ = 0;
     int t5_ = 1, t6_ = 1;
     struct alignas(64) DepExpert {

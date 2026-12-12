@@ -979,6 +979,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const char* fz = std::getenv("STRATA_POOL_FUSED");
         fused_on_ = (fz == nullptr || fz[0] == '\0') ? true : (std::atoi(fz) != 0);
     }
+    {
+        const char* ef = std::getenv("STRATA_EXL3_CPU_FUSED");
+        const bool act_dump = std::getenv("STRATA_ACT_DUMP") != nullptr;
+        exl3_fused_on_ = !act_dump && ((ef == nullptr || ef[0] == '\0') ? true : (std::atoi(ef) != 0));
+    }
     if (const char* e = std::getenv("STRATA_POOL_TASK_MULT")) {
         const int m = std::atoi(e);
         if (m >= 1 && m <= 64) task_mult_ = m;
@@ -1472,7 +1477,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 host_stamped = true;
             }
         }
-        const int64_t pt0 = pt_on_ && (mode_ == 5 || mode_ == 6 || mode_ == 7) ? now_ns() : 0;
+        const int64_t pt0 = pt_on_ && (mode_ == 5 || mode_ == 6 || mode_ == 7 || mode_ == 9) ? now_ns() : 0;
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
@@ -1488,6 +1493,129 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             if (r1 > r0) s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
+        } else if (mode_ == 9) {
+#if defined(STRATA_NATIVE_EXPERTS)
+            // Pillar S03: Single-barrier fused Mode-7 EXL3 CPU engine with pre-rotated x & h,
+            // deterministic 2-way K-split for small nb (saturating all 16 cores even at nb=1),
+            // and vectorized SwiGLU.
+            const Exl3Mode9State& m9 = exl3_m9_;
+            const int ti = (int) i;
+            if (ti < m9.t_gu) {
+                const int e = ti / m9.gu_per_exp;
+                const int rem = ti % m9.gu_per_exp;
+                const int proj_blks = m9.gu_blocks * 2;
+                const int kh = rem / proj_blks;         // 0 or 1
+                const int rem2 = rem % proj_blks;
+                const int proj = rem2 / m9.gu_blocks;   // 0 = gate, 1 = up
+                const int blk = rem2 % m9.gu_blocks;
+                const int col0 = blk * (int) kExl3RowAlign;
+                const int col1 = col0 + (int) kExl3RowAlign;
+
+                const ExpertJobMulti& job = mjobs_[e];
+                SplitBufMulti& sb = split_multi_[(size_t) e];
+                strata::kernels::Exl3ExpertHeader hdr{};
+                std::memcpy(&hdr, job.blob, sizeof(hdr));
+                const uint16_t* trellis = reinterpret_cast<const uint16_t*>(
+                    job.blob + (proj == 0 ? hdr.gate_off : hdr.up_off));
+                const int bpw_x2 = static_cast<int>(hdr.bpw_x2[proj]);
+
+                const float* x_base = (proj == 0 || m9.shared_suh[e] != 0u)
+                                          ? exl3_xrot_g_.data()
+                                          : exl3_xrot_u_.data();
+                const float* x_ptrs[MAXT];
+                float* y_ptrs[MAXT];
+                const int toff = m9.xrot_off[e];
+                for (int t = 0; t < job.nt; ++t) {
+                    x_ptrs[t] = x_base + (size_t) (toff + t) * (size_t) m9.K;
+                }
+
+                if (m9.k_splits == 1) {
+                    const uint16_t* svh = reinterpret_cast<const uint16_t*>(job.blob + hdr.svh_off[proj]);
+                    for (int t = 0; t < job.nt; ++t) {
+                        y_ptrs[t] = (proj == 0) ? sb.ff[t] : reinterpret_cast<float*>(sb.hq[t]);
+                    }
+                    exl3_matvec_prerot_strip(x_ptrs, job.nt, trellis, svh, m9.K, m9.N,
+                                             bpw_x2, hdr.cb_id, col0, col1, y_ptrs);
+                } else {
+                    const int k_mid = ((m9.K >> 4) / 2) << 4;
+                    const int k0 = (kh == 0) ? 0 : k_mid;
+                    const int k1 = (kh == 0) ? k_mid : m9.K;
+                    if (kh == 0) {
+                        for (int t = 0; t < job.nt; ++t) {
+                            float* dst = (proj == 0) ? sb.ff[t] : reinterpret_cast<float*>(sb.hq[t]);
+                            y_ptrs[t] = dst + col0;
+                        }
+                    } else {
+                        const size_t proj_stride = (size_t) proj * (size_t) m9.N;
+                        for (int t = 0; t < job.nt; ++t) {
+                            y_ptrs[t] = exl3_gu_hi_.data() +
+                                        ((size_t) (toff + t) * 2u * (size_t) m9.N + proj_stride) + (size_t) col0;
+                        }
+                    }
+                    exl3_matvec_inner_prerot(x_ptrs, job.nt, trellis, m9.K, m9.N,
+                                             bpw_x2, hdr.cb_id, k0, k1, col0, col1, y_ptrs);
+                }
+
+                // Last GU task of expert `e`: deterministic K-half reduce (if k_splits==2) +
+                // SwiGLU/GeGLU + pre-rotate h ONCE with suh_down + H_128, then release Down tasks!
+                if (dep_[e].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    const NativeFmt* ef = job.fmt != nullptr ? job.fmt : nfmt_;
+                    const int act_fn = ef->act;
+                    const uint16_t* suh_down = reinterpret_cast<const uint16_t*>(job.blob + hdr.suh_off[2]);
+                    if (m9.k_splits == 2) {
+                        const uint16_t* svh_g = reinterpret_cast<const uint16_t*>(job.blob + hdr.svh_off[0]);
+                        const uint16_t* svh_u = reinterpret_cast<const uint16_t*>(job.blob + hdr.svh_off[1]);
+                        for (int t = 0; t < job.nt; ++t) {
+                            float* g_ptr = sb.ff[t];
+                            float* u_ptr = reinterpret_cast<float*>(sb.hq[t]);
+                            const float* hi_base = exl3_gu_hi_.data() + (size_t) (toff + t) * 2u * (size_t) m9.N;
+                            exl3_reduce_add_had128_svh(g_ptr, hi_base, svh_g, g_ptr, m9.N);
+                            exl3_reduce_add_had128_svh(u_ptr, hi_base + m9.N, svh_u, u_ptr, m9.N);
+                            exl3_apply_act_pair_row(g_ptr, u_ptr, g_ptr, m9.N, act_fn);
+                            exl3_apply_suh_had128(g_ptr, suh_down, u_ptr, m9.N);
+                        }
+                    } else {
+                        for (int t = 0; t < job.nt; ++t) {
+                            float* g_ptr = sb.ff[t];
+                            float* u_ptr = reinterpret_cast<float*>(sb.hq[t]);
+                            exl3_apply_act_pair_row(g_ptr, u_ptr, g_ptr, m9.N, act_fn);
+                            exl3_apply_suh_had128(g_ptr, suh_down, u_ptr, m9.N);
+                        }
+                    }
+                    dep_[e].h_ready.store(epoch, std::memory_order_release);
+                }
+            } else {
+                const int di = ti - m9.t_gu;
+                const int e = di / m9.dn_blocks;
+                const int blk = di % m9.dn_blocks;
+                const int col0 = blk * (int) kExl3RowAlign;
+                const int col1 = col0 + (int) kExl3RowAlign;
+
+                wait_h_ready(e, epoch);
+
+                const ExpertJobMulti& job = mjobs_[e];
+                SplitBufMulti& sb = split_multi_[(size_t) e];
+                strata::kernels::Exl3ExpertHeader hdr{};
+                std::memcpy(&hdr, job.blob, sizeof(hdr));
+                const uint16_t* down_trellis = reinterpret_cast<const uint16_t*>(job.blob + hdr.down_off);
+                const uint16_t* svh_down = reinterpret_cast<const uint16_t*>(job.blob + hdr.svh_off[2]);
+                const int bpw_x2 = static_cast<int>(hdr.bpw_x2[2]);
+
+                const float* h_rot_ptrs[MAXT];
+                for (int t = 0; t < job.nt; ++t) {
+                    h_rot_ptrs[t] = reinterpret_cast<const float*>(sb.hq[t]);
+                }
+                exl3_matvec_prerot_strip(h_rot_ptrs, job.nt, down_trellis, svh_down, m9.N, m9.K,
+                                         bpw_x2, hdr.cb_id, col0, col1, job.out);
+
+                const strata::core::MoeExpertLora* const ml = job.moe_lora;
+                if (ml != nullptr && job.expert_id >= 0 && ml->down != nullptr) {
+                    const float* h_ptrs[MAXT];
+                    for (int t = 0; t < job.nt; ++t) h_ptrs[t] = sb.ff[t];
+                    cpu_moe_lora_add_rows(*ml->down, job.expert_id, h_ptrs, job.nt, job.out, col0, col1);
+                }
+            }
+#endif
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert); 7 = both in one batch (STRATA_POOL_FUSED, pool.hpp)
@@ -1700,7 +1828,7 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    const bool pt = pt_on_ && (mode == 5 || mode == 6 || mode == 7);
+    const bool pt = pt_on_ && (mode == 5 || mode == 6 || mode == 7 || mode == 9);
     const int64_t p0 = pt ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t p1 = pt ? now_ns() : 0;
@@ -1853,9 +1981,98 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int64_t gu_align = strata::kernels::is_exl3_type(f.gu_type) ? kExl3RowAlign : kRowAlign;
         const int64_t d_align = strata::kernels::is_exl3_type(f.d_type) ? kExl3RowAlign : kRowAlign;
 #if defined(STRATA_NATIVE_EXPERTS)
-        // EXL3 Gate/Up split for small batches (e.g. nb=1, n_ff=512 -> 4 Gate + 4 Up = 8 tasks instead of 4),
-        // keeping 8-16 CPU cores saturated at T=1 with 0-ULP bit-exact SwiGLU/GeGLU outputs!
-        if (numa_n_ == 0 && tasks_ == 0 && n_ > 0 &&
+        // Pillar S03: Single-barrier Mode-9 EXL3 CPU engine (STRATA_EXL3_CPU_FUSED=1, default ON).
+        // Pre-rotates x ONCE per expert (shared across Gate/Up when kExl3FlagSharedGuSuh), splits K into
+        // 2 deterministic halves when nb * gu_blocks * 2 < threads (saturating all 16 cores even at nb=1),
+        // executes vectorized SwiGLU + suh_down * H_128(h) ONCE per expert on the finishing GU worker,
+        // and immediately releases all Down tasks in the SAME pool wake (zero 2nd barrier!).
+        if (exl3_fused_on_ && numa_n_ == 0 && tasks_ == 0 && n_ > 0 &&
+            strata::kernels::is_exl3_type(f.gu_type) &&
+            strata::kernels::is_exl3_type(f.d_type) &&
+            f.n_ff > 0 && (f.n_ff % kExl3RowAlign) == 0 && f.n_ff <= kNativeFFMax &&
+            (size_t) f.n_ff * sizeof(float) <= kNativeHBytes &&
+            f.n_embd > 0 && (f.n_embd % kExl3RowAlign) == 0) {
+            const int gu_blocks = (int) (f.n_ff / kExl3RowAlign);
+            const int dn_blocks = (int) (f.n_embd / kExl3RowAlign);
+            const int threads = (std::max)(1, n_ + (host_works_ ? 1 : 0));
+            const bool allow_ksplit = (arithmetic != NativeArithmetic::WindowInvariant) &&
+                                      (f.n_embd >= 256) && ((f.n_embd % 32) == 0);
+            const int k_splits = (allow_ksplit && (int64_t) nb * (int64_t) gu_blocks * 2 < (int64_t) threads) ? 2 : 1;
+            const int gu_per_exp = gu_blocks * 2 * k_splits;
+            const int64_t total_tasks = (int64_t) nb * (int64_t) (gu_per_exp + dn_blocks);
+
+            bool can_exl3_m9 = (total_tasks > 0 && total_tasks <= 0xffff);
+            for (int e = 0; can_exl3_m9 && e < nb; ++e) {
+                const NativeFmt* ef = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : &f;
+                const strata::core::MoeExpertLora* ml = mjobs_[e].moe_lora;
+                const bool has_gu_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 &&
+                                          (ml->gate != nullptr || ml->up != nullptr));
+                if (has_gu_lora || mjobs_[e].nt <= 0 || mjobs_[e].nt > MAXT ||
+                    !strata::kernels::is_exl3_type(ef->gu_type) ||
+                    !strata::kernels::is_exl3_type(ef->d_type) ||
+                    ef->n_ff != f.n_ff || ef->n_embd != f.n_embd) {
+                    can_exl3_m9 = false;
+                }
+            }
+            if (can_exl3_m9) {
+                const auto a = std::chrono::steady_clock::now();
+                exl3_m9_.nb = nb;
+                exl3_m9_.K = (int) f.n_embd;
+                exl3_m9_.N = (int) f.n_ff;
+                exl3_m9_.gu_blocks = gu_blocks;
+                exl3_m9_.dn_blocks = dn_blocks;
+                exl3_m9_.k_splits = k_splits;
+                exl3_m9_.gu_per_exp = gu_per_exp;
+                exl3_m9_.t_gu = nb * gu_per_exp;
+                exl3_m9_.t_dn = nb * dn_blocks;
+
+                int total_tok = 0;
+                bool any_unshared = false;
+                for (int e = 0; e < nb; ++e) {
+                    exl3_m9_.xrot_off[e] = total_tok;
+                    total_tok += mjobs_[e].nt;
+                    strata::kernels::Exl3ExpertHeader hdr{};
+                    std::memcpy(&hdr, mjobs_[e].blob, sizeof(hdr));
+                    const bool sh = (hdr.flags & strata::kernels::kExl3FlagSharedGuSuh) != 0u;
+                    exl3_m9_.shared_suh[e] = sh ? 1u : 0u;
+                    if (!sh) any_unshared = true;
+                    dep_[e].gu_left.store(gu_per_exp, std::memory_order_relaxed);
+                }
+                const size_t xrot_need = (size_t) total_tok * (size_t) f.n_embd;
+                if (exl3_xrot_g_.size() < xrot_need) exl3_xrot_g_.resize(xrot_need);
+                if (any_unshared && exl3_xrot_u_.size() < xrot_need) exl3_xrot_u_.resize(xrot_need);
+                if (k_splits == 2) {
+                    const size_t hi_need = (size_t) total_tok * 2u * (size_t) f.n_ff;
+                    if (exl3_gu_hi_.size() < hi_need) exl3_gu_hi_.resize(hi_need);
+                }
+
+                // Pre-rotate x ONCE per expert (shared between Gate and Up when kExl3FlagSharedGuSuh).
+                for (int e = 0; e < nb; ++e) {
+                    strata::kernels::Exl3ExpertHeader hdr{};
+                    std::memcpy(&hdr, mjobs_[e].blob, sizeof(hdr));
+                    const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(mjobs_[e].blob + hdr.suh_off[0]);
+                    const uint16_t* suh_u = reinterpret_cast<const uint16_t*>(mjobs_[e].blob + hdr.suh_off[1]);
+                    const int toff = exl3_m9_.xrot_off[e];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) {
+                        const float* x_in = static_cast<const float*>(mjobs_[e].nact[t]);
+                        exl3_apply_suh_had128(x_in, suh_g,
+                                              exl3_xrot_g_.data() + (size_t) (toff + t) * (size_t) f.n_embd,
+                                              (int) f.n_embd);
+                        if (exl3_m9_.shared_suh[e] == 0u) {
+                            exl3_apply_suh_had128(x_in, suh_u,
+                                                  exl3_xrot_u_.data() + (size_t) (toff + t) * (size_t) f.n_embd,
+                                                  (int) f.n_embd);
+                        }
+                    }
+                }
+
+                run_phase(9, exl3_m9_.t_gu + exl3_m9_.t_dn);
+                ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+                continue;
+            }
+        }
+        // Legacy EXL3 Gate/Up split (used when STRATA_EXL3_CPU_FUSED=0 for A/B comparison).
+        if (!exl3_fused_on_ && numa_n_ == 0 && tasks_ == 0 && n_ > 0 &&
             strata::kernels::is_exl3_type(f.gu_type) &&
             f.n_ff > 0 && (f.n_ff % kExl3RowAlign) == 0 && f.n_ff <= kNativeFFMax &&
             f.n_embd > 0 && (f.n_embd % kExl3RowAlign) == 0) {

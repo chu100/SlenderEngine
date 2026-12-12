@@ -203,6 +203,107 @@ inline void hadamard128_block_avx2(const float* src, const uint16_t* pre_f16, co
         }
     }
 }
+
+// Fused `dst = svh_f16 * H_128(src_lo + src_hi)` for deterministic K-split reduction.
+inline void hadamard128_block_add_avx2(const float* src_lo, const float* src_hi,
+                                       const uint16_t* post_f16, float* dst) noexcept {
+    const __m256 sign_odd = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sign_23  = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 vscale   = _mm256_set1_ps(kExl3HadScale);
+
+    alignas(32) float half0[64];
+    __m256 r[8];
+
+    for (int k = 0; k < 8; ++k) {
+        const __m256 x = _mm256_add_ps(_mm256_loadu_ps(src_lo + 8 * k), _mm256_loadu_ps(src_hi + 8 * k));
+        r[k] = fwht8_in_reg(x, sign_odd, sign_23);
+    }
+    fwht64_8regs(r);
+    for (int k = 0; k < 8; ++k) {
+        _mm256_store_ps(half0 + 8 * k, r[k]);
+    }
+
+    for (int k = 0; k < 8; ++k) {
+        const __m256 x = _mm256_add_ps(_mm256_loadu_ps(src_lo + 64 + 8 * k), _mm256_loadu_ps(src_hi + 64 + 8 * k));
+        r[k] = fwht8_in_reg(x, sign_odd, sign_23);
+    }
+    fwht64_8regs(r);
+
+    for (int k = 0; k < 8; ++k) {
+        const __m256 a = _mm256_load_ps(half0 + 8 * k);
+        const __m256 b = r[k];
+        const __m256 sv0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(post_f16 + 8 * k)));
+        const __m256 sv1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(post_f16 + 64 + 8 * k)));
+        _mm256_storeu_ps(dst + 8 * k, _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(a, b), vscale), sv0));
+        _mm256_storeu_ps(dst + 64 + 8 * k, _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(a, b), vscale), sv1));
+    }
+}
+
+// <=1-ULP AVX2+FMA expf(z) using Cody-Waite range reduction + degree-7 polynomial on [-ln2/2, ln2/2].
+inline __m256 fast_exp_f32_avx2(__m256 z) noexcept {
+    const __m256 v_lo_lim = _mm256_set1_ps(-87.33654475f);
+    const __m256 v_hi_lim = _mm256_set1_ps(88.37626266f);
+    const __m256 v_log2e  = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 v_ln2_lo = _mm256_set1_ps(1.4286068203094172e-6f);
+    const __m256 v_one    = _mm256_set1_ps(1.0f);
+    const __m256 v_c2     = _mm256_set1_ps(0.5f);
+    const __m256 v_c3     = _mm256_set1_ps(0.1666666716337204f);
+    const __m256 v_c4     = _mm256_set1_ps(0.0416666679084301f);
+    const __m256 v_c5     = _mm256_set1_ps(0.008333333767950535f);
+    const __m256 v_c6     = _mm256_set1_ps(0.0013888889225199819f);
+    const __m256 v_c7     = _mm256_set1_ps(0.00019841270113829523f);
+
+    const __m256 zc = _mm256_min_ps(_mm256_max_ps(z, v_lo_lim), v_hi_lim);
+    const __m256 n  = _mm256_round_ps(_mm256_mul_ps(zc, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r  = _mm256_fnmadd_ps(n, v_ln2_lo, _mm256_fnmadd_ps(n, v_ln2_hi, zc));
+
+    __m256 p = v_c7;
+    p = _mm256_fmadd_ps(p, r, v_c6);
+    p = _mm256_fmadd_ps(p, r, v_c5);
+    p = _mm256_fmadd_ps(p, r, v_c4);
+    p = _mm256_fmadd_ps(p, r, v_c3);
+    p = _mm256_fmadd_ps(p, r, v_c2);
+    p = _mm256_fmadd_ps(p, r, v_one);
+    p = _mm256_fmadd_ps(p, r, v_one);
+
+    const __m256i ni = _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127));
+    const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
+    __m256 e = _mm256_mul_ps(p, pow2n);
+
+    const __m256 m_under = _mm256_cmp_ps(z, v_lo_lim, _CMP_LT_OQ);
+    const __m256 m_over  = _mm256_cmp_ps(z, v_hi_lim, _CMP_GT_OQ);
+    e = _mm256_andnot_ps(m_under, e);
+    e = _mm256_blendv_ps(e, _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000)), m_over);
+    return e;
+}
+
+inline void apply_swiglu_row_avx2(const float* g, const float* u, float* out, int n) noexcept {
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_neg = _mm256_set1_ps(-0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 gv = _mm256_loadu_ps(g + i);
+        const __m256 uv = _mm256_loadu_ps(u + i);
+        const __m256 e  = fast_exp_f32_avx2(_mm256_xor_ps(gv, v_neg));
+        const __m256 s  = _mm256_div_ps(gv, _mm256_add_ps(v_one, e));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(s, uv));
+    }
+    if (i < n) {
+        const int rem = n - i;
+        alignas(32) float gt[8] = {0.0f};
+        alignas(32) float ut[8] = {0.0f};
+        alignas(32) float ot[8];
+        std::memcpy(gt, g + i, static_cast<size_t>(rem) * sizeof(float));
+        std::memcpy(ut, u + i, static_cast<size_t>(rem) * sizeof(float));
+        const __m256 gv = _mm256_load_ps(gt);
+        const __m256 uv = _mm256_load_ps(ut);
+        const __m256 e  = fast_exp_f32_avx2(_mm256_xor_ps(gv, v_neg));
+        const __m256 s  = _mm256_div_ps(gv, _mm256_add_ps(v_one, e));
+        _mm256_store_ps(ot, _mm256_mul_ps(s, uv));
+        std::memcpy(out + i, ot, static_cast<size_t>(rem) * sizeof(float));
+    }
+}
 #endif
 
 // ---------------------------------------------------------------------------
@@ -266,16 +367,15 @@ inline __m256 decode8_cb_avx2(__m256i st) noexcept {
         const __m256i v_mult  = _mm256_set1_epi32(static_cast<int>(kExl3Mul1Mult));
         const __m256i v_mask  = _mm256_set1_epi32(0x00FF00FF);
         const __m256i v_ones  = _mm256_set1_epi16(1);
-        const __m256i v_1024  = _mm256_set1_epi32(1024);
         const __m256  v_kinv  = _mm256_set1_ps(0.00676727294921875f);  // exact 0x1EEE
-        const __m256  v_kbias = _mm256_set1_ps(-10.3828125f);          // exact 0xC931
+        // Exact binary float: 1024 * 0.00676727294921875 - 10.3828125 = -3.453125f (0-ULP across all 65536 states)
+        const __m256  v_kbias = _mm256_set1_ps(-3.453125f);
         const __m256i x    = _mm256_mullo_epi32(st, v_mult);
         const __m256i b02  = _mm256_and_si256(x, v_mask);
         const __m256i b13  = _mm256_srli_epi16(x, 8);
         const __m256i s16  = _mm256_add_epi16(b02, b13);
         const __m256i bsum = _mm256_madd_epi16(s16, v_ones);
-        const __m256  hf   = _mm256_cvtepi32_ps(_mm256_add_epi32(bsum, v_1024));
-        const __m256  wf   = _mm256_fmadd_ps(hf, v_kinv, v_kbias);
+        const __m256  wf   = _mm256_fmadd_ps(_mm256_cvtepi32_ps(bsum), v_kinv, v_kbias);
         return _mm256_cvtph_ps(_mm256_cvtps_ph(wf, _MM_FROUND_TO_NEAREST_INT));
     } else {
         __m256i x;
@@ -340,10 +440,10 @@ inline __m256i extract8_states_ct(const uint32_t* u) noexcept {
 }
 
 template <int NT>
-inline void fma_row_avx2(__m256 w_lo, __m256 w_hi, const float* const* x_rot, int k_idx,
+inline void fma_row_avx2(__m256 w_lo, __m256 w_hi, const float* const* x_k, int row_k,
                          __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
     for (int t = 0; t < NT; ++t) {
-        const __m256 xk = _mm256_broadcast_ss(x_rot[t] + k_idx);
+        const __m256 xk = _mm256_broadcast_ss(x_k[t] + row_k);
         acc_lo[t] = _mm256_fmadd_ps(xk, w_lo, acc_lo[t]);
         acc_hi[t] = _mm256_fmadd_ps(xk, w_hi, acc_hi[t]);
     }
@@ -351,7 +451,7 @@ inline void fma_row_avx2(__m256 w_lo, __m256 w_hi, const float* const* x_rot, in
 
 // Fast 4.0 bpw (BPW_X2 = 8) fused in-register 4x4 transpose + codebook decode + FMA (zero scratch).
 template <uint8_t CB_ID, int NT>
-inline void tile_fma_4bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
+inline void tile_fma_4bpw_avx2(const uint8_t* tile_bytes, const float* const* x_k,
                                float* const* acc, int col_base) noexcept {
     const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 0));
     const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 32));
@@ -400,28 +500,28 @@ inline void tile_fma_4bpw_avx2(const uint8_t* tile_bytes, const float* const* x_
             const __m256i st_lo = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev, 4), _mm256_srli_epi32(cur, 28)), v_ffff);
             const __m256i st_hi = _mm256_and_si256(_mm256_srli_epi32(cur, 12), v_ffff);
             fma_row_avx2<NT>(decode8_cb_avx2<CB_ID>(st_lo), decode8_cb_avx2<CB_ID>(st_hi),
-                             x_rot, k_base + r0 + 0, acc_lo, acc_hi);
+                             x_k, r0 + 0, acc_lo, acc_hi);
         }
         // Row r0 + 1
         {
             const __m256i st_lo = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev, 8), _mm256_srli_epi32(cur, 24)), v_ffff);
             const __m256i st_hi = _mm256_and_si256(_mm256_srli_epi32(cur, 8), v_ffff);
             fma_row_avx2<NT>(decode8_cb_avx2<CB_ID>(st_lo), decode8_cb_avx2<CB_ID>(st_hi),
-                             x_rot, k_base + r0 + 1, acc_lo, acc_hi);
+                             x_k, r0 + 1, acc_lo, acc_hi);
         }
         // Row r0 + 8
         {
             const __m256i st_lo = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(prev, 12), _mm256_srli_epi32(cur, 20)), v_ffff);
             const __m256i st_hi = _mm256_and_si256(_mm256_srli_epi32(cur, 4), v_ffff);
             fma_row_avx2<NT>(decode8_cb_avx2<CB_ID>(st_lo), decode8_cb_avx2<CB_ID>(st_hi),
-                             x_rot, k_base + r0 + 8, acc_lo, acc_hi);
+                             x_k, r0 + 8, acc_lo, acc_hi);
         }
         // Row r0 + 9
         {
             const __m256i st_lo = _mm256_srli_epi32(cur, 16);
             const __m256i st_hi = _mm256_and_si256(cur, v_ffff);
             fma_row_avx2<NT>(decode8_cb_avx2<CB_ID>(st_lo), decode8_cb_avx2<CB_ID>(st_hi),
-                             x_rot, k_base + r0 + 9, acc_lo, acc_hi);
+                             x_k, r0 + 9, acc_lo, acc_hi);
         }
     }
 
@@ -431,219 +531,272 @@ inline void tile_fma_4bpw_avx2(const uint8_t* tile_bytes, const float* const* x_
     }
 }
 
-// Fast 2.5 bpw (BPW_X2 = 5) vectorized halfword-pair extraction + codebook decode + FMA.
-// Each column c in [0..7] spans exactly 80 bits = 5 big-endian uint16 halfwords, so all 8
-// columns share the exact same shift s16 in [0..15] for every row_k and col_half!
-inline void load_2p5bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[5]) noexcept {
-    uint32_t u[20];
-    std::memcpy(u, tile_bytes, sizeof(u));
-    auto hw = [&](int idx) noexcept -> int {
-        const uint32_t w = u[idx >> 1];
-        return static_cast<int>((idx & 1) ? (w & 0xFFFFu) : (w >> 16));
-    };
-    const __m256i H0 = _mm256_setr_epi32(hw(0), hw(5), hw(10), hw(15), hw(20), hw(25), hw(30), hw(35));
-    const __m256i H1 = _mm256_setr_epi32(hw(1), hw(6), hw(11), hw(16), hw(21), hw(26), hw(31), hw(36));
-    const __m256i H2 = _mm256_setr_epi32(hw(2), hw(7), hw(12), hw(17), hw(22), hw(27), hw(32), hw(37));
-    const __m256i H3 = _mm256_setr_epi32(hw(3), hw(8), hw(13), hw(18), hw(23), hw(28), hw(33), hw(38));
-    const __m256i H4 = _mm256_setr_epi32(hw(4), hw(9), hw(14), hw(19), hw(24), hw(29), hw(34), hw(39));
+// ---------------------------------------------------------------------------
+// Unified Pure-AVX2 Halfword-Pair Tile Unpackers for ALL Bitrates (bpw_x2 = 2..14)
+// ---------------------------------------------------------------------------
+// For any BPW_X2, column c in [0..7] spans `16 * BPW_X2` bits = `BPW_X2` big-endian uint16
+// halfwords, so all 8 columns share the exact same halfword-pair index `kM` and bit shift `kS16`!
+
+// 1.0 bpw (BPW_X2 = 2): 1 uint32 word per column (32 bytes = 1 YMM load).
+inline void load_1bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[2]) noexcept {
+    const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes));
     const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
-    const __m256i Hprev = _mm256_permutevar8x32_epi32(H4, rot_idx);
-    P[0] = _mm256_or_si256(_mm256_slli_epi32(Hprev, 16), H0);
-    P[1] = _mm256_or_si256(_mm256_slli_epi32(H0, 16), H1);
-    P[2] = _mm256_or_si256(_mm256_slli_epi32(H1, 16), H2);
-    P[3] = _mm256_or_si256(_mm256_slli_epi32(H2, 16), H3);
-    P[4] = _mm256_or_si256(_mm256_slli_epi32(H3, 16), H4);
+    const __m256i cprev = _mm256_permutevar8x32_epi32(c0, rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(cprev, 16), _mm256_srli_epi32(c0, 16));
+    P[1] = c0;
 }
 
-template <int ROW_K, int COL_OFF>
-inline __m256i extract8_2p5bpw_ct(const __m256i P[5], __m256i v_ffff) noexcept {
-    constexpr int kIdx = perm_inv_ct(ROW_K, COL_OFF);
-    constexpr int kD = (kIdx >> 1) * 5 + ((kIdx & 1) ? 5 : 2);
-    constexpr int kM = (kD - 1) >> 4;
-    constexpr int kS16 = (-kD) & 15;
-    if constexpr (kS16 == 0) {
-        return _mm256_and_si256(P[kM], v_ffff);
-    } else {
-        return _mm256_and_si256(_mm256_srli_epi32(P[kM], kS16), v_ffff);
-    }
-}
-
-template <uint8_t CB_ID, int NT, int ROW_K>
-inline void tile_row_2p5bpw_avx2(const __m256i P[5], __m256i v_ffff, const float* const* x_rot, int k_base,
-                                 __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
-    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_2p5bpw_ct<ROW_K, 0>(P, v_ffff));
-    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_2p5bpw_ct<ROW_K, 8>(P, v_ffff));
-    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
-}
-
-template <uint8_t CB_ID, int NT>
-inline void tile_fma_2p5bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
-                                 float* const* acc, int col_base) noexcept {
-    __m256i P[5];
-    load_2p5bpw_pairs_avx2(tile_bytes, P);
-    const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
-
-    __m256 acc_lo[NT];
-    __m256 acc_hi[NT];
-    for (int t = 0; t < NT; ++t) {
-        acc_lo[t] = _mm256_loadu_ps(acc[t] + col_base);
-        acc_hi[t] = _mm256_loadu_ps(acc[t] + col_base + 8);
-    }
-
-    tile_row_2p5bpw_avx2<CB_ID, NT, 0>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 1>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 8>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 9>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 2>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 3>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 10>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 11>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 4>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 5>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 12>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 13>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 6>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 7>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 14>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_2p5bpw_avx2<CB_ID, NT, 15>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-
-    for (int t = 0; t < NT; ++t) {
-        _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
-        _mm256_storeu_ps(acc[t] + col_base + 8, acc_hi[t]);
-    }
-}
-
-// Fast 3.0 bpw (BPW_X2 = 6) vectorized halfword-pair extraction + codebook decode + FMA.
-// Each column c in [0..7] spans exactly 96 bits = 3 uint32 words = 6 big-endian uint16 halfwords,
-// so all 8 columns share the exact same shift s16 in [0..15] for every row_k and col_half!
-inline void load_3bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[6]) noexcept {
+// 2.0 bpw (BPW_X2 = 4): 2 uint32 words per column (64 bytes = 2 YMM loads, 4-insn transpose).
+inline void load_2bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[4]) noexcept {
     const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 0));
     const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 32));
-    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 64));
-
-    // Gather C[k][c] = u[3*c + k] for c in [0..7] purely in YMM registers (zero scalar crossings).
-    const __m256i c0 = _mm256_blend_epi32(
-        _mm256_blend_epi32(
-            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(0, 3, 6, 0, 0, 0, 0, 0)),
-            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 1, 4, 7, 0, 0)),
-            0x38),
-        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 2, 5)),
-        0xC0);
-    const __m256i c1 = _mm256_blend_epi32(
-        _mm256_blend_epi32(
-            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(1, 4, 7, 0, 0, 0, 0, 0)),
-            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 2, 5, 0, 0, 0)),
-            0x18),
-        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 3, 6)),
-        0xE0);
-    const __m256i c2 = _mm256_blend_epi32(
-        _mm256_blend_epi32(
-            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(2, 5, 0, 0, 0, 0, 0, 0)),
-            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 3, 6, 0, 0, 0)),
-            0x1C),
-        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 4, 7)),
-        0xE0);
-
+    const __m256i a0 = _mm256_permute2x128_si256(v0, v1, 0x20);
+    const __m256i a1 = _mm256_permute2x128_si256(v0, v1, 0x31);
+    const __m256i c0 = _mm256_castps_si256(
+        _mm256_shuffle_ps(_mm256_castsi256_ps(a0), _mm256_castsi256_ps(a1), 0x88));
+    const __m256i c1 = _mm256_castps_si256(
+        _mm256_shuffle_ps(_mm256_castsi256_ps(a0), _mm256_castsi256_ps(a1), 0xDD));
     const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
-    const __m256i cprev = _mm256_permutevar8x32_epi32(c2, rot_idx);
+    const __m256i cprev = _mm256_permutevar8x32_epi32(c1, rot_idx);
     P[0] = _mm256_or_si256(_mm256_slli_epi32(cprev, 16), _mm256_srli_epi32(c0, 16));
     P[1] = c0;
     P[2] = _mm256_or_si256(_mm256_slli_epi32(c0, 16), _mm256_srli_epi32(c1, 16));
     P[3] = c1;
-    P[4] = _mm256_or_si256(_mm256_slli_epi32(c1, 16), _mm256_srli_epi32(c2, 16));
-    P[5] = c2;
 }
 
-template <int ROW_K, int COL_OFF>
-inline __m256i extract8_3bpw_ct(const __m256i P[6], __m256i v_ffff) noexcept {
-    constexpr int kIdx = perm_inv_ct(ROW_K, COL_OFF);
-    constexpr int kD = (kIdx >> 1) * 6 + ((kIdx & 1) ? 6 : 3);
-    constexpr int kM = (kD - 1) >> 4;
-    constexpr int kS16 = (-kD) & 15;
-    if constexpr (kS16 == 0) {
-        return _mm256_and_si256(P[kM], v_ffff);
+// Even BPW_X2 with odd words/col W = BPW_X2/2 in {3, 5, 7} (3.0, 5.0, 7.0 bpw):
+// Since gcd(W, 8) == 1, all 8 columns c in [0..7] land in 8 DISTINCT 32-bit lanes across v[0..W-1],
+// so each C[K] needs ONLY direct vpblendd + 1 single vpermd (zero scalar crossings)!
+template <int W, int K, int VEC_IDX>
+constexpr int even_oddw_blend_mask() noexcept {
+    int mask = 0;
+    for (int c = 0; c < 8; ++c) {
+        const int w = W * c + K;
+        if ((w >> 3) == VEC_IDX) {
+            mask |= (1 << (w & 7));
+        }
+    }
+    return mask;
+}
+
+template <int W, int K, int VEC_IDX>
+inline __m256i even_oddw_blend_step(__m256i acc, const __m256i* v) noexcept {
+    if constexpr (VEC_IDX < W) {
+        constexpr int kMask = even_oddw_blend_mask<W, K, VEC_IDX>();
+        if constexpr (kMask != 0) {
+            acc = _mm256_blend_epi32(acc, v[VEC_IDX], kMask);
+        }
+        return even_oddw_blend_step<W, K, VEC_IDX + 1>(acc, v);
     } else {
-        return _mm256_and_si256(_mm256_srli_epi32(P[kM], kS16), v_ffff);
+        return acc;
     }
 }
 
-template <uint8_t CB_ID, int NT, int ROW_K>
-inline void tile_row_3bpw_avx2(const __m256i P[6], __m256i v_ffff, const float* const* x_rot, int k_base,
-                               __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
-    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 0>(P, v_ffff));
-    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 8>(P, v_ffff));
-    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
+template <int W, int K>
+inline __m256i gather8_even_oddw(const __m256i* v) noexcept {
+    const __m256i acc = even_oddw_blend_step<W, K, 1>(v[0], v);
+    const __m256i perm = _mm256_setr_epi32(
+        (W * 0 + K) & 7, (W * 1 + K) & 7, (W * 2 + K) & 7, (W * 3 + K) & 7,
+        (W * 4 + K) & 7, (W * 5 + K) & 7, (W * 6 + K) & 7, (W * 7 + K) & 7);
+    return _mm256_permutevar8x32_epi32(acc, perm);
 }
 
-template <uint8_t CB_ID, int NT>
-inline void tile_fma_3bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
-                               float* const* acc, int col_base) noexcept {
-    __m256i P[6];
-    load_3bpw_pairs_avx2(tile_bytes, P);
-    const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
-
-    __m256 acc_lo[NT];
-    __m256 acc_hi[NT];
-    for (int t = 0; t < NT; ++t) {
-        acc_lo[t] = _mm256_loadu_ps(acc[t] + col_base);
-        acc_hi[t] = _mm256_loadu_ps(acc[t] + col_base + 8);
-    }
-
-    tile_row_3bpw_avx2<CB_ID, NT, 0>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 1>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 8>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 9>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 2>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 3>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 10>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 11>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 4>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 5>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 12>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 13>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 6>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 7>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 14>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3bpw_avx2<CB_ID, NT, 15>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-
-    for (int t = 0; t < NT; ++t) {
-        _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
-        _mm256_storeu_ps(acc[t] + col_base + 8, acc_hi[t]);
+template <int W, int K>
+inline void fill_even_oddw_cols(const __m256i* v, __m256i* C) noexcept {
+    if constexpr (K < W) {
+        C[K] = gather8_even_oddw<W, K>(v);
+        fill_even_oddw_cols<W, K + 1>(v, C);
     }
 }
 
-// Fast 3.5 bpw (BPW_X2 = 7) vectorized halfword-pair extraction + codebook decode + FMA.
-// Each column c in [0..7] spans exactly 112 bits = 7 big-endian uint16 halfwords, so all 8
-// columns share the exact same shift s16 in [0..15] for every row_k and col_half!
-inline void load_3p5bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[7]) noexcept {
-    uint32_t u[28];
-    std::memcpy(u, tile_bytes, sizeof(u));
-    auto hw = [&](int idx) noexcept -> int {
-        const uint32_t w = u[idx >> 1];
-        return static_cast<int>((idx & 1) ? (w & 0xFFFFu) : (w >> 16));
-    };
-    const __m256i H0 = _mm256_setr_epi32(hw(0), hw(7),  hw(14), hw(21), hw(28), hw(35), hw(42), hw(49));
-    const __m256i H1 = _mm256_setr_epi32(hw(1), hw(8),  hw(15), hw(22), hw(29), hw(36), hw(43), hw(50));
-    const __m256i H2 = _mm256_setr_epi32(hw(2), hw(9),  hw(16), hw(23), hw(30), hw(37), hw(44), hw(51));
-    const __m256i H3 = _mm256_setr_epi32(hw(3), hw(10), hw(17), hw(24), hw(31), hw(38), hw(45), hw(52));
-    const __m256i H4 = _mm256_setr_epi32(hw(4), hw(11), hw(18), hw(25), hw(32), hw(39), hw(46), hw(53));
-    const __m256i H5 = _mm256_setr_epi32(hw(5), hw(12), hw(19), hw(26), hw(33), hw(40), hw(47), hw(54));
-    const __m256i H6 = _mm256_setr_epi32(hw(6), hw(13), hw(20), hw(27), hw(34), hw(41), hw(48), hw(55));
+template <int BPW_X2>
+inline void load_even_oddw_pairs_avx2(const uint8_t* tile_bytes, __m256i* P) noexcept {
+    constexpr int W = BPW_X2 / 2;
+    __m256i v[W];
+    for (int i = 0; i < W; ++i) {
+        v[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + static_cast<size_t>(i) * 32u));
+    }
+    __m256i C[W];
+    fill_even_oddw_cols<W, 0>(v, C);
+
     const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
-    const __m256i Hprev = _mm256_permutevar8x32_epi32(H6, rot_idx);
-    P[0] = _mm256_or_si256(_mm256_slli_epi32(Hprev, 16), H0);
-    P[1] = _mm256_or_si256(_mm256_slli_epi32(H0, 16), H1);
-    P[2] = _mm256_or_si256(_mm256_slli_epi32(H1, 16), H2);
-    P[3] = _mm256_or_si256(_mm256_slli_epi32(H2, 16), H3);
-    P[4] = _mm256_or_si256(_mm256_slli_epi32(H3, 16), H4);
-    P[5] = _mm256_or_si256(_mm256_slli_epi32(H4, 16), H5);
-    P[6] = _mm256_or_si256(_mm256_slli_epi32(H5, 16), H6);
+    const __m256i cprev = _mm256_permutevar8x32_epi32(C[W - 1], rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(cprev, 16), _mm256_srli_epi32(C[0], 16));
+    P[1] = C[0];
+    for (int w = 1; w < W; ++w) {
+        P[2 * w] = _mm256_or_si256(_mm256_slli_epi32(C[w - 1], 16), _mm256_srli_epi32(C[w], 16));
+        P[2 * w + 1] = C[w];
+    }
 }
 
-template <int ROW_K, int COL_OFF>
-inline __m256i extract8_3p5bpw_ct(const __m256i P[7], __m256i v_ffff) noexcept {
+// 6.0 bpw (BPW_X2 = 12): W = 6 uint32 words/col (192 bytes = 6 YMM loads).
+// Columns c=0..3 live in v[0..2] at 4 distinct lanes of parity (K&1); c=4..7 live in v[3..5] at
+// the exact same 4 lanes. One vpshufd(0xB1) flips parity on hi -> 1 vpblendd + 1 vpermd per C[K]!
+template <int K, int VEC_IDX>
+constexpr int bpw12_half_blend_mask() noexcept {
+    int mask = 0;
+    for (int c = 0; c < 4; ++c) {
+        const int w = 6 * c + K;
+        if ((w >> 3) == VEC_IDX) {
+            mask |= (1 << (w & 7));
+        }
+    }
+    return mask;
+}
+
+template <int K>
+inline __m256i gather8_6bpw(const __m256i v[6]) noexcept {
+    constexpr int m1 = bpw12_half_blend_mask<K, 1>();
+    constexpr int m2 = bpw12_half_blend_mask<K, 2>();
+    __m256i lo = v[0];
+    __m256i hi = v[3];
+    if constexpr (m1 != 0) {
+        lo = _mm256_blend_epi32(lo, v[1], m1);
+        hi = _mm256_blend_epi32(hi, v[4], m1);
+    }
+    if constexpr (m2 != 0) {
+        lo = _mm256_blend_epi32(lo, v[2], m2);
+        hi = _mm256_blend_epi32(hi, v[5], m2);
+    }
+    const __m256i hi_swap = _mm256_shuffle_epi32(hi, 0xB1);
+    constexpr int kMergeMask = (K & 1) ? 0x55 : 0xAA;
+    const __m256i merged = _mm256_blend_epi32(lo, hi_swap, kMergeMask);
+    constexpr int l0 = (6 * 0 + K) & 7;
+    constexpr int l1 = (6 * 1 + K) & 7;
+    constexpr int l2 = (6 * 2 + K) & 7;
+    constexpr int l3 = (6 * 3 + K) & 7;
+    const __m256i perm = _mm256_setr_epi32(l0, l1, l2, l3, l0 ^ 1, l1 ^ 1, l2 ^ 1, l3 ^ 1);
+    return _mm256_permutevar8x32_epi32(merged, perm);
+}
+
+template <int K>
+inline void fill_6bpw_cols(const __m256i v[6], __m256i C[6]) noexcept {
+    if constexpr (K < 6) {
+        C[K] = gather8_6bpw<K>(v);
+        fill_6bpw_cols<K + 1>(v, C);
+    }
+}
+
+inline void load_6bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[12]) noexcept {
+    __m256i v[6];
+    for (int i = 0; i < 6; ++i) {
+        v[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + static_cast<size_t>(i) * 32u));
+    }
+    __m256i C[6];
+    fill_6bpw_cols<0>(v, C);
+
+    const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    const __m256i cprev = _mm256_permutevar8x32_epi32(C[5], rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(cprev, 16), _mm256_srli_epi32(C[0], 16));
+    P[1] = C[0];
+    for (int w = 1; w < 6; ++w) {
+        P[2 * w] = _mm256_or_si256(_mm256_slli_epi32(C[w - 1], 16), _mm256_srli_epi32(C[w], 16));
+        P[2 * w + 1] = C[w];
+    }
+}
+
+// Odd BPW_X2 in {3, 5, 7, 9} (1.5, 2.5, 3.5, 4.5 bpw):
+// 100% pure YMM unpack (zero scalar hw() loads or GPR-to-XMM crossings!).
+// Even columns c={0,2,4,6} share halfword parity and have 4 distinct 32-bit word lanes mod 8;
+// odd columns c={1,3,5,7} share opposite parity and have 4 distinct 32-bit word lanes mod 8.
+// Tail 16 bytes are loaded safely with _mm_loadu_si128 (zero page-boundary overread).
+template <int BPW_X2, int K, int PARITY_C, int VEC_IDX>
+constexpr int odd_bpw_blend_mask() noexcept {
+    int mask = 0;
+    for (int m = 0; m < 4; ++m) {
+        const int c = PARITY_C + 2 * m;
+        const int w = (BPW_X2 * c + K) >> 1;
+        if ((w >> 3) == VEC_IDX) {
+            mask |= (1 << (w & 7));
+        }
+    }
+    return mask;
+}
+
+template <int BPW_X2, int K, int PARITY_C, int VEC_IDX, int NV>
+inline __m256i odd_bpw_blend_step(__m256i acc, const __m256i* v) noexcept {
+    if constexpr (VEC_IDX < NV) {
+        constexpr int kMask = odd_bpw_blend_mask<BPW_X2, K, PARITY_C, VEC_IDX>();
+        if constexpr (kMask != 0) {
+            acc = _mm256_blend_epi32(acc, v[VEC_IDX], kMask);
+        }
+        return odd_bpw_blend_step<BPW_X2, K, PARITY_C, VEC_IDX + 1, NV>(acc, v);
+    } else {
+        return acc;
+    }
+}
+
+template <int BPW_X2, int K, int PARITY_C, int NV>
+inline __m256i gather4_halfwords_odd(const __m256i* v, __m256i v_ffff) noexcept {
+    constexpr int l0 = ((BPW_X2 * (PARITY_C + 0) + K) >> 1) & 7;
+    constexpr int l1 = ((BPW_X2 * (PARITY_C + 2) + K) >> 1) & 7;
+    constexpr int l2 = ((BPW_X2 * (PARITY_C + 4) + K) >> 1) & 7;
+    constexpr int l3 = ((BPW_X2 * (PARITY_C + 6) + K) >> 1) & 7;
+    constexpr int kFirstVec = ((BPW_X2 * PARITY_C + K) >> 1) >> 3;
+    const __m256i acc = odd_bpw_blend_step<BPW_X2, K, PARITY_C, kFirstVec + 1, NV>(v[kFirstVec], v);
+    const __m256i perm = (PARITY_C == 0)
+                             ? _mm256_setr_epi32(l0, 0, l1, 0, l2, 0, l3, 0)
+                             : _mm256_setr_epi32(0, l0, 0, l1, 0, l2, 0, l3);
+    const __m256i raw = _mm256_permutevar8x32_epi32(acc, perm);
+    constexpr bool kLow16 = ((BPW_X2 * PARITY_C + K) & 1) != 0;
+    if constexpr (kLow16) {
+        return _mm256_and_si256(raw, v_ffff);
+    } else {
+        return _mm256_srli_epi32(raw, 16);
+    }
+}
+
+template <int BPW_X2, int K, int NV>
+inline void fill_odd_halfwords(const __m256i* v, __m256i v_ffff, __m256i* H) noexcept {
+    if constexpr (K < BPW_X2) {
+        const __m256i g0 = gather4_halfwords_odd<BPW_X2, K, 0, NV>(v, v_ffff);
+        const __m256i g1 = gather4_halfwords_odd<BPW_X2, K, 1, NV>(v, v_ffff);
+        H[K] = _mm256_blend_epi32(g0, g1, 0xAA);
+        fill_odd_halfwords<BPW_X2, K + 1, NV>(v, v_ffff, H);
+    }
+}
+
+template <int BPW_X2>
+inline void load_odd_bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i* P, __m256i v_ffff) noexcept {
+    constexpr int kFullVecs = BPW_X2 / 2;
+    constexpr int kNV = kFullVecs + 1;
+    __m256i v[kNV];
+    for (int i = 0; i < kFullVecs; ++i) {
+        v[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + static_cast<size_t>(i) * 32u));
+    }
+    v[kFullVecs] = _mm256_castsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_bytes + static_cast<size_t>(kFullVecs) * 32u)));
+
+    __m256i H[BPW_X2];
+    fill_odd_halfwords<BPW_X2, 0, kNV>(v, v_ffff, H);
+
+    const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    const __m256i Hprev = _mm256_permutevar8x32_epi32(H[BPW_X2 - 1], rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(Hprev, 16), H[0]);
+    for (int k = 1; k < BPW_X2; ++k) {
+        P[k] = _mm256_or_si256(_mm256_slli_epi32(H[k - 1], 16), H[k]);
+    }
+}
+
+template <int BPW_X2>
+inline void load_bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i* P, __m256i v_ffff) noexcept {
+    if constexpr (BPW_X2 == 2) {
+        load_1bpw_pairs_avx2(tile_bytes, P);
+    } else if constexpr (BPW_X2 == 4) {
+        load_2bpw_pairs_avx2(tile_bytes, P);
+    } else if constexpr (BPW_X2 == 12) {
+        load_6bpw_pairs_avx2(tile_bytes, P);
+    } else if constexpr ((BPW_X2 & 1) == 0) {
+        load_even_oddw_pairs_avx2<BPW_X2>(tile_bytes, P);
+    } else {
+        load_odd_bpw_pairs_avx2<BPW_X2>(tile_bytes, P, v_ffff);
+    }
+}
+
+template <int BPW_X2, int ROW_K, int COL_OFF>
+inline __m256i extract8_bpw_ct(const __m256i* P, __m256i v_ffff) noexcept {
     constexpr int kIdx = perm_inv_ct(ROW_K, COL_OFF);
-    constexpr int kD = (kIdx >> 1) * 7 + ((kIdx & 1) ? 7 : 3);
+    constexpr int kD = (kIdx >> 1) * BPW_X2 + ((kIdx & 1) ? BPW_X2 : (BPW_X2 >> 1));
     constexpr int kM = (kD - 1) >> 4;
     constexpr int kS16 = (-kD) & 15;
     if constexpr (kS16 == 0) {
@@ -653,20 +806,20 @@ inline __m256i extract8_3p5bpw_ct(const __m256i P[7], __m256i v_ffff) noexcept {
     }
 }
 
-template <uint8_t CB_ID, int NT, int ROW_K>
-inline void tile_row_3p5bpw_avx2(const __m256i P[7], __m256i v_ffff, const float* const* x_rot, int k_base,
-                                 __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
-    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 0>(P, v_ffff));
-    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 8>(P, v_ffff));
-    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
+template <int BPW_X2, uint8_t CB_ID, int NT, int ROW_K>
+inline void tile_row_pairs_avx2(const __m256i* P, __m256i v_ffff, const float* const* x_k,
+                                __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
+    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_bpw_ct<BPW_X2, ROW_K, 0>(P, v_ffff));
+    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_bpw_ct<BPW_X2, ROW_K, 8>(P, v_ffff));
+    fma_row_avx2<NT>(w_lo, w_hi, x_k, ROW_K, acc_lo, acc_hi);
 }
 
-template <uint8_t CB_ID, int NT>
-inline void tile_fma_3p5bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
-                                 float* const* acc, int col_base) noexcept {
-    __m256i P[7];
-    load_3p5bpw_pairs_avx2(tile_bytes, P);
+template <int BPW_X2, uint8_t CB_ID, int NT>
+inline void tile_fma_pairs_avx2(const uint8_t* tile_bytes, const float* const* x_k,
+                                float* const* acc, int col_base) noexcept {
     const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+    alignas(32) __m256i P[BPW_X2];
+    load_bpw_pairs_avx2<BPW_X2>(tile_bytes, P, v_ffff);
 
     __m256 acc_lo[NT];
     __m256 acc_hi[NT];
@@ -675,40 +828,46 @@ inline void tile_fma_3p5bpw_avx2(const uint8_t* tile_bytes, const float* const* 
         acc_hi[t] = _mm256_loadu_ps(acc[t] + col_base + 8);
     }
 
-    tile_row_3p5bpw_avx2<CB_ID, NT, 0>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 1>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 8>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 9>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 2>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 3>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 10>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 11>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 4>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 5>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 12>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 13>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 6>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 7>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 14>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_3p5bpw_avx2<CB_ID, NT, 15>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 0>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 1>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 8>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 9>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 2>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 3>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 10>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 11>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 4>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 5>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 12>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 13>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 6>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 7>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 14>(P, v_ffff, x_k, acc_lo, acc_hi);
+    tile_row_pairs_avx2<BPW_X2, CB_ID, NT, 15>(P, v_ffff, x_k, acc_lo, acc_hi);
 
     for (int t = 0; t < NT; ++t) {
         _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
         _mm256_storeu_ps(acc[t] + col_base + 8, acc_hi[t]);
     }
+}
+
+template <int BPW_X2>
+constexpr bool has_fast_pairs_unpacker() noexcept {
+    return BPW_X2 == 2 || BPW_X2 == 3 || BPW_X2 == 4 || BPW_X2 == 5 || BPW_X2 == 6 ||
+           BPW_X2 == 7 || BPW_X2 == 9 || BPW_X2 == 10 || BPW_X2 == 12 || BPW_X2 == 14;
 }
 
 // Compile-time unrolled row helper for general BPW_X2.
 template <int BPW_X2, uint8_t CB_ID, int NT, int ROW_K>
-inline void tile_row_general_avx2(const uint32_t* u, const float* const* x_rot, int k_base,
+inline void tile_row_general_avx2(const uint32_t* u, const float* const* x_k,
                                   __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
     const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_states_ct<BPW_X2, ROW_K, 0>(u));
     const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_states_ct<BPW_X2, ROW_K, 8>(u));
-    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
+    fma_row_avx2<NT>(w_lo, w_hi, x_k, ROW_K, acc_lo, acc_hi);
 }
 
 template <int BPW_X2, uint8_t CB_ID, int NT>
-inline void tile_fma_general_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
+inline void tile_fma_general_avx2(const uint8_t* tile_bytes, const float* const* x_k,
                                   float* const* acc, int col_base) noexcept {
     constexpr int kWords = 4 * BPW_X2;
     alignas(32) uint32_t u[kWords];
@@ -722,22 +881,22 @@ inline void tile_fma_general_avx2(const uint8_t* tile_bytes, const float* const*
     }
 
     // Order matches Tensor-Core per-column accumulation order for 0-ULP parity with scalar reference.
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 0>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 1>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 8>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 9>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 2>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 3>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 10>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 11>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 4>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 5>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 12>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 13>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 6>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 7>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 14>(u, x_rot, k_base, acc_lo, acc_hi);
-    tile_row_general_avx2<BPW_X2, CB_ID, NT, 15>(u, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 0>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 1>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 8>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 9>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 2>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 3>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 10>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 11>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 4>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 5>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 12>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 13>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 6>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 7>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 14>(u, x_k, acc_lo, acc_hi);
+    tile_row_general_avx2<BPW_X2, CB_ID, NT, 15>(u, x_k, acc_lo, acc_hi);
 
     for (int t = 0; t < NT; ++t) {
         _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
@@ -782,45 +941,13 @@ inline void decode_tile_f32_avx2(const uint8_t* tile_bytes, float W_f32[16][16])
             _mm256_store_ps(&W_f32[r0 + 9][0], decode8_cb_avx2<CB_ID>(_mm256_srli_epi32(cur, 16)));
             _mm256_store_ps(&W_f32[r0 + 9][8], decode8_cb_avx2<CB_ID>(_mm256_and_si256(cur, v_ffff)));
         }
-    } else if constexpr (BPW_X2 == 7) {
-        __m256i P[7];
-        load_3p5bpw_pairs_avx2(tile_bytes, P);
+    } else if constexpr (has_fast_pairs_unpacker<BPW_X2>()) {
         const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+        alignas(32) __m256i P[BPW_X2];
+        load_bpw_pairs_avx2<BPW_X2>(tile_bytes, P, v_ffff);
         auto store_row = [&]<int ROW_K>() {
-            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 0>(P, v_ffff)));
-            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 8>(P, v_ffff)));
-        };
-        store_row.template operator()<0>();  store_row.template operator()<1>();
-        store_row.template operator()<2>();  store_row.template operator()<3>();
-        store_row.template operator()<4>();  store_row.template operator()<5>();
-        store_row.template operator()<6>();  store_row.template operator()<7>();
-        store_row.template operator()<8>();  store_row.template operator()<9>();
-        store_row.template operator()<10>(); store_row.template operator()<11>();
-        store_row.template operator()<12>(); store_row.template operator()<13>();
-        store_row.template operator()<14>(); store_row.template operator()<15>();
-    } else if constexpr (BPW_X2 == 6) {
-        __m256i P[6];
-        load_3bpw_pairs_avx2(tile_bytes, P);
-        const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
-        auto store_row = [&]<int ROW_K>() {
-            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 0>(P, v_ffff)));
-            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 8>(P, v_ffff)));
-        };
-        store_row.template operator()<0>();  store_row.template operator()<1>();
-        store_row.template operator()<2>();  store_row.template operator()<3>();
-        store_row.template operator()<4>();  store_row.template operator()<5>();
-        store_row.template operator()<6>();  store_row.template operator()<7>();
-        store_row.template operator()<8>();  store_row.template operator()<9>();
-        store_row.template operator()<10>(); store_row.template operator()<11>();
-        store_row.template operator()<12>(); store_row.template operator()<13>();
-        store_row.template operator()<14>(); store_row.template operator()<15>();
-    } else if constexpr (BPW_X2 == 5) {
-        __m256i P[5];
-        load_2p5bpw_pairs_avx2(tile_bytes, P);
-        const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
-        auto store_row = [&]<int ROW_K>() {
-            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_2p5bpw_ct<ROW_K, 0>(P, v_ffff)));
-            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_2p5bpw_ct<ROW_K, 8>(P, v_ffff)));
+            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_bpw_ct<BPW_X2, ROW_K, 0>(P, v_ffff)));
+            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_bpw_ct<BPW_X2, ROW_K, 8>(P, v_ffff)));
         };
         store_row.template operator()<0>();  store_row.template operator()<1>();
         store_row.template operator()<2>();  store_row.template operator()<3>();
@@ -850,7 +977,7 @@ inline void decode_tile_f32_avx2(const uint8_t* tile_bytes, float W_f32[16][16])
 }
 
 template <int NT>
-inline void fma_decoded_tile_avx2(const float W_f32[16][16], const float* const* x_rot, int k_base,
+inline void fma_decoded_tile_avx2(const float W_f32[16][16], const float* const* x_k,
                                   float* const* acc, int col_base) noexcept {
     __m256 acc_lo[NT];
     __m256 acc_hi[NT];
@@ -863,7 +990,7 @@ inline void fma_decoded_tile_avx2(const float W_f32[16][16], const float* const*
         const int k = kRowOrder[ri];
         const __m256 w_lo = _mm256_load_ps(&W_f32[k][0]);
         const __m256 w_hi = _mm256_load_ps(&W_f32[k][8]);
-        fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + k, acc_lo, acc_hi);
+        fma_row_avx2<NT>(w_lo, w_hi, x_k, k, acc_lo, acc_hi);
     }
     for (int t = 0; t < NT; ++t) {
         _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
@@ -871,46 +998,67 @@ inline void fma_decoded_tile_avx2(const float W_f32[16][16], const float* const*
     }
 }
 
+template <size_t TileBytes>
+inline void prefetch_tile_all_lines(const uint8_t* p) noexcept {
+    _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+    if constexpr (TileBytes > 64u) {
+        _mm_prefetch(reinterpret_cast<const char*>(p + 64u), _MM_HINT_T0);
+    }
+    if constexpr (TileBytes > 128u) {
+        _mm_prefetch(reinterpret_cast<const char*>(p + 128u), _MM_HINT_T0);
+    }
+    if constexpr (TileBytes > 192u) {
+        _mm_prefetch(reinterpret_cast<const char*>(p + 192u), _MM_HINT_T0);
+    }
+}
+
 template <int BPW_X2, uint8_t CB_ID>
 void matvec_inner_avx2_nt58(const float* const* x_rot, int nt, const uint16_t* trellis, int K, int N,
-                            int cb_start, int cb_end, float* const* acc) noexcept {
-    const int kt_count = K >> 4;
+                            int kt_start, int kt_end, int cb_start, int cb_end, float* const* acc) noexcept {
+    (void) K;
     const int nt_total = N >> 4;
     const int nt_tile_start = cb_start >> 4;
     const int nt_tile_end = cb_end >> 4;
     const int Nc = cb_end - cb_start;
     constexpr size_t kTileBytes = static_cast<size_t>(16 * BPW_X2);
+    const size_t row_stride_bytes = static_cast<size_t>(nt_total) * kTileBytes;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(trellis);
+    const int strip_tiles = nt_tile_end - nt_tile_start;
 
     for (int t = 0; t < nt; ++t) {
         std::memset(acc[t], 0, static_cast<size_t>(Nc) * sizeof(float));
     }
 
     alignas(32) float W_f32[16][16];
-    for (int kt = 0; kt < kt_count; ++kt) {
+    const float* x_k[kExl3MaxBatchTokens];
+    for (int kt = kt_start; kt < kt_end; ++kt) {
         const int k_base = kt << 4;
-        const size_t row_tile_off = static_cast<size_t>(kt) * static_cast<size_t>(nt_total);
+        for (int t = 0; t < nt; ++t) x_k[t] = x_rot[t] + k_base;
+        const uint8_t* row_base = base + static_cast<size_t>(kt) * row_stride_bytes;
+        const bool has_next_row = (kt + 1 < kt_end);
         for (int nti = nt_tile_start; nti < nt_tile_end; ++nti) {
-            const uint8_t* tile_bytes = base + (row_tile_off + static_cast<size_t>(nti)) * kTileBytes;
-            if (nti + 4 < nt_tile_end) {
-                _mm_prefetch(reinterpret_cast<const char*>(tile_bytes + 4 * kTileBytes), _MM_HINT_T0);
-            } else if (kt + 1 < kt_count) {
+            const uint8_t* tile_bytes = row_base + static_cast<size_t>(nti) * kTileBytes;
+            if (strip_tiles == 8) {
+                if (has_next_row) {
+                    prefetch_tile_all_lines<kTileBytes>(tile_bytes + row_stride_bytes);
+                }
+            } else if (nti + 4 < nt_tile_end) {
+                prefetch_tile_all_lines<kTileBytes>(tile_bytes + 4u * kTileBytes);
+            } else if (has_next_row) {
                 const int pf_nti = nt_tile_start + (nti + 4 - nt_tile_end);
                 if (pf_nti < nt_tile_end) {
-                    const size_t next_row_off = static_cast<size_t>(kt + 1) * static_cast<size_t>(nt_total);
-                    _mm_prefetch(reinterpret_cast<const char*>(
-                                     base + (next_row_off + static_cast<size_t>(pf_nti)) * kTileBytes),
-                                 _MM_HINT_T0);
+                    prefetch_tile_all_lines<kTileBytes>(
+                        row_base + row_stride_bytes + static_cast<size_t>(pf_nti) * kTileBytes);
                 }
             }
             const int col_base = (nti - nt_tile_start) << 4;
             decode_tile_f32_avx2<BPW_X2, CB_ID>(tile_bytes, W_f32);
-            fma_decoded_tile_avx2<4>(W_f32, x_rot, k_base, acc, col_base);
+            fma_decoded_tile_avx2<4>(W_f32, x_k, acc, col_base);
             switch (nt - 4) {
-                case 1: fma_decoded_tile_avx2<1>(W_f32, x_rot + 4, k_base, acc + 4, col_base); break;
-                case 2: fma_decoded_tile_avx2<2>(W_f32, x_rot + 4, k_base, acc + 4, col_base); break;
-                case 3: fma_decoded_tile_avx2<3>(W_f32, x_rot + 4, k_base, acc + 4, col_base); break;
-                case 4: fma_decoded_tile_avx2<4>(W_f32, x_rot + 4, k_base, acc + 4, col_base); break;
+                case 1: fma_decoded_tile_avx2<1>(W_f32, x_k + 4, acc + 4, col_base); break;
+                case 2: fma_decoded_tile_avx2<2>(W_f32, x_k + 4, acc + 4, col_base); break;
+                case 3: fma_decoded_tile_avx2<3>(W_f32, x_k + 4, acc + 4, col_base); break;
+                case 4: fma_decoded_tile_avx2<4>(W_f32, x_k + 4, acc + 4, col_base); break;
                 default: break;
             }
         }
@@ -919,46 +1067,51 @@ void matvec_inner_avx2_nt58(const float* const* x_rot, int nt, const uint16_t* t
 
 template <int BPW_X2, uint8_t CB_ID, int NT>
 void matvec_inner_avx2_nt(const float* const* x_rot, const uint16_t* trellis, int K, int N,
-                          int cb_start, int cb_end, float* const* acc) noexcept {
-    const int kt_count = K >> 4;
+                          int kt_start, int kt_end, int cb_start, int cb_end, float* const* acc) noexcept {
+    (void) K;
     const int nt_total = N >> 4;
     const int nt_tile_start = cb_start >> 4;
     const int nt_tile_end = cb_end >> 4;
     const int Nc = cb_end - cb_start;
     constexpr size_t kTileBytes = static_cast<size_t>(16 * BPW_X2);
+    const size_t row_stride_bytes = static_cast<size_t>(nt_total) * kTileBytes;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(trellis);
+    const int strip_tiles = nt_tile_end - nt_tile_start;
 
+    float* acc_local[NT];
     for (int t = 0; t < NT; ++t) {
-        std::memset(acc[t], 0, static_cast<size_t>(Nc) * sizeof(float));
+        acc_local[t] = acc[t];
+        std::memset(acc_local[t], 0, static_cast<size_t>(Nc) * sizeof(float));
     }
 
-    for (int kt = 0; kt < kt_count; ++kt) {
+    const float* x_k[NT];
+    for (int kt = kt_start; kt < kt_end; ++kt) {
         const int k_base = kt << 4;
-        const size_t row_tile_off = static_cast<size_t>(kt) * static_cast<size_t>(nt_total);
+        for (int t = 0; t < NT; ++t) x_k[t] = x_rot[t] + k_base;
+        const uint8_t* row_base = base + static_cast<size_t>(kt) * row_stride_bytes;
+        const bool has_next_row = (kt + 1 < kt_end);
         for (int nti = nt_tile_start; nti < nt_tile_end; ++nti) {
-            const uint8_t* tile_bytes = base + (row_tile_off + static_cast<size_t>(nti)) * kTileBytes;
-            if (nti + 4 < nt_tile_end) {
-                _mm_prefetch(reinterpret_cast<const char*>(tile_bytes + 4 * kTileBytes), _MM_HINT_T0);
-            } else if (kt + 1 < kt_count) {
+            const uint8_t* tile_bytes = row_base + static_cast<size_t>(nti) * kTileBytes;
+            if (strip_tiles == 8) {
+                if (has_next_row) {
+                    prefetch_tile_all_lines<kTileBytes>(tile_bytes + row_stride_bytes);
+                }
+            } else if (nti + 4 < nt_tile_end) {
+                prefetch_tile_all_lines<kTileBytes>(tile_bytes + 4u * kTileBytes);
+            } else if (has_next_row) {
                 const int pf_nti = nt_tile_start + (nti + 4 - nt_tile_end);
                 if (pf_nti < nt_tile_end) {
-                    const size_t next_row_off = static_cast<size_t>(kt + 1) * static_cast<size_t>(nt_total);
-                    _mm_prefetch(reinterpret_cast<const char*>(
-                                     base + (next_row_off + static_cast<size_t>(pf_nti)) * kTileBytes),
-                                 _MM_HINT_T0);
+                    prefetch_tile_all_lines<kTileBytes>(
+                        row_base + row_stride_bytes + static_cast<size_t>(pf_nti) * kTileBytes);
                 }
             }
             const int col_base = (nti - nt_tile_start) << 4;
             if constexpr (BPW_X2 == 8) {
-                tile_fma_4bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
-            } else if constexpr (BPW_X2 == 7) {
-                tile_fma_3p5bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
-            } else if constexpr (BPW_X2 == 6) {
-                tile_fma_3bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
-            } else if constexpr (BPW_X2 == 5) {
-                tile_fma_2p5bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
+                tile_fma_4bpw_avx2<CB_ID, NT>(tile_bytes, x_k, acc_local, col_base);
+            } else if constexpr (has_fast_pairs_unpacker<BPW_X2>()) {
+                tile_fma_pairs_avx2<BPW_X2, CB_ID, NT>(tile_bytes, x_k, acc_local, col_base);
             } else {
-                tile_fma_general_avx2<BPW_X2, CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
+                tile_fma_general_avx2<BPW_X2, CB_ID, NT>(tile_bytes, x_k, acc_local, col_base);
             }
         }
     }
@@ -966,27 +1119,27 @@ void matvec_inner_avx2_nt(const float* const* x_rot, const uint16_t* trellis, in
 
 template <int BPW_X2, uint8_t CB_ID>
 void matvec_inner_avx2_cb(const float* const* x_rot, int nt, const uint16_t* trellis, int K, int N,
-                          int cb_start, int cb_end, float* const* acc) noexcept {
+                          int kt_start, int kt_end, int cb_start, int cb_end, float* const* acc) noexcept {
     switch (nt) {
-        case 1: matvec_inner_avx2_nt<BPW_X2, CB_ID, 1>(x_rot, trellis, K, N, cb_start, cb_end, acc); break;
-        case 2: matvec_inner_avx2_nt<BPW_X2, CB_ID, 2>(x_rot, trellis, K, N, cb_start, cb_end, acc); break;
-        case 3: matvec_inner_avx2_nt<BPW_X2, CB_ID, 3>(x_rot, trellis, K, N, cb_start, cb_end, acc); break;
-        case 4: matvec_inner_avx2_nt<BPW_X2, CB_ID, 4>(x_rot, trellis, K, N, cb_start, cb_end, acc); break;
+        case 1: matvec_inner_avx2_nt<BPW_X2, CB_ID, 1>(x_rot, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 2: matvec_inner_avx2_nt<BPW_X2, CB_ID, 2>(x_rot, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 3: matvec_inner_avx2_nt<BPW_X2, CB_ID, 3>(x_rot, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 4: matvec_inner_avx2_nt<BPW_X2, CB_ID, 4>(x_rot, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
         case 5:
         case 6:
         case 7:
-        case 8: matvec_inner_avx2_nt58<BPW_X2, CB_ID>(x_rot, nt, trellis, K, N, cb_start, cb_end, acc); break;
+        case 8: matvec_inner_avx2_nt58<BPW_X2, CB_ID>(x_rot, nt, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
         default: break;
     }
 }
 
 template <int BPW_X2>
 void matvec_inner_bpw(const float* const* x_rot, int nt, const uint16_t* trellis, int K, int N,
-                      uint8_t cb_id, int cb_start, int cb_end, float* const* acc) noexcept {
+                      uint8_t cb_id, int kt_start, int kt_end, int cb_start, int cb_end, float* const* acc) noexcept {
     switch (cb_id) {
-        case kExl3CbMul1: matvec_inner_avx2_cb<BPW_X2, kExl3CbMul1>(x_rot, nt, trellis, K, N, cb_start, cb_end, acc); break;
-        case kExl3CbMcg:  matvec_inner_avx2_cb<BPW_X2, kExl3CbMcg>(x_rot, nt, trellis, K, N, cb_start, cb_end, acc);  break;
-        default:          matvec_inner_avx2_cb<BPW_X2, kExl3Cb3Inst>(x_rot, nt, trellis, K, N, cb_start, cb_end, acc); break;
+        case kExl3CbMul1: matvec_inner_avx2_cb<BPW_X2, kExl3CbMul1>(x_rot, nt, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case kExl3CbMcg:  matvec_inner_avx2_cb<BPW_X2, kExl3CbMcg>(x_rot, nt, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        default:          matvec_inner_avx2_cb<BPW_X2, kExl3Cb3Inst>(x_rot, nt, trellis, K, N, kt_start, kt_end, cb_start, cb_end, acc); break;
     }
 }
 
@@ -994,9 +1147,9 @@ void matvec_inner_bpw(const float* const* x_rot, int nt, const uint16_t* trellis
 
 template <int BPW_X2>
 void matvec_inner_bpw(const float* const* x_rot, int nt, const uint16_t* trellis, int K, int N,
-                      uint8_t cb_id, int cb_start, int cb_end, float* const* acc) noexcept {
+                      uint8_t cb_id, int kt_start, int kt_end, int cb_start, int cb_end, float* const* acc) noexcept {
+    (void) K;
     const uint16_t* lut = exl3_codebook_lut_f16(cb_id);
-    const int kt_count = K >> 4;
     const int nt_total = N >> 4;
     const int nt_tile_start = cb_start >> 4;
     const int nt_tile_end = cb_end >> 4;
@@ -1011,7 +1164,7 @@ void matvec_inner_bpw(const float* const* x_rot, int nt, const uint16_t* trellis
     static constexpr int kRowOrder[16] = {0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15};
     uint16_t W_tile[16][16];
     float wf[16][16];
-    for (int kt = 0; kt < kt_count; ++kt) {
+    for (int kt = kt_start; kt < kt_end; ++kt) {
         const int k_base = kt << 4;
         const size_t row_tile_off = static_cast<size_t>(kt) * static_cast<size_t>(nt_total);
         for (int nti = nt_tile_start; nti < nt_tile_end; ++nti) {
@@ -1042,19 +1195,21 @@ void matvec_inner_bpw(const float* const* x_rot, int nt, const uint16_t* trellis
 #endif
 
 void matvec_inner_dispatch(const float* const* x_rot, int nt, const uint16_t* trellis, int K, int N,
-                           int bpw_x2, uint8_t cb_id, int cb_start, int cb_end, float* const* acc) noexcept {
+                           int bpw_x2, uint8_t cb_id, int kt_start, int kt_end, int cb_start, int cb_end,
+                           float* const* acc) noexcept {
     switch (bpw_x2) {
-        case 2:  matvec_inner_bpw<2>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 3:  matvec_inner_bpw<3>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 4:  matvec_inner_bpw<4>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 5:  matvec_inner_bpw<5>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 6:  matvec_inner_bpw<6>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 7:  matvec_inner_bpw<7>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 8:  matvec_inner_bpw<8>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc);  break;
-        case 10: matvec_inner_bpw<10>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc); break;
-        case 12: matvec_inner_bpw<12>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc); break;
-        case 14: matvec_inner_bpw<14>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc); break;
-        case 16: matvec_inner_bpw<16>(x_rot, nt, trellis, K, N, cb_id, cb_start, cb_end, acc); break;
+        case 2:  matvec_inner_bpw<2>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 3:  matvec_inner_bpw<3>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 4:  matvec_inner_bpw<4>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 5:  matvec_inner_bpw<5>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 6:  matvec_inner_bpw<6>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 7:  matvec_inner_bpw<7>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 8:  matvec_inner_bpw<8>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 9:  matvec_inner_bpw<9>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc);  break;
+        case 10: matvec_inner_bpw<10>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 12: matvec_inner_bpw<12>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 14: matvec_inner_bpw<14>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc); break;
+        case 16: matvec_inner_bpw<16>(x_rot, nt, trellis, K, N, cb_id, kt_start, kt_end, cb_start, cb_end, acc); break;
         default: break;
     }
 }
@@ -1153,6 +1308,95 @@ void exl3_apply_had128_svh(const float* in, const uint16_t* svh_f16, float* out,
 #endif
 }
 
+void exl3_reduce_add_had128_svh(const float* acc_lo, const float* acc_hi,
+                                const uint16_t* svh_f16, float* dst, int n) {
+#if STRATA_EXL3_AVX2
+    for (int off = 0; off < n; off += kExl3HadBlock) {
+        hadamard128_block_add_avx2(acc_lo + off, acc_hi + off, svh_f16 + off, dst + off);
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        dst[i] = acc_lo[i] + acc_hi[i];
+    }
+    hadamard128_f32_scalar(dst, n);
+    for (int i = 0; i < n; ++i) {
+        dst[i] *= exl3_f16_bits_to_f32(svh_f16[i]);
+    }
+#endif
+}
+
+void exl3_apply_act_pair_row(const float* g, const float* u, float* out, int n, int act_fn) {
+    if (act_fn == 1) {
+        for (int i = 0; i < n; ++i) {
+            out[i] = apply_act_pair(g[i], u[i], 1);
+        }
+        return;
+    }
+#if STRATA_EXL3_AVX2
+    apply_swiglu_row_avx2(g, u, out, n);
+#else
+    for (int i = 0; i < n; ++i) {
+        out[i] = apply_act_pair(g[i], u[i], 0);
+    }
+#endif
+}
+
+void exl3_matvec_inner_prerot(const float* const* x_rot, int nt, const uint16_t* trellis,
+                              int K, int N, int bpw_x2, uint8_t cb_id,
+                              int k_start, int k_end, int col_start, int col_end,
+                              float* const* acc_out) {
+    if (nt <= 0 || K <= 0 || N <= 0 || k_start >= k_end || col_start >= col_end) return;
+    const int kt_start = k_start >> 4;
+    const int kt_end = k_end >> 4;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxBatchTokens) {
+        const int tc = (std::min)(nt - t0, kExl3MaxBatchTokens);
+        matvec_inner_dispatch(x_rot + t0, tc, trellis, K, N, bpw_x2, cb_id,
+                              kt_start, kt_end, col_start, col_end, acc_out + t0);
+    }
+}
+
+void exl3_matvec_prerot_strip(const float* const* x_rot, int nt, const uint16_t* trellis,
+                              const uint16_t* svh_f16, int K, int N, int bpw_x2, uint8_t cb_id,
+                              int col_start, int col_end, float* const* y_out) {
+    if (nt <= 0 || K <= 0 || N <= 0 || col_start >= col_end) return;
+    const int kt_end = K >> 4;
+    const int cb_start = col_start & ~127;
+    const int cb_end = (std::min)(N, (col_end + 127) & ~127);
+    const int Nc = cb_end - cb_start;
+    const bool aligned_full = (col_start == cb_start && col_end == cb_end);
+
+    if (aligned_full) {
+        for (int t0 = 0; t0 < nt; t0 += kExl3MaxBatchTokens) {
+            const int tc = (std::min)(nt - t0, kExl3MaxBatchTokens);
+            float* acc_ptrs[kExl3MaxBatchTokens];
+            for (int t = 0; t < tc; ++t) {
+                acc_ptrs[t] = y_out[t0 + t] + cb_start;
+            }
+            matvec_inner_dispatch(x_rot + t0, tc, trellis, K, N, bpw_x2, cb_id,
+                                  0, kt_end, cb_start, cb_end, acc_ptrs);
+            for (int t = 0; t < tc; ++t) {
+                exl3_apply_had128_svh(acc_ptrs[t], svh_f16 + cb_start, acc_ptrs[t], Nc);
+            }
+        }
+    } else {
+        ScratchBuf<16384> acc_buf(static_cast<size_t>((std::min)(nt, kExl3MaxBatchTokens)) * static_cast<size_t>(Nc));
+        for (int t0 = 0; t0 < nt; t0 += kExl3MaxBatchTokens) {
+            const int tc = (std::min)(nt - t0, kExl3MaxBatchTokens);
+            float* acc_ptrs[kExl3MaxBatchTokens];
+            for (int t = 0; t < tc; ++t) {
+                acc_ptrs[t] = acc_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(Nc);
+            }
+            matvec_inner_dispatch(x_rot + t0, tc, trellis, K, N, bpw_x2, cb_id,
+                                  0, kt_end, cb_start, cb_end, acc_ptrs);
+            for (int t = 0; t < tc; ++t) {
+                exl3_apply_had128_svh(acc_ptrs[t], svh_f16 + cb_start, acc_ptrs[t], Nc);
+                std::memcpy(y_out[t0 + t] + col_start, acc_ptrs[t] + (col_start - cb_start),
+                            static_cast<size_t>(col_end - col_start) * sizeof(float));
+            }
+        }
+    }
+}
+
 void exl3_reconstruct_inner_f16(const uint16_t* trellis, int K, int N, int bpw_x2, uint8_t cb_id,
                                 uint16_t* out_f16) {
     const uint16_t* lut = exl3_codebook_lut_f16(cb_id);
@@ -1164,6 +1408,7 @@ void exl3_reconstruct_inner_f16(const uint16_t* trellis, int K, int N, int bpw_x
         case 6:  reconstruct_inner_bpw<6>(trellis, K, N, lut, out_f16);  break;
         case 7:  reconstruct_inner_bpw<7>(trellis, K, N, lut, out_f16);  break;
         case 8:  reconstruct_inner_bpw<8>(trellis, K, N, lut, out_f16);  break;
+        case 9:  reconstruct_inner_bpw<9>(trellis, K, N, lut, out_f16);  break;
         case 10: reconstruct_inner_bpw<10>(trellis, K, N, lut, out_f16); break;
         case 12: reconstruct_inner_bpw<12>(trellis, K, N, lut, out_f16); break;
         case 14: reconstruct_inner_bpw<14>(trellis, K, N, lut, out_f16); break;
@@ -1274,7 +1519,7 @@ void exl3_matvec_nt(const float* x_f32, int nt, const uint16_t* trellis, const u
             acc_ptrs[t] = acc_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(Nc);
         }
 
-        matvec_inner_dispatch(x_ptrs, tc, trellis, K, N, bpw_x2, cb_id, cb_start, cb_end, acc_ptrs);
+        matvec_inner_dispatch(x_ptrs, tc, trellis, K, N, bpw_x2, cb_id, 0, K >> 4, cb_start, cb_end, acc_ptrs);
 
         for (int t = 0; t < tc; ++t) {
             float* dst = y_out + static_cast<size_t>(t0 + t) * static_cast<size_t>(N);
@@ -1334,7 +1579,7 @@ void exl3_expert_gu_rows(const uint8_t* blob, const void* const* act, int nt, in
         }
 
         matvec_inner_dispatch(x_ptrs, tc, gate_trellis, K, N, static_cast<int>(hdr.bpw_x2[0]), hdr.cb_id,
-                              cb_start, cb_end, g_ptrs);
+                              0, K >> 4, cb_start, cb_end, g_ptrs);
 
         if (!shared_suh) {
             for (int t = 0; t < tc; ++t) {
@@ -1345,19 +1590,16 @@ void exl3_expert_gu_rows(const uint8_t* blob, const void* const* act, int nt, in
         }
 
         matvec_inner_dispatch(x_ptrs, tc, up_trellis, K, N, static_cast<int>(hdr.bpw_x2[1]), hdr.cb_id,
-                              cb_start, cb_end, u_ptrs);
+                              0, K >> 4, cb_start, cb_end, u_ptrs);
 
         const int local_start = row_start - cb_start;
         const int local_end = row_end - cb_start;
+        const int local_n = local_end - local_start;
         for (int t = 0; t < tc; ++t) {
             exl3_apply_had128_svh(g_ptrs[t], svh_gate + cb_start, g_ptrs[t], Nc);
             exl3_apply_had128_svh(u_ptrs[t], svh_up + cb_start, u_ptrs[t], Nc);
-            float* dst = ff[t0 + t];
-            const float* g = g_ptrs[t];
-            const float* u = u_ptrs[t];
-            for (int i = local_start; i < local_end; ++i) {
-                dst[cb_start + i] = apply_act_pair(g[i], u[i], act_fn);
-            }
+            exl3_apply_act_pair_row(g_ptrs[t] + local_start, u_ptrs[t] + local_start,
+                                    ff[t0 + t] + row_start, local_n, act_fn);
         }
     }
 }
@@ -1401,7 +1643,7 @@ void exl3_expert_down_rows(const uint8_t* blob, const void* const* hq, int nt, i
         }
 
         matvec_inner_dispatch(h_ptrs, tc, down_trellis, K, N, static_cast<int>(hdr.bpw_x2[2]), hdr.cb_id,
-                              cb_start, cb_end, y_ptrs);
+                              0, K >> 4, cb_start, cb_end, y_ptrs);
 
         for (int t = 0; t < tc; ++t) {
             float* dst = out[t0 + t];
