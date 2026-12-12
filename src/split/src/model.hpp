@@ -258,8 +258,10 @@ struct CardW {
     const float* head_norm = nullptr;
     Q8S head_down, head_up;
     DW out;                            // output head rows [v0, v1)
-    void* head_screen = nullptr;       // shared 2-bit Q8S proxy screen for [v0, v1) (target LM head + sharded DFlash2)
+    void* head_screen = nullptr;       // shared 2-bit Q8S proxy screen for [v0, v1) (sharded DFlash2 only)
     size_t head_screen_bytes = 0;
+    void* head_wht = nullptr;          // 0-ULP exact WHT-256 2b+1b Q8S LM head index for [v0, v1)
+    size_t head_wht_bytes = 0;
     // PLE layer weights (copied)
     DW ple_key, ple_value;
     float* ple_norm_key = nullptr;

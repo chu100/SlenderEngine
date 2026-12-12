@@ -2,6 +2,9 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "split_lora.hpp"
+#if !FNX_HIP && !FNX_27B
+#include "split_wht_head.cuh"
+#endif
 #include "strata/kernels/lora.hpp"
 #include "win_compat.hpp"
 
@@ -794,7 +797,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
-        if (need_mat) dense(w.out, b.xq, b.head_logits, b, mat_T);
+        if (need_mat) {
+            dense(w.out, b.xq, b.head_logits, b, mat_T);
+            if (lora_ && lora_->card(c).output_weight) {
+                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, mat_T, b.lora_h, N, w.v1 - w.v0, b.st);
+            }
+        }
         ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
         ck(cudaMemcpyAsync(b.tk_pen_cnt, tk_.pen_cnt, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
         ck(cudaMemcpyAsync(b.tk_pen_n, tk_.pen_n, (size_t) T * 4, cudaMemcpyHostToDevice, b.st), "penalties");
@@ -808,6 +816,9 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         ck(cudaStreamSynchronize(b.st), "top sync");
     });
     if (need_mat) head_logits_dirty_ = false;
+#if !FNX_HIP && !FNX_27B
+    if (head_screen_on_) split_wht_mark_sampled(this);
+#endif
     for (int c = 0; c < NCARD; ++c)
         if (tk_.err[c] & 16u) throw std::runtime_error("top_tokens: the head's logits hold a NaN or inf");
     std::vector<std::vector<std::pair<float, int>>> out(T);
@@ -882,6 +893,31 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         enqueue(T, true);
         each(download);
     } else {
+#if !FNX_HIP && !FNX_27B
+        if (head_screen_on_) split_wht_on_window_start(this);
+        const bool use_split_head = head_screen_on_ && T <= 8;
+        const bool wht_want_full = use_split_head && split_wht_want_full_logits(this);
+        cudaGraphExec_t head_exec[NCARD] = {};
+        if (use_split_head && !split_wht_get_head_graphs(this, T, wht_want_full, head_exec)) {
+            each([&](int c, CardBuf& b, const CardW& w) {
+                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin head capture");
+                if (wht_want_full) {
+                    dense(w.out, b.xq, b.head_logits, b, T);
+                    argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+                } else {
+                    split_wht_launch_card(this, c, static_cast<const SplitWhtHead*>(w.head_wht),
+                                          w.out.s.q, w.out.s.d, b.xq, T, b.best_v, b.best_i, b.ring.err, b.st);
+                }
+                cudaGraph_t g;
+                ck(cudaStreamEndCapture(b.st, &g), "end head capture");
+                cudaGraphExec_t ex = nullptr;
+                ck(cudaGraphInstantiate(&ex, g, 0), "instantiate head graph");
+                ck(cudaGraphDestroy(g), "destroy head graph");
+                head_exec[c] = ex;
+            });
+            split_wht_set_head_graphs(this, T, wht_want_full, head_exec);
+        }
+#endif
         const std::vector<int> key = graph_key({cur_});
         if (cb_[0]->win_graphs[T].key != key || !cb_[0]->win_graphs[T].exec) {   // capturing queues no work
             const auto tc = std::chrono::steady_clock::now();
@@ -902,6 +938,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             CardBuf& b = *cb_[c];
             upload(c, b, m_.cards[c]);
             ck(cudaGraphLaunch(b.win_graphs[T].exec, b.st), "graph launch");
+#if !FNX_HIP && !FNX_27B
+            if (use_split_head) ck(cudaGraphLaunch(head_exec[c], b.st), "head graph launch");
+#endif
             download(c, b, m_.cards[c]);
 #if defined(_WIN32)
             (void) cudaStreamQuery(b.st);
@@ -928,7 +967,12 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         last_card_ms[c] = ms;
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
-    head_logits_dirty_ = head_screen_on_ && T <= 8;
+#if !FNX_HIP && !FNX_27B
+    head_logits_dirty_ = head_screen_on_ && T <= 8 && !dump && !split_wht_want_full_logits(this);
+    if (head_logits_dirty_) split_wht_diag_sample(this, T);
+#else
+    head_logits_dirty_ = head_screen_on_ && T <= 8 && !dump;
+#endif
     head_logits_T_ = T;
     std::vector<int> out(T);
     for (int t = 0; t < T; ++t) {
@@ -1004,6 +1048,31 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             ck(cudaMemcpyAsync(b.lanes[(size_t) lanes[r]].ctl, &lane_ctl[(size_t) 2 * r], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st),
                "lane ctl");
     });
+#if !FNX_HIP && !FNX_27B
+    if (head_screen_on_) split_wht_on_window_start(this);
+    const bool use_split_head = head_screen_on_ && T <= 8;
+    const bool wht_want_full = use_split_head && split_wht_want_full_logits(this);
+    cudaGraphExec_t head_exec[NCARD] = {};
+    if (use_split_head && !split_wht_get_head_graphs(this, T, wht_want_full, head_exec)) {
+        each([&](int c, CardBuf& b, const CardW& w) {
+            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin head capture");
+            if (wht_want_full) {
+                dense(w.out, b.xq, b.head_logits, b, T);
+                argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+            } else {
+                split_wht_launch_card(this, c, static_cast<const SplitWhtHead*>(w.head_wht),
+                                      w.out.s.q, w.out.s.d, b.xq, T, b.best_v, b.best_i, b.ring.err, b.st);
+            }
+            cudaGraph_t g;
+            ck(cudaStreamEndCapture(b.st, &g), "end head capture");
+            cudaGraphExec_t ex = nullptr;
+            ck(cudaGraphInstantiate(&ex, g, 0), "instantiate head graph");
+            ck(cudaGraphDestroy(g), "destroy head graph");
+            head_exec[c] = ex;
+        });
+        split_wht_set_head_graphs(this, T, wht_want_full, head_exec);
+    }
+#endif
     const std::vector<int> bkey = graph_key(lanes);
     if (!batch_graph_ready(T, bkey)) {
         batch_graph_stash(T);
@@ -1040,6 +1109,9 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
+#if !FNX_HIP && !FNX_27B
+        if (use_split_head) ck(cudaGraphLaunch(head_exec[c], b.st), "head graph launch");
+#endif
         ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1058,7 +1130,11 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         gpu_ms = std::max(gpu_ms, ms);
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("step: ") + e);
+#if !FNX_HIP && !FNX_27B
+    head_logits_dirty_ = head_screen_on_ && T <= 8 && !split_wht_want_full_logits(this);
+#else
     head_logits_dirty_ = head_screen_on_ && T <= 8;
+#endif
     head_logits_T_ = T;
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
@@ -1211,6 +1287,31 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaMemcpyAsync(b.row_pos, row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
     });
     // the graph slot step() uses for T rows; the layout (each lane's count) is part of the key, and -1 tells it from step()'s
+#if !FNX_HIP && !FNX_27B
+    if (head_screen_on_) split_wht_on_window_start(this);
+    const bool use_split_head = head_screen_on_ && T <= 8;
+    const bool wht_want_full = use_split_head && split_wht_want_full_logits(this);
+    cudaGraphExec_t head_exec[NCARD] = {};
+    if (use_split_head && !split_wht_get_head_graphs(this, T, wht_want_full, head_exec)) {
+        each([&](int c, CardBuf& b, const CardW& w) {
+            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin head capture");
+            if (wht_want_full) {
+                dense(w.out, b.xq, b.head_logits, b, T);
+                argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+            } else {
+                split_wht_launch_card(this, c, static_cast<const SplitWhtHead*>(w.head_wht),
+                                      w.out.s.q, w.out.s.d, b.xq, T, b.best_v, b.best_i, b.ring.err, b.st);
+            }
+            cudaGraph_t g;
+            ck(cudaStreamEndCapture(b.st, &g), "end head capture");
+            cudaGraphExec_t ex = nullptr;
+            ck(cudaGraphInstantiate(&ex, g, 0), "instantiate head graph");
+            ck(cudaGraphDestroy(g), "destroy head graph");
+            head_exec[c] = ex;
+        });
+        split_wht_set_head_graphs(this, T, wht_want_full, head_exec);
+    }
+#endif
     std::vector<int> key = graph_key(lanes);
     key.push_back(-1);
     key.insert(key.end(), counts.begin(), counts.end());
@@ -1343,6 +1444,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         if (!eager) ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
+#if !FNX_HIP && !FNX_27B
+        if (use_split_head) ck(cudaGraphLaunch(head_exec[c], b.st), "head graph launch");
+#endif
         ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1374,7 +1478,11 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     cur.history.clear();
     // the window ran: its rows wait for commit_rows even when an error below ends the caller (the lanes' states moved)
     rows_pending_ = RowsWindow{lanes, counts, tokens};
+#if !FNX_HIP && !FNX_27B
+    head_logits_dirty_ = head_screen_on_ && T <= 8 && !split_wht_want_full_logits(this);
+#else
     head_logits_dirty_ = head_screen_on_ && T <= 8;
+#endif
     head_logits_T_ = T;
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("verify_rows: ") + e);
     std::vector<int> out(T);

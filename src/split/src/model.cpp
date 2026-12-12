@@ -17,6 +17,10 @@
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 #include "strata/kernels/split_cuda_peer.hpp"
 #endif
+#if !FNX_HIP && !FNX_27B
+#define FNX_SPLIT_WHT_BUILD_IMPL
+#include "split_wht_head.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -1801,7 +1805,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
     if (store == nullptr && c.out.s.q != nullptr && strata::kernels::q80_screen_supported(N) &&
-        (env_int("FNX_HEAD_SCREEN", 1) != 0 || env_int("FNX_DF2_SHARD_HEAD", 1) != 0)) {
+        env_int("FNX_DF2_SHARD_HEAD", 1) != 0) {
         up.sync();
         const int64_t n_rows = (int64_t) (c.v1 - c.v0);
         const size_t sb = strata::kernels::q80_screen_bytes(N, n_rows);
@@ -1814,6 +1818,24 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             c.bytes += sb;
         } else {
             (void) cudaGetLastError();
+        }
+    }
+#endif
+#if !FNX_HIP && !FNX_27B
+    if (store == nullptr && c.out.s.q != nullptr && (N == 2048 || N == 2560) &&
+        env_int("FNX_SPLIT_WHT_HEAD", 1) != 0) {
+        up.sync();
+        const auto tw0 = std::chrono::steady_clock::now();
+        SplitWhtHead* wh = split_wht_build(c.out.s.q, c.out.s.d, N, c.v1 - c.v0, c.v0, nullptr);
+        if (wh != nullptr) {
+            c.head_wht = wh;
+            c.head_wht_bytes = wh->vram_bytes;
+            c.bytes += wh->vram_bytes;
+            if (c.v0 == 0) {
+                const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                std::fprintf(stderr, "slenderengine: split LM head WHT-256 2b+2b built (N=%d, V/card=%d, %.1f MiB/card, %.1f ms)\n",
+                             N, c.v1 - c.v0, (double) wh->vram_bytes / 1048576.0, wms);
+            }
         }
     }
 #endif
@@ -2984,11 +3006,12 @@ struct Img {
 template <typename F>
 void card_fields(CardW& c, F f) {
     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.head_screen), f(c.head_screen_bytes),
+        f(c.head_wht), f(c.head_wht_bytes),
         f(c.ple_key), f(c.ple_value), f(c.ple_norm_key), f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv),
         f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == (FNX_QWEN4 ? 880 : 912), "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == (FNX_QWEN4 ? 896 : 928), "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

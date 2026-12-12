@@ -34,6 +34,10 @@
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
 #include "strata/kernels/q80_screen.hpp"
 #endif
+#if !FNX_HIP && !FNX_27B
+#define FNX_SPLIT_WHT_RUN_IMPL
+#include "split_wht_head.cuh"
+#endif
 
 #include "fnx_ns.hpp"
 namespace FNX_NS {
@@ -1050,18 +1054,38 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #endif
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32 && !cb_[0]->ring.peer)
         std::fprintf(stderr, "slenderengine: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
-#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#if !FNX_HIP && !FNX_27B
     {
-        bool all_hs = env_int("FNX_HEAD_SCREEN", 1) != 0 && strata::kernels::q80_screen_supported(N);
-        for (int c = 0; c < NCARD; ++c)
-            all_hs = all_hs && (m.cards[c].head_screen != nullptr && m.cards[c].out.s.q != nullptr && cb_[c]->head_screen_scr != nullptr);
-        head_screen_on_ = all_hs;
-        const int def_k = (NCARD == 2) ? 192 : 128;
-        head_screen_k_ = (std::max)(strata::kernels::kQ80ScreenMinCand,
-                                    (std::min)(strata::kernels::kQ80ScreenMaxCand, (int) env_int("FNX_HEAD_SCREEN_K", def_k)));
-        if (head_screen_on_) {
-            std::fprintf(stderr, "slenderengine: target LM head 2-bit Q8S screen active for T<=8 (%.1f MiB/card, K_cand=%d, 0-ULP exact rescore)\n",
-                         (double) m.cards[0].head_screen_bytes / 1048576.0, head_screen_k_);
+        bool all_wht = env_int("FNX_SPLIT_WHT_HEAD", 1) != 0 && (N == 2048 || N == 2560);
+        int wht_devs[NCARD] = {};
+        const SplitWhtHead* wht_heads[NCARD] = {};
+        for (int c = 0; c < NCARD; ++c) {
+            wht_devs[c] = m.cards[c].dev;
+            wht_heads[c] = static_cast<const SplitWhtHead*>(m.cards[c].head_wht);
+            all_wht = all_wht && (wht_heads[c] != nullptr && m.cards[c].out.s.q != nullptr);
+        }
+        if (all_wht) {
+            SplitWhtPeerSlot* peer_mbs[NCARD] = {};
+            bool use_peer = false;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
+            if (cb_[0]->ring.peer && NCARD > 1) {
+                bool mb_ok = true;
+                for (int c = 0; c < NCARD; ++c) {
+                    ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
+                    peer_mbs[c] = static_cast<SplitWhtPeerSlot*>(try_pxalloc((size_t) 2 * NCARD * sizeof(SplitWhtPeerSlot)));
+                    if (!peer_mbs[c]) mb_ok = false;
+                }
+                use_peer = mb_ok;
+            }
+#endif
+            const int hs = (int) env_int("FNX_PEER_HOTSPIN", 2000);
+            if (split_wht_init_engine(this, wht_devs, wht_heads, use_peer, peer_mbs, hs)) {
+                own([this] { split_wht_release_engine(this); });
+                head_screen_on_ = true;
+                std::fprintf(stderr, "slenderengine: target LM head 0-ULP exact WHT-256 2b+2b active for T<=8 (%.1f MiB/card, %s)\n",
+                             (double) m.cards[0].head_wht_bytes / 1048576.0,
+                             use_peer ? "P2P 8B/col global seed ON" : "local seed");
+            }
         }
     }
 #endif
@@ -1572,6 +1596,9 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     std::vector<int> k(lanes);
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
+#if !FNX_HIP && !FNX_27B
+    k.push_back(head_screen_on_ ? 1 : 0);
+#endif
     return k;
 }
 
@@ -2395,10 +2422,9 @@ void Engine::enqueue(int T, bool dumps) {
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8 && !dumps) {
-            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
-                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+            // Head runs via decoupled per-(mode, T) CUDA graph (zero 40-layer recapture on greedy<->sampled switch).
         } else
 #endif
         {
@@ -2551,10 +2577,9 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8) {
-            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
-                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+            // Head runs via decoupled per-(mode, T) CUDA graph.
         } else
 #endif
         {
@@ -2723,10 +2748,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8) {
-            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
-                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+            // Head runs via decoupled per-(mode, T) CUDA graph.
         } else
 #endif
         {
