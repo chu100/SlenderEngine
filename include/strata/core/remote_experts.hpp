@@ -41,6 +41,14 @@ public:
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
+    bool valid() const { return device_ >= 0; }
+    int device() const { return device_; }
+    const uint8_t* slot_ptr(int64_t layer, int64_t expert) const {
+        const int32_t sl = cache_.slot_of(layer, expert);
+        return sl >= 0 ? cache_.device_slot(sl) : nullptr;
+    }
+    void set_p2p_offloaded(bool on) { p2p_offloaded_ = on; }
+    bool p2p_offloaded() const { return p2p_offloaded_; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return cache_.resident(); }
@@ -102,6 +110,8 @@ private:
     std::vector<int32_t> group_of_, group_id_;
     std::vector<int32_t> start_, dst_, tok_, original_row_;
     std::vector<unsigned long long> ptr_;
+    int64_t max_embd_ = 0, max_ff_ = 0, last_embd_ = 0;
+    bool p2p_offloaded_ = false;
 };
 
 /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper

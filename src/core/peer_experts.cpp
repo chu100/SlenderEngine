@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -26,8 +27,8 @@ bool peer_portable() { return g_peer_portable; }
 
 namespace {
 
-constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
+constexpr int64_t kDefaultH = strata::kernels::cpu::H;
+constexpr int64_t CAP = strata::kernels::kWindowMaxT * 16;   // entries per layer: a window's rows x up to top-16
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
@@ -35,6 +36,7 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t dst[CAP];
     int32_t tok[CAP];
     int32_t count[4];                   // [0] groups, [1] entries
+    int32_t tier_count[strata::kernels::cpu::kMaxExpertTiers];
     int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
 };
 
@@ -167,27 +169,40 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     On on(device);
     device_ = device;
     // scratch first, so the slots take what is really left
-    int64_t ff = strata::kernels::cpu::FF;
-    if (lay.native)
-        for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
-    const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
-                                            strata::kernels::native_expert_scratch_bytes(CAP, ff));
+    int64_t max_embd = kDefaultH;
+    int64_t max_ff = strata::kernels::cpu::FF;
+    if (lay.native) {
+        for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
+            const int nt = lay.num_tiers(l);
+            for (int ti = 0; ti < nt; ++ti) {
+                const auto& f = lay.tier_format(l, ti);
+                if (f.n_embd > max_embd) max_embd = f.n_embd;
+                if (f.n_ff > max_ff) max_ff = f.n_ff;
+            }
+        }
+    }
+    max_embd_ = max_embd;
+    max_ff_ = max_ff;
+    const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
+                                            strata::kernels::native_expert_scratch_bytes(CAP, max_ff_));
     const bool alloc_ok =
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
-        ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
-        ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
+        ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * (size_t) max_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
+        ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * (size_t) max_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
-        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err) &&
+        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "input", err) &&
+        ck(cudaMalloc((void**) &d_out_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "result", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
+        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (size_t) (max_embd_ / 32) * 36), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
-        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
-        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff), (int) ff);
+        const int64_t h_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : max_embd_;
+        const int64_t ff_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0 ? lay.fmt[0].n_ff : max_ff_;
+        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
+        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
     }
 
     // the pairs the primary does not hold, in rank order, as many as fit
@@ -245,36 +260,90 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
-    static const bool direct_env = [] { const char* v = std::getenv("STRATA_PEER_DIRECT"); return v == nullptr || std::atoi(v) != 0; }();
-    const bool direct = direct_env && out != nullptr;
     launched_direct_ = false;
     launched_rows_ = 0;
     row_of_.clear();
     const int64_t n = n_tok * k;
     if (n > CAP) { err = "peer experts: window too large"; return false; }
+    if (p2p_offloaded_) {
+        // MG15: P2pExpertPool runs this peer directly from GPU 0 over PLX P2P (zero host bounce).
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 2) continue;
+            ++entries_;
+            bool seen = false;
+            for (int64_t j = 0; j < i; ++j)
+                if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
+            if (!seen) ++experts_;
+        }
+        return true;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const int64_t embd = (lay.native && layer >= 0 && (size_t) layer < lay.fmt.size() && lay.fmt[(size_t) layer].n_embd > 0)
+                             ? lay.fmt[(size_t) layer].n_embd
+                             : kDefaultH;
+    launched_embd_ = embd;
+    static const bool direct_env = [] { const char* v = std::getenv("STRATA_PEER_DIRECT"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool direct = direct_env && out != nullptr;
     Meta& m = *(Meta*) h_meta_;
-    int groups = 0, rows = 0;
-    // distinct experts in routing order; each one's entries become compact rows
-    for (int64_t i = 0; i < n; ++i) {
-        if (kind[i] != 2) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
-        if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
-        if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
-        m.start[groups] = rows;
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / k);
-                m.out_row[rows] = (int32_t) j;
-                row_of_.push_back((int32_t) j);
-                ++rows;
+    const bool mixed_layer = lay.native && lay.has_cold(layer);
+    const int nt = mixed_layer ? lay.num_tiers(layer) : 1;
+    bool all_exl3_l = false;
+    int bpw_g_u = 0, bpw_u_u = 0, bpw_d_u = 0;
+    if (lay.native && (size_t) layer < lay.fmt.size()) {
+        all_exl3_l = (nt > 0);
+        for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
+            const auto& tf = lay.tier_format(layer, ti);
+            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
+                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
+                !strata::kernels::is_exl3_type(tf.d_type)) {
+                all_exl3_l = false;
+                break;
             }
-        ++groups;
-        ++experts_;
+            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
+            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
+            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+            if (ti == 0) {
+                bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
+            } else {
+                if (bg != bpw_g_u) bpw_g_u = 0;
+                if (bu != bpw_u_u) bpw_u_u = 0;
+                if (bd != bpw_d_u) bpw_d_u = 0;
+            }
+        }
+    }
+    const bool partition_by_tier = mixed_layer && !all_exl3_l;
+    int tier_g0[strata::kernels::cpu::kMaxExpertTiers] = {};
+    int tier_gn[strata::kernels::cpu::kMaxExpertTiers] = {};
+    for (int ti = 0; ti < strata::kernels::cpu::kMaxExpertTiers; ++ti) m.tier_count[ti] = 0;
+    int groups = 0, rows = 0;
+    // distinct experts in routing order (partitioned by tier only when mixed non-all-EXL3)
+    const int pass_cnt = partition_by_tier ? nt : 1;
+    for (int pass = 0; pass < pass_cnt; ++pass) {
+        tier_g0[pass] = groups;
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 2) continue;
+            if (partition_by_tier && (int) lay.expert_tier(layer, ids[i]) != pass) continue;
+            bool seen = false;
+            for (int64_t j = 0; j < i; ++j)
+                if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
+            if (seen) continue;
+            const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
+            if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
+            m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
+            m.start[groups] = rows;
+            for (int64_t j = i; j < n; ++j)
+                if (kind[j] == 2 && ids[j] == ids[i]) {
+                    m.dst[rows] = rows;
+                    m.tok[rows] = (int32_t) (j / k);
+                    m.out_row[rows] = (int32_t) j;
+                    row_of_.push_back((int32_t) j);
+                    ++rows;
+                }
+            ++groups;
+            ++experts_;
+        }
+        tier_gn[pass] = groups - tier_g0[pass];
+        m.tier_count[pass] = tier_gn[pass];
     }
     if (groups == 0) return true;
     m.start[groups] = rows;
@@ -283,40 +352,67 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     entries_ += rows;
     launched_rows_ = rows;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
-    if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * H) * sizeof(float));
+    if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * embd) * sizeof(float));
     On on(device_);
     const cudaStream_t s = stream_;
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * H) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
+    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * embd) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
         return false;
     Meta* dm = (Meta*) d_meta_;
-    const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
-        const auto& f = lay.fmt[(size_t) layer];
-        // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
-        strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
-        auto L = strata::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
-        if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
-        strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
-                                               d_scratch_, d_out_, s);
+        if (all_exl3_l) {
+            const auto& f0 = lay.tier_format(layer, 0);
+            strata::kernels::exl3_expert_grouped_mixed(
+                f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
+                dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows,
+                d_x_, d_scratch_, d_out_, s);
+        } else if (partition_by_tier) {
+            bool q8_ready = false;
+            const auto& f0 = lay.fmt[(size_t) layer];
+            for (int ti = 0; ti < nt; ++ti) {
+                if (tier_gn[ti] <= 0) continue;
+                const auto& tf = lay.tier_format(layer, ti);
+                const bool tier_exl3 = strata::kernels::is_exl3_type(tf.gu_type) &&
+                                       strata::kernels::is_exl3_type(tf.eff_up_type()) &&
+                                       strata::kernels::is_exl3_type(tf.d_type);
+                if (!tier_exl3 && !q8_ready) {
+                    if (f0.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f0.had_block, d_sx_, s);
+                    strata::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
+                    q8_ready = true;
+                }
+                auto L = strata::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                if (tf.had_d) { L.had_block = tf.had_block; L.d_signs = d_sh_; }
+                strata::kernels::native_expert_grouped(L, dm->ptr + tier_g0[ti], dm->start + tier_g0[ti],
+                                                       &dm->tier_count[ti], dm->dst, dm->tok, tier_gn[ti], rows,
+                                                       d_q8_, d_scratch_, d_out_, s, 0, d_x_);
+            }
+        } else {
+            const auto& f = lay.fmt[(size_t) layer];
+            // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
+            if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f.had_block, d_sx_, s);
+            strata::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
+            auto L = strata::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
+            if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+            strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
+                                                   d_scratch_, d_out_, s, 0, d_x_);
+        }
     } else {
         err = "peer experts: only native packs are supported";
         return false;
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
-            strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, H, s);
+            strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, embd, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
         launched_direct_ = true;
         return true;
     }
-    return ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * H * sizeof(float), cudaMemcpyDeviceToHost, s),
+    return ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * (size_t) embd * sizeof(float), cudaMemcpyDeviceToHost, s),
               "results", err);
 }
 
 bool PeerExperts::finish(float* out, std::string& err) {
-    if (launched_rows_ == 0) return true;
+    if (p2p_offloaded_ || launched_rows_ == 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
@@ -329,7 +425,8 @@ bool PeerExperts::finish(float* out, std::string& err) {
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (launched_direct_) { launched_rows_ = 0; return true; }
     for (size_t r = 0; r < row_of_.size(); ++r)
-        std::memcpy(out + (size_t) row_of_[r] * H, h_out_ + r * H, (size_t) H * sizeof(float));
+        std::memcpy(out + (size_t) row_of_[r] * (size_t) launched_embd_,
+                    h_out_ + r * (size_t) launched_embd_, (size_t) launched_embd_ * sizeof(float));
     launched_rows_ = 0;
     return true;
 }
@@ -368,8 +465,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
-        if (slot < 0 || b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
+        const uint64_t in_bytes = lay.blob_bytes(s.layer, s.in);
+        if (slot < 0 || b == nullptr || cache_.slot_room(slot) < in_bytes) continue;
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) in_bytes, cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile

@@ -4,6 +4,7 @@
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -17,9 +18,9 @@
 
 namespace strata::core {
 namespace {
-constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t FF = strata::kernels::cpu::FF;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
+constexpr int64_t kDefaultH = strata::kernels::cpu::H;
+constexpr int64_t kDefaultFF = strata::kernels::cpu::FF;
+constexpr int64_t CAP = strata::kernels::kWindowMaxT * 16;   // a window's rows x up to top-16
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -29,6 +30,7 @@ struct RemoteMeta {
     int32_t dst[CAP];
     int32_t tok[CAP];
     int32_t count;
+    int32_t tier_count[strata::kernels::cpu::kMaxExpertTiers];
 };
 
 struct DeviceScope {
@@ -204,31 +206,48 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
+    int64_t max_embd = kDefaultH;
+    int64_t max_ff = kDefaultFF;
+    if (lay.native) {
+        for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
+            const int nt = lay.num_tiers(l);
+            for (int ti = 0; ti < nt; ++ti) {
+                const auto& tf = lay.tier_format(l, ti);
+                if (tf.n_embd > max_embd) max_embd = tf.n_embd;
+                if (tf.n_ff > max_ff) max_ff = tf.n_ff;
+            }
+        }
+    }
+    max_embd_ = max_embd;
+    max_ff_ = max_ff;
+    last_embd_ = max_embd;
     const size_t scratch = std::max<size_t>(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
-        strata::kernels::native_expert_scratch_bytes(CAP, FF));
+        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
+        strata::kernels::native_expert_scratch_bytes(CAP, max_ff_));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
-        check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
-        check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * (size_t) max_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * (size_t) max_embd_ * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
         check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
-        check(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
-        check(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
-        check(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activation", err, device) &&
-        check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
+        check(cudaMalloc((void**) &d_x_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "input", err, device) &&
+        check(cudaMalloc((void**) &d_out_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "result", err, device) &&
+        check(cudaMalloc((void**) &d_q8_, (size_t) CAP * (size_t) (max_embd_ / 32) * 36), "activation", err, device) &&
+        check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (size_t) (max_embd_ / 32) * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
         (!strata::kernels::cpu::hadamard_spec().any() ||
-         check(cudaMalloc((void**) &d_xr_, (size_t) CAP * H * sizeof(float)), "rotated input", err, device));
+         check(cudaMalloc((void**) &d_xr_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "rotated input", err, device));
     if (!allocated) { close(); return false; }
     if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
         close();
         return false;
     }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
-        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
-        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) FF), (int) FF);
+        const int64_t h_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : max_embd_;
+        const int64_t ff_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0 ? lay.fmt[0].n_ff : max_ff_;
+        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
+        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
     }
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
     // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
@@ -269,7 +288,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != 10 || layer < 0 ||
+    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k <= 0 || k > 32 || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
@@ -277,24 +296,76 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     if (!layers_present_[(size_t) layer]) return true;
-    std::fill(group_of_.begin(), group_of_.begin() + n, -1);
-    for (int64_t i = 0; i < n; ++i) {
-        const int32_t e = ids[i];
-        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
-            (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
-        const int32_t slot = cache_.slot_of(layer, e);
-        if (slot < 0) continue;
-        owned_[(size_t) i] = 1;
-        int32_t group = -1;
-        for (size_t g = 0; g < group_id_.size(); ++g)
-            if (group_id_[g] == e) { group = (int32_t) g; break; }
-        if (group < 0) {
-            group = (int32_t) group_id_.size();
-            group_id_.push_back(e);
-            ptr_.push_back((unsigned long long) cache_.device_slot(slot));
+    if (p2p_offloaded_) {
+        // MG15: P2pExpertPool drives this GPU directly from GPU 0 over PLX P2P; only mark ownership so CPU skips it.
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+                (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+            if (cache_.slot_of(layer, e) < 0) continue;
+            owned_[(size_t) i] = 1;
+            ++computed_;
         }
-        group_of_[(size_t) i] = group;
-        ++computed_;
+        return true;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const int64_t embd = (lay.native && (size_t) layer < lay.fmt.size() && lay.fmt[(size_t) layer].n_embd > 0)
+                             ? lay.fmt[(size_t) layer].n_embd
+                             : kDefaultH;
+    last_embd_ = embd;
+    const bool mixed_layer = lay.native && lay.has_cold(layer);
+    const int nt = mixed_layer ? lay.num_tiers(layer) : 1;
+    bool all_exl3_l = false;
+    int bpw_g_u = 0, bpw_u_u = 0, bpw_d_u = 0;
+    if (lay.native && (size_t) layer < lay.fmt.size()) {
+        all_exl3_l = (nt > 0);
+        for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
+            const auto& tf = lay.tier_format(layer, ti);
+            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
+                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
+                !strata::kernels::is_exl3_type(tf.d_type)) {
+                all_exl3_l = false;
+                break;
+            }
+            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
+            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
+            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+            if (ti == 0) {
+                bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
+            } else {
+                if (bg != bpw_g_u) bpw_g_u = 0;
+                if (bu != bpw_u_u) bpw_u_u = 0;
+                if (bd != bpw_d_u) bpw_d_u = 0;
+            }
+        }
+    }
+    const bool partition_by_tier = mixed_layer && !all_exl3_l;
+    int tier_g0[strata::kernels::cpu::kMaxExpertTiers] = {};
+    int tier_gn[strata::kernels::cpu::kMaxExpertTiers] = {};
+    std::fill(group_of_.begin(), group_of_.begin() + n, -1);
+    const int pass_cnt = partition_by_tier ? nt : 1;
+    for (int pass = 0; pass < pass_cnt; ++pass) {
+        tier_g0[pass] = (int) group_id_.size();
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+                (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+            if (partition_by_tier && (int) lay.expert_tier(layer, e) != pass) continue;
+            const int32_t slot = cache_.slot_of(layer, e);
+            if (slot < 0) continue;
+            owned_[(size_t) i] = 1;
+            int32_t group = -1;
+            for (size_t g = (size_t) tier_g0[pass]; g < group_id_.size(); ++g)
+                if (group_id_[g] == e) { group = (int32_t) g; break; }
+            if (group < 0) {
+                group = (int32_t) group_id_.size();
+                group_id_.push_back(e);
+                ptr_.push_back((unsigned long long) cache_.device_slot(slot));
+            }
+            group_of_[(size_t) i] = group;
+            ++computed_;
+        }
+        tier_gn[pass] = (int) group_id_.size() - tier_g0[pass];
     }
     if (group_id_.empty()) return true;
     for (size_t g = 0; g < group_id_.size(); ++g) {
@@ -310,56 +381,93 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     start_.push_back((int32_t) dst_.size());
     // Private pinned buffers survive until this GPU has consumed them. The CPU
     // pool can write other output rows without a cross-device race.
-    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
+    std::memcpy(h_x_, x, (size_t) n_tok * (size_t) embd * sizeof(float));
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
     std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
     meta->count = (int32_t) group_id_.size();
+    for (int ti = 0; ti < strata::kernels::cpu::kMaxExpertTiers; ++ti) meta->tier_count[ti] = tier_gn[ti];
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
+    // EXL3 kernels read x_f32 repeatedly across CTAs: stage into local VRAM d_x_ once instead of hammering PCIe.
+    const bool stage_x_vram = !zero_copy_ || all_exl3_l || lay.is_exl3_layer(layer);
     const bool staged =
-        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
+        (!stage_x_vram || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * (size_t) embd * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
         check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
                               cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
     if (!staged) return false;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    auto* dm = (RemoteMeta*) d_meta_;
+    float* const out_dev = (zero_copy_ && !reduce) ? z_out_ : d_out_;
     if (lay.native) {
-        const auto& fmt = lay.fmt[(size_t) layer];
-        const float* xe = zero_copy_ ? z_x_ : d_x_;
-        if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
-            strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
-            xe = d_xr_;
+        const float* xe = stage_x_vram ? d_x_ : z_x_;
+        if (all_exl3_l) {
+            const auto& f0 = lay.tier_format(layer, 0);
+            strata::kernels::exl3_expert_grouped_mixed(
+                f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
+                d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                groups_, (int64_t) dst_.size(), xe, d_scratch_, out_dev, s);
+        } else if (partition_by_tier) {
+            bool q8_ready = false;
+            const auto& f0 = lay.fmt[(size_t) layer];
+            for (int ti = 0; ti < nt; ++ti) {
+                if (tier_gn[ti] <= 0) continue;
+                const auto& tf = lay.tier_format(layer, ti);
+                const bool tier_exl3 = strata::kernels::is_exl3_type(tf.gu_type) &&
+                                       strata::kernels::is_exl3_type(tf.eff_up_type()) &&
+                                       strata::kernels::is_exl3_type(tf.d_type);
+                if (!tier_exl3 && !q8_ready) {
+                    const float* xq_in = xe;
+                    if (f0.had_gu) {
+                        strata::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, f0.had_block, d_sx_, s);
+                        xq_in = d_xr_;
+                    }
+                    strata::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
+                    q8_ready = true;
+                }
+                auto L = strata::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                if (tf.had_d) { L.had_block = tf.had_block; L.d_signs = d_sh_; }
+                strata::kernels::native_expert_grouped(L, d_ptr_ + tier_g0[ti], d_start_ + tier_g0[ti],
+                                                       &dm->tier_count[ti], d_dst_, d_tok_,
+                                                       tier_gn[ti], (int64_t) dst_.size(), d_q8_, d_scratch_, out_dev, s, 0, xe);
+            }
+        } else {
+            const auto& fmt = lay.fmt[(size_t) layer];
+            const float* xq_in = xe;
+            if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
+                strata::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, fmt.had_block, d_sx_, s);
+                xq_in = d_xr_;
+            }
+            strata::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
+            auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.eff_up_type(), fmt.d_type, fmt.n_embd, fmt.n_ff);
+            if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
+            strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                   groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, out_dev, s, 0, xe);
         }
-        strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
-        auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.eff_up_type(), fmt.d_type, fmt.n_embd, fmt.n_ff);
-        if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
-        strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
     } else {
-        strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+        strata::kernels::quantize_q8_0_scaled(stage_x_vram ? d_x_ : z_x_, d_q8_, d_scales_, n_tok * embd, s);
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
+                                               groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, out_dev, s,
                                                (int) n_tok);
     }
-    const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
+    const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * (uint64_t) embd * sizeof(float);
     if (reduce) {
         if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
     } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
                "copy results", err, device_)) return false;
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
-    full_row_bytes_ += (uint64_t) n * H * sizeof(float);
+    full_row_bytes_ += (uint64_t) n * (uint64_t) embd * sizeof(float);
     return true;
 }
 
 bool RemoteExperts::finish(float* out, std::string& err) {
-    if (group_id_.empty()) return true;
+    if (p2p_offloaded_ || group_id_.empty()) return true;
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
@@ -387,7 +495,8 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (remote_opt_ && remote_opt_->active()) { remote_opt_->accumulate(*this); return true; }
     for (size_t i = 0; i < original_row_.size(); ++i)
-        std::memcpy(out + (size_t) original_row_[i] * H, h_out_ + i * H, (size_t) H * sizeof(float));
+        std::memcpy(out + (size_t) original_row_[i] * (size_t) last_embd_,
+                    h_out_ + i * (size_t) last_embd_, (size_t) last_embd_ * sizeof(float));
     return true;
 }
 
@@ -404,7 +513,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         if (dst[i] == nullptr) continue;
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
         if (slot < 0) continue;
-        const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
+        const size_t bytes = (size_t) lay.blob_bytes(layers[i], experts[i]);
         if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
                    "cache read", err, device_)) {
             // Nothing may still be writing a caller's buffer when this returns.  If the drain succeeds, the

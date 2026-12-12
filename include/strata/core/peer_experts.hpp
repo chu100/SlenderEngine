@@ -52,12 +52,16 @@ public:
     bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
-    const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
+    const uint8_t* slot_ptr(int64_t layer, int64_t expert) const {
         const int32_t sl = res_[(size_t) (layer * n_expert_ + expert)];
         return sl >= 0 ? cache_.device_slot(sl) : nullptr;
     }
     /// Whether the primary (device 0) and the peer can read each other's memory directly (NVLink / PCIe P2P).
     bool p2p() const { return p2p_; }
+    /// MG15: when P2pExpertPool drives this peer directly from GPU 0 over PLX P2P, launch()/finish()
+    /// become lightweight stat-only no-ops on the CPU pool thread (zero host bounce).
+    void set_p2p_offloaded(bool on) { p2p_offloaded_ = on; }
+    bool p2p_offloaded() const { return p2p_offloaded_; }
 
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
@@ -101,8 +105,11 @@ private:
     const float* d_sx_ = nullptr;                     // APR: device sign vectors (x: H, h: FF); nullptr = identity
     const float* d_sh_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
+    int64_t max_embd_ = 0, max_ff_ = 0;
     int64_t launched_rows_ = 0;
+    int64_t launched_embd_ = 0;
     bool launched_direct_ = false;
+    bool p2p_offloaded_ = false;
 };
 
 }  // namespace strata::core

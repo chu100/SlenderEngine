@@ -54,6 +54,7 @@
 #include "strata/core/p2p.hpp"
 #include "strata/core/coproc_client.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/p2p_expert_pool.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/rope_table_skip.hpp"
 #include "strata/core/layout.hpp"
@@ -12544,7 +12545,20 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
-        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
+        // MG15: append unranked (layer, expert) pairs if profile has fewer than all experts so --peer-device
+        // fills to 100% VRAM residency whenever the secondary GPU has room (matching --expert-cache-device1..3).
+        std::vector<std::pair<int32_t, int32_t>> peer_ranked = profile;
+        if (peer_ranked.size() < (size_t) g.n_layers * (size_t) g.n_expert) {
+            std::vector<uint8_t> seen((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            for (const auto& pair : peer_ranked)
+                if (pair.first >= 0 && pair.first < g.n_layers && pair.second >= 0 && pair.second < g.n_expert)
+                    seen[(size_t) pair.first * (size_t) g.n_expert + (size_t) pair.second] = 1;
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e])
+                        peer_ranked.emplace_back((int32_t) l, (int32_t) e);
+        }
+        if (!peer.open(o.peer_device, peer_ranked, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
                        err)) {
             std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
@@ -12585,8 +12599,10 @@ int main(int argc, char** argv) {
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
     const bool disjoint_adapt = [] { const char* v = std::getenv("STRATA_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
+    bool p2p_disjoint_adapt = false;
     auto helper_holds = [&](int64_t l, int32_t e) -> bool {
-        if (!disjoint_adapt) return false;
+        if (!disjoint_adapt && !p2p_disjoint_adapt) return false;
+        if (peer.valid() && peer.has(l, e)) return true;
         for (int r = 0; r < drive.d.remote_count; ++r)
             if (drive.d.remote[r]->holds(l, e)) return true;
         return false;
@@ -13334,6 +13350,40 @@ int main(int argc, char** argv) {
         drive.d.host_res = host_res.data();
         std::fprintf(stderr, "slenderengine: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
+    }
+    // ---- Multi-GPU Pillar MG15: Unified GPU-Direct PLX P2P Expert-Parallel Pool
+    strata::core::P2pExpertPool p2p_pool;
+    if ((peer.valid() || drive.d.remote_count > 0) && stages.empty() && !remote_opt && !coproc.valid() &&
+        !host_res.empty() && (!o.serve || o.batch == 0)) {
+        std::vector<strata::core::P2pPeerDesc> p2p_descs;
+        if (peer.valid()) {
+            p2p_descs.push_back({peer.device(), &peer, nullptr});
+        } else {
+            for (int r = 0; r < drive.d.remote_count; ++r) {
+                if (drive.d.remote[r] != nullptr && drive.d.remote[r]->valid()) {
+                    p2p_descs.push_back({drive.d.remote[r]->device(), nullptr, drive.d.remote[r]});
+                }
+            }
+        }
+        if (!p2p_descs.empty()) {
+            std::string p2p_why;
+            if (p2p_pool.open(primary_device, p2p_descs, host_res.data(),
+                              g.n_layers, g.n_expert, g.n_embd, g.n_ff, g.n_expert_used, p2p_why)) {
+                p2p_disjoint_adapt = true;
+                const int64_t total_ex = g.n_layers * g.n_expert;
+                std::fprintf(stderr,
+                             "slenderengine: P2pExpertPool (MG15): %d peer GPU(s) (%s); %lld/%lld experts (%.1f%%) VRAM resident -> %s\n",
+                             p2p_pool.num_peers(), p2p_pool.probe_summary().c_str(),
+                             (long long) p2p_pool.total_gpu_resident(), (long long) total_ex,
+                             total_ex > 0 ? 100.0 * (double) p2p_pool.total_gpu_resident() / (double) total_ex : 0.0,
+                             p2p_pool.all_resident() ? "100% GPU-direct zero-doorbell PLX P2P graph"
+                                                     : "partial GPU-direct PLX P2P peer offload + CPU misses");
+            } else {
+                std::fprintf(stderr,
+                             "slenderengine: P2pExpertPool (MG15): disabled (%s); using host-staged peer path\n",
+                             p2p_why.c_str());
+            }
+        }
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
@@ -16749,6 +16799,14 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+        if (p2p_pool.valid() && n_stages == 1 && !pipe && !remote_opt && o.batch == 0) {
+            strata::core::verify_set_p2p_pool(&ver, &p2p_pool);
+            if (!p2p_pool.all_resident()) {
+                if (peer.valid()) peer.set_p2p_offloaded(true);
+                for (int r = 0; r < drive.d.remote_count; ++r)
+                    if (drive.d.remote[r] != nullptr) drive.d.remote[r]->set_p2p_offloaded(true);
+            }
+        }
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (o.batch > 0 || batch_mtp) ver.set_batch_graph_limit(64);   // cap batch graph cache (LRU) to bound VRAM across active slot subsets
         const bool df2_block_in = [&]() {
@@ -18309,7 +18367,13 @@ int main(int argc, char** argv) {
             return r;
         };
         auto apply_pending = [&](bool wait) {
-            if (peer.valid()) peer.apply_pending(wait);
+            if (peer.valid()) {
+                peer.apply_pending(wait);
+                if (p2p_pool.valid() && !p2p_pool.all_resident() && !host_res.empty()) {
+                    std::string perr;
+                    (void) p2p_pool.sync_peer_residency(host_res.data(), perr);
+                }
+            }
             if (pending.empty()) return;
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
@@ -23412,7 +23476,8 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_PREFILL_WARM");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                if (prefill_warm_on && !p.lent.empty() && !drive.d.usage.empty() &&
+                if (prefill_warm_on && !(p2p_pool.valid() && p2p_pool.all_resident()) &&
+                    !p.lent.empty() && !drive.d.usage.empty() &&
                     !(srcp == &src && (src.bg_complement_running() || src.bg_complement_staged())) &&
                     o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 && !p.cache->sealed()) {
                     const auto& pcounts = !p.sp->last_prompt_counts().empty() ? p.sp->last_prompt_counts() : sp.last_prompt_counts();
@@ -27234,7 +27299,8 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_PREFILL_WARM");
                 return v == nullptr || std::atoi(v) != 0;
             }();
-            if (prefill_warm_on && o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 &&
+            if (prefill_warm_on && !(p2p_pool.valid() && p2p_pool.all_resident()) &&
+                o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 &&
                 !xcache.sealed() && prompt_counts_saved.size() == (size_t) (g.n_layers * g.n_expert)) {
                 const bool check_comp = (srcp == &src && src.complement_ready());
                 std::map<int64_t, std::vector<size_t>> by_layer;
@@ -27752,10 +27818,22 @@ int main(int argc, char** argv) {
             for (int32_t s : host_res) if (s < 0) ++non_res;
             size_t unlanded_items = 0;
             for (const auto& ch : async_lent.chunks) if (!ch.landed) unlanded_items += (ch.hi - ch.lo);
-            const bool would_be_all_res = (non_res <= unlanded_items);
+            const bool would_be_all_res = (non_res <= unlanded_items + (p2p_pool.valid() ? (size_t) p2p_pool.peer_resident() : 0));
             poll_async_lent(would_be_all_res, /*sync_dres_now=*/true, -1);
+            if (p2p_pool.valid() && !host_res.empty()) {
+                std::string perr;
+                (void) p2p_pool.sync_peer_residency(host_res.data(), perr);
+            }
         }
         strata::core::Verifier ver;
+        if (p2p_pool.valid() && stages.empty() && !remote_opt) {
+            strata::core::verify_set_p2p_pool(&ver, &p2p_pool);
+            if (!p2p_pool.all_resident()) {
+                if (peer.valid()) peer.set_p2p_offloaded(true);
+                for (int r = 0; r < drive.d.remote_count; ++r)
+                    if (drive.d.remote[r] != nullptr) drive.d.remote[r]->set_p2p_offloaded(true);
+            }
+        }
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
@@ -28123,6 +28201,7 @@ int main(int argc, char** argv) {
             // reports the only thing that can make an adapt round a coin flip: whether the PREVIOUS round's
             // asynchronous expert copies had landed by the time this round started.
             static const bool trace_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
+            if (p2p_pool.valid() && p2p_pool.all_resident()) return true;
             if (!pending.empty()) {
                 if (trace_adapt)
                     std::fprintf(stderr, "slenderengine: ADAPT round=%lld SKIPPED, %zu swaps still in flight\n",

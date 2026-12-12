@@ -36,6 +36,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/p2p.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/p2p_expert_pool.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1425,6 +1426,7 @@ const int64_t g_test_drop = [] {
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
     trace_ev("RELEASE", -1, -1, timeout_ms);
+    if (P2pExpertPool* pp = verify_get_p2p_pool(this); pp != nullptr && pp->valid()) pp->release_waits();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
@@ -1630,6 +1632,7 @@ Verifier::~Verifier() {
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
     p06_destroy(this);
+    verify_set_p2p_pool(this, nullptr);
 }
 
 void Verifier::set_next(Verifier* next, void* next_user) {
@@ -2805,9 +2808,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     bool hit_pl_ready_[2] = {false, false}; // W5-D1: per group: hit_pl_ already built by fused router+doorbell+hitplan
     bool hit_bypass_ready_[2] = {false, false}; // Wave 4A: per group: all-hit fast-bypass armed in router+db+hitplan
     if (!batch_rec_) groups_[T] = G;
+    P2pExpertPool* const p2p_pool = verify_get_p2p_pool(this);
+    const bool p2p_eligible =
+        p2p_pool != nullptr && p2p_pool->valid() && p2p_pool->p2p_verified() &&
+        !ar_on() && !ar_off_ && !batch_rec_ && !remote_opt_ && !prof_on_ &&
+        hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+        (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= P2pExpertPool::kMaxCap;
+    const bool p2p_ar = p2p_eligible && p2p_pool->all_resident();
+    const bool p2p_partial = p2p_eligible && !p2p_pool->all_resident();
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
-    strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
+    strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : ((ar_on() || p2p_ar) ? 0 : 1));
     const auto& lay_win = strata::kernels::cpu::expert_layout();
     const bool slot_off_ready = (hits_.slot_off == nullptr || slot_off_d_ != nullptr);
     const bool dres_coherent = hits_.d_res != nullptr && hits_.cache_base != nullptr && hits_.blob > 0 &&
@@ -2824,20 +2835,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int zd_env = zero_doorbell_mode();
     const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && !lay_win.mixed_experts && dres_coherent &&
                              d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
-                             staging_ != nullptr && sink_.pcie_mode == 2 && !ar_on() && !remote_opt_ && !prof_on_ &&
+                             staging_ != nullptr && sink_.pcie_mode == 2 && !ar_on() && !p2p_ar && !p2p_partial && !remote_opt_ && !prof_on_ &&
                              !device_plan_ && !batch_rec_ && G == 1 && skip_ != nullptr &&
                              m_gpu_handled_ != nullptr && m_bal_ == nullptr &&
                              (int64_t) T * K <= 256;
     const bool zero_doorbell = zd_eligible &&
                                (zd_env == 1 || (pcie_frac_hint_ >= 0.85 && T <= 4 && strata::core::tail_skip_rank() == 0));
-    const bool gpu_hit_overlap = gpu_hit_overlap_on() && dres_coherent && !ar_on() && !device_plan_ &&
+    const bool gpu_hit_overlap = gpu_hit_overlap_on() && dres_coherent && !ar_on() && !p2p_ar && !device_plan_ &&
                                  !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
                                  (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256 &&
                                  staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 &&
                                  pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
     const bool hit_fast_bypass = all_hit_bypass_on() && gpu_hit_overlap && G == 1 &&
                                  skip_ != nullptr && m_gpu_handled_ != nullptr &&
-                                 !always_publish_ && !remote_opt_ && !prof_on_;
+                                 !always_publish_ && !remote_opt_ && !prof_on_ && !p2p_partial;
     // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL auto ON for all-resident graphs and partial-VRAM
     // sh9 / inline-Q8_0-shared graphs without sh_cs_ forks on sm_120; STRATA_PDL=0/1 overrides): removing the 40
     // sh_cs_ forks via sh9 or shared_expert_q8_0_inline unlocks PDL=1 across the entire 40-layer partial-VRAM graph!
@@ -2874,7 +2885,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }();
     const bool pdl_win_on = G == 1 && pdl_enabled() &&
                             (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr ||
-                             (!batch_rec_ && (ar_on() || pdl_partial_sh9)));
+                             (!batch_rec_ && (ar_on() || p2p_ar || pdl_partial_sh9)));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -2883,18 +2894,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int ghp_env = gpu_hit_plan_mode();
     const bool gpu_hit_plan = !gpu_hit_overlap &&
                               (ghp_env == 1 || (ghp_env < 0 && pcie_frac_hint_ == 0.0)) &&
-                              dres_coherent && !ar_on() && !device_plan_ &&
+                              dres_coherent && !ar_on() && !p2p_ar && !device_plan_ &&
                               !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
                               (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256;
     const bool pcie_overlap = !gpu_hit_overlap &&
-                              staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
+                              staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() && !p2p_ar &&
                               (!gpu_hit_plan || la_mode != 0) &&
                               pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
     const bool lookahead_on = la_mode != 0 && !lay_win.mixed_experts && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
                               la_ready_ && la_cap_ > 0 &&
                               d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
                               (pcie_frac_hint_ > 0.0 || bal_ != nullptr) &&
-                              !ar_on() && !zero_doorbell && !remote_opt_ && !prof_on_ && !batch_rec_ &&
+                              !ar_on() && !p2p_ar && !zero_doorbell && !remote_opt_ && !prof_on_ && !batch_rec_ &&
                               T <= strata::kernels::kVerifyNarrowT && G == 1 &&
                               ev_la_fork_ != nullptr && ev_la_done_[0] != nullptr &&
                               ev_la_done_[1] != nullptr && ev_la_plan_done_ != nullptr &&
@@ -3055,7 +3066,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on() || zero_doorbell || device_plan_ || hit_fast_bypass) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on() || p2p_ar || zero_doorbell || device_plan_ || hit_fast_bypass) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, ple_p2p_on_ ? d_ple_p2p_ : m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
@@ -4324,7 +4335,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 false;
 #endif
-            const bool sh_base_ok = (ar_on() || gpu_hit_overlap || gpu_hit_plan) && n >= 1 && n <= 8 &&
+            const bool sh_base_ok = (ar_on() || p2p_ar || gpu_hit_overlap || gpu_hit_plan) && n >= 1 && n <= 8 &&
                                     N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                                     !sh9_lora && lay_sh9.native && (size_t) l < lay_sh9.fmt.size();
             if (sh_base_ok) {
@@ -4363,7 +4374,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp].forked = sh_fork;
 #endif
-        const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
+        const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on() && !p2p_ar;
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
             note_prio_fork(cs);
@@ -4534,6 +4545,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
             }
+        } else if (p2p_ar) {
+            p2p_pool->emit_dispatch(l, grp, n, (int) K, N,
+                                    xm, ids_ + tb * K,
+                                    hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                    m_plan_err_, /*build_gpu0_plan=*/true, cs);
         } else if (zero_doorbell) {
 #if !defined(STRATA_GPU_METAL)
             const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
@@ -4584,6 +4602,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                          m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
 #endif
                 }
+            }
+            if (p2p_partial) {
+                p2p_pool->emit_dispatch(l, grp, n, (int) K, N,
+                                        xm, ids_ + tb * K,
+                                        hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                        hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                        nullptr, 0, nullptr, /*build_gpu0_plan=*/false, cs);
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -4931,8 +4956,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return true;
         };
 #endif
-        if (ar_on()) {
-            strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
+        if (ar_on() || p2p_ar) {
+            strata::dispatch::note(p2p_ar ? "experts layer: P2P multi-GPU all-resident plan (zero doorbell, zero host bounce)"
+                                          : "experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (sh9_[grp].active) {
@@ -4956,6 +4982,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
 #endif
+            if (p2p_ar) {
+                p2p_pool->emit_wait_peers(grp, cs);
+            }
             stamp(l, 20, grp);
         } else if (zero_doorbell) {
 #if !defined(STRATA_GPU_METAL)
@@ -5253,7 +5282,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
-                combine_mapped = fuse_combine_map_on() && fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch &&
+                combine_mapped = !p2p_partial && fuse_combine_map_on() && fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch &&
                                  n >= 1 && n <= fuse_max_n && native_moe_combine_enabled() &&
                                  native_moe_combine_hits_mapped_supported(m_ymiss_ + (size_t) tb * K * N, hit_out,
                                                                           shared_ + tb * N, bo_ + tb * N, N, K, n);
@@ -5289,6 +5318,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           p_dst, p_counts + 1, cs);
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+            }
+            if (p2p_partial) {
+                p2p_pool->emit_wait_and_overlay(grp, tb, (int) K, N, parts_out, cs);
             }
             if (!combine_mapped) {
                 // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
@@ -5342,7 +5374,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it
             try {
-                if (ar_on()) {
+                if (ar_on() || p2p_ar) {
                     native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
                 } else {
                     native_moe_combine_multi_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -5766,6 +5798,24 @@ bool Verifier::capture(int T, std::string& err, bool force_full_logits) {
     if (ce != cudaSuccess) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
+    }
+    if (P2pExpertPool* pp = verify_get_p2p_pool(this);
+        pp != nullptr && pp->valid() && pp->p2p_verified() && !ar_on() && !ar_off_ && !batch_rec_ && !remote_opt_ && !prof_on_ &&
+        hits_.d_res != nullptr && hits_.cache_base != nullptr) {
+        const int G_cap = groups_[T] > 0 ? groups_[T] : 1;
+        if ((int64_t) ((G_cap == 2 ? (T + 1) / 2 : T) * g_->n_expert_used) <= P2pExpertPool::kMaxCap) {
+            const int tb_cap[2] = {0, (T + 1) / 2};
+            const int te_cap[2] = {G_cap == 2 ? (T + 1) / 2 : T, T};
+            float* const dst_base = pp->all_resident() ? parts_ : pp->partial_out_buf();
+            if (!pp->capture_peer_graphs(T, G_cap, tb_cap, te_cap, lb_, le_, g_->n_expert, g_->n_embd, g_->n_ff,
+                                         g_->n_expert_used, dst_base, err)) {
+                cudaGraphDestroy(graph);
+                return false;
+            }
+            std::fprintf(stderr, "strata verify: P2pExpertPool active (mode=%s, peers=%d, T=%d, G=%d)\n",
+                         pp->all_resident() ? "all-resident-zero-doorbell" : "partial-p2p-offload",
+                         pp->num_peers(), T, G_cap);
+        }
     }
 #if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {
@@ -6259,15 +6309,30 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    P2pExpertPool* const p2p_pool_pre = verify_get_p2p_pool(this);
+    const int G_pre = groups_[T] > 0 ? groups_[T] : 1;
+    const bool p2p_active_pre =
+        p2p_pool_pre != nullptr && p2p_pool_pre->valid() && p2p_pool_pre->p2p_verified() &&
+        !ar_on() && !ar_off_ && !batch_rec_ && !remote_opt_ && !prof_on_ &&
+        hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+        (int64_t) ((G_pre == 2 ? (T + 1) / 2 : T) * g_->n_expert_used) <= P2pExpertPool::kMaxCap;
+    const bool p2p_ar_pre = p2p_active_pre && p2p_pool_pre->all_resident();
+    if ((ar_on() || p2p_ar_pre) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
-        (ar_on() || gpu_hit_plan_used_ || zero_doorbell_used_) &&
+        (ar_on() || p2p_ar_pre || gpu_hit_plan_used_ || zero_doorbell_used_) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    if (p2p_active_pre) {
+        if (!p2p_pool_pre->launch_peers(T, G_pre, p2p_ar_pre ? parts_ : p2p_pool_pre->partial_out_buf(), err)) return false;
+    }
+    strata::dispatch::Stats::get().graph_launch(T, (ar_on() || p2p_ar_pre) ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) {
+        if (p2p_active_pre) p2p_pool_pre->release_waits();
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        return false;
+    }
     (use_samp ? graph_last_used_samp_ : (ar_off_ ? graph_last_used_nr_ : graph_last_used_))[sel_long_][T] = ++graph_use_tick_;
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
@@ -6375,7 +6440,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = use_samp ? launched_samp_[sel_long_][T] : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
-    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
+    P2pExpertPool* const p2p_pool_run = verify_get_p2p_pool(this);
+    const int G_run = groups_[T] > 0 ? groups_[T] : 1;
+    const bool p2p_active_run =
+        p2p_pool_run != nullptr && p2p_pool_run->valid() && p2p_pool_run->p2p_verified() &&
+        !ar_on() && !ar_off_ && !batch_rec_ && !remote_opt_ && !prof_on_ &&
+        hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+        (int64_t) ((G_run == 2 ? (T + 1) / 2 : T) * g.n_expert_used) <= P2pExpertPool::kMaxCap;
+    const bool p2p_ar_run = p2p_active_run && p2p_pool_run->all_resident();
+    if (!pre && (ar_on() || p2p_ar_run) && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             if (ple_p2p_on_) {
                 if (!wait_ple_p2p(err)) return false;
@@ -6406,11 +6479,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        if ((ar_on() || p2p_ar_run) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
-            (ar_on() || gpu_hit_plan_used_ || zero_doorbell_used_) &&
+            (ar_on() || p2p_ar_run || gpu_hit_plan_used_ || zero_doorbell_used_) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        if (p2p_active_run) {
+            if (!p2p_pool_run->launch_peers(T, G_run, p2p_ar_run ? parts_ : p2p_pool_run->partial_out_buf(), err)) return false;
+        }
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells (opt-in via STRATA_VERIFY_ASYNC_LAUNCH=1;
         // on Linux HIP, default synchronous HostGraphLaunch keeps early_sample_ok active and avoids per-token thread spawn + CPU pool contention).
@@ -6460,7 +6536,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
-        if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) {
+            if (p2p_active_run) p2p_pool_run->release_waits();
+            err = std::string("verify: launch: ") + cudaGetErrorString(le);
+            return false;
+        }
         // W6-D: Queue GPU head sampling (and lazy bit-plane full-logits materialization if needed) onto cs_
         // immediately after cudaGraphLaunch and before cudaStreamQuery(cs_) to eliminate the 2nd full WDDM
         // cudaStreamSynchronize(cs_) per round. Requires sampler_warmed_ on temp>0 so split_scratch never calls
@@ -6528,7 +6608,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int64_t steps = (le_ - lb_) * G;
-    if (ar_on() && !test_stall) {
+    if ((ar_on() || p2p_ar_run) && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
@@ -6749,7 +6829,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
-        if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
+        if ((ar_on() || p2p_ar_run) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
             err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
             return false;
@@ -6776,7 +6856,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
-    if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
+    if ((ar_on() || p2p_ar_run) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
         err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
         return false;
