@@ -420,8 +420,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         // STRATA_VHEAD_BITPLANE=1 asked for explicitly: the exact bit-plane head wins over the STRATA_Q6_PACKED copy
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         const char* vh_req_env = std::getenv("STRATA_VHEAD_BITPLANE");
-        const bool vh_req = vh_req_env != nullptr && vh_req_env[0] != '\0' && std::atoi(vh_req_env) != 0;
+        const bool vh_req = vh_req_env != nullptr && vh_req_env[0] != '\0' && std::atoi(vh_req_env) != 0 &&
+                            strata::kernels::vhead_bitplane_enabled();
+#else
+        const bool vh_req = false;
+#endif
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !vh_req)   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix

@@ -19938,8 +19938,8 @@ int main(int argc, char** argv) {
                 return nullptr;
             }
             // the bounce buffers sit above every out buffer of THIS round (j < a_eff_cap; a cold burst raises it above
-            // a_cap, so a_cap + j aliased the out buffers still holding copied-back experts), sized for `in`'s layer
-            uint8_t* bb = src.exchange_buffer(a_eff_cap + w.j, w.layer);
+            // a_cap, so a_cap + j aliased the out buffers still holding copied-back experts), sized for `in`'s layer/expert
+            uint8_t* bb = src.exchange_buffer(a_eff_cap + w.j, w.layer, w.in);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
                 std::fprintf(stderr, "slenderengine serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
                              (int) w.in);
@@ -20014,9 +20014,22 @@ int main(int argc, char** argv) {
         // The residency table that drops the swapped-out experts is uploaded on the verifiers' streams; the copies in run on
         // the (non-blocking) adapt streams and would overwrite a slot a queued/in-flight window still reads as resident.
         // Fence every home's adapt stream behind its verifier stream's table upload before any copy in is queued.
-        std::vector<cudaEvent_t> a_res_ev;
+        struct AResEvPool {
+            std::vector<cudaEvent_t> ev;
+            std::vector<int> dev;
+            ~AResEvPool() {
+                for (size_t i = 0; i < ev.size(); ++i)
+                    if (ev[i] != nullptr) {
+                        const strata::core::OnDevice on(dev[i]);
+                        (void) cudaEventDestroy(ev[i]);
+                    }
+            }
+        } a_res_pool;
         auto a_res_fence = [&]() {
-            if (a_res_ev.size() < ahomes.size()) a_res_ev.resize(ahomes.size(), nullptr);
+            if (a_res_pool.ev.size() < ahomes.size()) {
+                a_res_pool.ev.resize(ahomes.size(), nullptr);
+                a_res_pool.dev.resize(ahomes.size(), 0);
+            }
             for (size_t hi = 0; hi < ahomes.size(); ++hi) {
                 AHome& h = ahomes[hi];
                 const strata::core::OnDevice on(h.dev);
@@ -20024,10 +20037,14 @@ int main(int argc, char** argv) {
                 if (hi == 0) vs = d_res != nullptr ? ver.stream() : nullptr;
                 else if (hi - 1 < stages.size()) vs = stages[hi - 1]->ver.stream();
                 if (vs == nullptr) continue;
-                if (a_res_ev[hi] == nullptr &&
-                    cudaEventCreateWithFlags(&a_res_ev[hi], cudaEventDisableTiming) != cudaSuccess) { a_res_ev[hi] = nullptr; a_err = true; continue; }
-                if (cudaEventRecord(a_res_ev[hi], vs) != cudaSuccess ||
-                    cudaStreamWaitEvent(h.stream, a_res_ev[hi], 0) != cudaSuccess) a_err = true;
+                if (a_res_pool.ev[hi] == nullptr) {
+                    if (cudaEventCreateWithFlags(&a_res_pool.ev[hi], cudaEventDisableTiming) != cudaSuccess) {
+                        a_res_pool.ev[hi] = nullptr; a_err = true; continue;
+                    }
+                    a_res_pool.dev[hi] = h.dev;
+                }
+                if (cudaEventRecord(a_res_pool.ev[hi], vs) != cudaSuccess ||
+                    cudaStreamWaitEvent(h.stream, a_res_pool.ev[hi], 0) != cudaSuccess) a_err = true;
             }
         };
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
@@ -26639,6 +26656,12 @@ int main(int argc, char** argv) {
                 };
                 arm_df2_taps_hook();
 #endif
+                // Order ver.stream() after any pending MTP drafter stream work on the GPU (zero host sync) so
+                // persistent grid-barrier HC kernels (hc_v2/hc_v4) can never overlap across streams (#879).
+                if (mtp.stream() != nullptr && mtp.device() == ver.device() && !mtp.wait_on_stream(ver.stream(), err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
@@ -29987,6 +30010,10 @@ int main(int argc, char** argv) {
                 });
             }
 #endif
+            if (mtp.stream() != nullptr && mtp.device() == ver.device() && !mtp.wait_on_stream(ver.stream(), err)) {
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
+                return 1;
+            }
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.

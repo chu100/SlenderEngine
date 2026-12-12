@@ -5088,12 +5088,7 @@ static int grid_for_dev(int dev) {
     };
     probe_all(probe, min_full, min_walk);
     (void) cudaGetLastError();
-    int g = 0;
-    if (min_full > 0 && sms * min_full >= BLOCKS) {
-        g = BLOCKS;
-    } else if (min_walk > 0 && sms * min_walk >= 16) {
-        g = (std::min)(sms * min_walk, BLOCKS - 1);
-    }
+    int g = (min_full > 0 && sms * min_full >= BLOCKS) ? BLOCKS : 0;
     grid_per_dev[dev].store(g > 0 ? g : -1, std::memory_order_release);
     return g;
 }
@@ -5863,12 +5858,7 @@ static int grid_for_dev(int dev) {
     };
     probe_all(probe, min_full, min_walk);
     (void) cudaGetLastError();
-    int g = 0;
-    if (min_full > 0 && sms * min_full >= BLOCKS) {
-        g = BLOCKS;
-    } else if (min_walk > 0 && sms * min_walk >= 16) {
-        g = (std::min)(sms * min_walk, BLOCKS - 1);
-    }
+    int g = (min_full > 0 && sms * min_full >= BLOCKS) ? BLOCKS : 0;
     grid_per_dev[dev].store(g > 0 ? g : -1, std::memory_order_release);
     return g;
 }

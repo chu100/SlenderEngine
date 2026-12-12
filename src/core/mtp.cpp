@@ -4277,7 +4277,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
                 prefetch_ple(drafts[n - 1]);
             }
-            if (can_zero_sync && arrived && !dt && !g_mp.on) {
+            // Only skip cudaStreamSynchronize(cs_) when all max_steps completed (n == max_steps); on early cutoff
+            // trailing steps on cs_ may still run persistent hc_v2/hc_v4 and collide with ver.stream() (#879).
+            if (can_zero_sync && arrived && n == max_steps && !dt && !g_mp.on) {
                 cs_busy_ = true;
             } else {
                 const Clock::time_point t_pre_sync = Clock::now();
