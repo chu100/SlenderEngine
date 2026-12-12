@@ -87,6 +87,18 @@ bool shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1
                                void* sh_hq, float* sh_out, void* stream);
 }  // namespace strata::kernels
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+namespace strata::kernels {
+bool hip_router_topk_doorbell_hitplan_supported(int n_expert, int k, int n_tok);
+void hip_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
+                                      int n_expert, int k, int n_tok,
+                                      const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
+                                      uint32_t* d_seq, uint32_t ring,
+                                      const int32_t* res_layer, const uint8_t* cache_base,
+                                      const unsigned long long* slot_off, long long blob,
+                                      int32_t* hit_pl, long long capx, void* stream);
+}  // namespace strata::kernels
+#endif
 #if !defined(STRATA_GPU_METAL)
 namespace strata::kernels {
 void write_u32_max(uint32_t* d_flag, uint32_t value, void* stream);
@@ -222,7 +234,9 @@ inline bool fuse_head_gr_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    return true;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     return device_is_sm89_or_sm120();
 #else
     return false;
@@ -599,7 +613,7 @@ bool env_default_on(const char* name) {
 }
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
-const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
+const bool g_doorbell_store = env_default_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
@@ -667,16 +681,32 @@ bool sh_stream_on() {
 }
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-bool device_is_gfx103() {
+bool device_is_rdna_discrete() {
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
         cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                       strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ? 2 : 1;
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
+                         strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1100") ||
+                         strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ||
+                         strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1102") ||
+                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName));
+        per_dev[dev] = ok ? 2 : 1;
     }
     return per_dev[dev] == 2;
+}
+
+// Pillar A09 (STRATA_HIP_SDMA_STAGE, default ON = 1 on HIP, 0 disables): zero-fork host-signaled SDMA
+// staging overlap in pcie_mode == 2. Overlaps PCIe blob DMA on a dedicated high-priority SDMA stream
+// (`copy_`) with VRAM hits & CPU misses without triggering ROCm hipGraph cross-stream fork penalties (#816).
+bool hip_sdma_stage_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_SDMA_STAGE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
 }
 #endif
 
@@ -714,7 +744,7 @@ int gpu_hit_plan_mode() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env >= 0) return env;
-    return device_is_gfx103() ? 1 : 0;
+    return device_is_rdna_discrete() ? 1 : 0;
 #else
     static const int mode = [] {
         const char* v = std::getenv("STRATA_GPU_HIT_PLAN");
@@ -981,6 +1011,9 @@ bool fuse_wait_on() {
         cudaDeviceProp p;
         per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1100") ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1102") ||
                         strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) ? 2 : 1;
     }
     return per_dev[dev] == 2;
@@ -1061,10 +1094,10 @@ bool verify_bp_head_batch_on() {
 #endif
 }
 
-// Queue 11B (Item D6-a): STRATA_FUSE_ROUTER_PLAN (default ON = 1 on CUDA, 0 disables).
+// Queue 11B (Item D6-a) / Pillar A09: STRATA_FUSE_ROUTER_PLAN (default ON = 1 on CUDA & HIP wave32, 0 disables).
 // Fuses top-K router + all-resident grouped plan into 1 CTA on all-resident zero-doorbell graphs (0-ULP exact).
 bool fuse_router_plan_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
@@ -1075,11 +1108,11 @@ bool fuse_router_plan_on() {
 #endif
 }
 
-// W5-D1: STRATA_FUSE_ROUTER_DB (default ON = 1 on CUDA, 0 disables).
-// Fuses top-K router + conditional float4 doorbell publish + 1-warp resident_hits_plan into 1 CTA under partial-VRAM
-// gpu_hit_overlap / gpu_hit_plan graphs (0-ULP exact).
+// W5-D1 / Pillar A09: STRATA_FUSE_ROUTER_DB (default ON = 1 on CUDA & HIP wave32, 0 disables).
+// Fuses top-K router + conditional float4 posted-store doorbell publish + resident_hits_plan into 1 CTA under
+// partial-VRAM gpu_hit_overlap / gpu_hit_plan graphs (0-ULP exact).
 [[maybe_unused]] bool fuse_router_db_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
@@ -1090,7 +1123,7 @@ bool fuse_router_plan_on() {
 #endif
 }
 
-// W5-D1 / Wave 5: STRATA_FUSE_COMBINE_MAP (default ON = 1 on CUDA and HIP gfx103, 0 disables).
+// W5-D1 / Wave 5 / Pillar A09: STRATA_FUSE_COMBINE_MAP (default ON = 1 on CUDA and discrete RDNA2/3/4 HIP, 0 disables).
 // Skips copy_rows_from_mapped and reads CPU miss rows directly from mapped m_ymiss_ inside combine_k_vec4_hits_mapped
 // (0-ULP exact).
 bool fuse_combine_map_on() {
@@ -1102,7 +1135,7 @@ bool fuse_combine_map_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    return device_is_gfx103();
+    return device_is_rdna_discrete();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSE_COMBINE_MAP");
@@ -1112,7 +1145,7 @@ bool fuse_combine_map_on() {
 #endif
 }
 
-// Wave E2 / Wave 4A / Wave 5: STRATA_FUSE_COMBINE_POLL (default ON = 1 on CUDA and HIP gfx103, 0 disables).
+// Wave E2 / Wave 4A / Wave 5 / Pillar A09: STRATA_FUSE_COMBINE_POLL (default ON = 1 on CUDA and discrete RDNA2/3/4 HIP, 0 disables).
 // Folds the m_flag_ poll (and optional m_bal_ GPU timestamp / all-hit skip) directly into combine_k_vec4_hits_mapped,
 // eliminating 40 wait_flag_ge / wait_flag_ge_stamped kernel launches per decode window on partial-residency runs (0-ULP exact).
 bool fuse_combine_poll_on() {
@@ -1124,7 +1157,7 @@ bool fuse_combine_poll_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    return device_is_gfx103();
+    return device_is_rdna_discrete();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSE_COMBINE_POLL");
@@ -1300,6 +1333,13 @@ struct VerifierP06State {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     cudaStream_t cond_cs = nullptr;
     cudaStream_t cond_pcie_cs = nullptr;
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    bool hip_copy_prio_ok = false;
+    bool hip_sdma_active = false;
+#endif
+#if defined(STRATA_VERIFY_HGL)
+    HostGraphLauncher graph_launcher;
 #endif
     PleGatherWorker ple_worker;
 };
@@ -1619,6 +1659,9 @@ bool fuse_hits_on() {
         cudaDeviceProp p;
         per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1100") ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ||
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1102") ||
                         strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) ? 2 : 1;
     }
     return per_dev[dev] == 2;
@@ -1642,7 +1685,7 @@ bool one_token_self_commit() {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return device_is_gfx103();
+    return device_is_rdna_discrete();
 #else
     return false;
 #endif
@@ -2978,15 +3021,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     bool copy_made = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // engine-latency, STRATA_COPY_HIP_PRIO=1 (opt-in): the copy stream at high priority, so it gets a hardware queue of
-    // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
-    // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
+    // engine-latency / Pillar A09: create the copy stream at high priority by default (STRATA_COPY_HIP_PRIO=0
+    // opts out), so ROCm assigns it its own hardware queue separate from cs_. This enables both --pcie-mode dma
+    // and zero-fork host-signaled SDMA staging overlap (STRATA_HIP_SDMA_STAGE=1) without queueing behind cs_.
     {
-        static const bool cp = [] { const char* v = std::getenv("STRATA_COPY_HIP_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool cp = [] {
+            const char* v = std::getenv("STRATA_COPY_HIP_PRIO");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
         int lo = 0, hi = 0;
-        if (cp && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
+        if (cp && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && hi < lo)
             copy_made = hipStreamCreateWithPriority(&copy_, hipStreamNonBlocking, hi) == hipSuccess;
         (void) cudaGetLastError();
+        p06_ensure(this)->hip_copy_prio_ok = copy_made;
     }
 #endif
     if (!copy_made && make_stream(&copy_) != cudaSuccess) {
@@ -3396,6 +3443,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() && !p2p_ar &&
                               (!gpu_hit_plan || la_mode != 0) &&
                               pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    VerifierP06State* const p06_sdma = p06_get(this);
+    const bool hip_sdma_stage = hip_sdma_stage_on() && !gpu_hit_overlap && !pcie_overlap &&
+                                !ar_on() && !p2p_ar && !zero_doorbell && !device_plan_ &&
+                                !remote_opt_ && !prof_on_ && sink_.pcie_mode == 2 &&
+                                staging_ != nullptr && p06_sdma != nullptr &&
+                                p06_sdma->d_flagB != nullptr && p06_sdma->hip_copy_prio_ok;
+    if (p06_sdma != nullptr && !ar_on() && !p2p_ar) p06_sdma->hip_sdma_active = hip_sdma_stage;
+#else
+    const bool hip_sdma_stage = false;
+#endif
+    (void) hip_sdma_stage;
     const bool mixed_la_ready = !lay_win.mixed_experts ||
                                 (mixed_lut_ready && la_bytes_[0] != nullptr && la_bytes_[1] != nullptr &&
                                  fetch_bytes_tmp_ != nullptr);
@@ -5159,9 +5218,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool has_route_override =
             (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) ||
             (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr);
-        // Queue 11B (Item D6-a): fuse top-K router + all-resident grouped plan into 1 CTA on zero-doorbell graphs.
+        // Queue 11B (Item D6-a) / Pillar A09: fuse top-K router + all-resident grouped plan into 1 CTA on zero-doorbell graphs.
         const bool fuse_router_plan =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             fuse_router_plan_on() && ar_on() && dec_batch && n >= 1 && n <= 16 &&
             w_router != nullptr && native_router_enabled() && !has_route_override &&
             hits_.d_res != nullptr && hits_.cache_base != nullptr &&
@@ -5169,11 +5228,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
             false;
 #endif
-        // W5-D1 / W6-D: fuse top-K router + conditional float4 doorbell publish + resident_hits_plan into 1 CTA
-        // under partial-VRAM gpu_hit_overlap / gpu_hit_plan for n <= kVerifyMaxT (0-ULP exact).
+        // W5-D1 / W6-D / Pillar A09: fuse top-K router + conditional float4 posted-store doorbell publish +
+        // resident_hits_plan into 1 CTA under partial-VRAM gpu_hit_overlap / gpu_hit_plan for n <= kVerifyMaxT (0-ULP exact).
         const int fuse_max_n = fuse_wide_on() ? strata::kernels::kVerifyMaxT : 8;
         const bool fuse_router_db =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            g_doorbell_store && fuse_router_db_on() && (gpu_hit_overlap || gpu_hit_plan) && dec_batch &&
+            n >= 1 && n <= fuse_max_n && w_router != nullptr && native_router_enabled() &&
+            !has_route_override && hits_.d_res != nullptr && hits_.cache_base != nullptr && hit_pl_ != nullptr &&
+            strata::kernels::hip_router_topk_doorbell_hitplan_supported((int) NE, (int) K, n);
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             fuse_router_db_on() && (gpu_hit_overlap || gpu_hit_plan) && dec_batch && n >= 1 && n <= fuse_max_n &&
             w_router != nullptr && native_router_enabled() && !has_route_override &&
             hits_.d_res != nullptr && hits_.cache_base != nullptr && hit_pl_ != nullptr &&
@@ -5277,7 +5341,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (ll && ll->router && lora_h_)
                         strata::kernels::lora_add_f32(mixed_ + tb * N, *ll->router, logits_ + tb * NE, n, lora_h_, (int) N, (int) NE, cs);
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    strata::kernels::hip_router_topk_doorbell_hitplan(
+                        logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                        xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
+                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                        (long long) hits_.blob, hpl, (long long) max_t_ * K, cs);
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (hit_fast_bypass) {
                         int32_t* pl_grp = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
                         native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
@@ -5287,11 +5357,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                             skip_ + grp, m_gpu_handled_, pl_grp);
                         hit_bypass_ready_[grp] = true;
                     } else
-#endif
                     native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
                                                         xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
                                                         hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                                         (long long) hits_.blob, hpl, (long long) max_t_ * K, cs);
+#endif
                 }
                 hit_pl_ready_[grp] = true;
             } catch (const std::exception& e) { err = "verify router+db+hitplan: " + std::string(e.what()); return false; }
@@ -5406,16 +5476,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                                   (uint32_t) ((l - lb_) * G + grp + 1), cs);
                 const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
-#if defined(STRATA_USE_HIP)
-                if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
-                    doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                           m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
-                else
-#endif
                 // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
                 // whatever the device's residency table says (pipelined windows)
                 if (remote_opt_ || always_publish_) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+                    if (g_doorbell_store)
+                        doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                               m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
+                    else
+                        doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                         m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+#elif !defined(STRATA_GPU_METAL)
                     doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                            m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
 #else
@@ -5424,7 +5495,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 } else {
                     const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+                    if (g_doorbell_store)
+                        doorbell_publish_res_value(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                                   m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs);
+                    else
+                        doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                             m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+#elif !defined(STRATA_GPU_METAL)
                     doorbell_publish_res_value(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                                m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs);
 #else
@@ -6164,13 +6242,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     stamp(l, 19, grp);
                     if (!gpu_hit_plan) grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                     stamp(l, 20, grp);
-                    // P06: In pcie_mode != 0 (e.g. pcie_mode == 2 on HIP & CUDA), P.ptr2 / P.counts[2] are already
+                    // P06 / Pillar A09: In pcie_mode != 0 without hip_sdma_stage, P.ptr2 / P.counts[2] are already
                     // published before m_flagA_ (zero DMA on v->copy_), so waiting on m_flagB_ is redundant.
-                    // Only pcie_mode == 0 (explicit DMA mode) waits for DMA completion via L2-cached d_flagB + m_flagB_ fallback.
-                    if (sink_.pcie_mode == 0 || !skip_flagb_pcie2_on()) {
+                    // With pcie_mode == 0 (explicit DMA) or HIP zero-fork SDMA staging overlap (hip_sdma_stage),
+                    // wait for SDMA completion via L2-cached d_flagB + m_flagB_ fast-path/abort word.
+                    if (sink_.pcie_mode == 0 || hip_sdma_stage || !skip_flagb_pcie2_on()) {
 #if !defined(STRATA_GPU_METAL)
                         VerifierP06State* p06_fb = p06_get(this);
-                        const uint32_t* d_fb = (sink_.pcie_mode == 0 && p06_fb != nullptr) ? p06_fb->d_flagB : nullptr;
+                        const uint32_t* d_fb = ((sink_.pcie_mode == 0 || hip_sdma_stage) && p06_fb != nullptr) ? p06_fb->d_flagB : nullptr;
                         if (d_fb != nullptr) {
                             unsigned long long* t_in = (!device_plan_ && m_bal_ != nullptr)
                                                            ? (m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1)
@@ -6183,7 +6262,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
                         else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
                     }
-                    if (sink_.pcie_mode == 2 && staging_ != nullptr) {      // stage it with a copy kernel, then point at staging
+                    if (sink_.pcie_mode == 2 && staging_ != nullptr && !hip_sdma_stage) {      // stage it with a copy kernel, then point at staging
                         const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                         uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
 #if !defined(STRATA_GPU_METAL)
@@ -7088,8 +7167,14 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
 #if !defined(STRATA_GPU_METAL)
-    if (sink_.pcie_mode == 0) {
-        if (VerifierP06State* p06 = p06_get(this); p06 != nullptr && p06->d_flagB != nullptr) {
+    if (VerifierP06State* p06 = p06_get(this); p06 != nullptr && p06->d_flagB != nullptr) {
+        const bool need_dfb =
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            (sink_.pcie_mode == 0 || p06->hip_sdma_active);
+#else
+            (sink_.pcie_mode == 0);
+#endif
+        if (need_dfb) {
             (void) cudaMemsetAsync(p06->d_flagB, 0, sizeof(uint32_t), cs_);
         }
     }
@@ -7637,8 +7722,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!p2p_pool_run->launch_peers(T, G_run, p2p_ar_run ? parts_ : p2p_pool_run->partial_out_buf(), err)) return false;
         }
 #if defined(STRATA_VERIFY_HGL)
-        // A blocking instrumented launch cannot also serve the graph's CPU doorbells (opt-in via STRATA_VERIFY_ASYNC_LAUNCH=1;
-        // on Linux HIP, default synchronous HostGraphLaunch keeps early_sample_ok active and avoids per-token thread spawn + CPU pool contention).
+        // A blocking WDDM/instrumented launch cannot also serve the graph's CPU doorbells (default ON on Windows
+        // RDNA2/3/3.5/4 via STRATA_VERIFY_ASYNC_LAUNCH=1; uses persistent HostGraphLauncher worker thread so
+        // hipSetDevice runs once and early_sample queues right after hipGraphLaunch on the same worker thread).
         static const bool threaded_launch_env = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
@@ -7669,8 +7755,33 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        launch_o.emplace(use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]), cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
+#if defined(STRATA_USE_HIP)
+        const bool hip_async_early_sample =
+            threaded_launch && le_ >= g.n_layers && head_sampling_ && !measure &&
+            (sampled || pen_active || sampling_.logit_bias != nullptr) &&
+            !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) &&
+            (!sampled || sampler_warmed_) && (use_samp || !bp_head_used_[T]);
+        std::function<void()> after_launch;
+        if (hip_async_early_sample) {
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            after_launch = [this, T, sp]() {
+                sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+                (void) cudaStreamQuery(cs_);
+            };
+        } else if (threaded_launch) {
+            after_launch = [this]() { (void) cudaStreamQuery(cs_); };
+        }
+#else
+        const bool hip_async_early_sample = false;
+        std::function<void()> after_launch;
+#endif
+        HostGraphLauncher& launcher = p06_ensure(this)->graph_launcher;
+        launch_o.emplace(launcher,
+                         use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]),
+                         cs_, device_, threaded_launch,
+                         [this] { (void) release_gpu_waits(5000); },
+                         std::move(after_launch));
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
@@ -7680,6 +7791,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
 #else
+        const bool hip_async_early_sample = false;
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const cudaError_t le = cudaGraphLaunch(use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]), cs_);
 #endif
@@ -7690,17 +7802,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             err = std::string("verify: launch: ") + cudaGetErrorString(le);
             return false;
         }
-        // W6-D: Queue GPU head sampling (and lazy bit-plane full-logits materialization if needed) onto cs_
+        // W6-D / Pillar A09: Queue GPU head sampling (and lazy bit-plane full-logits materialization if needed) onto cs_
         // immediately after cudaGraphLaunch and before cudaStreamQuery(cs_) to eliminate the 2nd full WDDM
-        // cudaStreamSynchronize(cs_) per round. Requires sampler_warmed_ on temp>0 so split_scratch never calls
-        // cudaMalloc while a doorbell graph is in flight, and excludes threaded launch / spec_q / measure paths.
+        // cudaStreamSynchronize(cs_) per round. Under HIP persistent HostGraphLauncher, sampling is queued on the
+        // worker thread via after_launch immediately after hipGraphLaunch returns.
 #if defined(STRATA_VERIFY_HGL)
         const bool can_queue_head = !threaded_launch;
 #else
         const bool can_queue_head = true;
 #endif
+        if (hip_async_early_sample) {
+            head_logits_materialized_ = true;
+            spec_q_ = nullptr;
+            spec_nq_ = 0;
+            early_sampled = true;
+        }
         const bool early_sample_ok =
-            can_queue_head && le_ >= g.n_layers && head_sampling_ && !measure &&
+            !early_sampled && can_queue_head && le_ >= g.n_layers && head_sampling_ && !measure &&
             (sampled || pen_active || sampling_.logit_bias != nullptr) &&
             !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) &&
             (!sampled || sampler_warmed_);
@@ -8264,6 +8382,42 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // Pillar A09: Zero-fork host-signaled SDMA staging overlap on HIP (pcie_mode == 2).
+    // Fires async H2D SDMA copies on the dedicated high-priority `copy_` stream into staging or
+    // directly into evicted VRAM victim slots (dst2), overlapping PCIe transfers with cs_ VRAM hits
+    // and CPU misses without any hipGraph cross-stream fork (#816).
+    if (n == 0 && v->sink_.pcie_mode == 2) {
+        if (VerifierP06State* p06 = p06_get(v); p06 != nullptr && p06->hip_sdma_active) {
+            const int fetches = v->sink_.counts[2];
+            if (fetches <= 0 || v->sink_.staging == 0 || v->sink_.staging_cap <= 0) {
+                raise_flag(v->h_flagB_, want);
+                return;
+            }
+            const int cnt = fetches > (int) v->sink_.staging_cap ? (int) v->sink_.staging_cap : fetches;
+            v->copy_used_ = true;
+            uint8_t* stage = (uint8_t*) v->sink_.staging;
+            for (int i = 0; i < cnt; ++i) {
+                const unsigned long long d2 = (v->sink_.dst2 != nullptr) ? v->sink_.dst2[i] : 0ull;
+                uint8_t* dst = d2 != 0ull ? reinterpret_cast<uint8_t*>(d2) : (stage + (size_t) i * bytes);
+                const size_t sz = (v->sink_.bytes2 != nullptr && v->sink_.bytes2[i] > 0u)
+                                      ? (size_t) v->sink_.bytes2[i]
+                                      : bytes;
+                (void) cudaMemcpyAsync(dst, src[i], sz, cudaMemcpyHostToDevice, v->copy_);
+            }
+            if (p06->d_flagB != nullptr) {
+                strata::kernels::write_u32_max(p06->d_flagB, want, v->copy_);
+            } else {
+                FlagSet& fs = v->flag_sets_[v->cur_layer_ % (sizeof v->flag_sets_ / sizeof v->flag_sets_[0])];
+                fs.flag = v->h_flagB_;
+                fs.value = want;
+                cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+            }
+            (void) cudaStreamQuery(v->copy_);
+            return;
+        }
+    }
+#endif
     if (n <= 0 || v->sink_.staging == 0 || v->sink_.staging_cap <= 0) { raise_flag(v->h_flagB_, want); return; }
     if (n > (int) v->sink_.staging_cap) n = (int) v->sink_.staging_cap;
     v->copy_used_ = true;
@@ -8300,7 +8454,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         fs.value = want;
         cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
     }
-#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     // WDDM batches stream submissions until flushed; query forces immediate DMA + flag-write dispatch.
     (void) cudaStreamQuery(v->copy_);
 #endif
@@ -8308,8 +8462,28 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
 
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
-    strata_store_fence();
     const uint32_t want = v->cur_layer_ + 1;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // Pillar A09: Under zero-fork HIP SDMA staging overlap, rebase P.ptr2 on CPU before raising h_flagA_
+    // (eliminating both fetch_blobs and rebase_ptrs launches from cs_), and raise h_flagB_ immediately on
+    // zero-fetch layers so wait_flag_ge_dual exits on spin 0 with zero SDMA API calls.
+    if (VerifierP06State* p06 = p06_get(v); p06 != nullptr && p06->hip_sdma_active) {
+        const int fetches = v->sink_.counts[2];
+        if (fetches > 0 && v->sink_.staging != 0 && v->sink_.staging_cap > 0) {
+            const int cnt = fetches > (int) v->sink_.staging_cap ? (int) v->sink_.staging_cap : fetches;
+            const int G = v->last_batch_ ? 1 : (v->groups_[v->last_t_] > 0 ? v->groups_[v->last_t_] : 1);
+            const int64_t l = v->lb_ + (int64_t) (v->cur_layer_ / (uint32_t) G);
+            const unsigned long long bb = (unsigned long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+            for (int q = 0; q < cnt; ++q) {
+                const unsigned long long d2 = (v->sink_.dst2 != nullptr) ? v->sink_.dst2[q] : 0ull;
+                v->sink_.ptr2[q] = d2 != 0ull ? d2 : (v->sink_.staging + (unsigned long long) q * bb);
+            }
+        } else {
+            raise_flag(v->h_flagB_, want);
+        }
+    }
+#endif
+    strata_store_fence();
     *(volatile uint32_t*) v->h_flagA_ = want;
     // Wave 2C: when all routed entries are VRAM hits or PCIe fetches (zero CPU misses, counts[3] == 1) and
     // GPU handles hit-row zeroing/bypass with PLE ready, raise h_flag_ immediately alongside h_flagA_.
@@ -9473,8 +9647,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
 #if !defined(STRATA_GPU_METAL)
-    if (sink_.pcie_mode == 0) {
-        if (VerifierP06State* p06 = p06_get(this); p06 != nullptr && p06->d_flagB != nullptr) {
+    if (VerifierP06State* p06 = p06_get(this); p06 != nullptr && p06->d_flagB != nullptr) {
+        const bool need_dfb =
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            (sink_.pcie_mode == 0 || p06->hip_sdma_active);
+#else
+            (sink_.pcie_mode == 0);
+#endif
+        if (need_dfb) {
             (void) cudaMemsetAsync(p06->d_flagB, 0, sizeof(uint32_t), cs_);
         }
     }
