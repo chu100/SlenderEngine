@@ -49,6 +49,7 @@ inline constexpr uint8_t kExl3CbMul1  = 2;  ///< MUL1:          s * 0x83DCD12D +
 // Header constants and flags
 inline constexpr uint16_t kExl3HeaderVersion   = 1;
 inline constexpr uint8_t  kExl3FlagSharedGuSuh = 1u << 0;  ///< gate.suh and up.suh are bitwise identical
+inline constexpr uint8_t  kExl3FlagLaneAligned = 1u << 1;  ///< trellises packed in 0-extra-byte EXL3-LA super-tile layout
 
 // Codebook constants (exact upstream values from codebook.cuh)
 inline constexpr uint32_t kExl3Inst3Mult      = 89226354u;
