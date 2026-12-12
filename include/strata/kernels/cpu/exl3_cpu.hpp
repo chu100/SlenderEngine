@@ -3,7 +3,7 @@
 // gate/up+SwiGLU and down projections).
 //
 // Matches `include/strata/kernels/exl3_common.hpp` and upstream `turboderp-org/exllamav3`
-// across all supported bitrates (bpw_x2 in {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) and all
+// across all supported bitrates (bpw_x2 in {2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16}) and all
 // 3 codebooks (cb_id in {0=3inst, 1=mcg, 2=mul1}), with a clean portable scalar fallback
 // whenever AVX2+FMA+F16C is not enabled at compile time.
 #pragma once
@@ -35,6 +35,30 @@ void exl3_apply_suh_had128(const float* x, const uint16_t* suh_f16, float* out, 
 
 /// Fused `out = svh_f16 * H_128(in)` (length `n`, divisible by 128; supports `out == in`).
 void exl3_apply_had128_svh(const float* in, const uint16_t* svh_f16, float* out, int n);
+
+/// Deterministic K-split reduction + output Hadamard & svh:
+/// `dst = svh_f16 * H_128(acc_lo + acc_hi)` (length `n`, divisible by 128; supports `dst == acc_lo`).
+void exl3_reduce_add_had128_svh(const float* acc_lo, const float* acc_hi,
+                                const uint16_t* svh_f16, float* dst, int n);
+
+/// Vectorized activation pair: `out[i] = act_fn==1 ? gelu_tanh(g[i])*u[i] : silu(g[i])*u[i]`
+/// (supports `out == g`). Uses <=1-ULP AVX2 expf when compiled with AVX2+FMA.
+void exl3_apply_act_pair_row(const float* g, const float* u, float* out, int n, int act_fn = 0);
+
+/// Inner matvec on pre-rotated activations `x_rot[t][0..K-1]` over K-slice `[k_start, k_end)`
+/// (multiples of 16) and 128-aligned column strip `[col_start, col_end)`.
+/// Writes `col_end - col_start` floats per token into `acc_out[t][0 .. col_end - col_start - 1]`
+/// (does NOT apply `svh * H_128`).
+void exl3_matvec_inner_prerot(const float* const* x_rot, int nt, const uint16_t* trellis,
+                              int K, int N, int bpw_x2, uint8_t cb_id,
+                              int k_start, int k_end, int col_start, int col_end,
+                              float* const* acc_out);
+
+/// Full-K matvec on pre-rotated activations `x_rot[t][0..K-1]` over 128-aligned column strip
+/// `[col_start, col_end)`, applying `svh * H_128(acc)` directly into `y_out[t] + col_start`.
+void exl3_matvec_prerot_strip(const float* const* x_rot, int nt, const uint16_t* trellis,
+                              const uint16_t* svh_f16, int K, int N, int bpw_x2, uint8_t cb_id,
+                              int col_start, int col_end, float* const* y_out);
 
 /// Reconstruct inner-basis FP16 weight matrix `W_hat[K, N]` (row-major `uint16_t[K * N]`).
 void exl3_reconstruct_inner_f16(const uint16_t* trellis, int K, int N, int bpw_x2, uint8_t cb_id,
