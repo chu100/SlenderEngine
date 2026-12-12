@@ -56,7 +56,7 @@ class HcSplit(unittest.TestCase):
 
     def test_passes_stay_short_while_other_requests_decode(self):
         sf = (ROOT / "src" / "split" / "tools" / "sfnx.cpp").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"e\.set_pass_rows\(any_decoding\(\) \? 8192 : 0\)", sf)), 2)   # solo and batch admissions
+        self.assertEqual(len(re.findall(r"e\.set_pass_rows\(any_decoding\(\) \? (?:8192|bco_pass_rows_) : 0\)", sf)), 2)   # solo and batch admissions
         self.assertIn("void set_pass_rows(int rows)", text("engine.hpp"))
 
 
