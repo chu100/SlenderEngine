@@ -3,6 +3,7 @@
 #include "kernels.hpp"
 #include "card_cap.hpp"
 #include "env.hpp"
+#include "split_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -127,9 +128,14 @@ void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
 }
 
 #if FNX_KPART == 0
+template <bool PDL>
 __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td) {
     const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n / 32) return;
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(x);
+    }
     const float xi = x[(size_t) row * n + b * 32 + lane];
     const float amax = wmax(fabsf(xi)), sum = wsum(xi);
     const float d = amax / 127.0f;
@@ -141,6 +147,7 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
         tq[(size_t) row * n + b * 32 + lane] = qv;
         if (lane == 0) td[(size_t) row * (n / 32) + b] = __half2float(__float2half(d));
     }
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 #endif
 
@@ -191,11 +198,11 @@ constexpr int MMVQ_THREADS = 128;
 
 // G lanes per weight row; a block covers MMVQ_THREADS / G rows of one job
 template <ggml_type type, int G>
-__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
-                                                     int nrows, int ncols, const Job* __restrict__ jobs,
-                                                     const int* __restrict__ njobs, int njobs_max,
-                                                     const block_q8_1* __restrict__ y, int y_stride,
-                                                     float* __restrict__ out, int out_stride) {
+__device__ __forceinline__ void mmvq_body(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
+                                          int nrows, int ncols, const Job* __restrict__ jobs,
+                                          const int* __restrict__ njobs, int njobs_max,
+                                          const block_q8_1* __restrict__ y, int y_stride,
+                                          float* __restrict__ out, int out_stride) {
     const int ji = blockIdx.y;
     if (ji >= (njobs ? *njobs : njobs_max)) return;
     __shared__ Job jb;
@@ -229,6 +236,29 @@ __global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq(const char* __restrict
     }
 }
 
+template <ggml_type type, int G>
+__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
+                                                     int nrows, int ncols, const Job* __restrict__ jobs,
+                                                     const int* __restrict__ njobs, int njobs_max,
+                                                     const block_q8_1* __restrict__ y, int y_stride,
+                                                     float* __restrict__ out, int out_stride) {
+    mmvq_body<type, G>(wbase, w_stride, row_bytes, nrows, ncols, jobs, njobs, njobs_max, y, y_stride, out, out_stride);
+}
+
+template <ggml_type type, int G>
+__global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq_pdl(const char* __restrict__ wbase, size_t w_stride, size_t row_bytes,
+                                                         int nrows, int ncols, const Job* jobs,
+                                                         const int* njobs, int njobs_max,
+                                                         const block_q8_1* y, int y_stride,
+                                                         float* out, int out_stride) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(jobs);
+    fnx_pdl::pdl_barrier_ptr(njobs);
+    fnx_pdl::pdl_barrier_ptr(y);
+    mmvq_body<type, G>(wbase, w_stride, row_bytes, nrows, ncols, jobs, njobs, njobs_max, y, y_stride, out, out_stride);
+    fnx_pdl::pdl_trigger();
+}
+
 #if FNX_KPART == 0 || FNX_KPART == 2 || FNX_KPART == 6 || FNX_KPART == 7 || FNX_KPART == 8 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 #include "dense.cuh"
 #endif
@@ -241,8 +271,8 @@ __global__ void __launch_bounds__(MMVQ_THREADS, 4) k_mmvq(const char* __restrict
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
-template <int T, int WPR>
-__global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+template <int T, int WPR, bool PDL>
+__global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, const float* x, float* y,
                                                  int rows) {
     constexpr int NC = N / 4 / (32 * WPR);   // float4 chunks per lane
     static_assert(N % (4 * 32 * WPR) == 0, "chunks per lane");
@@ -254,10 +284,16 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     float4 wv[NC];
 #pragma unroll
     for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(x);
+    }
+    const float* __restrict__ xr = x;
+    float* __restrict__ yr = y;
     float s[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + part * NC * 32;
+        const float4* x4 = reinterpret_cast<const float4*>(xr + (size_t) t * N) + part * NC * 32;
         float a = 0.f;
 #pragma unroll
         for (int i = 0; i < NC; ++i) {
@@ -270,7 +306,8 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
         if (lane < T)
 #pragma unroll
             for (int t = 0; t < T; ++t)
-                if (t == lane) y[(size_t) t * rows + row] = s[t];
+                if (t == lane) yr[(size_t) t * rows + row] = s[t];
+        if constexpr (PDL) fnx_pdl::pdl_trigger();
         return;
     }
     __shared__ float red[T][WPR];
@@ -282,8 +319,9 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
         float v = 0.f;
 #pragma unroll
         for (int k = 0; k < WPR; ++k) v += red[threadIdx.x][k];
-        y[(size_t) threadIdx.x * rows + row] = v;
+        yr[(size_t) threadIdx.x * rows + row] = v;
     }
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 
 // k_gemv_f32's block-per-row case in a block of Q8S_THREADS: uses all 8 warps when N is a multiple of 1024 (Qwen4 N=2048,
@@ -330,6 +368,49 @@ __global__ void __launch_bounds__(Q8S_THREADS, 2) k_q8s_ab(const Q8Segs g, int r
                                                        const float* __restrict__ x, float* __restrict__ yf, int rf) {
     if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
     else q8s_block<T, R, SPLIT, false>(g, rows, cols, y, tq, td, blockIdx.x - rf);
+}
+
+template <int T, int R, bool SPLIT>
+__global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab_pdl(const Q8Segs g, int rows, int cols, const block_q8_1* y,
+                                                           const int8_t* tq, const float* td, const float* __restrict__ W,
+                                                           const float* x, float* yf, int rf) {
+#if !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    // Prefetch first K-tile of constant read-only weights into L1/L2 BEFORE griddepcontrol.wait (zero extra live regs!).
+    {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        if ((int) blockIdx.x < rf) {
+            if (warp < 4) {
+                constexpr int NC = N / 4 / (32 * 4);
+                const char* pw = reinterpret_cast<const char*>(
+                    reinterpret_cast<const float4*>(W + (size_t) blockIdx.x * N) + warp * NC * 32 + lane);
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(pw));
+            }
+        } else {
+            constexpr int Q8S_ROWS = Q8S_THREADS / 32 * R;
+            const int row0 = ((int) blockIdx.x - rf) * Q8S_ROWS + warp * R;
+            const int c = lane * 16;
+            if (c < cols) {
+                const int b = c >> 5, nb = cols >> 5;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int row = min(row0 + r, rows - 1);
+                    const char* pq = reinterpret_cast<const char*>(g.q[0] + (size_t) row * cols + c);
+                    const char* pd = reinterpret_cast<const char*>(g.d[0] + (size_t) row * nb + b);
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(pq));
+                    if ((lane & 1) == 0) asm volatile("prefetch.global.L1 [%0];" :: "l"(pd));
+                }
+            }
+        }
+    }
+#endif
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(y);
+    fnx_pdl::pdl_barrier_ptr(tq);
+    fnx_pdl::pdl_barrier_ptr(td);
+    fnx_pdl::pdl_barrier_ptr(x);
+    if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
+    else q8s_block<T, R, SPLIT, false>(g, rows, cols, y, tq, td, blockIdx.x - rf);
+    fnx_pdl::pdl_trigger();
 }
 #endif
 
@@ -572,9 +653,19 @@ __device__ __forceinline__ int kv_owned(int p, int card) {
     return blocks * 4 + (kv_card(b) == card ? p % 4 + 1 : 0);
 }
 
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                   AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
-                                                  const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
+                                                  const int* cells, const int* n_cells, int card, LaneRows lr) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(qg);
+        fnx_pdl::pdl_barrier_ptr(kc);
+        fnx_pdl::pdl_barrier_ptr(vc);
+        fnx_pdl::pdl_barrier_ptr(pos0p);
+        fnx_pdl::pdl_barrier_ptr(cells);
+        fnx_pdl::pdl_barrier_ptr(n_cells);
+    }
     // t: the window's row; its position and pages: its lane's (lr), or the sequence's *pos0p + t
     const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
     g = row_pages(g, lr, t);
@@ -664,10 +755,17 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         const int hh = warp + k * (HD / 32);
         if (hh < nh && lane == 0) mz_out[((size_t) t * nq + h0 + hh) * ATT_SPLITS + s] = AttPart{m[k], z[k]};
     }
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 
 // this card's splits of head h, row t, as one partial: part[(t * NQH + h) * (HD + 2)] = acc (HD), m, z
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const AttPart* mz_in, float* part) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(acc_in);
+        fnx_pdl::pdl_barrier_ptr(mz_in);
+    }
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const size_t base = ((size_t) t * NQH + h) * ATT_SPLITS;
     float mx = -INFINITY;
@@ -688,11 +786,19 @@ __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const At
         o[HD] = mx;
         o[HD + 1] = z;
     }
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 
 // Q-head-sharded local split combine + sigmoid gate (FNX_QSA_HSHARD=1): combines ATT_SPLITS directly into
 // out[t][hl][i] for this card's ATT_OWN query heads with ZERO cross-card attention P2P exchange.
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_local_gate(const float* acc_in, const AttPart* mz_in, const float* qg, float* out) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(acc_in);
+        fnx_pdl::pdl_barrier_ptr(mz_in);
+        fnx_pdl::pdl_barrier_ptr(qg);
+    }
     const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const size_t base = ((size_t) t * ATT_OWN + hl) * ATT_SPLITS;
     float mx = -INFINITY;
@@ -708,6 +814,7 @@ __global__ void __launch_bounds__(HD) k_attn_local_gate(const float* acc_in, con
         acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
     }
     out[((size_t) t * ATT_OWN + hl) * HD + i] = (acc / z) * sigm(qg[((size_t) t * ATT_OWN + hl) * 2 * HD + HD + i]);
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 
 // (m, z, a) merged with (m2, z2, a2): the softmax of the union of their positions
@@ -2392,7 +2499,12 @@ __device__ __forceinline__ float fkey_inv(unsigned k) { return __uint_as_float((
 constexpr int AM_BLOCKS = 16, AM_THREADS = 256;
 // keys[t] = max over the row of (fkey(value) << 32 | ~index): the largest value, the lower index on a tie. A NaN or
 // inf in the row sets err bit 16 (the key order would pick a NaN's token, or skip it, as if it were a logit)
-__global__ void __launch_bounds__(AM_THREADS) k_argmax(const float* __restrict__ logits, int rows, unsigned long long* keys, unsigned* err) {
+template <bool PDL>
+__global__ void __launch_bounds__(AM_THREADS) k_argmax(const float* logits, int rows, unsigned long long* keys, unsigned* err) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(logits);
+    }
     const int t = blockIdx.y, chunk = (rows + AM_BLOCKS - 1) / AM_BLOCKS, i0 = blockIdx.x * chunk, i1 = min(rows, i0 + chunk);
     const float* r = logits + (size_t) t * rows;
     unsigned long long best = 0;
@@ -2410,15 +2522,22 @@ __global__ void __launch_bounds__(AM_THREADS) k_argmax(const float* __restrict__
         best = ok > best ? ok : best;
     }
     if ((threadIdx.x & 31) == 0) atomicMax(&keys[t], best);
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 // decodes the keys into (value, index + v0) and leaves them at zero for the next argmax
+template <bool PDL>
 __global__ void k_argmax_fin(unsigned long long* keys, int T, int v0, float* bv, int* bi) {
     const int t = threadIdx.x;
     if (t >= T) return;
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(keys);
+    }
     const unsigned long long k = keys[t];
     bv[t] = fkey_inv((unsigned) (k >> 32));
     bi[t] = (int) ~(unsigned) k + v0;
     keys[t] = 0ull;
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 #endif
 
@@ -2430,7 +2549,8 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
     int8_t* tq;
     float* td;
     twin_of(q, n, tq, td);
-    k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
+    const dim3 grid((n / 32 + 7) / 8, rows);
+    k_quantize<false><<<grid, 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
     ck_launch("quantize_q8_1");
 }
 
@@ -2486,8 +2606,14 @@ namespace {
 template <int T>
 void gemv_f32_t(const float* W, const float* x, float* y, int rows, cudaStream_t s) {
     // a block per row while that still gives every SM a block or two; a warp per row beyond
-    if (rows <= 160) k_gemv_f32<T, 4><<<rows, 128, 0, s>>>(W, x, y, rows);
-    else k_gemv_f32<T, 1><<<(rows + 7) / 8, 256, 0, s>>>(W, x, y, rows);
+    const bool use_pdl = fnx_pdl::pdl_scope() && fnx_pdl::pdl_supported();
+    if (rows <= 160) {
+        if (use_pdl) fnx_pdl::launch_pdl(k_gemv_f32<T, 4, true>, dim3(rows), dim3(128), 0, s, W, x, y, rows);
+        else k_gemv_f32<T, 4, false><<<dim3(rows), 128, 0, s>>>(W, x, y, rows);
+    } else {
+        if (use_pdl) fnx_pdl::launch_pdl(k_gemv_f32<T, 1, true>, dim3((rows + 7) / 8), dim3(256), 0, s, W, x, y, rows);
+        else k_gemv_f32<T, 1, false><<<dim3((rows + 7) / 8), 256, 0, s>>>(W, x, y, rows);
+    }
 }
 }  // namespace
 
@@ -2830,14 +2956,13 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     if (g.hshard) {
         const int q0 = ar.card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
-        k_attn_part<<<dim3(ATT_SPLITS, T, nkv), HD, 0, s>>>(qg, kc, vc, g, acc, mz, ATT_OWN, q0, nkv, kv0, pos0, cells, n_cells, ar.card,
-                                                            LaneRows{});
-        k_attn_local_gate<<<dim3(ATT_OWN, T), HD, 0, s>>>(acc, mz, qg, out);
+        k_attn_part<false><<<dim3(ATT_SPLITS, T, nkv), HD, 0, s>>>(qg, kc, vc, g, acc, mz, ATT_OWN, q0, nkv, kv0, pos0, cells, n_cells, ar.card, LaneRows{});
+        k_attn_local_gate<false><<<dim3(ATT_OWN, T), HD, 0, s>>>(acc, mz, qg, out);
         ck_launch("attn (hshard)");
         return;
     }
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
-    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+    k_attn_part<false><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    k_attn_local<false><<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
@@ -2857,15 +2982,15 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     if (g.hshard) {
         const int q0 = card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
-        k_attn_part<<<dim3(ATT_SPLITS, T, nkv), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                           reinterpret_cast<const __half*>(vc16), g, scratch, mz, ATT_OWN, q0,
-                                                                           nkv, kv0, nullptr, cells, n_cells, card, lr);
+        k_attn_part<false><<<dim3(ATT_SPLITS, T, nkv), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                            reinterpret_cast<const __half*>(vc16), g, scratch, mz, ATT_OWN, q0,
+                            nkv, kv0, nullptr, cells, n_cells, card, lr);
         ck_launch("attn lanes (hshard)");
         return;
     }
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                       reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+    k_attn_part<false><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                        reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
+                        NKVH, 0, nullptr, cells, n_cells, card, lr);
     ck_launch("attn lanes");
 }
 
@@ -2875,11 +3000,11 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     if (qsa_hshard()) {
-        k_attn_local_gate<<<dim3(ATT_OWN, T), HD, 0, s>>>(scratch, mz, qg, out);
+        k_attn_local_gate<false><<<dim3(ATT_OWN, T), HD, 0, s>>>(scratch, mz, qg, out);
         ck_launch("attn finish (hshard)");
         return;
     }
-    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+    k_attn_local<false><<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
     if (ar.onehop) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
@@ -3395,8 +3520,8 @@ void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const i
 }
 
 void argmax(const float* logits, int rows, int T, int v0, float* best_v, int* best_i, unsigned long long* keys, unsigned* err, void* st) {
-    k_argmax<<<dim3(AM_BLOCKS, T), AM_THREADS, 0, (cudaStream_t) st>>>(logits, rows, keys, err);
-    k_argmax_fin<<<1, 32, 0, (cudaStream_t) st>>>(keys, T, v0, best_v, best_i);
+    k_argmax<false><<<dim3(AM_BLOCKS, T), AM_THREADS, 0, (cudaStream_t) st>>>(logits, rows, keys, err);
+    k_argmax_fin<false><<<1, 32, 0, (cudaStream_t) st>>>(keys, T, v0, best_v, best_i);
     ck_launch("argmax");
 }
 
@@ -3440,15 +3565,23 @@ void copy_many(const CopyJob* jobs, int n, void* st) {
 #if FNX_KPART == 0
 namespace FNX_NS {
 namespace {
+template <bool PDL>
 __global__ void k_hc_write(float* R, const float* bo, const float* inj) {
     const int t = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= D) return;
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(R);
+        fnx_pdl::pdl_barrier_ptr(bo);
+        fnx_pdl::pdl_barrier_ptr(inj);
+    }
     const int c = e / N, i = e % N;
     R[(size_t) t * D + e] += bo[(size_t) t * N + i] * 2.0f / (1.0f + __expf(-inj[t * HC + c] / (float) HC));
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 }  // namespace
 void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
-    k_hc_write<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(R, bo, inj);
+    k_hc_write<false><<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(R, bo, inj);
     ck_launch("hc_write");
 }
 }  // namespace fnx
@@ -3498,8 +3631,16 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
 // k_attn_prep and k_kv_append in one launch: block (h, row t), HD threads; h < NQH: q head h normed and rotated; then
 // the NKVH k heads, normed, rotated and appended; then the NKVH v heads, appended (a row whose position is another
 // card's appends nothing). The same values as the two kernels
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, const float* v, const float* qn, const float* kn, __half* kc,
                                                          __half* vc, KvPages g, int card, const int* pos0p, float eps, Rope base) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(qg);
+        fnx_pdl::pdl_barrier_ptr(k);
+        fnx_pdl::pdl_barrier_ptr(v);
+        fnx_pdl::pdl_barrier_ptr(pos0p);
+    }
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t, j = p / 4;
     const int nq = g.hshard ? ATT_OWN : NQH;
     __shared__ float sh[32];
@@ -3711,8 +3852,8 @@ void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                       const KvPages& g, int card, int T, const int* pos0, float eps, Rope base, void* st) {
     const int nq = g.hshard ? ATT_OWN : NQH;
-    k_attn_prep_append<<<dim3(nq + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc),
-                                                                             reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
+    k_attn_prep_append<false><<<dim3(nq + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc),
+                        reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
     ck_launch("attn_prep_append");
 }
 }  // namespace fnx
@@ -4209,10 +4350,46 @@ void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 namespace FNX_NS {
 #if FNX_KPART == 6
 namespace {
+template <int T, int Q8S_R, bool SPLIT, bool SEG>
+__global__ void __launch_bounds__(Q8S_THREADS) k_q8s_pdl(const Q8Segs g, int rows, int cols, const block_q8_1* y,
+                                                        const int8_t* tq, const float* td) {
+#if !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    // Prefetch first K-tile of constant read-only weights into L1/L2 BEFORE griddepcontrol.wait (zero extra live regs!).
+    {
+        constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int row0 = blockIdx.x * Q8S_ROWS + warp * Q8S_R;
+        const int c = lane * 16;
+        if (c < cols) {
+            const int b = c >> 5, nb = cols >> 5;
+#pragma unroll
+            for (int r = 0; r < Q8S_R; ++r) {
+                const int row = min(row0 + r, rows - 1);
+                const int s = SEG ? q8s_seg(g, row) : 0;
+                const int lr = SEG ? (row - q8s_pick(s, 0, g.end[0], g.end[1])) : row;
+                const char* pq = reinterpret_cast<const char*>(q8s_pick(s, g.q[0], g.q[1], g.q[2]) + (size_t) lr * cols + c);
+                const char* pd = reinterpret_cast<const char*>(q8s_pick(s, g.d[0], g.d[1], g.d[2]) + (size_t) lr * nb + b);
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(pq));
+                if ((lane & 1) == 0) asm volatile("prefetch.global.L1 [%0];" :: "l"(pd));
+            }
+        }
+    }
+#endif
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(y);
+    fnx_pdl::pdl_barrier_ptr(tq);
+    fnx_pdl::pdl_barrier_ptr(td);
+    q8s_block<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
+    fnx_pdl::pdl_trigger();
+}
 template <int R, bool SPLIT, bool SEG>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
     const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
-#define FNX_Q8S(t) k_q8s<t, R, SPLIT, SEG><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td)
+    const bool use_pdl = fnx_pdl::pdl_scope() && fnx_pdl::pdl_supported();
+#define FNX_Q8S(t) do { \
+        if (use_pdl) fnx_pdl::launch_pdl(k_q8s_pdl<t, R, SPLIT, SEG>, grid, dim3(Q8S_THREADS), 0, s, g, rows, cols, y, tq, td); \
+        else k_q8s<t, R, SPLIT, SEG><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td); \
+    } while (0)
     switch (T) {
         case 1: FNX_Q8S(1); break;
         case 2: FNX_Q8S(2); break;
@@ -4306,7 +4483,11 @@ template <int R, bool SPLIT>
 void q8s_ab_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, const float* W,
                    const float* x, float* yf, int rf, int T, cudaStream_t s) {
     const dim3 grid(rf + (rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
-#define FNX_QA(t) k_q8s_ab<t, R, SPLIT><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td, W, x, yf, rf)
+    const bool use_pdl = fnx_pdl::pdl_scope() && fnx_pdl::pdl_supported();
+#define FNX_QA(t) do { \
+        if (use_pdl) fnx_pdl::launch_pdl(k_q8s_ab_pdl<t, R, SPLIT>, grid, dim3(Q8S_THREADS), 0, s, g, rows, cols, y, tq, td, W, x, yf, rf); \
+        else k_q8s_ab<t, R, SPLIT><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td, W, x, yf, rf); \
+    } while (0)
     switch (T) {
         case 1: FNX_QA(1); break;
         case 2: FNX_QA(2); break;

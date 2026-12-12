@@ -6,6 +6,7 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "split_lora.hpp"
+#include "split_pdl.cuh"
 #include "strata/kernels/lora.hpp"
 #include "strata/platform/gpu_numa.hpp"
 
@@ -128,8 +129,16 @@ __device__ void e1kv_norm_rope(float* x, const float* w, int pos, float eps, con
     }
 }
 
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_prep_append_1kv(float* qg, float* k, const float* v, const float* qn, const float* kn,
                                                              __half* kc, __half* vc, KvPages g, const int* pos0p, float eps, Rope base) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(qg);
+        fnx_pdl::pdl_barrier_ptr(k);
+        fnx_pdl::pdl_barrier_ptr(v);
+        fnx_pdl::pdl_barrier_ptr(pos0p);
+    }
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t;
     __shared__ float sh[32];
     if (h < ATT_OWN_1KV) {
@@ -161,9 +170,9 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_1kv(float* qg, float* k
 }
 
 template <int R>
-__global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
-                                                      AttPart1Kv* mz_out, const int* pos0p, const int* __restrict__ cells,
-                                                      const int* __restrict__ n_cells, int maxsel, LaneRows lr, int T) {
+__device__ __forceinline__ void attn_part_1kv_body(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                   AttPart1Kv* mz_out, const int* pos0p, const int* __restrict__ cells,
+                                                   const int* __restrict__ n_cells, int maxsel, LaneRows lr, int T) {
     static_assert(R == 1 || R == 2, "k_attn_part_1kv supports 1 or 2 tokens per CTA");
     constexpr int H_TOT = R * ATT_OWN_1KV;
     constexpr int HPW = (H_TOT + HD / 32 - 1) / (HD / 32);
@@ -374,7 +383,36 @@ __global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __h
     }
 }
 
+template <int R>
+__global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                      AttPart1Kv* mz_out, const int* pos0p, const int* __restrict__ cells,
+                                                      const int* __restrict__ n_cells, int maxsel, LaneRows lr, int T) {
+    attn_part_1kv_body<R>(qg, kc, vc, g, acc_out, mz_out, pos0p, cells, n_cells, maxsel, lr, T);
+}
+
+template <int R>
+__global__ void __launch_bounds__(HD) k_attn_part_1kv_pdl(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                          AttPart1Kv* mz_out, const int* pos0p, const int* cells,
+                                                          const int* n_cells, int maxsel, LaneRows lr, int T) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(qg);
+    fnx_pdl::pdl_barrier_ptr(kc);
+    fnx_pdl::pdl_barrier_ptr(vc);
+    fnx_pdl::pdl_barrier_ptr(pos0p);
+    fnx_pdl::pdl_barrier_ptr(cells);
+    fnx_pdl::pdl_barrier_ptr(n_cells);
+    attn_part_1kv_body<R>(qg, kc, vc, g, acc_out, mz_out, pos0p, cells, n_cells, maxsel, lr, T);
+    fnx_pdl::pdl_trigger();
+}
+
+template <bool PDL>
 __global__ void __launch_bounds__(HD) k_attn_local_gate_1kv(const float* acc_in, const AttPart1Kv* mz_in, const float* qg, float* out) {
+    if constexpr (PDL) {
+        fnx_pdl::pdl_wait();
+        fnx_pdl::pdl_barrier_ptr(acc_in);
+        fnx_pdl::pdl_barrier_ptr(mz_in);
+        fnx_pdl::pdl_barrier_ptr(qg);
+    }
     const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const size_t base = ((size_t) t * ATT_OWN_1KV + hl) * ATT_SPLITS_1KV;
     float mx = -INFINITY;
@@ -390,13 +428,14 @@ __global__ void __launch_bounds__(HD) k_attn_local_gate_1kv(const float* acc_in,
         acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
     }
     out[((size_t) t * ATT_OWN_1KV + hl) * HD + i] = (acc / z) * e1kv_sigm(qg[((size_t) t * ATT_OWN_1KV + hl) * 2 * HD + HD + i]);
+    if constexpr (PDL) fnx_pdl::pdl_trigger();
 }
 #endif
 
 void attn_prep_append_1kv(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                           const KvPages& g, int T, const int* pos0, float eps, Rope base, void* st) {
 #if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
-    k_attn_prep_append_1kv<<<dim3(ATT_OWN_1KV + 2, T), HD, 0, (cudaStream_t) st>>>(
+    k_attn_prep_append_1kv<false><<<dim3(ATT_OWN_1KV + 2, T), HD, 0, (cudaStream_t) st>>>(
         qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0, eps, base);
     ck(cudaGetLastError(), "attn_prep_append_1kv");
 #else
@@ -434,7 +473,7 @@ void attn_finish_1kv(const float* qg, float* out, int T, float* scratch, void* s
 #if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     const int att_rows = attn_rows();
     AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
-    k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, (cudaStream_t) st>>>(scratch, mz, qg, out);
+    k_attn_local_gate_1kv<false><<<dim3(ATT_OWN_1KV, T), HD, 0, (cudaStream_t) st>>>(scratch, mz, qg, out);
     ck(cudaGetLastError(), "attn_finish_1kv");
 #else
     (void) qg; (void) out; (void) T; (void) scratch; (void) st;
@@ -456,14 +495,14 @@ void attn_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const
         if (mr_on && T >= 2) {
             k_attn_part_1kv<ATT_R_1KV><<<dim3(ATT_SPLITS_1KV, (T + ATT_R_1KV - 1) / ATT_R_1KV), HD, 0, s>>>(
                 qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{}, T);
-            k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
+            k_attn_local_gate_1kv<false><<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
             ck(cudaGetLastError(), "attn_1kv");
             return;
         }
     }
     k_attn_part_1kv<1><<<dim3(ATT_SPLITS_1KV, T), HD, 0, s>>>(
         qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{}, T);
-    k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
+    k_attn_local_gate_1kv<false><<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
     ck(cudaGetLastError(), "attn_1kv");
 #else
     (void) qg; (void) kc16; (void) vc16; (void) g; (void) out; (void) pos0; (void) T; (void) scratch; (void) st; (void) cells; (void) n_cells;
@@ -1313,6 +1352,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 }
 
 void Engine::clear_rings() {
+    split_while_t1_stop(this);
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1331,6 +1371,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
+    split_p2p_argmax_clear(this);
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
     std::fprintf(stderr, "slenderengine: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
     tag_max_ = 1;
@@ -1553,6 +1594,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
         free_pages_.pop_back();
     }
     if (L.pages.size() == had) return;
+    split_while_t1_stop(this);
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         ck(cudaMemcpy(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice),
@@ -1700,7 +1742,12 @@ int Engine::add_lane() {
 
 // the token rows into each of the HC streams, and the PLE rows
 void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    static const bool need_mapped_in = env_int("FNX_WHILE_T1", 0) != 0;
+    if (!h_.ple) h_.ple = need_mapped_in ? hxalloc<float>((size_t) MAXT * N) : halloc<float>((size_t) MAXT * N);
+#else
     if (!h_.ple) h_.ple = halloc<float>((size_t) MAXT * N);
+#endif
     std::vector<float> emb((size_t) k * N);
     embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
     for (int j = 0; j < k; ++j)
@@ -1713,6 +1760,7 @@ void Engine::rows_upload(CardBuf& b, int T) {
 }
 
 void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
+    if (!split_in_verify_t1()) split_while_t1_stop(this);
     std::memset(ple, 0, (size_t) T * N * sizeof(float));
     static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     const Tensor& pt = *m_.ple_table;
@@ -2322,6 +2370,16 @@ void Engine::enqueue(int T, bool dumps) {
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
+    if (!dumps && split_capturing_ingest_mode() == 1) {
+        each([&](int c, CardBuf& b, const CardW&) {
+            split_emit_unpack_ingest(this, b, c, T);
+        });
+    } else if (!dumps && split_capturing_ingest_mode() == 2) {
+        const SplitMappedCapturePtrs& mp = split_mapped_capture_ptrs();
+        each([&](int, CardBuf& b, const CardW&) {
+            split_emit_mapped_ingest(b, mp.R0, mp.ple, mp.ctl, T);
+        });
+    }
     int rec_idx = 0;
     for (int l = 0; l < NL; ++l) {
         const bool pending = l > 0;
@@ -2423,8 +2481,11 @@ void Engine::enqueue(int T, bool dumps) {
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
 #if !FNX_HIP && !FNX_27B
-        if (head_screen_on_ && T <= 8 && !dumps) {
+        if (head_screen_on_ && T <= 8 && !dumps && split_capturing_ingest_mode() != 2) {
             // Head runs via decoupled per-(mode, T) CUDA graph (zero 40-layer recapture on greedy<->sampled switch).
+        } else if (head_screen_on_ && T <= 8 && !dumps) {
+            split_wht_launch_card(this, c, static_cast<const SplitWhtHead*>(w.head_wht),
+                                  w.out.s.q, w.out.s.d, b.xq, T, b.best_v, b.best_i, b.ring.err, b.st);
         } else
 #endif
         {
@@ -2435,6 +2496,9 @@ void Engine::enqueue(int T, bool dumps) {
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });
+    if (!dumps && split_capturing_p2p_argmax()) {
+        split_emit_p2p_argmax(this, cb_, T, false);
+    }
     dd("result_norm", -1, cb_[0]->mixed, N);
 }
 
@@ -2590,6 +2654,9 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });
+    if (split_capturing_p2p_argmax()) {
+        split_emit_p2p_argmax(this, cb_, T, false);
+    }
 }
 
 // enqueue_batch()'s layers for a window of several rows a lane (verify_rows): the shared work over all rows as there;
@@ -2761,6 +2828,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });
+    if (split_capturing_p2p_argmax()) {
+        split_emit_p2p_argmax(this, cb_, T, false);
+    }
 }
 
 }  // namespace fnx
@@ -2780,8 +2850,10 @@ struct Df2BcastPeers {
 };
 
 __global__ void __launch_bounds__(256)
-k_df2_shard_bcast_doorbell(const uint8_t* __restrict__ src_xq, int nbytes, Df2BcastPeers peers,
+k_df2_shard_bcast_doorbell(const uint8_t* src_xq, int nbytes, Df2BcastPeers peers,
                            unsigned* __restrict__ seq0) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(src_xq);
     const int tid = threadIdx.x;
     const int n16 = nbytes >> 4;
     const uint4* src4 = reinterpret_cast<const uint4*>(src_xq);
@@ -2796,40 +2868,48 @@ k_df2_shard_bcast_doorbell(const uint8_t* __restrict__ src_xq, int nbytes, Df2Bc
     }
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
         const unsigned s = *seq0 + 1u;
         *seq0 = s;
+        // Single system-scope acquire-release fence followed by relaxed doorbells to all peers in flight.
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
 #pragma unroll
         for (int c = 1; c < NCARD; ++c) {
-            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(peers.flag[c]), "r"(s) : "memory");
+            asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(peers.flag[c]), "r"(s) : "memory");
         }
     }
+    fnx_pdl::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(32)
 k_df2_shard_wait_go(const unsigned* __restrict__ go_flag, unsigned* __restrict__ seq_r, unsigned* __restrict__ err) {
-    if (threadIdx.x != 0) return;
-    const unsigned expect = *seq_r + 1u;
-    *seq_r = expect;
-    const long long t0 = clock64();
-    for (;;) {
-        unsigned v;
-        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(go_flag) : "memory");
-        if ((int) (v - expect) >= 0) break;
+    if (threadIdx.x == 0) {
+        const unsigned expect = *seq_r + 1u;
+        *seq_r = expect;
+        const long long t0 = clock64();
+        int spin = 0;
+        for (;;) {
+            unsigned v;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(go_flag) : "memory");
+            if ((int) (v - expect) >= 0) break;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(32);
+            if (++spin >= 64) __nanosleep(32);
 #endif
-        if (clock64() - t0 > 4000000000LL) {
-            if (err) atomicOr(err, 1u);
-            break;
+            if (clock64() - t0 > 4000000000LL) {
+                if (err) atomicOr(err, 1u);
+                break;
+            }
         }
     }
+    fnx_pdl::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128)
-k_df2_shard_push_res(const float* __restrict__ local_val, const int32_t* __restrict__ local_tok, int count,
+k_df2_shard_push_res(const float* local_val, const int32_t* local_tok, int count,
                      float* __restrict__ dst_val, int32_t* __restrict__ dst_tok,
                      unsigned* __restrict__ done_flag, const unsigned* __restrict__ seq_r) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(local_val);
+    fnx_pdl::pdl_barrier_ptr(local_tok);
     const int tid = threadIdx.x;
     for (int i = tid; i < count; i += 128) {
         dst_val[i] = local_val[i];
@@ -2837,23 +2917,28 @@ k_df2_shard_push_res(const float* __restrict__ local_val, const int32_t* __restr
     }
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
         const unsigned s = *seq_r;
-        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(done_flag), "r"(s) : "memory");
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(done_flag), "r"(s) : "memory");
     }
 }
 
-__global__ void __launch_bounds__(128)
-k_df2_shard_wait_merge(const float* __restrict__ cand_val, const int32_t* __restrict__ cand_tok,
+// 1-CTA wait-and-merge across all columns: thread 0 polls done_flags ONCE (hotspin=64 before nanosleep),
+// eliminating redundant cross-CTA PCIe polling; warps then merge up to 8 columns simultaneously in parallel.
+__global__ void __launch_bounds__(512)
+k_df2_shard_wait_merge(const float* cand_val, const int32_t* cand_tok,
                        const unsigned* __restrict__ done_flags, const unsigned* __restrict__ seq0,
-                       int topk, float* __restrict__ out_val, int32_t* __restrict__ out_tok,
+                       int ncols, int topk, float* __restrict__ out_val, int32_t* __restrict__ out_tok,
                        unsigned* __restrict__ err) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(cand_val);
+    fnx_pdl::pdl_barrier_ptr(cand_tok);
     const int tid = threadIdx.x;
-    const int col = (int) blockIdx.x;
     if (tid == 0) {
         const unsigned expect = *seq0;
         const long long t0 = clock64();
         unsigned pending = ((1u << NCARD) - 1u) & ~1u;
+        int spin = 0;
         while (pending) {
 #pragma unroll
             for (int c = 1; c < NCARD; ++c) {
@@ -2866,7 +2951,7 @@ k_df2_shard_wait_merge(const float* __restrict__ cand_val, const int32_t* __rest
             }
             if (!pending) break;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            __nanosleep(32);
+            if (++spin >= 64) __nanosleep(32);
 #endif
             if (clock64() - t0 > 4000000000LL) {
                 if (err) atomicOr(err, 1u);
@@ -2877,30 +2962,39 @@ k_df2_shard_wait_merge(const float* __restrict__ cand_val, const int32_t* __rest
     __syncthreads();
 
     constexpr int kMaxTotal = NCARD * DF2_SHARD_TOPK;
-    __shared__ float sv[kMaxTotal];
-    __shared__ int32_t st[kMaxTotal];
+    constexpr int kSlotCols = 8;
+    __shared__ float sv[kSlotCols][kMaxTotal];
+    __shared__ int32_t st[kSlotCols][kMaxTotal];
     const int total = NCARD * topk;
-    if (tid < total) {
-        const int c = tid / topk;
-        const int j = tid % topk;
-        const size_t idx = (size_t) c * DF2_SHARD_CARD_STRIDE + (size_t) col * (size_t) topk + (size_t) j;
-        sv[tid] = (c == 0) ? cand_val[idx] : __ldcv(cand_val + idx);
-        st[tid] = (c == 0) ? cand_tok[idx] : __ldcv(cand_tok + idx);
-    }
-    __syncthreads();
+    const int sub_col = tid >> 6;
+    const int sub_tid = tid & 63;
+    const int nslots = (int) (blockDim.x >> 6);
 
-    if (tid < total) {
-        const float v = sv[tid];
-        const int32_t tok = st[tid];
-        int rank = 0;
-        for (int j = 0; j < total; ++j) {
-            rank += (sv[j] > v || (sv[j] == v && st[j] < tok)) ? 1 : 0;
+    for (int col0 = 0; col0 < ncols; col0 += nslots) {
+        const int col = col0 + sub_col;
+        if (col < ncols && sub_tid < total) {
+            const int c = sub_tid / topk;
+            const int j = sub_tid % topk;
+            const size_t idx = (size_t) c * DF2_SHARD_CARD_STRIDE + (size_t) col * (size_t) topk + (size_t) j;
+            sv[sub_col][sub_tid] = (c == 0) ? cand_val[idx] : __ldcv(cand_val + idx);
+            st[sub_col][sub_tid] = (c == 0) ? cand_tok[idx] : __ldcv(cand_tok + idx);
         }
-        if (rank < topk) {
-            out_val[(size_t) col * (size_t) topk + rank] = v;
-            out_tok[(size_t) col * (size_t) topk + rank] = tok;
+        __syncthreads();
+        if (col < ncols && sub_tid < total) {
+            const float v = sv[sub_col][sub_tid];
+            const int32_t tok = st[sub_col][sub_tid];
+            int rank = 0;
+            for (int j = 0; j < total; ++j) {
+                rank += (sv[sub_col][j] > v || (sv[sub_col][j] == v && st[sub_col][j] < tok)) ? 1 : 0;
+            }
+            if (rank < topk) {
+                out_val[(size_t) col * (size_t) topk + rank] = v;
+                out_tok[(size_t) col * (size_t) topk + rank] = tok;
+            }
         }
+        __syncthreads();
     }
+    fnx_pdl::pdl_trigger();
 }
 
 struct Df2ShardState {
@@ -3029,6 +3123,7 @@ void Engine::df2_attach(df2::Bridge& br) {
                 if (st->done_flag) strata::kernels::strata_cuda_peer_free(st->done_flag);
                 for (int c = 1; c < NCARD; ++c) {
                     cudaSetDevice(st->devs[c]);
+                    if (st->st[c]) cudaStreamSynchronize(st->st[c]);
                     if (st->graph[c]) cudaGraphExecDestroy(st->graph[c]);
                     if (st->st[c]) cudaStreamDestroy(st->st[c]);
                     if (st->xq_peer[c]) strata::kernels::strata_cuda_peer_free(st->xq_peer[c]);
@@ -3041,21 +3136,24 @@ void Engine::df2_attach(df2::Bridge& br) {
                 for (int c = 1; c < NCARD; ++c) {
                     ck(cudaSetDevice(st->devs[c]), "set");
                     if (st->graph[c]) {
+                        cudaStreamSynchronize(st->st[c]);
                         cudaGraphExecDestroy(st->graph[c]);
                         st->graph[c] = nullptr;
                     }
+                    const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
                     ck(cudaStreamBeginCapture(st->st[c], cudaStreamCaptureModeThreadLocal), "df2 remote capture begin");
                     k_df2_shard_wait_go<<<1, 32, 0, st->st[c]>>>(st->go_flag[c], st->seq_r[c], st->err[c]);
                     strata::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c], N,
                                                      st->n_rows[c], nc, DF2_SHARD_TOPK, st->k_cand, st->v0[c],
                                                      st->scr[c], st->local_val[c], st->local_tok[c], st->st[c]);
-                    k_df2_shard_push_res<<<1, 128, 0, st->st[c]>>>(
-                        st->local_val[c], st->local_tok[c], nc * DF2_SHARD_TOPK,
-                        st->cand_val + (size_t) c * DF2_SHARD_CARD_STRIDE,
-                        st->cand_tok + (size_t) c * DF2_SHARD_CARD_STRIDE,
-                        st->done_flag + (size_t) c * 32u, st->seq_r[c]);
+                    fnx_pdl::launch_pdl(k_df2_shard_push_res, dim3(1), dim3(128), 0, st->st[c],
+                                        st->local_val[c], st->local_tok[c], nc * DF2_SHARD_TOPK,
+                                        st->cand_val + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                                        st->cand_tok + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                                        st->done_flag + (size_t) c * 32u, st->seq_r[c]);
                     cudaGraph_t g = nullptr;
                     ck(cudaStreamEndCapture(st->st[c], &g), "df2 remote capture end");
+                    if (fnx_pdl::pdl_supported()) fnx_pdl::upgrade_and_count_pdl_edges(g);
                     ck(cudaGraphInstantiate(&st->graph[c], g, 0), "df2 remote instantiate");
                     cudaGraphDestroy(g);
                     cudaGraphUpload(st->graph[c], st->st[c]);
@@ -3067,6 +3165,7 @@ void Engine::df2_attach(df2::Bridge& br) {
             ensure_remote_graphs((std::max)(1, (std::min)(br.max_drafts(), df2::kDrafts)));
 
             df2::Bridge* br_ptr = &br;
+            Engine* eng_ptr = this;
             auto head_fn = [st](const void* x_q8_1, int ncols, int topk, float* out_val, int32_t* out_tok, void* stream) {
                 cudaStream_t cs = static_cast<cudaStream_t>(stream);
                 Df2BcastPeers peers{};
@@ -3075,32 +3174,29 @@ void Engine::df2_attach(df2::Bridge& br) {
                     peers.flag[c] = st->go_flag[c];
                 }
                 const int nbytes = (int) ((size_t) ncols * q8_1_bytes(N));
-                k_df2_shard_bcast_doorbell<<<1, 256, 0, cs>>>(static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0);
+                fnx_pdl::launch_pdl(k_df2_shard_bcast_doorbell, dim3(1), dim3(256), 0, cs,
+                                    static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0);
                 strata::kernels::q8s_screen_topk(st->screen[0], st->wq_s[0], st->wd_s[0], x_q8_1, N, st->n_rows[0],
                                                  ncols, topk, st->k_cand, st->v0[0], st->scr[0],
                                                  st->cand_val, st->cand_tok, cs);
-                k_df2_shard_wait_merge<<<(unsigned) ncols, 128, 0, cs>>>(
-                    st->cand_val, st->cand_tok, st->done_flag, st->seq0, topk, out_val, out_tok, st->err[0]);
+                const unsigned merge_threads = (unsigned) ((std::min)(ncols, 8) * 64);
+                fnx_pdl::launch_pdl(k_df2_shard_wait_merge, dim3(1), dim3(merge_threads), 0, cs,
+                                    st->cand_val, st->cand_tok, st->done_flag, st->seq0, ncols, topk, out_val, out_tok, st->err[0]);
             };
-            auto pre_launch = [st, br_ptr, ensure_remote_graphs]() {
+            auto pre_launch = [st, br_ptr, eng_ptr, ensure_remote_graphs]() {
                 const int nc = (std::max)(1, (std::min)(br_ptr->max_drafts(), df2::kDrafts));
                 ensure_remote_graphs(nc);
-                for (int c = 1; c < NCARD; ++c) {
-                    ck(cudaSetDevice(st->devs[c]), "set");
+                eng_ptr->on_cards([&](int c) {
+                    if (c == 0) return;
                     ck(cudaGraphLaunch(st->graph[c], st->st[c]), "df2 remote launch");
 #if defined(_WIN32)
                     (void) cudaStreamQuery(st->st[c]);
 #endif
-                }
-                ck(cudaSetDevice(st->devs[0]), "set");
+                });
             };
-            auto post_finish = [st]() {
-                for (int c = 1; c < NCARD; ++c) {
-                    ck(cudaSetDevice(st->devs[c]), "set");
-                    ck(cudaStreamSynchronize(st->st[c]), "df2 remote sync");
-                }
-                ck(cudaSetDevice(st->devs[0]), "set");
-            };
+            // Card 0's k_df2_shard_wait_merge already synchronized with every remote card's done_flag
+            // (the final instruction of st->graph[c]); skip redundant blocking remote cudaStreamSynchronize.
+            auto post_finish = []() {};
             br.set_external_head(std::move(head_fn), std::move(pre_launch), std::move(post_finish));
             df2_shard_head_ = true;
             std::fprintf(stderr, "slenderengine: DFlash2 shared sharded Q8S 2-bit screen active across %d cards (K_cand=%d/card, ~%.0f MiB Card-0 VRAM saved)\n",
@@ -3224,6 +3320,11 @@ void Engine::mtp_enqueue(int T) {
         penalize_row(b.mtp_logits, mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, 1, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
     }
+    if (split_capturing_p2p_argmax()) {
+        int valid[NCARD];
+        for (int c = 0; c < NCARD; ++c) valid[c] = (mtp_->cards[c].dv1 > mtp_->cards[c].dv0) ? 1 : 0;
+        split_emit_p2p_argmax(this, cb_, 1, true, valid);
+    }
 }
 
 
@@ -3323,5 +3424,673 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             }
     }
 }
+
+// =================================================================================================================
+// MG02 Fast-Path Kernels & Per-Engine State (16B P2P Argmax Reduction, Mapped Pinned Ingest, CUDA WHILE T=1 Loop)
+// Strictly gated on CUDA P2P (FNX_CUDA_PEER && !FNX_HIP); zero impact on HIP, single-GPU, or non-P2P paths.
+// =================================================================================================================
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+namespace {
+
+struct alignas(16) P2pArgmaxRow {
+    float val;
+    int idx;
+    unsigned err;
+    unsigned pad;
+};
+
+__device__ __forceinline__ uint4 ld_cv_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+// Pure GPU L2/VRAM unpack from 1 contiguous H2D DMA (`d_pack = [emb(T*N) | ple(T*N) | ctl(2)]`):
+// 2.5x fewer PCIe H2D bytes (16 KB/row vs 40 KB/row), 1 DMA instead of 3, and ~0.4 us GPU L2 fan-out.
+__global__ void __launch_bounds__(256)
+k_unpack_ingest(const float* __restrict__ d_pack, float* __restrict__ d_R, float* __restrict__ d_ple,
+                int* __restrict__ d_ctl, int T) {
+    const int tid = threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    constexpr int N4 = N / 4;
+    if (blockIdx.x == 0) {
+        if (t == 0 && tid < 2) {
+            const int* ctl_src = reinterpret_cast<const int*>(d_pack + (size_t) 2 * T * N);
+            d_ctl[tid] = ctl_src[tid];
+        }
+        const float4* src = reinterpret_cast<const float4*>(d_pack + (size_t) t * N);
+        for (int i = tid; i < N4; i += 256) {
+            const float4 v = src[i];
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                reinterpret_cast<float4*>(d_R + (size_t) t * D + (size_t) c * N)[i] = v;
+            }
+        }
+    } else {
+        const float4* src = reinterpret_cast<const float4*>(d_pack + (size_t) (T + t) * N);
+        float4* dst = reinterpret_cast<float4*>(d_ple + (size_t) t * N);
+        for (int i = tid; i < N4; i += 256) {
+            dst[i] = src[i];
+        }
+    }
+    fnx_pdl::pdl_trigger();
+}
+
+// In-graph mapped pinned ingest (used ONLY inside persistent WHILE T=1 loop where no H2D DMA precedes iteration).
+__global__ void __launch_bounds__(256)
+k_mapped_ingest(const float* h_R0, const float* h_ple, const int* h_ctl,
+                float* __restrict__ d_R, float* __restrict__ d_ple, int* __restrict__ d_ctl, int T) {
+    const int tid = threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    constexpr int N4 = N / 4;
+    const int half = blockIdx.x & 1;
+    const int i0 = half * 256 + tid;
+    if (blockIdx.x < 2) {
+        if (t == 0 && blockIdx.x == 0 && tid < 2) {
+            unsigned v;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(h_ctl + tid) : "memory");
+            d_ctl[tid] = (int) v;
+        }
+        const uint4* src = reinterpret_cast<const uint4*>(h_R0 + (size_t) t * D);
+        for (int i = i0; i < N4; i += 512) {
+            const uint4 v = ld_cv_u4(src + i);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                uint4* dst = reinterpret_cast<uint4*>(d_R + (size_t) t * D + (size_t) c * N) + i;
+                *dst = v;
+            }
+        }
+    } else {
+        const uint4* src = reinterpret_cast<const uint4*>(h_ple + (size_t) t * N);
+        uint4* dst = reinterpret_cast<uint4*>(d_ple + (size_t) t * N);
+        for (int i = i0; i < N4; i += 512) {
+            dst[i] = ld_cv_u4(src + i);
+        }
+    }
+    fnx_pdl::pdl_trigger();
+}
+
+// Remote card c (1..NCARD-1) pushes 16B/row {val, idx, err, 0} to Card 0 peer VRAM + 1 fence + relaxed doorbell.
+__global__ void __launch_bounds__(32)
+k_p2p_argmax_push(const float* best_v, const int* best_i, const unsigned* err_dev, const unsigned* tagp,
+                  int T, int valid_card, P2pArgmaxRow* peer_rows, unsigned* peer_flags, int card) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(best_v);
+    fnx_pdl::pdl_barrier_ptr(best_i);
+    fnx_pdl::pdl_barrier_ptr(err_dev);
+    fnx_pdl::pdl_barrier_ptr(tagp);
+    const unsigned tag = *tagp;
+    const int set = (int) (tag & 1u);
+    const int t = threadIdx.x;
+    if (t < T) {
+        const float v = valid_card ? best_v[t] : -INFINITY;
+        const int id = valid_card ? best_i[t] : 0x7fffffff;
+        const unsigned er = (t == 0) ? *err_dev : 0u;
+        uint4* dst = reinterpret_cast<uint4*>(peer_rows + ((size_t) set * NCARD + (size_t) card) * MAXT + t);
+        const unsigned vx = __float_as_uint(v);
+        const unsigned vy = (unsigned) id;
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(dst), "r"(vx), "r"(vy), "r"(er), "r"(0u) : "memory");
+    }
+    __syncwarp();
+    if (t == 0) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        unsigned* flg = peer_flags + ((size_t) set * NCARD + (size_t) card) * 32u;
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(flg), "r"(tag) : "memory");
+    }
+}
+
+// Card 0 waits on remote doorbells (hotspin=64), performs deterministic argmax (`val >` else `id <`) + error OR,
+// and writes 1 cacheline `{err, seq, tok[0..T-1]}` to mapped pinned host RAM so host syncs ONLY Card 0.
+__global__ void __launch_bounds__(32)
+k_p2p_argmax_reduce(const float* best_v0, const int* best_i0, const unsigned* err0, const unsigned* tagp,
+                    int T, unsigned valid_mask, const P2pArgmaxRow* local_rows, const unsigned* local_flags,
+                    P2pArgmaxHostOut* host_out) {
+    fnx_pdl::pdl_wait();
+    fnx_pdl::pdl_barrier_ptr(best_v0);
+    fnx_pdl::pdl_barrier_ptr(best_i0);
+    fnx_pdl::pdl_barrier_ptr(err0);
+    fnx_pdl::pdl_barrier_ptr(tagp);
+    const unsigned tag = *tagp;
+    const int set = (int) (tag & 1u);
+    const int t = threadIdx.x;
+    unsigned timeout_err = 0u;
+    if (t == 0) {
+        unsigned pending = ((1u << NCARD) - 1u) & ~1u;
+        int spin = 0;
+        const long long t0 = clock64();
+        while (pending) {
+#pragma unroll
+            for (int c = 1; c < NCARD; ++c) {
+                if (pending & (1u << c)) {
+                    unsigned v;
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                                 : "=r"(v)
+                                 : "l"(local_flags + ((size_t) set * NCARD + (size_t) c) * 32u)
+                                 : "memory");
+                    if (v == tag) pending &= ~(1u << c);
+                }
+            }
+            if (!pending) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin >= 64) __nanosleep(32);
+#endif
+            if (clock64() - t0 > 4000000000LL) {
+                timeout_err = 1u;
+                break;
+            }
+        }
+    }
+    timeout_err = __shfl_sync(0xffffffffu, timeout_err, 0);
+    if (t < T) {
+        float bv = (valid_mask & 1u) ? best_v0[t] : -INFINITY;
+        int bi = (valid_mask & 1u) ? best_i0[t] : 0x7fffffff;
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) {
+            if (valid_mask & (1u << c)) {
+                const uint4* src = reinterpret_cast<const uint4*>(
+                    local_rows + ((size_t) set * NCARD + (size_t) c) * MAXT + t);
+                const uint4 v4 = ld_cv_u4(src);
+                const float vc = __uint_as_float(v4.x);
+                const int ic = (int) v4.y;
+                if (vc > bv || (vc == bv && ic < bi)) {
+                    bv = vc;
+                    bi = ic;
+                }
+            }
+        }
+        host_out->tok[t] = bi;
+    }
+    if (t == 0) {
+        unsigned err = *err0 | timeout_err;
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) {
+            const unsigned* ep = &local_rows[((size_t) set * NCARD + (size_t) c) * MAXT].err;
+            unsigned ec;
+            asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(ec) : "l"(ep) : "memory");
+            err |= ec;
+        }
+        host_out->err = err;
+    }
+    __syncwarp();
+    if (t == 0) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(&host_out->seq), "r"(tag) : "memory");
+    }
+    fnx_pdl::pdl_trigger();
+}
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+__global__ void __launch_bounds__(32)
+k_while_init(unsigned* d_seen) {
+    if (threadIdx.x == 0) *d_seen = 0u;
+}
+
+__global__ void __launch_bounds__(32)
+k_while_poll_next(const unsigned* h_go, unsigned* d_seen, cudaGraphConditionalHandle handle) {
+    if (threadIdx.x != 0) return;
+    const unsigned expect = *d_seen + 1u;
+    int spin = 0;
+    for (;;) {
+        unsigned v;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(h_go) : "memory");
+        if ((int) (v - expect) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if (++spin >= 128) __nanosleep(32);
+#endif
+    }
+    unsigned cmd;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cmd) : "l"(h_go + 1) : "memory");
+    *d_seen = expect;
+    if (cmd != 1u) {
+        cudaGraphSetConditional(handle, 0u);
+    }
+}
+#endif
+
+struct EngineFastState {
+    int devs[NCARD] = {};
+    cudaStream_t streams[NCARD] = {};
+    P2pArgmaxRow* peer_rows = nullptr;
+    unsigned* peer_flags = nullptr;
+    P2pArgmaxHostOut* host_out = nullptr;
+    bool peer_ok = false;
+
+    // 1-DMA contiguous packed H2D ingest ([emb(T*N) | ple(T*N) | ctl(2)])
+    float* h_in_pack = nullptr;
+    float* d_in_pack[NCARD] = {};
+    bool mtp_pen_dirty = false;
+
+    // Persistent CUDA WHILE T=1 loop state
+    unsigned* h_while_go = nullptr;  // [0]=seq, [1]=cmd (1=RUN, 0=STOP)
+    unsigned* d_while_seen[NCARD] = {};
+    cudaGraphExec_t while_exec[NCARD] = {};
+    std::vector<int> while_key;
+    bool while_active = false;
+    unsigned while_seq = 0;
+};
+
+std::mutex g_fast_mu;
+std::unordered_map<const Engine*, std::shared_ptr<EngineFastState>> g_fast_map;
+std::atomic<int> g_while_active_n{0};
+
+inline std::shared_ptr<EngineFastState> fast_find(const Engine* eng) {
+    std::lock_guard<std::mutex> lk(g_fast_mu);
+    auto it = g_fast_map.find(eng);
+    return it == g_fast_map.end() ? nullptr : it->second;
+}
+
+}  // namespace
+
+bool split_p2p_argmax_on(const Engine*, const std::vector<CardBuf*>& cb) {
+    static const bool env_on = env_int("FNX_P2P_ARGMAX", 1) != 0;
+    return env_on && !cb.empty() && cb[0]->ring.peer;
+}
+
+bool split_pack_ingest_on(const Engine* eng, const std::vector<CardBuf*>& cb) {
+    static const bool env_on = env_int("FNX_PACK_INGEST", 1) != 0;
+    return env_on && split_p2p_argmax_on(eng, cb);
+}
+
+bool split_while_t1_on(const Engine* eng, const std::vector<CardBuf*>& cb, bool has_df2) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    // Opt-in for pure uninterrupted raw T=1 verify bursts (when --mtp draft() is active after every verify,
+    // keeping a persistent WHILE graph running would stop/sync/restart on every token).
+    static const bool env_on = env_int("FNX_WHILE_T1", 0) != 0;
+    return env_on && !has_df2 && split_p2p_argmax_on(eng, cb);
+#else
+    (void) eng; (void) cb; (void) has_df2;
+    return false;
+#endif
+}
+
+P2pArgmaxHostOut* split_fast_ensure(const Engine* eng, const std::vector<CardBuf*>& cb) {
+    if (!split_p2p_argmax_on(eng, cb)) return nullptr;
+    std::lock_guard<std::mutex> lk(g_fast_mu);
+    auto it = g_fast_map.find(eng);
+    if (it != g_fast_map.end()) return it->second->peer_ok ? it->second->host_out : nullptr;
+
+    auto st = std::make_shared<EngineFastState>();
+    for (int c = 0; c < NCARD; ++c) {
+        st->devs[c] = cb[(size_t) c]->dev;
+        st->streams[c] = cb[(size_t) c]->st;
+    }
+    ck(cudaSetDevice(st->devs[0]), "set");
+    const size_t rows_bytes = (size_t) 2 * NCARD * MAXT * sizeof(P2pArgmaxRow);
+    const size_t flags_bytes = (size_t) 2 * NCARD * 32u * sizeof(unsigned);
+    st->peer_rows = (P2pArgmaxRow*) strata::kernels::strata_cuda_peer_alloc(rows_bytes);
+    st->peer_flags = (unsigned*) strata::kernels::strata_cuda_peer_alloc(flags_bytes);
+    if (st->peer_rows && st->peer_flags) {
+        ck(cudaMemset(st->peer_rows, 0, rows_bytes), "p2p argmax rows zero");
+        ck(cudaMemset(st->peer_flags, 0, flags_bytes), "p2p argmax flags zero");
+        void* hp = nullptr;
+        ck(cudaHostAlloc(&hp, sizeof(P2pArgmaxHostOut), cudaHostAllocPortable | cudaHostAllocMapped), "p2p argmax host out");
+        std::memset(hp, 0, sizeof(P2pArgmaxHostOut));
+        st->host_out = static_cast<P2pArgmaxHostOut*>(hp);
+        void* wp = nullptr;
+        ck(cudaHostAlloc(&wp, 4 * sizeof(unsigned), cudaHostAllocPortable | cudaHostAllocMapped), "while go buf");
+        std::memset(wp, 0, 4 * sizeof(unsigned));
+        st->h_while_go = static_cast<unsigned*>(wp);
+        const size_t pack_bytes = ((size_t) 2 * MAXT * N + 4u) * sizeof(float);
+        void* pp = nullptr;
+        ck(cudaHostAlloc(&pp, pack_bytes, cudaHostAllocPortable), "pack ingest host buf");
+        std::memset(pp, 0, pack_bytes);
+        st->h_in_pack = static_cast<float*>(pp);
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(st->devs[c]), "set");
+            ck(cudaMalloc(&st->d_while_seen[c], sizeof(unsigned)), "while seen");
+            ck(cudaMemset(st->d_while_seen[c], 0, sizeof(unsigned)), "while seen zero");
+            ck(cudaMalloc(&st->d_in_pack[c], pack_bytes), "pack ingest dev buf");
+        }
+        ck(cudaSetDevice(st->devs[0]), "set");
+        st->peer_ok = true;
+    } else {
+        if (st->peer_rows) { strata::kernels::strata_cuda_peer_free(st->peer_rows); st->peer_rows = nullptr; }
+        if (st->peer_flags) { strata::kernels::strata_cuda_peer_free(st->peer_flags); st->peer_flags = nullptr; }
+        st->peer_ok = false;
+    }
+    g_fast_map[eng] = st;
+    return st->peer_ok ? st->host_out : nullptr;
+}
+
+void split_pack_ingest_prepare(const Engine* eng, const float* h_R0, const float* h_ple, const int* h_ctl, int T) {
+    auto st = fast_find(eng);
+    if (!st || !st->h_in_pack) return;
+    float* dst = st->h_in_pack;
+    for (int t = 0; t < T; ++t) {
+        std::memcpy(dst + (size_t) t * N, h_R0 + (size_t) t * D, (size_t) N * sizeof(float));
+    }
+    std::memcpy(dst + (size_t) T * N, h_ple, (size_t) T * N * sizeof(float));
+    std::memcpy(dst + (size_t) 2 * T * N, h_ctl, 2 * sizeof(int));
+}
+
+void split_pack_ingest_upload(const Engine* eng, CardBuf& b, int c, int T) {
+    auto st = fast_find(eng);
+    if (!st || !st->h_in_pack || !st->d_in_pack[c]) return;
+    const size_t bytes = ((size_t) 2 * T * N + 2u) * sizeof(float);
+    ck(cudaMemcpyAsync(st->d_in_pack[c], st->h_in_pack, bytes, cudaMemcpyHostToDevice, b.st), "pack ingest H2D");
+}
+
+void split_emit_unpack_ingest(const Engine* eng, CardBuf& b, int c, int T) {
+    auto st = fast_find(eng);
+    if (!st || !st->d_in_pack[c]) return;
+    k_unpack_ingest<<<dim3(2, T), 256, 0, b.st>>>(st->d_in_pack[c], b.R, b.ple_emb, b.ctl, T);
+    ck(cudaGetLastError(), "k_unpack_ingest");
+}
+
+void split_emit_mapped_ingest(CardBuf& b, const float* h_R0, const float* h_ple, const int* h_ctl, int T) {
+    k_mapped_ingest<<<dim3(4, T), 256, 0, b.st>>>(h_R0, h_ple, h_ctl, b.R, b.ple_emb, b.ctl, T);
+    ck(cudaGetLastError(), "k_mapped_ingest");
+}
+
+void split_host_wait_p2p_argmax(const Engine*, const std::vector<CardBuf*>& cb,
+                                P2pArgmaxHostOut* p2p_out, unsigned tag) {
+    static const bool spin_on = env_int("FNX_HOST_SPIN", 1) != 0;
+    if (!spin_on || !p2p_out) {
+        ck(cudaSetDevice(cb[0]->dev), "set");
+        ck(cudaStreamSynchronize(cb[0]->st), "p2p argmax sync");
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return;
+    }
+    volatile const unsigned* seq_ptr = &p2p_out->seq;
+    int spins = 0;
+    while (*seq_ptr != tag) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+        if ((++spins & 0x3ffff) == 0) {
+            ck(cudaSetDevice(cb[0]->dev), "set");
+            const cudaError_t q = cudaStreamQuery(cb[0]->st);
+            if (q != cudaErrorNotReady) {
+                if (*seq_ptr == tag) break;
+                if (q != cudaSuccess) ck(q, "p2p argmax stream error");
+                break;
+            }
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+bool split_mtp_pen_need_upload(const Engine* eng, bool has_pen) {
+    auto st = fast_find(eng);
+    if (!st) return true;
+    if (has_pen) {
+        st->mtp_pen_dirty = true;
+        return true;
+    }
+    if (st->mtp_pen_dirty) {
+        st->mtp_pen_dirty = false;
+        return true;  // upload one zero header to reset b.mtp_pen[0]=0
+    }
+    return false;
+}
+
+void split_emit_p2p_argmax(const Engine* eng, const std::vector<CardBuf*>& cb, int T, bool is_draft,
+                           const int* valid_cards) {
+    if (!split_fast_ensure(eng, cb)) return;
+    auto st = fast_find(eng);
+    if (!st || !st->peer_ok) return;
+    unsigned valid_mask = 0u;
+    for (int c = 0; c < NCARD; ++c) {
+        if (!valid_cards || valid_cards[c]) valid_mask |= (1u << c);
+    }
+    for (int c = 1; c < NCARD; ++c) {
+        CardBuf& b = *cb[(size_t) c];
+        ck(cudaSetDevice(b.dev), "set");
+        const float* bv = is_draft ? b.mtp_bv : b.best_v;
+        const int* bi = is_draft ? b.mtp_bi : b.best_i;
+        const unsigned* tagp = reinterpret_cast<const unsigned*>((is_draft ? b.mtp_ctl : b.ctl) + 1);
+        const int vflag = (valid_mask & (1u << c)) ? 1 : 0;
+        fnx_pdl::launch_pdl(k_p2p_argmax_push, dim3(1), dim3(32), 0, b.st,
+                            bv, bi, err_word(b), tagp, T, vflag, st->peer_rows, st->peer_flags, c);
+        ck(cudaGetLastError(), "k_p2p_argmax_push");
+    }
+    {
+        CardBuf& b0 = *cb[0];
+        ck(cudaSetDevice(b0.dev), "set");
+        const float* bv0 = is_draft ? b0.mtp_bv : b0.best_v;
+        const int* bi0 = is_draft ? b0.mtp_bi : b0.best_i;
+        const unsigned* tagp0 = reinterpret_cast<const unsigned*>((is_draft ? b0.mtp_ctl : b0.ctl) + 1);
+        fnx_pdl::launch_pdl(k_p2p_argmax_reduce, dim3(1), dim3(32), 0, b0.st,
+                            bv0, bi0, err_word(b0), tagp0, T, valid_mask, st->peer_rows, st->peer_flags, st->host_out);
+        ck(cudaGetLastError(), "k_p2p_argmax_reduce");
+    }
+}
+
+void split_p2p_argmax_clear(const Engine* eng) {
+    auto st = fast_find(eng);
+    if (!st || !st->peer_ok) return;
+    ck(cudaSetDevice(st->devs[0]), "set");
+    ck(cudaMemset(st->peer_flags, 0, (size_t) 2 * NCARD * 32u * sizeof(unsigned)), "p2p argmax flags clear");
+    st->host_out->seq = 0u;
+    st->host_out->err = 0u;
+}
+
+void split_while_t1_stop(const Engine* eng) {
+    if (g_while_active_n.load(std::memory_order_relaxed) == 0) return;
+    auto st = fast_find(eng);
+    if (!st || !st->while_active) return;
+    st->h_while_go[1] = 0u;  // CMD_STOP
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    st->h_while_go[0] = ++st->while_seq;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int c = 0; c < NCARD; ++c) {
+        cudaSetDevice(st->devs[c]);
+        cudaStreamSynchronize(st->streams[c]);
+    }
+    cudaSetDevice(st->devs[0]);
+    st->while_active = false;
+    g_while_active_n.fetch_sub(1, std::memory_order_relaxed);
+}
+
+bool split_while_t1_run(const Engine* eng, const std::vector<CardBuf*>& cb,
+                        const std::vector<int>& key, unsigned tag,
+                        const float* h_R0, const float* h_ple, const int* h_ctl,
+                        const std::function<void(const std::function<void(int)>&)>& on_cards_fn,
+                        const std::function<void(int)>& enqueue_t1_body_fn,
+                        int& out_tok, unsigned& out_err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (!split_fast_ensure(eng, cb)) return false;
+    auto st = fast_find(eng);
+    if (!st || !st->peer_ok) return false;
+
+    if (st->while_active && st->while_key == key) {
+        // Persistent WHILE already running on all cards: wake in <0.5 us with ZERO cudaGraphLaunch!
+        st->h_while_go[1] = 1u;  // CMD_NEXT
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        st->h_while_go[0] = ++st->while_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    } else {
+        if (st->while_active) split_while_t1_stop(eng);
+        if (!st->while_exec[0] || st->while_key != key) {
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(st->devs[c]), "set");
+                if (st->while_exec[c]) {
+                    ck(cudaStreamSynchronize(st->streams[c]), "while destroy sync");
+                    ck(cudaGraphExecDestroy(st->while_exec[c]), "while destroy");
+                    st->while_exec[c] = nullptr;
+                }
+            }
+            cudaGraph_t outer_g[NCARD] = {};
+            cudaGraph_t body_g[NCARD] = {};
+            cudaGraphConditionalHandle handles[NCARD] = {};
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(st->devs[c]), "set");
+                ck(cudaGraphCreate(&outer_g[c], 0), "while graph create");
+                ck(cudaGraphConditionalHandleCreate(&handles[c], outer_g[c], 1u, cudaGraphCondAssignDefault),
+                   "while handle create");
+                cudaKernelNodeParams kp{};
+                kp.func = (void*) k_while_init;
+                kp.gridDim = dim3(1);
+                kp.blockDim = dim3(32);
+                void* kargs[1] = {&st->d_while_seen[c]};
+                kp.kernelParams = kargs;
+                cudaGraphNode_t init_node = nullptr;
+                ck(cudaGraphAddKernelNode(&init_node, outer_g[c], nullptr, 0, &kp), "while init node");
+
+                cudaGraphNodeParams np{};
+                np.type = cudaGraphNodeTypeConditional;
+                np.conditional.handle = handles[c];
+                np.conditional.type = cudaGraphCondTypeWhile;
+                np.conditional.size = 1;
+                cudaGraphNode_t cond_node = nullptr;
+                ck(cudaGraphAddNode(&cond_node, outer_g[c], &init_node, nullptr, 1, &np), "while cond node");
+                body_g[c] = np.conditional.phGraph_out[0];
+                ck(cudaStreamBeginCaptureToGraph(st->streams[c], body_g[c], nullptr, nullptr, 0,
+                                                 cudaStreamCaptureModeRelaxed),
+                   "while capture begin");
+            }
+            {
+                const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
+                split_capturing_ingest_mode() = 2;
+                split_mapped_capture_ptrs() = {h_R0, h_ple, h_ctl};
+                split_capturing_p2p_argmax() = true;
+                try {
+                    enqueue_t1_body_fn(1);
+                } catch (...) {
+                    split_capturing_ingest_mode() = 0;
+                    split_capturing_p2p_argmax() = false;
+                    for (int c = 0; c < NCARD; ++c) {
+                        cudaSetDevice(st->devs[c]);
+                        cudaGraph_t dummy = nullptr;
+                        cudaStreamEndCapture(st->streams[c], &dummy);
+                        if (outer_g[c]) cudaGraphDestroy(outer_g[c]);
+                    }
+                    throw;
+                }
+                split_capturing_ingest_mode() = 0;
+                split_capturing_p2p_argmax() = false;
+            }
+            size_t prog_edges = 0, total_edges = 0, upg_edges = 0;
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(st->devs[c]), "set");
+                k_while_poll_next<<<1, 32, 0, st->streams[c]>>>(st->h_while_go, st->d_while_seen[c], handles[c]);
+                ck(cudaGetLastError(), "k_while_poll_next");
+                cudaGraph_t cap_out = nullptr;
+                ck(cudaStreamEndCapture(st->streams[c], &cap_out), "while capture end");
+                if (fnx_pdl::pdl_supported()) {
+                    size_t tot = 0, upg = 0;
+                    const size_t pe = fnx_pdl::upgrade_and_count_pdl_edges(body_g[c], &tot, &upg);
+                    if (c == 0) { prog_edges = pe; total_edges = tot; upg_edges = upg; }
+                }
+                ck(cudaGraphInstantiate(&st->while_exec[c], outer_g[c], 0), "while instantiate");
+                ck(cudaGraphUpload(st->while_exec[c], st->streams[c]), "while upload");
+                ck(cudaGraphDestroy(outer_g[c]), "while graph destroy");
+            }
+            static std::atomic<bool> logged_while{false};
+            if (env_flag("FNX_TIMING") && !logged_while.exchange(true)) {
+                std::fprintf(stderr, "slenderengine: MG02 WHILE T=1 graph ready (PDL edges=%zu/%zu, LaunchCompletion=%zu)\n",
+                             prog_edges, total_edges, upg_edges);
+            }
+            st->while_key = key;
+        }
+        st->h_while_go[0] = 0u;
+        st->h_while_go[1] = 1u;
+        st->while_seq = 0u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        on_cards_fn([&](int c) {
+            ck(cudaGraphLaunch(st->while_exec[c], st->streams[c]), "while launch");
+#if defined(_WIN32)
+            (void) cudaStreamQuery(st->streams[c]);
+#endif
+        });
+        st->while_active = true;
+        g_while_active_n.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Wait for Card 0's mapped host cacheline completion (zero cudaStreamSynchronize ioctl).
+    volatile const unsigned* seq_ptr = &st->host_out->seq;
+    int spins = 0;
+    while (*seq_ptr != tag) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+        if ((++spins & 0x3ffff) == 0) {
+            ck(cudaSetDevice(st->devs[0]), "set");
+            const cudaError_t q = cudaStreamQuery(st->streams[0]);
+            if (q != cudaErrorNotReady) {
+                if (*seq_ptr == tag) break;
+                st->while_active = false;
+                g_while_active_n.fetch_sub(1, std::memory_order_relaxed);
+                if (q != cudaSuccess) ck(q, "while_t1 stream error");
+                throw std::runtime_error("while_t1: persistent graph exited unexpectedly");
+            }
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    out_tok = st->host_out->tok[0];
+    out_err = st->host_out->err;
+    if (out_err != 0u) split_while_t1_stop(eng);
+    return true;
+#else
+    (void) eng; (void) cb; (void) key; (void) tag; (void) h_R0; (void) h_ple; (void) h_ctl;
+    (void) on_cards_fn; (void) enqueue_t1_body_fn; (void) out_tok; (void) out_err;
+    return false;
+#endif
+}
+
+void split_fast_destroy(const Engine* eng) {
+    std::shared_ptr<EngineFastState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_fast_mu);
+        auto it = g_fast_map.find(eng);
+        if (it == g_fast_map.end()) return;
+        st = std::move(it->second);
+        g_fast_map.erase(it);
+    }
+    if (st->while_active) {
+        st->h_while_go[1] = 0u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        st->h_while_go[0] = ++st->while_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (int c = 0; c < NCARD; ++c) {
+            cudaSetDevice(st->devs[c]);
+            cudaStreamSynchronize(st->streams[c]);
+        }
+        st->while_active = false;
+        g_while_active_n.fetch_sub(1, std::memory_order_relaxed);
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        cudaSetDevice(st->devs[c]);
+        if (st->while_exec[c]) cudaGraphExecDestroy(st->while_exec[c]);
+        if (st->d_while_seen[c]) cudaFree(st->d_while_seen[c]);
+        if (st->d_in_pack[c]) cudaFree(st->d_in_pack[c]);
+    }
+    cudaSetDevice(st->devs[0]);
+    if (st->peer_rows) strata::kernels::strata_cuda_peer_free(st->peer_rows);
+    if (st->peer_flags) strata::kernels::strata_cuda_peer_free(st->peer_flags);
+    if (st->host_out) cudaFreeHost(st->host_out);
+    if (st->h_while_go) cudaFreeHost(st->h_while_go);
+    if (st->h_in_pack) cudaFreeHost(st->h_in_pack);
+    cudaGetLastError();
+}
+
+#else
+
+bool split_p2p_argmax_on(const Engine*, const std::vector<CardBuf*>&) { return false; }
+bool split_pack_ingest_on(const Engine*, const std::vector<CardBuf*>&) { return false; }
+bool split_while_t1_on(const Engine*, const std::vector<CardBuf*>&, bool) { return false; }
+P2pArgmaxHostOut* split_fast_ensure(const Engine*, const std::vector<CardBuf*>&) { return nullptr; }
+void split_pack_ingest_prepare(const Engine*, const float*, const float*, const int*, int) {}
+void split_pack_ingest_upload(const Engine*, CardBuf&, int, int) {}
+void split_emit_unpack_ingest(const Engine*, CardBuf&, int, int) {}
+void split_emit_mapped_ingest(CardBuf&, const float*, const float*, const int*, int) {}
+void split_host_wait_p2p_argmax(const Engine*, const std::vector<CardBuf*>&, P2pArgmaxHostOut*, unsigned) {}
+bool split_mtp_pen_need_upload(const Engine*, bool) { return true; }
+void split_emit_p2p_argmax(const Engine*, const std::vector<CardBuf*>&, int, bool, const int*) {}
+void split_p2p_argmax_clear(const Engine*) {}
+void split_while_t1_stop(const Engine*) {}
+bool split_while_t1_run(const Engine*, const std::vector<CardBuf*>&, const std::vector<int>&, unsigned,
+                        const float*, const float*, const int*,
+                        const std::function<void(const std::function<void(int)>&)>&,
+                        const std::function<void(int)>&, int&, unsigned&) { return false; }
+void split_fast_destroy(const Engine*) {}
+
+#endif
 
 }  // namespace fnx
