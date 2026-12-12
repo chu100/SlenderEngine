@@ -41,6 +41,17 @@ public:
     /// Call only after raw-Q8_0 gather callers (MtpDrafter::bind / Dflash2Drafter::bind) have finished and when
     /// callers use run_argmax_bitplane*() / run() rather than raw native_mmvq(weights()).
     bool enable_bitplane_inplace(std::string& err);
+    /// Pillar S01: pre-configure maximum bit-plane column count (`1..kQ80BpMaxCols`) and pre-planned Stage-0 WHT
+    /// bit depth (`-1` auto, `0` off / 0-MiB BP4, `2` compact 2b-only, `3` full 2b+1b) BEFORE expert-cache sizing
+    /// and `enable_bitplane_inplace()` so post-cache VRAM matches the ledger exactly.
+    void configure_bitplane_plan(int max_cols, int planned_wht_bits) noexcept;
+    int bitplane_max_cols() const noexcept { return bp_max_cols_; }
+    int planned_wht_bits() const noexcept { return bp_planned_wht_bits_; }
+    /// Exact byte estimate for `enable_bitplane_inplace()` scratch + metadata (`out_scratch`) and Stage-0 WHT
+    /// (`out_wht`) before allocating ExpertCache. Returns 0 if not eligible for in-place Q8_0 bit-plane.
+    uint64_t estimate_inplace_bitplane_bytes(int max_cols, int wht_bits,
+                                             uint64_t* out_scratch_meta = nullptr,
+                                             uint64_t* out_wht = nullptr) const noexcept;
     /// Fast 2-stage 0-ULP exact greedy argmax over `ncols` (1..8) FP32 hidden rows `mixed` ([ncols, n_in]).
     /// Writes device `out_ids` ([ncols]) and optional exact winning logits `out_logits` ([ncols], may be nullptr).
     bool run_argmax_bitplane(const float* mixed, int ncols, int32_t* out_ids, float* out_logits,
@@ -78,6 +89,8 @@ private:
     strata::kernels::BitplaneHeadHandle* vhead_bp_ = nullptr; // Wave E2: 4-bit nibble-packed Q4_K/Q5_K/Q6_K bit-plane head
     uint64_t bp_vram_bytes_ = 0;
     bool bp_inplace_ = false;      // true when weights_ itself is repacked in-place as bit-planes
+    int bp_max_cols_ = 0;          // 0 = default kQ80BpMaxCols, else pre-planned max ncols for bp_scratch_ / bp_xq_
+    int bp_planned_wht_bits_ = -1; // -1 = auto, 0 = off, 2 = compact 2b-only, 3 = full 2b+1b
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

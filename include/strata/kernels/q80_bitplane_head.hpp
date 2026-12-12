@@ -108,10 +108,25 @@ void q80_bp_get_survivors(const void* scratch, int ncols, uint32_t* out_counts, 
 /// associated with `key` (hi_plane or in-place bp_weights) before freeing the weight buffer.
 void q80_bp_release(const void* key) noexcept;
 
-/// Return the active Stage-0 exact SVD rank (0, 64, 128, or 256) cached for `key`, or 0 if disabled.
+/// Return the active Stage-0 exact WHT bit depth (0 = disabled, 2 = compact 2b-only, 3 = 2b+1b) cached for `key`.
 int q80_bp_svd_rank(const void* key) noexcept;
 
 /// Return permanent VRAM bytes consumed by cached Stage-0 WHT/subspace tables for `key` (0 if disabled).
 std::size_t q80_bp_svd_vram_bytes(const void* key) noexcept;
+
+/// Estimate permanent VRAM bytes for Stage-0 WHT-256 tables for a given bit depth:
+///   wht_bits == 0 -> 0 bytes (pure 0-MiB 4+2+2 bit-plane)
+///   wht_bits == 2 -> compact 2b-only WHT (d_mu + d_hi2 + d_meta; ~125.05 MiB @ 248K x 2048, drops 60.62 MiB d_lo1)
+///   wht_bits == 3 -> full 2b+1b WHT (d_mu + d_hi2 + d_lo1 + d_meta; ~185.67 MiB @ 248K x 2048)
+std::size_t q80_bp_wht_estimate_bytes(int n_in, int n_out, int wht_bits = 2) noexcept;
+
+/// Estimate auxiliary metadata VRAM (d_rho + d_rho4_sb + hot-seed ring) allocated by q80_bp_pack_*.
+std::size_t q80_bp_meta_vram_bytes(int n_out) noexcept;
+
+/// Configure the pre-planned Stage-0 WHT bit depth (-1 = auto, 0 = disabled, 2 = compact 2b-only, 3 = 2b+1b)
+/// computed by the VRAM ledger / Profile-CDF gate prior to expert-cache sizing.
+/// Explicit SLENDER_HEAD_WHT / SLENDER_HEAD_SVD_R environment overrides ALWAYS take precedence.
+void q80_bp_set_planned_wht_bits(int wht_bits) noexcept;
+int q80_bp_planned_wht_bits() noexcept;
 
 }  // namespace strata::kernels

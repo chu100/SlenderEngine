@@ -97,6 +97,14 @@ namespace {
 }
 }  // namespace
 
+namespace {
+std::atomic<bool> g_dxgi_budget_active{false};
+}  // namespace
+
+bool dxgi_budget_active() noexcept {
+    return g_dxgi_budget_active.load(std::memory_order_acquire);
+}
+
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
@@ -178,7 +186,8 @@ size_t device_free_bytes() {
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             uint64_t budget = 0, usage = 0;
             std::string why;
-            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why)) {
+            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why) && budget > 0) {
+                g_dxgi_budget_active.store(true, std::memory_order_release);
                 const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
                 static std::atomic<bool> said_dxgi{false};
                 if (!said_dxgi.exchange(true)) {
@@ -201,12 +210,37 @@ size_t device_free_bytes() {
                                      (long long) (budget >> 20));
                     }
                 }
+            } else {
+                g_dxgi_budget_active.store(false, std::memory_order_release);
             }
         } else {
+            g_dxgi_budget_active.store(false, std::memory_order_release);
             (void) cudaGetLastError();
         }
+    } else {
+        g_dxgi_budget_active.store(false, std::memory_order_release);
     }
 #endif
+    // Optional VRAM budget cap (GiB), e.g. STRATA_VRAM_BUDGET_GIB=11.5 to simulate a 12 GB GPU on a 16 GB card.
+    static const size_t vram_budget_cap_b = []() -> size_t {
+        const char* v = std::getenv("STRATA_VRAM_BUDGET_GIB");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_VRAM_BUDGET_GIB");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const double gib = std::atof(v);
+        return (gib > 0.0 && std::isfinite(gib)) ? (size_t) (gib * 1073741824.0) : 0;
+    }();
+    if (vram_budget_cap_b > 0 && total_b > vram_budget_cap_b) {
+        const size_t used_b = total_b > free_b ? (total_b - free_b) : 0;
+        const size_t cap_free = vram_budget_cap_b > used_b ? (vram_budget_cap_b - used_b) : 0;
+        static std::atomic<bool> said_budget_cap{false};
+        if (!said_budget_cap.exchange(true)) {
+            std::fprintf(stderr, "slenderengine: STRATA_VRAM_BUDGET_GIB=%.2f: clamping effective VRAM budget "
+                                 "(%lld MiB free -> %lld MiB under %.2f GiB cap)\n",
+                         (double) vram_budget_cap_b / 1073741824.0, (long long) (free_b >> 20),
+                         (long long) (cap_free >> 20), (double) vram_budget_cap_b / 1073741824.0);
+        }
+        free_b = (std::min)(free_b, cap_free);
+    }
     return free_b;
 }
 

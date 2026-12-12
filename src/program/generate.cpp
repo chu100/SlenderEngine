@@ -11191,6 +11191,7 @@ int main(int argc, char** argv) {
 #endif
         return b;
     }();
+    bool exact_ledger_active = false;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -11238,7 +11239,24 @@ int main(int argc, char** argv) {
         // kept as it is; a smaller card keeps its own sizing (#496 lowers the reserve further when the cache would not
         // fit); and this is said, never silent.  The cache size changes no output bit.
         constexpr int kWddmAutoReserveMib = 2560;
-        if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
+        const bool exact_ledger_opt_out = [&]() {
+            if (strata::qwen_defaults_026()) return true;
+            const char* e1 = std::getenv("STRATA_EXACT_LEDGER");
+            if (e1 != nullptr && (e1[0] == '0' || std::strcmp(e1, "off") == 0 || std::strcmp(e1, "false") == 0)) return true;
+            const char* e2 = std::getenv("SLENDER_EXACT_LEDGER");
+            if (e2 != nullptr && (e2[0] == '0' || std::strcmp(e2, "off") == 0 || std::strcmp(e2, "false") == 0)) return true;
+            return false;
+        }();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        const bool cuda_single_gpu = !multi_gpu && stages.empty();
+#else
+        const bool cuda_single_gpu = false;
+#endif
+        const char* wr_env_global = slender::env_get("WDDM_RESERVE_MIB");
+        const bool wr_given_global = wr_env_global != nullptr && wr_env_global[0] != '\0';
+        const bool use_exact_ledger = cuda_single_gpu && !exact_ledger_opt_out && !o.vram_reserve_given && !wr_given_global;
+
+        if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib && !use_exact_ledger) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
             size_t fb_now = 0, tb_now = 0;
             // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up.
@@ -11266,20 +11284,21 @@ int main(int argc, char** argv) {
                 }
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            // Windows WDDM CUDA: keep >= 1024 MiB free on >= 10 GiB GPUs so WDDM never pages VRAM to system RAM
-            // (640 MiB left ~400-550 MiB free on 12 GB cards, triggering the 1024 MiB warning and 10x WDDM paging
-            // stalls under long-context / multi-image sessions); keep 800 MiB on < 10 GiB (8 GB) cards.
-            // User --vram-reserve-mib or STRATA_WDDM_RESERVE_MIB overrides it.
+            // Windows WDDM CUDA fallback (when STRATA_EXACT_LEDGER=0, STRATA_DEFAULTS=026, or STRATA_WDDM_RESERVE_MIB set).
             const bool gpu_ge_10gib = init_vram_total >= (uint64_t) (9.5 * 1073741824.0);
-            const int kWddmCudaReserveMib = low_vram_profile ? 220 : (gpu_ge_10gib ? 1024 : 800);
+            const bool dxgi_active = strata::core::dxgi_budget_active();
+            const int kWddmCudaReserveMib = (int) strata::core::platform_safety_floor_mib(
+                /*is_windows=*/true, /*is_hip=*/false, /*is_metal=*/false,
+                dxgi_active, gpu_ge_10gib, low_vram_profile);
             const char* wr_env = slender::env_get("WDDM_RESERVE_MIB");
             const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
             const int wddm_reserve = wr_given ? (std::max)(0, std::atoi(wr_env)) : kWddmCudaReserveMib;
             if (wr_given || o.vram_reserve_mib != wddm_reserve) {
                 std::fprintf(stderr, "slenderengine: expert cache auto: Windows CUDA keeps %d MiB free "
-                                     "(was %d MiB) to stay inside WDDM local VRAM budget during graph capture; "
+                                     "(was %d MiB%s) to stay inside WDDM local VRAM budget during graph capture; "
                                      "--vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
-                             wddm_reserve, o.vram_reserve_mib);
+                             wddm_reserve, o.vram_reserve_mib,
+                             dxgi_active ? ", DXGI local budget active" : ", DXGI fallback");
                 o.vram_reserve_mib = wddm_reserve;
             }
 #elif !defined(STRATA_GPU_METAL)
@@ -11321,17 +11340,188 @@ int main(int argc, char** argv) {
 #endif
         }
         const int64_t prefill_mib = owned_prefill_mib();
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
         int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + g_lend_keep : 1;
-        // #4474: what the load allocates after the cache that no setting prices (cuBLAS and the lazily loaded modules the prompt path and the
-        // verifier warm up, ~245 MiB on every card measured) came out of the reserve, so a card ended 240 MiB under the reserve it was asked to
-        // keep (459 MiB free at --vram-reserve-mib 700: under the 512 MiB line the serve check warns about, #2065).  The cache now leaves it too.
-        // Not on a card that could not keep min_slots after it, not when --vram-reserve-mib was given explicitly, and not under STRATA_DEFAULTS=026.
-        const int64_t late_alloc_mib = strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026());
+
+        // Pillar S01: Exact Post-Cache VRAM Ledger + DXGI-Aware Win11 Reserve + Profile-CDF WHT Gate.
+        // Computes all post-cache allocations (verifier + bitplane scratch/meta + graphs + planned WHT + safety floor)
+        // BEFORE sizing ExpertCache, eliminating stacked blind reserves (320+256 Linux / 1024+256 over DXGI Win11)
+        // and preventing Stage-0 WHT from stealing VRAM after ExpertCache sizing.
+        const int max_bp_cols = std::clamp(
+            std::max({1, o.spec, o.batch, o.lookup_max_t, o.mtp_max_t}),
+            1, (int) strata::kernels::kWindowMaxT);
+        const bool bp_inplace_elig = bitplane_inplace_wanted() && native_head.loaded() && native_head.type() == 8 &&
+                                     !native_head.bitplane_ready() && !native_head.on_host();
+        const int explicit_wht_bits = [&]() -> int {
+            if (const char* env = std::getenv("SLENDER_HEAD_WHT"); env != nullptr && env[0] != '\0') {
+                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) return 0;
+                if (std::strcmp(env, "2") == 0 || std::strcmp(env, "2b") == 0) return 2;
+                return 3;
+            }
+            if (const char* env = std::getenv("SLENDER_HEAD_SVD_R"); env != nullptr && env[0] != '\0') {
+                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) return 0;
+                return std::atoi(env) > 0 ? 3 : 0;
+            }
+            return -1;
+        }();
+        auto count_slots_for_room = [&](int64_t room_b) -> int64_t {
+            if (room_b <= 0) return 0;
+            if (native_pack && o.expert_cache_per_layer) {
+                uint64_t sum = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
+                if (sum == 0) return 0;
+                const int64_t q = (std::min<int64_t>)((int64_t) ((uint64_t) room_b / sum), g.n_expert);
+                return q * g.n_layers;
+            }
+            if (native_pack && !profile.empty()) {
+                uint64_t used = 0;
+                int64_t cnt = 0;
+                const uint64_t cap = (uint64_t) room_b;
+                for (const auto& pr : profile) {
+                    const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride(
+                        (int64_t) nib::slot_bytes(pr.first, pr.second), slot_guard);
+                    if (used + b > cap) break;
+                    used += b;
+                    ++cnt;
+                }
+                return cnt;
+            }
+            int64_t s = blob > 0 ? (room_b / blob) : 0;
+            if (!profile.empty()) s = (std::min<int64_t>)(s, (int64_t) profile.size());
+            return s;
+        };
+
+        if (use_exact_ledger) {
+            strata::core::PostCacheVramLedger ledger{};
+            ledger.mtp_bind_bytes = mtp_bind;
+            ledger.owned_prefill_bytes = prefill_mib << 20;
+            ledger.pipe_first_bytes = pipe_first;
+#if defined(_WIN32)
+            constexpr bool kIsWin = true;
+#else
+            constexpr bool kIsWin = false;
+#endif
+            const bool gpu_ge_10gib = init_vram_total >= (uint64_t) (9.5 * 1073741824.0);
+            const bool dxgi_active = strata::core::dxgi_budget_active();
+            const int64_t floor_mib = strata::core::platform_safety_floor_mib(
+                kIsWin, /*is_hip=*/false, /*is_metal=*/false, dxgi_active, gpu_ge_10gib, low_vram_profile);
+            ledger.safety_floor_bytes = floor_mib << 20;
+            ledger.graph_est_bytes = strata::core::estimate_graph_vram_bytes(max_bp_cols);
+
+            uint64_t bp_sm_b = 0, wht_2b_b = 0, wht_3b_b = 0;
+            if (bp_inplace_elig) {
+                (void) native_head.estimate_inplace_bitplane_bytes(max_bp_cols, 2, &bp_sm_b, &wht_2b_b);
+                (void) native_head.estimate_inplace_bitplane_bytes(max_bp_cols, 3, nullptr, &wht_3b_b);
+                ledger.bp_scratch_bytes = (int64_t) bp_sm_b;
+            }
+            const int64_t total_experts = !profile.empty() ? (int64_t) profile.size() : (g.n_layers * g.n_expert);
+            // Initial Verifier estimate assuming partial-VRAM staging; refine to all-resident if all experts fit.
+            ledger.verifier_bytes = strata::core::estimate_verifier_vram_bytes(
+                max_bp_cols, n_vocab, blob, /*all_resident_est=*/false, !o.lora_specs.empty());
+#if defined(STRATA_HAVE_VISION)
+            if (!o.no_vision && !o.mmproj_path.empty()) {
+                const char* vr_env = slender::env_get("VISION_RESERVE_MIB");
+                const bool vr_given = vr_env != nullptr && vr_env[0] != '\0';
+                const int default_vis_mib = kIsWin ? 512 : 384;
+                const int want_vis_mib = vr_given ? (std::max)(0, std::atoi(vr_env)) : default_vis_mib;
+                if (want_vis_mib > 0) {
+                    const int64_t min_cache_b = min_slots * blob;
+                    const int64_t headroom_for_vis = (int64_t) free_b - ledger.total_reserve_bytes() - min_cache_b;
+                    const int64_t max_vis_mib = headroom_for_vis > 0 ? (headroom_for_vis >> 20) : 0;
+                    const int add_vis_mib = vr_given ? want_vis_mib : (int) (std::min<int64_t>)(want_vis_mib, max_vis_mib);
+                    if (add_vis_mib > 0) {
+                        ledger.vision_bytes = (int64_t) add_vis_mib << 20;
+                    }
+                }
+            }
+#endif
+            const int64_t base_rsv_partial = ledger.total_reserve_bytes();
+            int64_t slots_0b = count_slots_for_room((int64_t) free_b - base_rsv_partial);
+            if (total_experts > 0 && slots_0b >= total_experts) {
+                ledger.verifier_bytes = strata::core::estimate_verifier_vram_bytes(
+                    max_bp_cols, n_vocab, blob, /*all_resident_est=*/true, !o.lora_specs.empty());
+                slots_0b = count_slots_for_room((int64_t) free_b - ledger.total_reserve_bytes());
+            }
+
+            strata::core::WhtPolicyDecision wht_dec{};
+            if (bp_inplace_elig) {
+                const int64_t base_rsv = ledger.total_reserve_bytes();
+                const int64_t slots_2b = count_slots_for_room((int64_t) free_b - base_rsv - (int64_t) wht_2b_b);
+                const int64_t slots_3b = count_slots_for_room((int64_t) free_b - base_rsv - (int64_t) wht_3b_b);
+                strata::core::WhtPolicyInput wht_in{};
+                wht_in.total_experts = total_experts;
+                wht_in.slots_with_0b = slots_0b;
+                wht_in.slots_with_2b = slots_2b;
+                wht_in.slots_with_3b = slots_3b;
+                wht_in.min_slots = min_slots;
+                wht_in.wht_2b_bytes = (int64_t) wht_2b_b;
+                wht_in.wht_3b_bytes = (int64_t) wht_3b_b;
+                wht_in.n_layers = g.n_layers;
+                wht_in.k_used = g.n_expert_used;
+                wht_in.is_exl3 = strata::kernels::cpu::expert_layout().is_exl3();
+                if (const char* cb = std::getenv("STRATA_SPLIT_COVER_B"); cb != nullptr && cb[0] != '\0') {
+                    const double parsed = std::atof(cb);
+                    if (parsed > 0.0 && std::isfinite(parsed)) wht_in.cover_b = parsed;
+                }
+                wht_in.explicit_override_bits = explicit_wht_bits;
+                wht_dec = strata::core::decide_wht_policy(wht_in);
+                ledger.planned_wht_bytes = wht_dec.wht_bytes;
+                native_head.configure_bitplane_plan(max_bp_cols, wht_dec.bits);
+            }
+
+            o.vram_reserve_mib = (int) ledger.ledger_reserve_mib();
+            exact_ledger_active = true;
+            std::fprintf(stderr,
+                         "slenderengine: VRAM ledger: exact post-cache %d MiB (verifier %lld + bp %lld + graph %lld + "
+                         "WHT %db %lld + floor %lld MiB%s%s; WHT gate: %s, slots_0=%lld, traded=%lld, "
+                         "miss_cost=%.3f ms/tok)\n",
+                         o.vram_reserve_mib,
+                         (long long) (ledger.verifier_bytes >> 20),
+                         (long long) (ledger.bp_scratch_bytes >> 20),
+                         (long long) (ledger.graph_est_bytes >> 20),
+                         wht_dec.bits,
+                         (long long) (ledger.planned_wht_bytes >> 20),
+                         (long long) (ledger.safety_floor_bytes >> 20),
+                         kIsWin ? (dxgi_active ? ", Win11 DXGI" : ", Win11 non-DXGI fallback") : ", Linux CUDA",
+                         ledger.vision_bytes > 0 ? ", +vision" : "",
+                         bp_inplace_elig ? wht_dec.reason : "n/a",
+                         (long long) slots_0b,
+                         (long long) wht_dec.slots_traded,
+                         wht_dec.miss_cost_ms);
+        } else if (bp_inplace_elig && cuda_single_gpu && !exact_ledger_opt_out) {
+            // Even when --vram-reserve-mib or STRATA_EXACT_LEDGER=0 is used, configure exact bp_max_cols and
+            // run the Profile-CDF WHT gate against remaining room so WHT never silently violates the reserve.
+            uint64_t bp_sm_b = 0, wht_2b_b = 0, wht_3b_b = 0;
+            (void) native_head.estimate_inplace_bitplane_bytes(max_bp_cols, 2, &bp_sm_b, &wht_2b_b);
+            (void) native_head.estimate_inplace_bitplane_bytes(max_bp_cols, 3, nullptr, &wht_3b_b);
+            const int64_t base_rsv = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+            const int64_t total_experts = !profile.empty() ? (int64_t) profile.size() : (g.n_layers * g.n_expert);
+            strata::core::WhtPolicyInput wht_in{};
+            wht_in.total_experts = total_experts;
+            wht_in.slots_with_0b = count_slots_for_room((int64_t) free_b - base_rsv);
+            wht_in.slots_with_2b = count_slots_for_room((int64_t) free_b - base_rsv - (int64_t) wht_2b_b);
+            wht_in.slots_with_3b = count_slots_for_room((int64_t) free_b - base_rsv - (int64_t) wht_3b_b);
+            wht_in.min_slots = min_slots;
+            wht_in.wht_2b_bytes = (int64_t) wht_2b_b;
+            wht_in.wht_3b_bytes = (int64_t) wht_3b_b;
+            wht_in.n_layers = g.n_layers;
+            wht_in.k_used = g.n_expert_used;
+            wht_in.is_exl3 = strata::kernels::cpu::expert_layout().is_exl3();
+            wht_in.explicit_override_bits = explicit_wht_bits;
+            const strata::core::WhtPolicyDecision wht_dec = strata::core::decide_wht_policy(wht_in);
+            native_head.configure_bitplane_plan(max_bp_cols, wht_dec.bits);
+        }
+
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // #4474: when exact_ledger_active is true, every post-cache allocation is already itemized inside
+        // o.vram_reserve_mib (no blind +256 MiB kLateAllocMib padding); legacy/HIP/multi-GPU paths keep kLateAllocMib.
+        const int64_t late_alloc_mib = exact_ledger_active
+            ? 0
+            : strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026());
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_alloc_mib);
         int64_t slots = auto_slots.slots;
@@ -11786,7 +11976,9 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-            const int64_t late_wddm = strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026()) << 20;
+            const int64_t late_wddm = exact_ledger_active
+                ? 0
+                : (strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026()) << 20);
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + mtp_bind + late_wddm;
 #else
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
