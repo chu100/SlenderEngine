@@ -15,6 +15,9 @@
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
 #include "split_lora.hpp"
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "ple_p2p.cuh"
+#endif
 #include "strata/kernels/lora.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
@@ -3608,6 +3611,14 @@ void Engine::prefill_stages() {
 // the token after the row. As mtp_enqueue up to its attention, every card computing every row (no sums across them)
 void Engine::prefill_draft(int C, int set) {
     const float eps = m_.eps;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool use_ple_p2p_draft = ple_p2p::prefill_draft_on(cb_, pf_peer_);
+    if (use_ple_p2p_draft) {
+        float* dst_ptrs[NCARD];
+        for (int c = 0; c < NCARD; ++c) dst_ptrs[c] = pf_[(size_t) c]->ple_emb;
+        ple_p2p::prefill_bcast_draft_emb(this, cb_, dst_ptrs, pf_emb_[set] + N, pf_after_[set], C);
+    }
+#endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         Pf& p = *pf_[c];
@@ -3616,8 +3627,13 @@ void Engine::prefill_draft(int C, int set) {
         cudaStream_t s = b.st;
         ckc(cudaSetDevice(b.dev), "set");
         // the next tokens' embeddings: rows 1.. of this chunk's, then the token after it (ple_emb is free past the PLE layer)
-        if (C > 1) ckc(cudaMemcpyAsync(p.ple_emb, pf_emb_[set] + N, (size_t) (C - 1) * N * 4, cudaMemcpyHostToDevice, s), "draft emb");
-        ckc(cudaMemcpyAsync(p.ple_emb + (size_t) (C - 1) * N, pf_after_[set], (size_t) N * 4, cudaMemcpyHostToDevice, s), "draft after");
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (!use_ple_p2p_draft)
+#endif
+        {
+            if (C > 1) ckc(cudaMemcpyAsync(p.ple_emb, pf_emb_[set] + N, (size_t) (C - 1) * N * 4, cudaMemcpyHostToDevice, s), "draft emb");
+            ckc(cudaMemcpyAsync(p.ple_emb + (size_t) (C - 1) * N, pf_after_[set], (size_t) N * 4, cudaMemcpyHostToDevice, s), "draft after");
+        }
         rms_norm_rows(p.ple_emb, mc.norm_emb, p.mixed, C, N, eps, s);   // mixed: free until the hc read below
         pf_dense(p, mc.fc_emb.s, N, N, p.mixed, C, p.bo_f, N, s);
         // the source: one RMS over the four streams, then fc_hidden per stream (HC * C rows of N)
@@ -4029,8 +4045,26 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool use_emb_p2p = ple_p2p::prefill_emb_on(cb_, pf_peer_);
+    const bool use_ple_p2p = ple_p2p::prefill_ple_on(cb_, pf_peer_);
+    if (use_emb_p2p || use_ple_p2p) {
+        ple_p2p::set_topo(this, cb_, is_2x2_pix_, pix_peer_, pxb_peer_);
+    }
+#endif
     for (int j = 0; j < nk; ++j) {
         use(j);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (use_emb_p2p) {
+            each([&](int, CardBuf& b, const CardW&, Pf& p) {
+                ckc(cudaMemcpyAsync(p.ctl, pf_ctl_[set], (size_t) (1 + (pf_c_ / MAXT)) * 2 * 4, cudaMemcpyHostToDevice, b.st), "ctl");
+            });
+            // Single-uplink H2D to Card 0's bofk[j] + 2-step PLX P2P tree broadcast (overlapped across chunks j=0..nk-1).
+            float* dst_ptrs[NCARD];
+            for (int c = 0; c < NCARD; ++c) dst_ptrs[c] = pf_[(size_t) c]->bofk[j];
+            ple_p2p::prefill_launch_emb_bcast(this, cb_, dst_ptrs, pf_emb_[set], C, j);
+        } else
+#endif
         each([&](int, CardBuf& b, const CardW&, Pf& p) {
             // the embedding rows into xf (free until the first hc read), then into every stream of R
             ckc(cudaMemcpyAsync(p.xf, pf_emb_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, b.st), "emb");
@@ -4338,16 +4372,46 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             if (sa && j == 0)
                 for (int j2 = 0; j2 < nk; ++j2) use(j2), hc_phase(l, 0, j2);
             if (sa) use(j);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (use_ple_p2p && !sa && l == PLE_LAYER) {
+                // Record when region/p.ple_emb is free on every card (after prev chunk's rec_set), overlap hc_write with single-uplink H2D + 2-step P2P PLE broadcast!
+                each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                    if (pending && p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "ffn sum");
+                    ple_p2p::prefill_record_boak_free(this, b, c, j);
+                });
+                float* dst_ptrs[NCARD];
+                for (int c = 0; c < NCARD; ++c) dst_ptrs[c] = pf_[(size_t) c]->ple_emb;
+                ple_p2p::prefill_launch_ple_bcast(this, cb_, dst_ptrs, pf_ple_[set], C, j);
+            }
+#endif
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (use_emb_p2p && l == 0) {
+                    ple_p2p::prefill_wait_emb_ready(this, b, c, j);
+                    k_pf_streams<<<grid_for((size_t) C * D), 256, 0, s>>>(p.bofk[j], p.R, C);
+                }
+#endif
                 if (sa) swap_join(b, p, j);
-                else if (pending && p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
+                else if (pending && p.overlap
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                         && !(use_ple_p2p && l == PLE_LAYER)
+#endif
+                ) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
                 bool apply = pending;
                 if (!sa && l == PLE_LAYER) {
-                    ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                    if (use_ple_p2p) {
+                        // Single-uplink H2D + 2-step PLX P2P tree broadcast into p.ple_emb (overlapped with hc_write above!).
+                        ple_p2p::prefill_wait_ple_ready(this, b, c, j);
+                    } else
+#endif
+                    {
+                        ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
+                    }
                     const bool ple_lora = lora_ && (lora_->card(c).ple_key || lora_->card(c).ple_value);
 #if !FNX_HIP
                     if (pf_imma_can_run(p, w.ple_key.s, w.ple_key.n_in) && pf_imma_can_run(p, w.ple_value.s, w.ple_value.n_in) &&
@@ -4372,6 +4436,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (lora_ && lora_->card(c).ple_value)
                             strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
                     }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                    if (ple_p2p::post_batch_on(cb_, pf_peer_)) {
+                        ple_p2p::ple_postops_batch(p.R, p.ple_key, p.ple_val, w.ple_norm_key, w.ple_norm_query,
+                                                   w.ple_norm_conv, w.ple_conv, b.ple_hist, C, eps, s, p.ple_tmp);
+                    } else
+#endif
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -4389,6 +4459,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
 #endif
                 const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (use_ple_p2p && !sa && l == PLE_LAYER) {
+                    // Downstream P2P reads of p.ple_emb must finish before rec_set/attn_set overwrites region (under pf_compact)!
+                    ple_p2p::prefill_wait_ple_src_done(this, b, c, j);
+                }
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
 #if !FNX_HIP
@@ -4599,6 +4675,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 cudaStream_t s = b.st;
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (use_emb_p2p && l == 0) {
+                    // p.bofk[j] source copies must finish before Layer 0 FFN writes bo_f.
+                    ple_p2p::prefill_wait_emb_src_done(this, b, c, j);
+                }
+#endif
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 if (L.router_bf16) {
 #if !FNX_HIP && FNX_ARCH >= 80
@@ -4814,6 +4896,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (p.ring_st && p.ring_st != b.st) (void) cudaStreamQuery(p.ring_st);
         if (p.ag_st) (void) cudaStreamQuery(p.ag_st);
     });
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_emb_p2p || use_ple_p2p) ple_p2p::prefill_flush_streams(this);
+#endif
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     each([&](int, CardBuf& b, const CardW&, Pf&) {

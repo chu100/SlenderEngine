@@ -40,6 +40,10 @@
 #define FNX_SPLIT_WHT_RUN_IMPL
 #include "split_wht_head.cuh"
 #endif
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#define FNX_PLE_P2P_IMPL
+#include "ple_p2p.cuh"
+#endif
 
 #include "fnx_ns.hpp"
 namespace FNX_SHARED_NS {
@@ -1493,6 +1497,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                                                                                : "3-phase FP16 PIX-RS/PXB-exch/PIX-AG"))));
     }
 #endif
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (ple_p2p::active_for(cb_)) {
+        ple_p2p::set_topo(this, cb_, is_2x2_pix_, pix_peer_, pxb_peer_);
+        std::fprintf(stderr, "slenderengine: MG12 zero-critical-path GPU/P2P PLE & embedding pipeline active (FNX_PLE_P2P=1)\n");
+    }
+#endif
 #if FNX_NCARD == 3 && !FNX_HIP
     if (!peer_on && !cb_[0]->ring.f32 && env_int("FNX_HIER_NUMA", 1) != 0) {
         int nd[3] = {
@@ -1813,6 +1823,9 @@ void Engine::clear_rings() {
         if (!pf_.empty()) pf_clear_ring(c);
     }
     split_p2p_argmax_clear(this);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    ple_p2p::clear_flags(this);
+#endif
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
     std::fprintf(stderr, "slenderengine: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
     tag_max_ = 1;
@@ -2202,6 +2215,12 @@ void Engine::rows_upload(CardBuf& b, int T) {
 
 void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
     if (!split_in_verify_t1()) split_while_t1_stop(this);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (ple_p2p::cpu_embed_on(cb_)) {
+        ple_p2p::embed_rows_fast(m_, lanes_[(size_t) cur_].images, lora_, p0, T, tok_at_cell, emb, ple);
+        return;
+    }
+#endif
     std::memset(ple, 0, (size_t) T * N * sizeof(float));
     static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     const Tensor& pt = *m_.ple_table;
@@ -3009,6 +3028,10 @@ void Engine::enqueue(int T, bool dumps) {
         each([&](int, CardBuf& b, const CardW&) {
             split_emit_mapped_ingest(b, mp.R0, mp.ple, mp.ctl, T);
         });
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    } else if (!dumps && split_capturing_ingest_mode() == 3) {
+        ple_p2p::emit_decode_emb_ingest(this, cb_, T);
+#endif
     }
     int rec_idx = 0;
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
@@ -3032,6 +3055,11 @@ void Engine::enqueue(int T, bool dumps) {
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (!dumps && split_capturing_ingest_mode() == 3) {
+                    ple_p2p::emit_decode_ple_wait(this, b, c, T);
+                }
+#endif
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
@@ -3039,8 +3067,16 @@ void Engine::enqueue(int T, bool dumps) {
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
                     strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
-                ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
-                         b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (!dumps && ple_p2p::post_decode_on(cb_)) {
+                    ple_p2p::ple_post_decode(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                                             b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
+                } else
+#endif
+                {
+                    ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                             b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
+                }
             }
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
             if (apply && pending_ffn_call >= 0) {
@@ -3213,6 +3249,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             f(c, *cb_[c], m_.cards[c]);
         }
     };
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (split_capturing_ingest_mode() == 3) {
+        ple_p2p::emit_decode_emb_ingest(this, cb_, T);
+    }
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
     Mg11FuseReset mg11_reset{};
     const bool mg11_base_ok = mg11_rings_ok(cb_, T, false);
@@ -3232,6 +3273,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (split_capturing_ingest_mode() == 3) {
+                    ple_p2p::emit_decode_ple_wait(this, b, c, T);
+                }
+#endif
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
@@ -3239,10 +3285,21 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
                     strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
-                for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
-                    ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
-                             w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
-                             b.ple_key + (size_t) MAXT * D);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (ple_p2p::post_decode_on(cb_)) {
+                    for (int r = 0; r < T; ++r)
+                        ple_p2p::ple_post_decode(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N,
+                                                 w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                                                 b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
+                                                 b.ple_key + (size_t) MAXT * D);
+                } else
+#endif
+                {
+                    for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
+                        ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
+                                 w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
+                                 b.ple_key + (size_t) MAXT * D);
+                }
             }
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
             if (apply && pending_ffn_call >= 0) {
@@ -3456,6 +3513,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             f(c, *cb_[c], m_.cards[c]);
         }
     };
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (split_capturing_ingest_mode() == 3) {
+        ple_p2p::emit_decode_emb_ingest(this, cb_, T);
+    }
+#endif
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
     Mg11FuseReset mg11_reset{};
     const bool mg11_base_ok = mg11_rings_ok(cb_, T, false);
@@ -3475,6 +3537,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (split_capturing_ingest_mode() == 3) {
+                    ple_p2p::emit_decode_ple_wait(this, b, c, T);
+                }
+#endif
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
@@ -3482,11 +3549,23 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
                     strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
-                for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
-                    const size_t r = (size_t) sg.r0[(size_t) i];
-                    ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,
-                             w.ple_conv, b.lanes[(size_t) lanes[i]].ple_hist, b.ple_hsnap + r * 9 * D, counts[(size_t) i], eps, b.st,
-                             b.ple_key + (size_t) MAXT * D);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                if (ple_p2p::post_decode_on(cb_)) {
+                    for (int i = 0; i < nl; ++i) {
+                        const size_t r = (size_t) sg.r0[(size_t) i];
+                        ple_p2p::ple_post_decode(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query,
+                                                 w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[i]].ple_hist, b.ple_hsnap + r * 9 * D,
+                                                 counts[(size_t) i], eps, b.st, b.ple_key + (size_t) MAXT * D);
+                    }
+                } else
+#endif
+                {
+                    for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
+                        const size_t r = (size_t) sg.r0[(size_t) i];
+                        ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,
+                                 w.ple_conv, b.lanes[(size_t) lanes[i]].ple_hist, b.ple_hsnap + r * 9 * D, counts[(size_t) i], eps, b.st,
+                                 b.ple_key + (size_t) MAXT * D);
+                    }
                 }
             }
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
