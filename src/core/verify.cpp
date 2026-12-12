@@ -4010,6 +4010,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
+                // L03: Zero-extra-launch VRAM write-head for streamed QSA layers (STRATA_KV_WRITEHEAD=1 default ON, =0 A/B).
+                // `resolve_fast_kernel` pre-claims upcoming new block(s) `(pos+1)/4` inline with 0 extra launches and 0 PCIe
+                // reads, so `kv_append_*` sees `page >= 0` on tokens 1..inf and writes ONLY to VRAM (automatic host UVA
+                // fallback on cold token 0 when `page < 0`), while `writehead_flush` mirrors cell(s) coalesced in the
+                // indexer/query wait shadow.
+#if !defined(STRATA_GPU_METAL)
+                const bool wh_active = !batch_rec_ && st.kv_mode == 1 && st.host.present() &&
+                                       n <= strata::kernels::kKvWriteHeadMaxTok &&
+                                       strata::kernels::kv_stream_writehead_enabled();
+                const bool wh_vram_only = wh_active && !st.kv_q4 && !st.kv_hybrid;
+                KvHostPools wh_host_val = st.host;
+                wh_host_val.writehead_vram_only = wh_vram_only;
+                const KvHostPools* wh_host = &wh_host_val;
+#else
+                const bool wh_active = false;
+                const bool wh_vram_only = false;
+                const KvHostPools* wh_host = &st.host;
+#endif
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -4028,17 +4046,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            mirror ? &hv : nullptr);
                     } else if (st.kv_nvfp4)
                         kv_append_nvfp4_steps(st.k_nvfp4, st.v_nvfp4, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
-                                              s, cs, &st.host);
+                                              s, cs, wh_host);
                     else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b, kStepCount,
-                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
+                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, wh_host);
                     else
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
-                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, wh_host);
                 } else if (dec_batch && !g_no_batch_kv && batch_rec_ && n > 1 && n <= strata::kernels::kGdnMaxGroups) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
@@ -4146,6 +4164,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 for (int t = tb; t < te; ++t) {
                     const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     const int32_t* step_t = step_ + t * kStepCount;
+                    const KvHostPools* row_host = wh_vram_only ? wh_host : &st.host;
                     if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
@@ -4155,16 +4174,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
                     } else if (st.kv_nvfp4)
                         kv_append_nvfp4_step(st.k_nvfp4, st.v_nvfp4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                             vcur_ + t * NKV * HD, s, cs, &st.host);
+                                             vcur_ + t * NKV * HD, s, cs, row_host);
                     else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, row_host);
                     else
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                       vcur_ + t * NKV * HD, s, cs, &st.host);
+                                       vcur_ + t * NKV * HD, s, cs, row_host);
                 }
                 if (!sidem) idx_append(cs);
                 stamp(l, 9, grp);
@@ -4380,13 +4399,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     pjoin_done = true;
                 }
                 stamp(l, 11, grp);
-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs, mtp_share);
-                stamp(l, 12, grp);
-                if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+                // KV streaming: make selections' blocks resident (device-side, inside the graph).
+                // L03 v3: fuse 1-pass warp-broadcast phys_slots translation, zero-launch write-head pre-claim, and
+                // full-duplex trailing-CTA D2H cell flush directly into resolve + copy (-10 launches/tok, 0 extra launches!).
+                bool pretranslated = false;
+#if !defined(STRATA_GPU_METAL)
+                if (st.kv_mode == 1) {
+                    const bool do_trans = qsa_pretranslate_on() && !split_attn;
+                    int32_t* pslots = do_trans ? (phys_slots_ + (size_t) tb * cap_) : nullptr;
+                    strata::kernels::kv_stream_resolve(st.map, pools, st.host, qsa_kv_format(st),
+                                                       sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, s,
+                                                       cs, mtp_share, pslots, wh_active, wh_vram_only);
+                    pretranslated = do_trans;
+                } else
+#endif
+                {
+                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs, mtp_share);
+                }
+                stamp(l, 12, grp);
+                if (qbr) join(0);   // the query, for attention
                 if (split_attn && !pjoin_done) {
                     if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
@@ -4403,8 +4437,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
                 if (qsa_pretranslate_on()) {
                     int32_t* pslots = phys_slots_ + (size_t) tb * cap_;
-                    qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n, cap_, s,
-                                        pslots, cs);
+                    if (!pretranslated) {
+                        qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n,
+                                            cap_, s, pslots, cs);
+                    }
                     if (!pjoin_done) {
                         if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";

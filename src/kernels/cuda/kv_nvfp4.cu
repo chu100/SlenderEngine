@@ -3,6 +3,7 @@
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -94,11 +95,15 @@ __device__ __forceinline__ void nvfp4_store_pair(uint8_t* pool, long long row, i
 }
 
 // One block = one KV head of K (plane 0) or V (plane 1) for token step_idx; max(32, head_dim / 2) threads.
-__global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_nvfp4, uint8_t* __restrict__ v_nvfp4,
-                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                       int step_stride, int planes,
-                                       const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                       int kv_heads, int head_dim, int page_size, KvHostPools host) {
+__global__ void __launch_bounds__(512) kv_append_nvfp4_kernel(
+    uint8_t* k_nvfp4_, uint8_t* v_nvfp4_, const int32_t* table_, const int32_t* step_,
+    int step_stride, int planes, const float* __restrict__ kcur, const float* __restrict__ vcur,
+    int kv_heads, int head_dim, int page_size, uint8_t* host_k_, uint8_t* host_v_, bool vram_only) {
+    pdl_wait();
+    uint8_t* STRATA_PDL_RESTRICT k_nvfp4 = k_nvfp4_;
+    uint8_t* STRATA_PDL_RESTRICT v_nvfp4 = v_nvfp4_;
+    const int32_t* STRATA_PDL_RESTRICT table = table_;
+    const int32_t* STRATA_PDL_RESTRICT step = step_;
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
@@ -110,15 +115,18 @@ __global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_nvfp4, uint8_t* _
     const float* src = (is_v ? vcur : kcur) + src_off;
     uint8_t byte, sb;
     nvfp4_quant_pair(src, half_dim, t, byte, sb);
-    const long long page = (long long) table[pos / page_size];
+    const long long blk = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long off = (page_size == 4) ? (pos & 3) : (pos % page_size);
+    const long long page = (long long) table[blk];
     if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const long long row = (page * kv_heads + h) * page_size + off;
         nvfp4_store_pair(is_v ? v_nvfp4 : k_nvfp4, row, half_dim, row_bytes, t, byte, sb);
     }
-    if (host.k_nvfp4 != nullptr) {
-        const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        nvfp4_store_pair(is_v ? host.v_nvfp4 : host.k_nvfp4, row_id, half_dim, row_bytes, t, byte, sb);
+    if (host_k_ != nullptr && (!vram_only || page < 0)) {
+        const long long row_id = (blk * kv_heads + h) * page_size + off;
+        nvfp4_store_pair(is_v ? host_v_ : host_k_, row_id, half_dim, row_bytes, t, byte, sb);
     }
+    pdl_trigger();
 }
 
 // Prompt batch: grid (T, kv_heads, 2), plane 0 = K, plane 1 = V; writes VRAM + optional host + optional stage.
@@ -200,9 +208,12 @@ void kv_append_nvfp4_steps(uint8_t* k_nvfp4, uint8_t* v_nvfp4, const int32_t* pa
     const int planes = (v_nvfp4 == nullptr || (v_nvfp4 == k_nvfp4 && vcur == kcur)) ? 1 : 2;
     const int threads = (s.head_dim / 2 < 32) ? 32 : (int) (s.head_dim / 2);
     const dim3 grid((unsigned) s.n_head_kv, 1u, (unsigned) (n_steps * planes));
-    kv_append_nvfp4_kernel<<<grid, (unsigned) threads, 0, (cudaStream_t) stream>>>(
-        k_nvfp4, v_nvfp4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+    uint8_t* hk = host ? host->k_nvfp4 : nullptr;
+    uint8_t* hv = host ? host->v_nvfp4 : nullptr;
+    const bool vram_only = host != nullptr && host->writehead_vram_only;
+    launch_pdl(kv_append_nvfp4_kernel, grid, dim3((unsigned) threads), 0, (cudaStream_t) stream,
+               k_nvfp4, v_nvfp4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv,
+               (int) s.head_dim, (int) s.page_size, hk, hv, vram_only);
     check("kv_append_nvfp4_steps launch");
 }
 

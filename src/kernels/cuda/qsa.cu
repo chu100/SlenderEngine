@@ -45,6 +45,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/rope_table_skip.hpp"
@@ -120,27 +121,41 @@ __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits);
 
 // ================= 1. kv_append =================
 
-__global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
-                                 const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                 const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size, KvHostPools host) {
+__global__ void __launch_bounds__(THREADS) kv_append_kernel(
+    uint16_t* k_pool_, uint16_t* v_pool_, const int32_t* table_, const int32_t* step_,
+    const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+    int head_dim, int page_size, uint16_t* host_k_, uint16_t* host_v_, bool vram_only) {
+    pdl_wait();
+    uint16_t* STRATA_PDL_RESTRICT k_pool = k_pool_;
+    uint16_t* STRATA_PDL_RESTRICT v_pool = v_pool_;
+    const int32_t* STRATA_PDL_RESTRICT table = table_;
+    const int32_t* STRATA_PDL_RESTRICT step = step_;
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= kv_heads * head_dim) return;
+    if (i >= kv_heads * head_dim) {
+        pdl_trigger();
+        return;
+    }
     const int h = i / head_dim, d = i - h * head_dim;
+    const long long blk = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long off = (page_size == 4) ? (pos & 3) : (pos % page_size);
+    const uint16_t kh = f16_from_f32(kcur[i]);
+    const uint16_t vh = f16_from_f32(vcur[i]);
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
-    const long long page = (long long) table[pos / page_size];
+    // L03 write-head mode (`vram_only=true`): writes ONLY to VRAM when resident (`page >= 0`, 99.99% of tokens),
+    // falling back to host UVA ONLY on a cold unmapped block (`page < 0`, token 0 after prefill).
+    const long long page = (long long) table[blk];
     if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        const long long row = (page * kv_heads + h) * page_size + off;
+        k_pool[row * head_dim + d] = kh;
+        v_pool[row * head_dim + d] = vh;
     }
-    if (host.k_pool != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    if (host_k_ != nullptr && (!vram_only || page < 0)) {
+        const long long row = (blk * kv_heads + h) * page_size + off;
+        host_k_[row * head_dim + d] = kh;
+        host_v_[row * head_dim + d] = vh;
     }
+    pdl_trigger();
 }
 
 // ================= 2. indexer_key_append =================
@@ -612,9 +627,12 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
-    kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{});
+    uint16_t* hk = host ? host->k_pool : nullptr;
+    uint16_t* hv = host ? host->v_pool : nullptr;
+    const bool vram_only = host != nullptr && host->writehead_vram_only;
+    launch_pdl(kv_append_kernel, dim3(grid_for(n, THREADS)), dim3(THREADS), 0, (cudaStream_t) stream,
+               k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+               (int) s.page_size, hk, hv, vram_only);
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }

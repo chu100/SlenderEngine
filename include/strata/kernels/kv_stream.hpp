@@ -41,6 +41,7 @@ struct KvHostPools {
     uint8_t* v_q4 = nullptr;
     uint8_t* k_nvfp4 = nullptr;   ///< nvfp4 mode (kv_nvfp4.hpp): Nvfp4KvRow, 144 B per cell and head
     uint8_t* v_nvfp4 = nullptr;
+    bool writehead_vram_only = false;  ///< L03: write ONLY to VRAM when page >= 0; host UVA fallback ONLY when page < 0
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_nvfp4 != nullptr; }
 };
 
@@ -79,9 +80,27 @@ struct KvStreamMap {
     int64_t n_slots = 0;
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] wh_block [11] wh_slot [12] max_block
+inline constexpr int kKvWriteHeadMaxTok = 64;  ///< Max decode window tokens per kv_stream_writehead_prepare/flush call
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+
+/// L03: Runtime toggle for VRAM write-head + zero-UVA-write kv_append (`STRATA_KV_WRITEHEAD=1` default ON, `=0` A/B).
+bool kv_stream_writehead_enabled();
+
+/// L03: Ensure the target block(s) for `n_tok` incoming decode tokens (positions at `steps[t * step_stride + kStepPos]`)
+/// are resident in VRAM before `kv_append_*` writes them (eliminating deterministic PCIe read-back misses on `pos % 4 == 0`).
+/// Brand-new blocks (`pos % page_size == 0`) claim a VRAM slot via sink+recency-protected CLOCK with ZERO host read;
+/// partial uncached blocks (`pos % page_size != 0`, e.g. first decode token after non-multiple-of-4 prefill) stage the
+/// existing block host -> VRAM before append. Capturable.
+void kv_stream_writehead_prepare(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                                 const int32_t* steps, int step_stride, int n_tok, const QsaShapes& s, void* stream);
+
+/// L03: Coalesced vectorized VRAM -> pinned host RAM write-back of the `n_tok` newly appended cell(s) so host RAM stays
+/// 100% bit-exact for conversation park/restore, continuation prefill, and later eviction, while keeping `kv_append_*`
+/// 100% VRAM-only (zero hot-path UVA writes) and running overlapped in the indexer/query wait shadow. Capturable.
+void kv_stream_writehead_flush(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                               const int32_t* steps, int step_stride, int n_tok, const QsaShapes& s, void* stream);
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
@@ -92,12 +111,17 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// When `mtp_share` is true (selections built by `qsa_share_selection_tail`), rows 1..n_q-1 reuse row 0's
 /// indices and append at most n_q-1 new tail positions, so resolving row 0 plus the tail of row n_q-1
 /// covers the exact union of referenced blocks without redundant per-row scans.
+/// When `phys_slots` is non-null, L03 fuses `qsa_translate_slots` directly into the resolve kernel (-10 launches/tok).
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream, bool mtp_share);
+void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                       void* stream, bool mtp_share, int32_t* phys_slots, bool wh_preclaim = false,
+                       bool wh_flush = false);
 
 inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
 /// Batched resolve of up to `kKvResolveMaxGroups` distinct streamed slots in one resolve + one copy launch.
