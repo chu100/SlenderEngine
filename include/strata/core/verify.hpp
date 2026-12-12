@@ -631,6 +631,13 @@ private:
     float* p2p_hand_buf_ = nullptr;      ///< device-resident P2P hand-off buffer owned by this (receiving) stage
     const float* p2p_hand_in_ = nullptr; ///< non-owning alias of p2p_hand_buf_ when P2P hand-off from prev_ is active
     float* p2p_hand_out_ = nullptr;      ///< non-owning alias of next_->p2p_hand_buf_ when P2P hand-off to next_ is active
+    uint32_t* p2p_hflag_buf_ = nullptr;  ///< device-VRAM hand-off flag owned by this (receiving) stage (MG17)
+    uint32_t* p2p_hflag_in_d_ = nullptr; ///< non-owning alias of p2p_hflag_buf_ (local VRAM acquire spin)
+    uint32_t* p2p_hflag_out_d_ = nullptr;///< non-owning alias of next_->p2p_hflag_buf_ (remote VRAM release store)
+    float* p2p_dst_R_ = nullptr;         ///< zero-copy stage input: next_->R_ on next_->device_
+    float* p2p_dst_bo_ = nullptr;        ///< zero-copy stage input: next_->bo_ on next_->device_
+    float* p2p_dst_inj2_ = nullptr;      ///< zero-copy stage input: next_->inj2_ on next_->device_
+    bool p2p_direct_stage_input_ = false;///< true iff Stage i writes R/bo/inj2 directly into Stage i+1's VRAM buffers
     uint32_t* hflag_in_h_ = nullptr;     ///< set_handoff_flags: the incoming hand-off's ready word (host / device)
     uint32_t* hflag_in_d_ = nullptr;
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's

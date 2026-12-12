@@ -11,6 +11,7 @@
 #include "strata/platform/slender_env.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/layer_split_p2p.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1321,11 +1322,7 @@ bool one_token_self_commit() {
 
 #if STRATA_HAS_CUDA_P2P
 bool p2p_handoff_disabled() {
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_NO_P2P_HANDOFF");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return off;
+    return !strata::core::layer_split_p2p::enabled_by_env();
 }
 #endif
 
@@ -1624,6 +1621,7 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
     if (p2p_hand_buf_) cudaFree(p2p_hand_buf_);
+    if (p2p_hflag_buf_) strata::core::layer_split_p2p::free_device_flag(device_, p2p_hflag_buf_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_gpu_handled_};
@@ -1952,9 +1950,39 @@ void Verifier::attach_p2p_handoff() {
     next_->p2p_hand_buf_ = buf;
     next_->p2p_hand_in_ = buf;
     p2p_hand_out_ = buf;
-    std::fprintf(stderr, "strata verify: P2P hand-off GPU%d -> GPU%d (layers %lld -> %lld, %d rows, %.2f MiB on GPU%d)\n",
+    const bool direct_ok = strata::core::layer_split_p2p::direct_p2p_verified(device_, next_->device_);
+    if (direct_ok) {
+        // Zero-copy stage input: write R_, bo_, inj2_ directly into Stage i+1's local VRAM buffers
+        // (disabled for always_publish_ / --pipeline-windows where MTP reads V1's R_ concurrently).
+        const bool can_direct = !always_publish_ && !next_->always_publish_ &&
+                                next_->R_ != nullptr && next_->bo_ != nullptr && next_->inj2_ != nullptr &&
+                                next_->max_t_ >= max_t_;
+        if (can_direct) {
+            p2p_dst_R_ = next_->R_;
+            p2p_dst_bo_ = next_->bo_;
+            p2p_dst_inj2_ = next_->inj2_;
+            p2p_direct_stage_input_ = true;
+        }
+        // Device-VRAM handoff flag on next_->device_ (zero PCIe polling, st.release.sys / ld.acquire.sys).
+        if (hflag_out_d_ != nullptr && next_->hflag_in_d_ != nullptr) {
+            uint32_t* df = strata::core::layer_split_p2p::alloc_device_flag(next_->device_);
+            if (df != nullptr) {
+                next_->p2p_hflag_buf_ = df;
+                next_->p2p_hflag_in_d_ = df;
+                p2p_hflag_out_d_ = df;
+            }
+        }
+    }
+    const double lat_us = strata::core::layer_split_p2p::direct_p2p_latency_us(device_, next_->device_);
+    char lat_note[32] = "";
+    if (lat_us > 0.0) std::snprintf(lat_note, sizeof lat_note, ", %.2f us flag", lat_us);
+    std::fprintf(stderr,
+                 "strata verify: P2P hand-off GPU%d -> GPU%d (layers %lld -> %lld, %d rows, %.2f MiB on GPU%d%s%s%s)\n",
                  device_, next_->device_, (long long) le_, (long long) next_->lb_, rows,
-                 (double) bytes / 1048576.0, next_->device_);
+                 (double) bytes / 1048576.0, next_->device_,
+                 p2p_direct_stage_input_ ? ", zero-copy stage input" : ", packed v4",
+                 p2p_hflag_out_d_ != nullptr ? ", device-VRAM flag" : "",
+                 lat_note);
 #endif
 }
 
@@ -2987,11 +3015,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t HB = Verifier::handoff_floats(g);
     if (lb_ > 0) {
         const float* hin = (p2p_hand_in_ != nullptr ? p2p_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+        const bool direct_in = !batch_rec_ && hrow0 == 0 && prev_ != nullptr && prev_->p2p_direct_stage_input_;
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
-        if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        if (p2p_hflag_in_d_ != nullptr && !batch_rec_) {
+            strata::core::layer_split_p2p::wait_flag(p2p_hflag_in_d_, 1u, hflag_in_d_, herr_d_, g_split_wait_ns, cs);
+        } else if (hflag_in_d_ != nullptr && !batch_rec_) {
+            wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        }
+        if (direct_in) {
+            // Zero-copy stage input: Stage i already wrote R_, bo_, inj2_ directly into this GPU's local VRAM.
+        } else if (p2p_hand_in_ != nullptr &&
+                   strata::core::layer_split_p2p::direct_p2p_verified(prev_ != nullptr ? prev_->device_ : device_, device_)) {
+            strata::core::layer_split_p2p::unpack_packed(R_, bo_, inj2_, hin,
+                                                         (int64_t) T * HC * N, (int64_t) T * N, (int64_t) T * HC, cs);
+        } else {
+            copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
+            copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+            copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        }
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
 #if defined(STRATA_HAVE_LORA)
@@ -5407,6 +5448,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = (p2p_hand_out_ != nullptr ? p2p_hand_out_ : hand_out_) + (size_t) hrow0 * HB;
+        const bool direct_out = !batch_rec_ && hrow0 == 0 && p2p_direct_stage_input_;
+        if (direct_out && (p2p_hflag_out_d_ != nullptr || hflag_out_d_ == nullptr)) {
+            strata::core::layer_split_p2p::publish_direct(
+                p2p_dst_R_, R_, (int64_t) T * HC * N,
+                p2p_dst_bo_, bo_, (int64_t) T * N,
+                p2p_dst_inj2_, inj2_, (int64_t) T * HC,
+                hcount_d_, p2p_hflag_out_d_, (p2p_hflag_out_d_ != nullptr && g_test_drop > 0) ? hdrop_d_ : nullptr, cs);
+            return true;
+        }
+        if (p2p_hand_out_ != nullptr &&
+            strata::core::layer_split_p2p::direct_p2p_verified(device_, next_ != nullptr ? next_->device_ : device_)) {
+            uint32_t* flg = !batch_rec_ ? (p2p_hflag_out_d_ != nullptr ? p2p_hflag_out_d_ : hflag_out_d_) : nullptr;
+            strata::core::layer_split_p2p::publish_packed(
+                hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC,
+                hcount_d_, flg, (flg != nullptr && g_test_drop > 0) ? hdrop_d_ : nullptr, cs);
+            return true;
+        }
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
@@ -6077,8 +6135,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     }
 #endif
     if (h_gpu_handled_ != nullptr) std::memset(h_gpu_handled_, 0, (size_t) g_->n_layers * 2 * sizeof(uint32_t));
-    // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
-    if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
+    // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise.
+    // When device-VRAM P2P flags are active, the receiver's wait kernel self-resets p2p_hflag_in_d_ = 0 and
+    // hflag_out_h_ serves only as the rare watchdog abort word (stays 0 unless release_gpu_waits fires).
+    if (hflag_out_h_ != nullptr && p2p_hflag_out_d_ == nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
     if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6190,6 +6250,10 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
 
 bool Verifier::handoff_failed(std::string& err) const {
     if (herr_h_ == nullptr || *(const volatile uint32_t*) herr_h_ == 0) return false;
+    if (p2p_hflag_in_d_ != nullptr) {
+        const OnDevice on_device(device_);
+        strata::core::layer_split_p2p::reset_device_flag_async(p2p_hflag_in_d_, cs_);
+    }
     err = "verify: layer split: the hand-off into layer " + std::to_string(lb_) + " did not arrive within " +
           std::to_string(g_split_wait_ns / 1000000ull) + " ms (STRATA_SPLIT_WAIT_MS); the window was not used. "
           "STRATA_SPLIT_OVERLAP=0 runs the serial order";
@@ -6505,6 +6569,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // waits so no spin kernel outlives the window (#267).
     struct NextLaunch {
         Verifier* next = nullptr;
+        std::vector<Verifier*> chain_prelaunched;
         std::thread th;
         bool ok = true;
         bool handed = false;
@@ -6516,10 +6581,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         ~NextLaunch() {
             if (th.joinable()) th.join();
-            if (next != nullptr && !handed) (void) next->release_gpu_waits(5000);
+            if (!handed) {
+                for (Verifier* v : chain_prelaunched) (void) v->release_gpu_waits(5000);
+                if (next != nullptr && chain_prelaunched.empty()) (void) next->release_gpu_waits(5000);
+            }
         }
     } nl;
-    if (chain) {
+    const bool direct_chain_launch = chain && ar_on() && !test_stall;
+    if (chain && !direct_chain_launch && next_->prelaunched_ != T) {
         nl.next = next_;
         nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
     }
@@ -6545,6 +6614,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_host += ms_since(tp);
         } else {
             *flag = 1;
+        }
+        // 100%-VRAM overlapped layer-split (MG17): prelaunch all downstream stages directly on this thread
+        // (~5 us/stage, zero std::thread spawn/join overhead) while Stage 0's GPU runs its layers.
+        if (direct_chain_launch && next_->prelaunched_ != T) {
+            for (Verifier* cur = this; cur->chain_overlap(); cur = cur->next_) {
+                Verifier* nx = cur->next_;
+                if (nx->prelaunched_ == T) continue;
+                if (!nx->prelaunch(T, tokens, pos0, err)) {
+                    (void) release_gpu_waits(5000);
+                    return false;
+                }
+                nl.chain_prelaunched.push_back(nx);
+            }
         }
     } else {
         bool ple_done = false;

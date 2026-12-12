@@ -34,6 +34,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/layer_split_p2p.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -893,7 +894,7 @@ static bool handoff_pipe_worker() {
 }
 static bool p2p_prefill_disabled() {
     static const bool v = [] { const char* e = std::getenv("STRATA_NO_P2P_PREFILL"); return e != nullptr && std::atoi(e) != 0; }();
-    return v;
+    return v || !strata::core::layer_split_p2p::enabled_by_env();
 }
 struct HandWorker {
     std::mutex mu;
@@ -1852,6 +1853,14 @@ struct Prefill::Impl {
     cudaEvent_t p2p_compute_done[2] = {}; // on `device`: chunk compute completed before peer copy (for on_stage_chunk)
     cudaEvent_t p2p_consumed[2] = {};     // on `p2p_dst_dev`: next_ finished reading p2p_hand[b]
     bool p2p_consumed_live[2] = {false, false};
+    // MG17: dedicated P2P copy stream + send staging buffer so Stage i overlaps chunk k+1 compute on m.cs
+    // with chunk k's PLX DMA on p2p_cs; plus zero-extra-VRAM direct-to-next_->R fallback.
+    cudaStream_t p2p_cs = nullptr;        // on `device`: dedicated async P2P copy stream
+    float* p2p_send_buf = nullptr;        // on `device`: staging copy of m.R for async PLX DMA
+    cudaEvent_t p2p_send_ev[2] = {};      // on `device`: D2D m.R -> p2p_send_buf completed on m.cs
+    cudaEvent_t p2p_send_free = nullptr;  // on `device`: p2p_cs finished reading p2p_send_buf
+    bool p2p_send_free_live = false;
+    bool p2p_direct_ok = false;           // p2p_ready[0] & p2p_consumed[0] ready for zero-copy direct-to-next_->R
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
@@ -2033,10 +2042,17 @@ void Prefill::release() {
     }
     if (impl_->device >= 0) {
         const core::OnDevice on_src(impl_->device);
+        if (impl_->p2p_cs) { (void) cudaStreamSynchronize(impl_->p2p_cs); cudaStreamDestroy(impl_->p2p_cs); impl_->p2p_cs = nullptr; }
+        if (impl_->p2p_send_buf) { cudaFree(impl_->p2p_send_buf); impl_->p2p_send_buf = nullptr; }
+        if (impl_->p2p_send_free) { cudaEventDestroy(impl_->p2p_send_free); impl_->p2p_send_free = nullptr; }
         for (int b = 0; b < 2; ++b) {
+            if (impl_->p2p_send_ev[b]) { cudaEventDestroy(impl_->p2p_send_ev[b]); impl_->p2p_send_ev[b] = nullptr; }
             if (impl_->p2p_ready[b]) { cudaEventDestroy(impl_->p2p_ready[b]); impl_->p2p_ready[b] = nullptr; }
             if (impl_->p2p_compute_done[b]) { cudaEventDestroy(impl_->p2p_compute_done[b]); impl_->p2p_compute_done[b] = nullptr; }
         }
+        impl_->p2p_send_free_live = false;
+        impl_->p2p_direct_ok = false;
+        impl_->p2p_hand_tried = false;
     }
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) strata::platform::numa_free_pinned(impl_->hand[b], impl_->hand_bytes);
@@ -4758,14 +4774,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // previous stage handed on
         if (hand_in_ != nullptr && hand_p2p_) {
             // Direct P2P hand-off: hand_in_ is already resident on this stage's GPU.
-            // Wait for the previous stage's cudaMemcpyPeerAsync event, copy D2D into m.R, and release the slot.
+            // Wait for the previous stage's cudaMemcpyPeerAsync event. When hand_in_ == m.R
+            // (zero-copy direct-to-R mode), skip the local D2D copy and release hand_p2p_consumed_
+            // after this stage finishes its layers; otherwise copy D2D into m.R and release immediately.
+            const bool zero_copy_in = (hand_in_ + (size_t) c0 * D == m.R);
             bool ok = true;
             if (c0 == 0 && hand_p2p_ready_ != nullptr)
                 ok = cudaStreamWaitEvent(m.cs, static_cast<cudaEvent_t>(const_cast<void*>(hand_p2p_ready_)), 0) == cudaSuccess;
-            if (ok)
+            if (ok && !zero_copy_in)
                 ok = cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4,
                                      cudaMemcpyDeviceToDevice, m.cs) == cudaSuccess;
-            if (ok && c0 + T >= n && hand_p2p_consumed_ != nullptr)
+            if (ok && !zero_copy_in && c0 + T >= n && hand_p2p_consumed_ != nullptr)
                 ok = cudaEventRecord(static_cast<cudaEvent_t>(hand_p2p_consumed_), m.cs) == cudaSuccess;
             if (!ok) {
                 err = std::string("prefill: the layer split's P2P hand-off receive failed: ") +
@@ -8543,15 +8562,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const size_t row_bytes = (size_t) D * sizeof(float);
                     if (src_dev >= 0 && dst_dev >= 0 && row_bytes > 0 && m.T_max > 0 &&
                         strata::core::p2p_verified(src_dev, dst_dev)) {
-                        constexpr size_t kHeadroom = 256ull << 20;  // keep >= 256 MiB free on dst_dev
+                        // One-time startup setup (runs on first/warmup prefill, never inside a later timed prompt):
+                        // 1. Lightweight cross-device events (for both direct-to-R and double-buffered P2P).
+                        bool ev_ok = true;
+                        {
+                            const core::OnDevice on_dst(dst_dev);
+                            for (int b = 0; ev_ok && b < 2; ++b)
+                                ev_ok = cudaEventCreateWithFlags(&m.p2p_consumed[b], cudaEventDisableTiming) == cudaSuccess;
+                            if (!ev_ok) {
+                                (void) cudaGetLastError();
+                                for (int b = 0; b < 2; ++b)
+                                    if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
+                            }
+                        }
+                        if (ev_ok) {
+                            const core::OnDevice on_src(src_dev);
+                            for (int b = 0; ev_ok && b < 2; ++b) {
+                                ev_ok = cudaEventCreateWithFlags(&m.p2p_ready[b], cudaEventDisableTiming) == cudaSuccess &&
+                                        cudaEventCreateWithFlags(&m.p2p_compute_done[b], cudaEventDisableTiming) == cudaSuccess;
+                            }
+                            if (!ev_ok) {
+                                (void) cudaGetLastError();
+                                for (int b = 0; b < 2; ++b) {
+                                    if (m.p2p_ready[b]) { cudaEventDestroy(m.p2p_ready[b]); m.p2p_ready[b] = nullptr; }
+                                    if (m.p2p_compute_done[b]) { cudaEventDestroy(m.p2p_compute_done[b]); m.p2p_compute_done[b] = nullptr; }
+                                }
+                                const core::OnDevice on_dst(dst_dev);
+                                for (int b = 0; b < 2; ++b)
+                                    if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
+                            }
+                        }
+                        if (ev_ok) {
+                            m.p2p_dst_dev = dst_dev;
+                            m.p2p_direct_ok = true;
+                            m.p2p_consumed_live[0] = m.p2p_consumed_live[1] = false;
+                        }
+                        // 2. Pre-allocate double-buffered p2p_hand[0..1] on dst_dev when headroom permits.
+                        constexpr size_t kHeadroom = 256ull << 20;
                         size_t fb = 0, tb = 0;
                         bool mem_ok = false;
-                        {
+                        if (ev_ok) {
                             const core::OnDevice on_dst(dst_dev);
                             mem_ok = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
                             if (!mem_ok) (void) cudaGetLastError();
                         }
-                        if (mem_ok && fb > kHeadroom) {
+                        if (ev_ok && mem_ok && fb > kHeadroom) {
                             const size_t avail = fb - kHeadroom;
                             const int64_t fit_rows = (int64_t) (avail / (2 * row_bytes));
                             const int64_t min_rows = std::min<int64_t>(m.T_max, 256);
@@ -8565,77 +8620,151 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const core::OnDevice on_dst(dst_dev);
                                     for (int b = 0; ok && b < 2; ++b) {
                                         if (cudaMalloc((void**) &m.p2p_hand[b], slot_bytes) != cudaSuccess) ok = false;
-                                        if (ok && cudaEventCreateWithFlags(&m.p2p_consumed[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
                                     }
                                     if (!ok) {
                                         (void) cudaGetLastError();
-                                        for (int b = 0; b < 2; ++b) {
+                                        for (int b = 0; b < 2; ++b)
                                             if (m.p2p_hand[b]) { cudaFree(m.p2p_hand[b]); m.p2p_hand[b] = nullptr; }
-                                            if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
-                                        }
                                     }
                                 }
                                 if (ok) {
-                                    const core::OnDevice on_src(src_dev);
-                                    for (int b = 0; ok && b < 2; ++b) {
-                                        if (cudaEventCreateWithFlags(&m.p2p_ready[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
-                                        if (ok && cudaEventCreateWithFlags(&m.p2p_compute_done[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
-                                    }
-                                    if (!ok) {
-                                        (void) cudaGetLastError();
-                                        for (int b = 0; b < 2; ++b) {
-                                            if (m.p2p_ready[b]) { cudaEventDestroy(m.p2p_ready[b]); m.p2p_ready[b] = nullptr; }
-                                            if (m.p2p_compute_done[b]) { cudaEventDestroy(m.p2p_compute_done[b]); m.p2p_compute_done[b] = nullptr; }
-                                        }
-                                        const core::OnDevice on_dst(dst_dev);
-                                        for (int b = 0; b < 2; ++b) {
-                                            if (m.p2p_hand[b]) { cudaFree(m.p2p_hand[b]); m.p2p_hand[b] = nullptr; }
-                                            if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
-                                        }
-                                    }
-                                }
-                                if (ok) {
-                                    m.p2p_dst_dev = dst_dev;
                                     m.p2p_hand_rows = alloc_rows;
-                                    m.p2p_consumed_live[0] = m.p2p_consumed_live[1] = false;
+                                    // 3. Dedicated async P2P copy stream + send staging buffer on src_dev ONLY for
+                                    // <= 128 MiB chunks (<= 4096 rows) with >= 1 GiB free headroom on src_dev,
+                                    // overlapping PLX DMA with Stage i's next chunk without pressuring tight 16 GB cards.
+                                    size_t fb_src = 0, tb_src = 0;
+                                    const core::OnDevice on_src(src_dev);
+                                    if (slot_bytes <= (128ull << 20) &&
+                                        cudaMemGetInfo(&fb_src, &tb_src) == cudaSuccess &&
+                                        fb_src > (1024ull << 20) + slot_bytes) {
+                                        bool ok_as = cudaStreamCreateWithFlags(&m.p2p_cs, cudaStreamNonBlocking) == cudaSuccess &&
+                                                     cudaMalloc((void**) &m.p2p_send_buf, slot_bytes) == cudaSuccess &&
+                                                     cudaEventCreateWithFlags(&m.p2p_send_free, cudaEventDisableTiming) == cudaSuccess &&
+                                                     cudaEventCreateWithFlags(&m.p2p_send_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                                                     cudaEventCreateWithFlags(&m.p2p_send_ev[1], cudaEventDisableTiming) == cudaSuccess;
+                                        if (!ok_as) {
+                                            (void) cudaGetLastError();
+                                            if (m.p2p_cs) { cudaStreamDestroy(m.p2p_cs); m.p2p_cs = nullptr; }
+                                            if (m.p2p_send_buf) { cudaFree(m.p2p_send_buf); m.p2p_send_buf = nullptr; }
+                                            if (m.p2p_send_free) { cudaEventDestroy(m.p2p_send_free); m.p2p_send_free = nullptr; }
+                                            for (int b = 0; b < 2; ++b)
+                                                if (m.p2p_send_ev[b]) { cudaEventDestroy(m.p2p_send_ev[b]); m.p2p_send_ev[b] = nullptr; }
+                                        }
+                                    } else {
+                                        (void) cudaGetLastError();
+                                    }
                                     std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d direct P2P hand-off enabled "
-                                                         "(2 x %lld rows = %zu MiB on GPU %d)\n",
-                                                 src_dev, dst_dev, (long long) alloc_rows, (2 * slot_bytes) >> 20, dst_dev);
-                                } else {
-                                    std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off allocation failed; "
-                                                         "falling back to pinned host\n", src_dev, dst_dev);
+                                                         "(2 x %lld rows = %zu MiB on GPU %d%s)\n",
+                                                 src_dev, dst_dev, (long long) alloc_rows, (2 * slot_bytes) >> 20, dst_dev,
+                                                 m.p2p_cs != nullptr ? ", async P2P copy stream" : "");
                                 }
                             } else {
-                                std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off skipped "
-                                                     "(%zu MiB free on GPU %d); using pinned host\n",
-                                             src_dev, dst_dev, fb >> 20, dst_dev);
+                                std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d using zero-extra-VRAM direct-to-R P2P "
+                                                     "(%zu MiB free on GPU %d)\n", src_dev, dst_dev, fb >> 20, dst_dev);
                             }
-                        } else if (mem_ok) {
-                            std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off skipped "
-                                                 "(only %zu MiB free on GPU %d); using pinned host\n",
-                                         src_dev, dst_dev, fb >> 20, dst_dev);
+                        } else if (ev_ok && mem_ok) {
+                            std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d using zero-extra-VRAM direct-to-R P2P "
+                                                 "(only %zu MiB free on GPU %d)\n", src_dev, dst_dev, fb >> 20, dst_dev);
                         }
                     }
                 }
             }
-            const bool use_p2p = m.p2p_hand[hand_buf_] != nullptr && T <= m.p2p_hand_rows;
+            const bool use_p2p_buf = !single_chunk && m.p2p_hand[hand_buf_] != nullptr && T <= m.p2p_hand_rows;
+            const bool use_p2p_direct = !use_p2p_buf && m.p2p_direct_ok && next_->impl_ != nullptr &&
+                                        next_->impl_->R != nullptr && T <= next_->impl_->T && !pipe_chunked;
+            const bool use_p2p = use_p2p_buf || use_p2p_direct;
 #else
             constexpr bool use_p2p = false;
+            constexpr bool use_p2p_buf = false;
+            constexpr bool use_p2p_direct = false;
 #endif
             if (use_p2p) {
 #if STRATA_HAS_CUDA_P2P
+                if (use_p2p_direct) {
+                    // Zero-extra-VRAM, zero-copy-on-receiver direct P2P hand-off into next_->impl_->R.
+                    // Ensure next_ has finished submitting any previous chunk before overwriting next_->impl_->R.
+                    if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                    next_err_.clear();
+                    float* dst_p = next_->impl_->R;
+                    bool ok = true;
+                    if (m.p2p_consumed_live[0])
+                        ok = cudaStreamWaitEvent(m.cs, m.p2p_consumed[0], 0) == cudaSuccess;
+                    if (ok && on_stage_chunk)
+                        ok = cudaEventRecord(m.p2p_compute_done[0], m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaMemcpyPeerAsync(dst_p, m.p2p_dst_dev, m.R, m.device, (size_t) T * D * 4, m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaEventRecord(m.p2p_ready[0], m.cs) == cudaSuccess;
+                    if (!ok) {
+                        err = std::string("prefill: the layer split's direct P2P hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    if (on_stage_chunk) {
+                        if (cudaEventSynchronize(m.p2p_compute_done[0]) != cudaSuccess) {
+                            err = std::string("prefill: the layer split's direct P2P hand-off sync: ") + cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        if (!on_stage_chunk(p0 + T, err)) return false;
+                    }
+                    next_->hand_in_ = dst_p;
+                    next_->hand_ev_ = nullptr;
+                    next_->hand_pieces_ = 0;
+                    next_->hand_p2p_ = true;
+                    next_->hand_p2p_ready_ = static_cast<const void*>(m.p2p_ready[0]);
+                    next_->hand_p2p_consumed_ = single_chunk ? nullptr : static_cast<void*>(m.p2p_consumed[0]);
+                    m.p2p_consumed_live[0] = !single_chunk;
+                    next_->single_chunk_ = single_chunk;
+                    next_->pipe_chunked_ = pipe_chunked;
+                    if (handoff_worker_enabled()) {
+                        if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                        next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0] {
+                            const bool r = next_->run_impl(tokens + c0, T, p0, next_err_);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    } else {
+                        next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
+                            strata::aux_cpus::pin_current_thread();
+                            return next_->run_impl(tokens + c0, T, p0, next_err_);
+                        });
+                    }
+                    continue;
+                }
                 // Direct P2P hand-off over PLX/NVLink into double-buffered p2p_hand[hand_buf_] on dst_dev.
-                // Ensure Stage i+1 has finished reading this slot from two chunks ago before overwriting it.
+                // When async P2P copy stream is active, D2D copy m.R -> p2p_send_buf (~0.14 ms) frees m.cs
+                // immediately so Stage i starts chunk k+1 compute while p2p_cs streams chunk k over PLX.
                 float* dst_p = m.p2p_hand[hand_buf_];
                 bool ok = true;
-                if (m.p2p_consumed_live[hand_buf_])
-                    ok = cudaStreamWaitEvent(m.cs, m.p2p_consumed[hand_buf_], 0) == cudaSuccess;
-                if (ok && on_stage_chunk)
-                    ok = cudaEventRecord(m.p2p_compute_done[hand_buf_], m.cs) == cudaSuccess;
-                if (ok)
-                    ok = cudaMemcpyPeerAsync(dst_p, m.p2p_dst_dev, m.R, m.device, (size_t) T * D * 4, m.cs) == cudaSuccess;
-                if (ok)
-                    ok = cudaEventRecord(m.p2p_ready[hand_buf_], m.cs) == cudaSuccess;
+                if (m.p2p_cs != nullptr && m.p2p_send_buf != nullptr) {
+                    if (m.p2p_send_free_live)
+                        ok = cudaStreamWaitEvent(m.cs, m.p2p_send_free, 0) == cudaSuccess;
+                    if (ok && on_stage_chunk)
+                        ok = cudaEventRecord(m.p2p_compute_done[hand_buf_], m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaMemcpyAsync(m.p2p_send_buf, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaEventRecord(m.p2p_send_ev[hand_buf_], m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaStreamWaitEvent(m.p2p_cs, m.p2p_send_ev[hand_buf_], 0) == cudaSuccess;
+                    if (ok && m.p2p_consumed_live[hand_buf_])
+                        ok = cudaStreamWaitEvent(m.p2p_cs, m.p2p_consumed[hand_buf_], 0) == cudaSuccess;
+                    if (ok)
+                        ok = cudaMemcpyPeerAsync(dst_p, m.p2p_dst_dev, m.p2p_send_buf, m.device, (size_t) T * D * 4, m.p2p_cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaEventRecord(m.p2p_ready[hand_buf_], m.p2p_cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaEventRecord(m.p2p_send_free, m.p2p_cs) == cudaSuccess;
+                    if (ok) m.p2p_send_free_live = true;
+                } else {
+                    if (m.p2p_consumed_live[hand_buf_])
+                        ok = cudaStreamWaitEvent(m.cs, m.p2p_consumed[hand_buf_], 0) == cudaSuccess;
+                    if (ok && on_stage_chunk)
+                        ok = cudaEventRecord(m.p2p_compute_done[hand_buf_], m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaMemcpyPeerAsync(dst_p, m.p2p_dst_dev, m.R, m.device, (size_t) T * D * 4, m.cs) == cudaSuccess;
+                    if (ok)
+                        ok = cudaEventRecord(m.p2p_ready[hand_buf_], m.cs) == cudaSuccess;
+                }
                 if (!ok) {
                     err = std::string("prefill: the layer split's P2P hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -8793,6 +8922,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
+        }
+    }
+    // Zero-copy direct-to-R P2P receive: signal prev stage that m.R is now free to overwrite.
+    if (hand_p2p_ && hand_in_ == m.R && hand_p2p_consumed_ != nullptr) {
+        if (cudaEventRecord(static_cast<cudaEvent_t>(hand_p2p_consumed_), m.cs) != cudaSuccess) {
+            err = std::string("prefill: direct P2P consumed event failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
         }
     }
     // Do not drain the successor here. This is the overlap: an intermediate
@@ -12803,8 +12939,13 @@ bool Prefill::drain_pipeline(std::string& err) {
     }
 
     if (impl_) {
+        if (impl_->p2p_cs != nullptr && impl_->device >= 0) {
+            const core::OnDevice on_src(impl_->device);
+            (void) cudaStreamSynchronize(impl_->p2p_cs);
+        }
         impl_->p2p_consumed_live[0] = false;
         impl_->p2p_consumed_live[1] = false;
+        impl_->p2p_send_free_live = false;
     }
 
     return ok;

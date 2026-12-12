@@ -18,6 +18,7 @@
 #include "strata/platform/memory.hpp"
 #include "strata/platform/gpu_numa.hpp"
 #include "strata/platform/pcie_topo.hpp"
+#include "strata/core/layer_split_p2p.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "strata/platform/fork_defaults.hpp"
 #include "strata/core/adapt_async_default.hpp"
@@ -6092,6 +6093,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "slenderengine: short of GPU memory: no other card has room, so the model runs on CUDA0 alone with the experts that do not fit in RAM\n");
             split_devs = kept;
         }
+        bool split_asym_moved = false;
         // Smart Asymmetric Layer-Split ordering: when --split-device was not explicitly specified and multiple
         // non-primary cards participate, place the largest / fastest card at last_st (split_devs.back()) where
         // LM head + DFlash2/MTP reside. Apply a 5% deadband so identical cards keep their original order.
@@ -6141,11 +6143,153 @@ int main(int argc, char** argv) {
                     split_devs[idx] = ds[idx].dev;
                 }
                 if (moved) {
+                    split_asym_moved = true;
                     std::fprintf(stderr, "slenderengine: --layer-split auto: placed largest/fastest GPU CUDA%d at last stage (LM head + drafter)\n",
                                  split_devs.back());
                 }
             }
         }
+        // PLX PIX stage ordering (MG17, Linux CUDA, SLENDER_SPLIT_TOPO_ORDER=1 default; 0 disables):
+        // Map visible CUDA devices to sysfs PCIe topology via cudaDeviceGetPCIBusId so adjacent
+        // pipeline stages communicate over 1-hop PIX switch links (e.g. 0->1 [PIX], 2->3 [PIX])
+        // even when CUDA_VISIBLE_DEVICES / --gpu is non-canonical or a 2-stage split picks from 4 GPUs.
+#if STRATA_PCIE_TOPO_LINUX_CUDA
+        {
+            const char* sto_env = std::getenv("SLENDER_SPLIT_TOPO_ORDER");
+            const bool topo_order_on = (sto_env == nullptr || sto_env[0] == '\0' || std::atoi(sto_env) != 0);
+            if (ok && o.split_device.empty() && !split_same && !split_asym_moved && topo_order_on &&
+                !split_devs.empty() && strata::core::layer_split_p2p::enabled_by_env()) {
+                const auto all_gpus = strata::platform::discover_nvidia_gpus_sysfs();
+                auto cuda_dev_to_sys = [&](int cdev) -> int {
+                    char bus_id[64] = {};
+                    if (cudaDeviceGetPCIBusId(bus_id, sizeof bus_id, cdev) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return -1;
+                    }
+                    uint32_t dm = 0, bs = 0, dv = 0, fn = 0;
+                    std::string norm;
+                    if (!strata::platform::detail::parse_bdf_tuple(bus_id, dm, bs, dv, fn, norm)) return -1;
+                    for (size_t gi = 0; gi < all_gpus.size(); ++gi) {
+                        if (all_gpus[gi].bdf == norm) return static_cast<int>(gi);
+                    }
+                    return -1;
+                };
+                const int s0 = cuda_dev_to_sys(0);
+                if (s0 >= 0 && !all_gpus.empty()) {
+                    // Case 1: Explicit 2-stage split on a >2-GPU host without --split-device -> pick CUDA0's PIX partner.
+                    if (!split_auto && split_devs.size() == 1 && n_dev > 2) {
+                        std::vector<int> vis_sys;
+                        std::vector<int> sys_to_cdev(all_gpus.size(), -1);
+                        for (int d = 0; d < n_dev; ++d) {
+                            const int sd = cuda_dev_to_sys(d);
+                            if (sd >= 0 && sys_to_cdev[(size_t) sd] < 0) {
+                                sys_to_cdev[(size_t) sd] = d;
+                                vis_sys.push_back(sd);
+                            }
+                        }
+                        int best_d = split_devs[0];
+                        int best_dist = INT_MAX;
+                        bool best_pix = false;
+                        for (int d = 1; d < n_dev; ++d) {
+                            const int sd = cuda_dev_to_sys(d);
+                            if (sd < 0) continue;
+                            const int dist = strata::platform::pcie_topo_distance(all_gpus[(size_t) s0], all_gpus[(size_t) sd]);
+                            const bool pix = strata::platform::pcie_is_pix_pair(all_gpus[(size_t) s0], all_gpus[(size_t) sd]);
+                            if (dist < best_dist || (dist == best_dist && pix && !best_pix)) {
+                                best_dist = dist;
+                                best_d = d;
+                                best_pix = pix;
+                            }
+                        }
+                        if (best_d != split_devs[0]) {
+                            std::fprintf(stderr, "slenderengine: --layer-split PLX topology selected %s partner CUDA%d (%s) for CUDA0 (%s)\n",
+                                         best_pix ? "PIX" : "closest", best_d,
+                                         all_gpus[(size_t) cuda_dev_to_sys(best_d)].bdf.c_str(),
+                                         all_gpus[(size_t) s0].bdf.c_str());
+                            split_devs[0] = best_d;
+                        }
+                    } else if (split_devs.size() >= 2) {
+                        // Case 2: 3+ stages -> canonicalize 4-GPU 2x2 PIX pairs (keeping CUDA0 at stage 0) or greedy nearest hop.
+                        std::vector<int> stage_cdevs;
+                        stage_cdevs.reserve(1 + split_devs.size());
+                        stage_cdevs.push_back(0);
+                        for (int d : split_devs) stage_cdevs.push_back(d);
+                        std::vector<int> stage_sys;
+                        std::vector<int> sys_to_cdev(all_gpus.size(), -1);
+                        bool all_mapped = true;
+                        for (int d : stage_cdevs) {
+                            const int sd = cuda_dev_to_sys(d);
+                            if (sd < 0 || sys_to_cdev[(size_t) sd] >= 0) { all_mapped = false; break; }
+                            sys_to_cdev[(size_t) sd] = d;
+                            stage_sys.push_back(sd);
+                        }
+                        if (all_mapped) {
+                            std::vector<int> ordered_sys;
+                            if (stage_sys.size() == 4) {
+                                std::vector<int> canon;
+                                if (strata::platform::canonicalize_tp4_pix_order(all_gpus, stage_sys, canon) && canon.size() == 4) {
+                                    // Keep stage 0 fixed at CUDA0 (s0), put its PIX partner at stage 1, then the other PIX pair.
+                                    if (canon[0] == s0) ordered_sys = {canon[0], canon[1], canon[2], canon[3]};
+                                    else if (canon[1] == s0) ordered_sys = {canon[1], canon[0], canon[2], canon[3]};
+                                    else if (canon[2] == s0) ordered_sys = {canon[2], canon[3], canon[0], canon[1]};
+                                    else if (canon[3] == s0) ordered_sys = {canon[3], canon[2], canon[0], canon[1]};
+                                }
+                            }
+                            if (ordered_sys.size() != stage_sys.size()) {
+                                // Greedy nearest-PCIe-hop chain starting from CUDA0.
+                                std::vector<bool> used(stage_sys.size(), false);
+                                ordered_sys.clear();
+                                ordered_sys.push_back(stage_sys[0]);
+                                used[0] = true;
+                                for (size_t step = 1; step < stage_sys.size(); ++step) {
+                                    const int cur = ordered_sys.back();
+                                    size_t best_i = 0;
+                                    int best_d = INT_MAX;
+                                    for (size_t i = 1; i < stage_sys.size(); ++i) {
+                                        if (used[i]) continue;
+                                        const int dist = strata::platform::pcie_topo_distance(
+                                            all_gpus[(size_t) cur], all_gpus[(size_t) stage_sys[i]]);
+                                        if (dist < best_d) { best_d = dist; best_i = i; }
+                                    }
+                                    if (best_i > 0) {
+                                        used[best_i] = true;
+                                        ordered_sys.push_back(stage_sys[best_i]);
+                                    }
+                                }
+                            }
+                            if (ordered_sys.size() == stage_sys.size()) {
+                                bool changed = false;
+                                int pix_before = 0, pix_after = 0;
+                                for (size_t i = 0; i + 1 < stage_sys.size(); ++i) {
+                                    if (strata::platform::pcie_is_pix_pair(all_gpus[(size_t) stage_sys[i]], all_gpus[(size_t) stage_sys[i + 1]])) ++pix_before;
+                                    if (strata::platform::pcie_is_pix_pair(all_gpus[(size_t) ordered_sys[i]], all_gpus[(size_t) ordered_sys[i + 1]])) ++pix_after;
+                                }
+                                std::vector<int> new_devs;
+                                new_devs.reserve(split_devs.size());
+                                for (size_t i = 1; i < ordered_sys.size(); ++i) {
+                                    const int cd = sys_to_cdev[(size_t) ordered_sys[i]];
+                                    if (cd != split_devs[i - 1]) changed = true;
+                                    new_devs.push_back(cd);
+                                }
+                                if (changed && pix_after >= pix_before) {
+                                    split_devs = new_devs;
+                                    std::string chain_s = "CUDA0";
+                                    for (int cd : split_devs) chain_s += "->CUDA" + std::to_string(cd);
+                                    std::fprintf(stderr, "slenderengine: --layer-split PLX PIX stage ordering: %s (%d/%zu PIX hops, up from %d; SLENDER_SPLIT_TOPO_ORDER=0 disables)\n",
+                                                 chain_s.c_str(), pix_after, ordered_sys.size() - 1, pix_before);
+                                } else if (pix_after > 0) {
+                                    std::string chain_s = "CUDA0";
+                                    for (int cd : split_devs) chain_s += "->CUDA" + std::to_string(cd);
+                                    std::fprintf(stderr, "slenderengine: --layer-split PLX PIX stage ordering verified: %s (%d/%zu PIX hops)\n",
+                                                 chain_s.c_str(), pix_before, ordered_sys.size() - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
         // NUMA-contiguous stage ordering (SLENDER_NUMA_STAGE_ORDER, default 1): group same-socket GPUs contiguously
         // so activation handoff crosses Intel UPI at most once per layer pass (e.g. V100 [S1] -> P100_0 [S2] -> P100_1 [S2]).
         {
@@ -8434,7 +8578,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
         on = on && decode_defaults_arch_ok();
 #else
-        on = false;
+        // On CUDA, keep --pipeline-windows off by default unless explicitly requested or STRATA_PIPELINE_AUTO=1.
+        on = on && (ae != nullptr && std::atoi(ae) != 0);
 #endif
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (on && o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp")
@@ -8598,6 +8743,9 @@ int main(int argc, char** argv) {
                 p2p_devs.push_back(st->dev);
         if (p2p_devs.size() >= 2) {
             auto p2p_mat = strata::core::enable_p2p_matrix(p2p_devs, true);
+            std::string direct_p2p_why;
+            (void) strata::core::layer_split_p2p::enable_and_probe(p2p_devs, direct_p2p_why);
+            std::fprintf(stderr, "strata layer-split p2p: %s\n", direct_p2p_why.c_str());
             const size_t nd = p2p_devs.size();
             const size_t total_pairs = nd * (nd - 1) / 2;
             size_t ok_pairs = 0;
