@@ -1155,10 +1155,27 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        {
+            int prio_lo = 0, prio_hi = 0;
+            if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess && prio_hi < prio_lo) {
+                ck(cudaStreamCreateWithPriority(&b->st, cudaStreamNonBlocking, prio_lo), "stream");
+                own_stream(b->st);
+                ck(cudaStreamCreateWithPriority(&b->st2, cudaStreamNonBlocking, prio_hi), "stream");
+                own_stream(b->st2);
+            } else {
+                ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
+                own_stream(b->st);
+                ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
+                own_stream(b->st2);
+            }
+        }
+#else
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
         ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
         own_stream(b->st2);
+#endif
         ck(cudaEventCreateWithFlags(&b->fork, cudaEventDisableTiming), "event");
         own_event(b->fork);
         ck(cudaEventCreateWithFlags(&b->join, cudaEventDisableTiming), "event");
@@ -1325,13 +1342,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
             constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 12u) * 32u * sizeof(unsigned);
+            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 24u) * 32u * sizeof(unsigned);
 #else
             constexpr size_t pk_bytes = pk_base_bytes;
 #endif
             b->ring.pk = try_pxalloc(pk_bytes);
             if (!b->ring.pk) peer_alloc_ok = false;
         }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
+            const size_t hc_bytes = hc_mailbox_bytes();
+            if (hc_bytes > 0) {
+                b->ring.hc_pk = try_pxalloc(hc_bytes);
+                if (b->ring.hc_pk) ck(cudaMemset(b->ring.hc_pk, 0, hc_bytes), "hc_pk zero");
+            }
+        }
+#endif
         if (rtr_bytes > 0) {
             if (peer_on && peer_alloc_ok) {
                 b->ring.rtr_pk = try_pxalloc(rtr_bytes);
@@ -1362,6 +1388,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         pf_peer_ = false;
         for (int c = 0; c < NCARD; ++c) {
             cb_[c]->ring.pk = nullptr;
+            cb_[c]->ring.hc_pk = nullptr;
             const size_t rtr_b = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
             if (rtr_b > 0) cb_[c]->ring.rtr_pk = hxalloc<uint8_t>(rtr_b);
             cb_[c]->ring.f32 = ring_f32();
@@ -1383,10 +1410,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
         }
         bool all_pk = peer_on;
+        bool all_hc_pk = peer_on;
         for (int d = 0; d < NCARD; ++d) {
             cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
             cb_[c]->ring.peer_rtr_pk[d] = cb_[d]->ring.rtr_pk;
+            cb_[c]->ring.peer_hc_pk[d] = cb_[d]->ring.hc_pk;
             if (!cb_[d]->ring.pk) all_pk = false;
+            if (!cb_[d]->ring.hc_pk) all_hc_pk = false;
+        }
+        if (!all_hc_pk) {
+            cb_[c]->ring.hc_pk = nullptr;
+            for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_hc_pk[d] = nullptr;
         }
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         const bool cuda_peer_f32 = all_pk && cb_[c]->ring.f32;
@@ -1407,6 +1441,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (cb_[0]->ring.peer) {
         std::fprintf(stderr, "slenderengine: CUDA PLX P2P ring: %s (single-fence XOR, 1-CTA T<=2)\n",
                      cb_[0]->ring.f32 ? "exact-FP32 lossless" : "FP16-wire 0-ULP");
+#if FNX_QWEN4 && (FNX_NCARD == 2 || FNX_NCARD == 4)
+        if (cb_[0]->ring.hc_pk && hc_down_shard_on(1)) {
+            const int hc_maxt = (int) env_int("FNX_HC_DOWN_SHARD_MAXT", (NCARD == 4) ? 4 : 2);
+            const bool m2c_on = env_int("FNX_MOE_2CHUNK", 1) != 0 && cb_[0]->ring.f32;
+            const int m2c_mint = (int) env_int("FNX_MOE_2CHUNK_MINT", (NCARD == 4) ? 6 : 16);
+            std::fprintf(stderr, "slenderengine: MG14 PLX P2P: sharded-hc_down ON (T<=%d, %d stream%s/card), 2-chunk moe_down<->ring %s (T>=%d)\n",
+                         hc_maxt, HC / NCARD, (HC / NCARD) > 1 ? "s" : "", m2c_on ? "ON" : "OFF", m2c_mint);
+        }
+#endif
     }
 #endif
 #if FNX_NCARD == 4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
@@ -1744,12 +1787,16 @@ void Engine::clear_rings() {
         if (b.ring.pk) {
             constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 12u) * 32u * sizeof(unsigned);
+            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 24u) * 32u * sizeof(unsigned);
 #else
             constexpr size_t pk_bytes = pk_base_bytes;
 #endif
             ck(cudaMemset(b.ring.pk, 0, pk_bytes), "ring clear");
         }
+        if (b.ring.hc_pk && hc_mailbox_bytes() > 0)
+            ck(cudaMemset(b.ring.hc_pk, 0, hc_mailbox_bytes()), "hc_pk clear");
+        if (b.ring.rtr_pk && rtr_mailbox_bytes() > 0)
+            ck(cudaMemset(b.ring.rtr_pk, 0, rtr_mailbox_bytes()), "rtr_pk clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
@@ -2673,7 +2720,15 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool sh_lora = (ll != nullptr && ll->shexp.any());
     const bool moe_lora = (ll != nullptr && ll->moe.any());
     const bool router_lora = (ll != nullptr && ll->router != nullptr);
-    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+    if (lyr >= 0 && lyr < NL && b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+        hc_read_sharded(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f,
+                        b.hcs, b.ring, (const unsigned*) (ctl + 1), call, T, b.st, b.xq);
+    } else
+#endif
+    {
+        hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    }
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
@@ -2746,6 +2801,41 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (ll && ll->moe.up) {
             lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.up, b.gu + ffs, N, 2 * ffs, b.st);
         }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        {
+            static const bool moe_2chunk_en = env_int("FNX_MOE_2CHUNK", 1) != 0;
+            static const int moe_2chunk_mint = (int) env_int("FNX_MOE_2CHUNK_MINT", (NCARD == 4) ? 6 : 16);
+            const bool use_2chunk = moe_2chunk_en && b.ring.peer && b.ring.f32 &&
+                                    T >= moe_2chunk_mint && T <= MAXT &&
+                                    !moe_lora && !sh_lora && L.down_e.ep == nullptr &&
+                                    L.down_e.n_out == N && (N % 16 == 0) && lyr >= 0 && lyr < NL;
+            if (use_2chunk) {
+                if (!sh_in && !sh_lora) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+                RingMoe m;
+                m.part = b.part;
+                m.topw = b.topw;
+                m.logits = b.logits;
+                DW dn0 = L.down_e;
+                dn0.n_out = N / 2;
+                DW dn1 = L.down_e;
+                dn1.p = (char*) L.down_e.p + (size_t) (N / 2) * L.down_e.row_bytes;
+                dn1.n_out = N / 2;
+                // Chunk 0: moe_down cols [0, N/2) on b.st
+                moe_down(dn0, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
+                ck(cudaEventRecord(b.fork, b.st), "moe2c fork");
+                ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "moe2c fork wait");
+                // Launch ring_sum half 0 on high-priority b.st2 before chunk 1 so it overlaps behind moe_down chunk 1!
+                ring_sum_half(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, 0, b.st2, m);
+                ck(cudaEventRecord(b.join, b.st2), "moe2c join");
+                // Chunk 1: moe_down cols [N/2, N) on b.st CONCURRENT with ring_sum half 0 on b.st2!
+                moe_down(dn1, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part + (size_t) P * (N / 2), b.st, fuse_act);
+                // Chunk 1 ring_sum on b.st (disjoint payload/doorbell/sync slots from half 0 -> zero race!)
+                ring_sum_half(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, 1, b.st, m);
+                ck(cudaStreamWaitEvent(b.st, b.join, 0), "moe2c join wait");
+                return;
+            }
+        }
+#endif
         moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
         if (ll && ll->moe.down) {
             lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
@@ -2802,8 +2892,16 @@ void Engine::enqueue(int T, bool dumps) {
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+            if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+                hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+            } else
+#endif
+            {
+                hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                        b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            }
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -2881,7 +2979,15 @@ void Engine::enqueue(int T, bool dumps) {
 #endif
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+        if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+            hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
+                            (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+        } else
+#endif
+        {
+            hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        }
 #if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8 && !dumps && split_capturing_ingest_mode() != 2) {
             // Head runs via decoupled per-(mode, T) CUDA graph (zero 40-layer recapture on greedy<->sampled switch).
@@ -2936,8 +3042,16 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
                              b.ple_key + (size_t) MAXT * D);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+            if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+                hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+            } else
+#endif
+            {
+                hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                        b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            }
             const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
@@ -3054,7 +3168,15 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     }
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+        if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+            hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
+                            (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+        } else
+#endif
+        {
+            hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        }
 #if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8) {
             // Head runs via decoupled per-(mode, T) CUDA graph.
@@ -3109,8 +3231,16 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                              b.ple_key + (size_t) MAXT * D);
                 }
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+            if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+                hc_read_sharded(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                                b.inj_a, b.hcs, b.ring, (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+            } else
+#endif
+            {
+                hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                        b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            }
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -3240,7 +3370,15 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
 #endif
     each([&](int c, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+        if (b.ring.peer && b.ring.hc_pk && hc_down_shard_on(T)) {
+            hc_read_sharded(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring,
+                            (const unsigned*) (b.ctl + 1), call, T, b.st, b.xq);
+        } else
+#endif
+        {
+            hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        }
 #if !FNX_HIP && !FNX_27B
         if (head_screen_on_ && T <= 8) {
             // Head runs via decoupled per-(mode, T) CUDA graph.

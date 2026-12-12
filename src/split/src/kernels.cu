@@ -1649,11 +1649,40 @@ __device__ __forceinline__ uint4 pack_f32x8_to_u4(float2 s0, float2 s1, float2 s
 // Unified Ring::pk layout for CUDA PLX P2P (matches engine.cu allocation & clear_rings):
 //   [0, RING_PK_BASE_BYTES): 2 sets x NCARD slots x MAXT x N x 4 B (full exact-FP32 payload capacity)
 //   [RING_PK_BASE_BYTES, +RING_PK_FLAG_BYTES): 2 sets x NCARD x MAXT x 128 B cacheline-isolated doorbells
-//   [+RING_PK_FLAG_BYTES, +RING_PK_SYNC_BYTES): 2 sets x 3 phases x (local_done, local_go) x 128 B
+//   [+RING_PK_FLAG_BYTES, +RING_PK_SYNC_BYTES): 2 halves x 2 sets x 3 phases x (local_done, local_go) x 128 B
 constexpr size_t RING_PK_BASE_BYTES = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
 constexpr size_t RING_PK_FLAG_STRIDE_U32 = 32u;  // 128-byte cacheline per flag/counter
 constexpr size_t RING_PK_FLAG_BYTES = (size_t) 2 * NCARD * MAXT * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
-constexpr size_t RING_PK_SYNC_BYTES = (size_t) 2 * 3 * 2 * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+constexpr size_t RING_PK_SYNC_BYTES = (size_t) 2 * 2 * 3 * 2 * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+
+// Vectorized float4 local addend for 2-chunk packed MoE part (MG14):
+//   half == 0: routed pairs [0..P) at m.part + (t*TOPK + k) * (N/2) + i_half
+//   half == 1: routed pairs [0..P) at m.part + P * (N/2) + (t*TOPK + k) * (N/2) + i_half
+//   shared expert: m.part + (P + t) * N + half * (N/2) + i_half
+// 0-ULP bit-exact with ring_x4.
+__device__ __forceinline__ float4 ring_x4_half(const RingMoe& m, int T, int t, int half, int i_half) {
+    constexpr int NH = N / 2;
+    const size_t P = (size_t) T * TOPK;
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    const float* topw_t = m.topw + t * TOPK;
+    const float* part_t = m.part + (size_t) half * P * NH + (size_t) t * TOPK * NH + i_half;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) {
+        const float w = topw_t[k];
+        const float4 p0 = *reinterpret_cast<const float4*>(part_t + (size_t) k * NH);
+        a.x = fmaf(w, p0.x, a.x);
+        a.y = fmaf(w, p0.y, a.y);
+        a.z = fmaf(w, p0.z, a.z);
+        a.w = fmaf(w, p0.w, a.w);
+    }
+    const float sw = sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]);
+    const float4 s0 = *reinterpret_cast<const float4*>(m.part + (P + (size_t) t) * N + (size_t) half * NH + i_half);
+    a.x = fmaf(sw, s0.x, a.x);
+    a.y = fmaf(sw, s0.y, a.y);
+    a.z = fmaf(sw, s0.z, a.z);
+    a.w = fmaf(sw, s0.w, a.w);
+    return a;
+}
 
 // Emit peer doorbells with minimal fences:
 //   - NCARD == 2 (1 peer): single st.release.sys (1 fence, ZERO CCTL.IVALL on send!).
@@ -2109,6 +2138,111 @@ k_ring_a2a_f32_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingM
     }
 }
 
+// MG14: Disjoint half-vector flat exact-FP32 barrier & AllReduce for 2-chunk moe_down <-> ring_sum overlap (TP2 & TP4).
+__device__ __forceinline__ void peer_a2a_barrier_mc_half(const Ring& r, int set, int half, unsigned tag, int hotspin) {
+    const int g = r.card;
+    auto flag_ptr = [&](void* base, int src) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) src) * MAXT + (size_t) half) * RING_PK_FLAG_STRIDE_U32;
+    };
+    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES)
+                          + (size_t) half * 12u * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_done = sync_base + (size_t) (set * 2 + 0) * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_go = sync_base + (size_t) (set * 2 + 1) * RING_PK_FLAG_STRIDE_U32;
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bool is_leader = (gridDim.x == 1);
+        if (!is_leader) {
+            const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
+            if (arrived == (unsigned) (gridDim.x - 1)) {
+                local_st_relaxed_gpu_u32(local_done, 0u);
+                is_leader = true;
+            }
+        }
+        if (is_leader) {
+            peer_emit_doorbells(r, g, tag, flag_ptr);
+            const long long t0 = clock64();
+            unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+            int spin = 0;
+            while (pending) {
+#pragma unroll
+                for (int s = 1; s < NCARD; ++s) {
+                    const int src = peer_step_dst(g, s);
+                    if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
+                        pending &= ~(1u << src);
+                    }
+                }
+                if (!pending) break;
+                if (clock64() - t0 > 4000000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+            if (gridDim.x > 1) local_st_release_gpu_u32(local_go, tag);
+        } else {
+            const long long t0 = clock64();
+            int spin = 0;
+            while (local_ld_acquire_gpu_u32(local_go) != tag) {
+                if (clock64() - t0 > 4500000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(512)
+k_ring_a2a_f32_half_mc(Ring r, float* x, int T, const unsigned* tagp, int call, int half, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 8 == 0, "N must be a multiple of 8 for half-vector float4 FP32 P2P push");
+    constexpr int NVEC32 = N / 4;
+    constexpr int NVEC32_H = N / 8;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t slot_v32_h = (size_t) MAXT * NVEC32_H;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+    const int total_h = T * NVEC32_H;
+    const size_t e_slot = (size_t) half * slot_v32_h + (size_t) e;
+
+    float4 my_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    int t_row = 0, v_col = 0;
+    if (e < total_h) {
+        t_row = e / NVEC32_H;
+        v_col = e - t_row * NVEC32_H;
+        my_f = ring_x4_half(m, T, t_row, half, v_col * 4);
+        if (!(isfinite(my_f.x) && isfinite(my_f.y) && isfinite(my_f.z) && isfinite(my_f.w))) {
+            atomicOr(r.err, 2u);
+        }
+        const uint4 pk = f4_to_u4(my_f);
+        const size_t off_v = (size_t) set * set_v32 + (size_t) g * slot_v32 + e_slot;
+#pragma unroll
+        for (int s = 1; s < NCARD; ++s) {
+            const int d = peer_step_dst(g, s);
+            peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, pk);
+        }
+    }
+
+    peer_a2a_barrier_mc_half(r, set, half, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total_h) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        *reinterpret_cast<float4*>(x + (size_t) t_row * N + (size_t) half * (N / 2) + (size_t) v_col * 4) =
+            peer_reduce_f32(r, mine_set, slot_v32, e_slot, my_f);
+    }
+}
+
 // Per-row Exact-FP32 fallback (for huge N > 2560 at high T): single-fence XOR, 0-spill.
 __global__ void __launch_bounds__(512)
 k_ring_a2a_f32_row(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
@@ -2315,6 +2449,128 @@ k_ring_hier3_f32_mc(Ring r, float* x, int T, const unsigned* tagp, int call, Rin
         const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
         const float4 sum_f = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) 2 * slot_v32 + (size_t) e));
         *reinterpret_cast<float4*>(x + (size_t) e * 4) = sum_f;
+    }
+}
+
+// MG14: Disjoint half-vector 3-phase exact-FP32 barrier & AllReduce for 2-chunk moe_down <-> ring_sum overlap.
+__device__ __forceinline__ void hier_phase_barrier_half(const Ring& r, int set, int ph, int half, int peer_id, unsigned tag, int hotspin) {
+    auto flag_ptr = [&](void* base) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) ph) * MAXT + (size_t) half) * RING_PK_FLAG_STRIDE_U32;
+    };
+    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES)
+                          + (size_t) half * 12u * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_done = sync_base + (size_t) ((set * 3 + ph) * 2 + 0) * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_go = sync_base + (size_t) ((set * 3 + ph) * 2 + 1) * RING_PK_FLAG_STRIDE_U32;
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bool is_leader = (gridDim.x == 1);
+        if (!is_leader) {
+            const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
+            if (arrived == (unsigned) (gridDim.x - 1)) {
+                local_st_relaxed_gpu_u32(local_done, 0u);
+                is_leader = true;
+            }
+        }
+        if (is_leader) {
+            peer_st_release_u32(flag_ptr(r.peer_pk[peer_id]), tag);
+            const long long t0 = clock64();
+            int spin = 0;
+            while (peer_ld_acquire_u32(flag_ptr(r.pk)) != tag) {
+                if (clock64() - t0 > 4000000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+            if (gridDim.x > 1) local_st_release_gpu_u32(local_go, tag);
+        } else {
+            const long long t0 = clock64();
+            int spin = 0;
+            while (local_ld_acquire_gpu_u32(local_go) != tag) {
+                if (clock64() - t0 > 4500000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(512)
+k_ring_hier3_f32_half_mc(Ring r, float* x, int T, const unsigned* tagp, int call, int half, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int p = (r.pix_peer >= 0) ? r.pix_peer : (g ^ 1);
+    const int q = (r.pxb_peer >= 0) ? r.pxb_peer : (g ^ 2);
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 16 == 0, "N must be a multiple of 16 so half-vector count is even");
+    constexpr int NVEC32 = N / 4;
+    constexpr int NVEC32_H = N / 8;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t slot_v32_h = (size_t) MAXT * NVEC32_H;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+
+    const int total_h = T * NVEC32_H;
+    const int half_e = total_h >> 1;
+    const bool is_lo = (g < p);
+    const bool in_my_half = is_lo ? (e < half_e) : (e >= half_e);
+    const size_t e_slot = (size_t) half * slot_v32_h + (size_t) e;
+
+    float4 my_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    int t_row = 0, v_col = 0;
+    if (e < total_h) {
+        t_row = e / NVEC32_H;
+        v_col = e - t_row * NVEC32_H;
+        my_f = ring_x4_half(m, T, t_row, half, v_col * 4);
+        if (!(isfinite(my_f.x) && isfinite(my_f.y) && isfinite(my_f.z) && isfinite(my_f.w))) {
+            atomicOr(r.err, 2u);
+        }
+        if (!in_my_half) {
+            uint4* dst0 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v32 + e_slot;
+            peer_st_v4_u32(dst0, f4_to_u4(my_f));
+        }
+    }
+
+    hier_phase_barrier_half(r, set, 0, half, p, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    float4 pair_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (e < total_h && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 pix_f = u4_to_f4(peer_ld_v4_u32(mine_set + e_slot));
+        pair_f = is_lo ? add4(my_f, pix_f) : add4(pix_f, my_f);
+        uint4* dst1 = reinterpret_cast<uint4*>(r.peer_pk[q]) + (size_t) set * set_v32 + slot_v32 + e_slot;
+        peer_st_v4_u32(dst1, f4_to_u4(pair_f));
+    }
+
+    hier_phase_barrier_half(r, set, 1, half, q, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total_h && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 other_f = u4_to_f4(peer_ld_v4_u32(mine_set + slot_v32 + e_slot));
+        const float4 sum_f = (g < q) ? add4(pair_f, other_f) : add4(other_f, pair_f);
+        *reinterpret_cast<float4*>(x + (size_t) t_row * N + (size_t) half * (N / 2) + (size_t) v_col * 4) = sum_f;
+        uint4* dst2 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v32 + (size_t) 2 * slot_v32 + e_slot;
+        peer_st_v4_u32(dst2, f4_to_u4(sum_f));
+    }
+
+    hier_phase_barrier_half(r, set, 2, half, p, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total_h && !in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 sum_f = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) 2 * slot_v32 + e_slot));
+        *reinterpret_cast<float4*>(x + (size_t) t_row * N + (size_t) half * (N / 2) + (size_t) v_col * 4) = sum_f;
     }
 }
 
@@ -3346,6 +3602,32 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     ck_launch("ring_sum");
 }
 
+void ring_sum_half(const Ring& r, float* x, int T, const unsigned* tag, int call, int half, void* st, const RingMoe& m) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    ring_call_check(call, "ring_sum_half");
+    if (!r.peer || !r.f32 || T < 1 || T > MAXT || (half != 0 && half != 1) || !m.part)
+        throw std::runtime_error("ring_sum_half: requires CUDA PLX P2P exact-FP32 ring with MoE part and half in {0, 1}");
+    const int hs = peer_hotspin_iters();
+    constexpr int NVEC32_H = N / 8;
+    const int total_h = T * NVEC32_H;
+    const int nth = 512;
+    const int nblk = (total_h + nth - 1) / nth;
+#if FNX_NCARD == 4
+    static const int hier3_min_t = (int) env_int("FNX_HIER3_F32_MINT", 3);
+    if (r.hier_mode == 2 || (r.hier_mode < 0 && T >= hier3_min_t)) {
+        k_ring_hier3_f32_half_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, half, m, hs);
+        ck_launch("ring_sum_half (hier3 exact-f32)");
+        return;
+    }
+#endif
+    k_ring_a2a_f32_half_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, half, m, hs);
+    ck_launch("ring_sum_half (a2a exact-f32)");
+#else
+    (void) r; (void) x; (void) T; (void) tag; (void) call; (void) half; (void) st; (void) m;
+    throw std::runtime_error("ring_sum_half: unsupported build configuration");
+#endif
+}
+
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 namespace {
 // Row-sharded exact FP32 router + 1-hop P2P AllGather (dedicated 33 KiB r.rtr_pk mailbox) + parallel Top-K & O(1) jobs.
@@ -3540,6 +3822,75 @@ void router_route_sharded(const float* W_shard, int r0, int nr, const float* x, 
     (void) r; (void) tag; (void) rtr_layer; (void) st; (void) ec; (void) layer;
     (void) list; (void) sh_gu; (void) sh_rows; (void) sh_y; (void) sh_out;
     throw std::runtime_error("router_route_sharded: unsupported build configuration");
+#endif
+}
+
+#include "hc_sharded.cuh"
+
+size_t hc_mailbox_bytes() {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+    return HS_MAILBOX_BYTES;
+#else
+    return 0;
+#endif
+}
+
+bool hc_down_shard_on(int T) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+    static const int mode = (int) env_int("FNX_HC_DOWN_SHARD", 1);
+    if (mode == 0) return false;
+    static const int max_t = (int) env_int("FNX_HC_DOWN_SHARD_MAXT", (NCARD == 4) ? 4 : 2);
+    return T >= 1 && T <= max_t;
+#else
+    (void) T;
+    return false;
+#endif
+}
+
+void hc_read_sharded(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down,
+                     const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch,
+                     const Ring& r, const unsigned* tag, int hc_call, int T, void* st, void* q8) {
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP && (FNX_NCARD == 2 || FNX_NCARD == 4)
+    if (!r.peer || !r.hc_pk)
+        throw std::runtime_error("hc_read_sharded: requires CUDA PLX P2P ring with hc_pk mailbox");
+    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr,
+             r.err, (block_q8_1*) q8};
+    a.part = scratch;
+    a.ssp = a.part + (size_t) H_NS * T * H_ROWS;
+    a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
+    a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 4;
+    if (q8) twin_of(q8, N, a.tq, a.td);
+    static int sh_grid[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int grid = (dev >= 0 && dev < 64) ? sh_grid[dev] : 0;
+    if (grid <= 0) {
+        int sms = 0, bpsm1 = 1, bpsm2 = 1;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm1, k_hc_sharded<2>, HS_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm2, k_hc_sharded_v2<MAXT>, HS_DT, 0);
+        const int bpsm = std::max(1, std::min({2, bpsm1, bpsm2}));
+        grid = std::min(std::max(1, sms * bpsm), HS_BLOCKS);
+        if (dev >= 0 && dev < 64) sh_grid[dev] = grid;
+    }
+    const int hs = peer_hotspin_iters();
+    cudaStream_t s = (cudaStream_t) st;
+#define FNX_HCS1(t) case t: k_hc_sharded<t><<<grid, HS_DT, 0, s>>>(a, r, tag, hc_call, hs); break;
+#define FNX_HCS2(t) case t: k_hc_sharded_v2<t><<<grid, HS_DT, 0, s>>>(a, r, tag, hc_call, hs); break;
+    switch (T) {
+        FNX_HCS1(1) FNX_HCS1(2)
+        FNX_HCS2(3) FNX_HCS2(4) FNX_HCS2(5) FNX_HCS2(6) FNX_HCS2(7) FNX_HCS2(8)
+        FNX_HCS2(9) FNX_HCS2(10) FNX_HCS2(11) FNX_HCS2(12) FNX_HCS2(13) FNX_HCS2(14) FNX_HCS2(15) FNX_HCS2(16)
+        default: throw std::runtime_error("hc_read_sharded: T out of range");
+    }
+#undef FNX_HCS1
+#undef FNX_HCS2
+    ck_launch("hc_read_sharded");
+#else
+    (void) R; (void) bo; (void) inj_prev; (void) w_norm; (void) w_down; (void) w_up; (void) w_inj;
+    (void) eps; (void) mixed; (void) inject; (void) scratch; (void) r; (void) tag; (void) hc_call;
+    (void) T; (void) st; (void) q8;
+    throw std::runtime_error("hc_read_sharded: unsupported build configuration");
 #endif
 }
 
