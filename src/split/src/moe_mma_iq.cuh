@@ -154,8 +154,7 @@ template <> struct MmTile<GGML_TYPE_IQ3_S> {
     uint32_t dq, qs[2], sg, qh, sc;   // d (low 16 bits of dq), 8 qs bytes, 4 sign bytes, qh byte, scales byte
     int ib;
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+    __device__ __forceinline__ void fetch_row(const char* we, size_t row_a, int nrows, int row, int k0, int kc, int u) {
         item = u * 32 < kc;
         live = item && row < nrows;
         ib = (k0 % 256) / 32 + u;
@@ -168,6 +167,15 @@ template <> struct MmTile<GGML_TYPE_IQ3_S> {
             sg = mq_ld32(b + 74 + 4 * ib);
             sc = b[106 + ib / 2];
         }
+    }
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        fetch_row(we, row_a, nrows, row0 + r, k0, kc, u);
+    }
+    __device__ __forceinline__ void fetch_gu(const char* we, size_t row_a, int nrows, int ffs, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        const int row = (r < 32) ? (row0 + r) : (ffs + row0 + (r - 32));
+        fetch_row(we, row_a, nrows, row, k0, kc, u);
     }
     __device__ __forceinline__ void put(int, int, __half* sw) const {
         if (!item) return;
@@ -195,8 +203,7 @@ template <> struct MmTile<GGML_TYPE_IQ3_XXS> {
     uint32_t dq, qs[2], aux;
     int ib;
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+    __device__ __forceinline__ void fetch_row(const char* we, size_t row_a, int nrows, int row, int k0, int kc, int u) {
         item = u * 32 < kc;
         live = item && row < nrows;
         ib = (k0 % 256) / 32 + u;
@@ -207,6 +214,15 @@ template <> struct MmTile<GGML_TYPE_IQ3_XXS> {
             qs[1] = mq_ld32(b + 6 + 8 * ib);
             aux = mq_ld32(b + 66 + 4 * ib);
         }
+    }
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        fetch_row(we, row_a, nrows, row0 + r, k0, kc, u);
+    }
+    __device__ __forceinline__ void fetch_gu(const char* we, size_t row_a, int nrows, int ffs, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        const int row = (r < 32) ? (row0 + r) : (ffs + row0 + (r - 32));
+        fetch_row(we, row_a, nrows, row, k0, kc, u);
     }
     __device__ __forceinline__ void put(int, int, __half* sw) const {
         if (!item) return;
@@ -233,8 +249,7 @@ template <> struct MmTile<GGML_TYPE_IQ2_S> {
     uint32_t dq, qs, sg, qh, sc;
     int ib;
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+    __device__ __forceinline__ void fetch_row(const char* we, size_t row_a, int nrows, int row, int k0, int kc, int u) {
         item = u * 32 < kc;
         live = item && row < nrows;
         ib = (k0 % 256) / 32 + u;
@@ -246,6 +261,15 @@ template <> struct MmTile<GGML_TYPE_IQ2_S> {
             qh = b[66 + ib];
             sc = b[74 + ib];
         }
+    }
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        fetch_row(we, row_a, nrows, row0 + r, k0, kc, u);
+    }
+    __device__ __forceinline__ void fetch_gu(const char* we, size_t row_a, int nrows, int ffs, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        const int row = (r < 32) ? (row0 + r) : (ffs + row0 + (r - 32));
+        fetch_row(we, row_a, nrows, row, k0, kc, u);
     }
     __device__ __forceinline__ void put(int, int, __half* sw) const {
         if (!item) return;

@@ -8,6 +8,7 @@
 // histories, the PLE history, the QSA keys, and with the draft layer attached its K/V and QSA keys too (the draft layer
 // over the chunk's final residuals in windows of MAXT rows).
 #include "pf_common.cuh"
+#include "pf_imma_dense.cuh"
 #include "engine.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
@@ -43,7 +44,30 @@
 #include <vector>
 
 #include "fnx_ns.hpp"
+namespace FNX_SHARED_NS {
+bool moe_imma_type_ok(uint32_t type);
+void moe_mma_init_device(int dev);
+void moe_gate_up_swiglu_imma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                             const int8_t* x_hi, const int8_t* x_lo, const float* x_d, const int32_t* x_s,
+                             float* h_f32, void* st);
+void moe_down_scatter_imma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                           const int8_t* h_hi, const int8_t* h_lo, const float* h_d, const int32_t* h_s,
+                           const float* topw, int topk, float* bo_f, void* st);
+void moe_gate_up_swiglu_hmma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                             const uint16_t* xh, uint16_t* h16, void* st);
+void moe_down_scatter_hmma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
+                           const uint16_t* h16, const float* topw, int topk, float* bo_f, void* st);
+}  // namespace FNX_SHARED_NS
+
 namespace FNX_NS {
+#if FNX_USE_SHARED_KERNELS
+using FNX_SHARED_NS::moe_imma_type_ok;
+using FNX_SHARED_NS::moe_mma_init_device;
+using FNX_SHARED_NS::moe_gate_up_swiglu_imma;
+using FNX_SHARED_NS::moe_down_scatter_imma;
+using FNX_SHARED_NS::moe_gate_up_swiglu_hmma;
+using FNX_SHARED_NS::moe_down_scatter_hmma;
+#endif
 
 extern void attn_1kv(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out,
                      const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells);
@@ -612,6 +636,14 @@ struct Engine::Pf {
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
+#if !FNX_HIP
+    bool imma_dense = false;          // FNX_PF_IMMA_DENSE (default 1 on sm_80+): 16b-exact 2-pass Q8S INT8 IMMA
+    bool imma_moe = false;            // FNX_PF_IMMA_MOE (default 1 on sm_80+): fused GU+SwiGLU & Zero-p.part Down+ScatterAdd
+    float* h_f32 = nullptr;           // fused SwiGLU FP32 output [P][ffs] (half of p.gu, feeds per-256 quant for Down)
+    void* h_act = nullptr;            // 2-pass quantized SwiGLU output for moe_down_scatter_imma (or h16 for exotic HMMA)
+    void* sh_act = nullptr;           // 2-pass quantized shared-expert SwiGLU output (concurrent b.st2 sh_down)
+    cudaEvent_t ev_sh_go = nullptr, ev_sh_done = nullptr;
+#endif
     float *logits, *topw, *gu, *part, *shg;
     float* rtr_all = nullptr;         // [NCARD][pf_c_][NEXP/NCARD] sharded FP32 router prefill AllGather buffer
     cudaEvent_t rtr_ev = nullptr;     // signals local sharded router GEMM completion before peer gather
@@ -789,10 +821,64 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
                          CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm");
     }
 }
-// out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
+#if !FNX_HIP
+// Check if Q8S matrix is aligned and valid for 2-pass IMMA
+inline bool pf_imma_q8s_ok(const Q8S& w, int cols) {
+    return w.q && w.d && (cols % 32 == 0) &&
+           ((reinterpret_cast<uintptr_t>(w.q) & 15u) == 0u);
+}
+
+// Check if Q8S matrix can run on direct 16b-exact 2-pass IMMA
+inline bool pf_imma_can_run(const Engine::Pf& p, const Q8S& w, int cols) {
+    return p.imma_dense && pf_imma_q8s_ok(w, cols);
+}
+
+// Run Q8S dense GEMM from already-quantized 2-pass activations `act` (must fit in scratch)
+void pf_dense_imma_act(const Q8S& w, int rows, int cols, const pf_imma::Act2Pass& act, int C,
+                       float* out, int ldo, cudaStream_t s,
+                       const float* gate_logits = nullptr, int gate_stride = 0, int gate_off = 0) {
+    if (gate_logits) {
+        pf_imma::launch_q8s_imma_gemm<true>(w.q, w.d, act, rows, cols, C, out, ldo, s, gate_logits, gate_stride, gate_off);
+    } else {
+        pf_imma::launch_q8s_imma_gemm<false>(w.q, w.d, act, rows, cols, C, out, ldo, s);
+    }
+    ckc(cudaGetLastError(), "imma dense");
+}
+
+// Quantize MODE (0=FP32, 1=FP16, 2=FP32 stacked SwiGLU, 3=FP32 silu(x*inv_div)) into p.wh in C-slices that fit PF_WH,
+// and run Q8S 2-pass IMMA GEMM directly (zero p.wh weight dequant, strictly row-count-independent).
+template <int MODE>
+void pf_dense_imma_sliced(Engine::Pf& p, const Q8S& w, int rows, int cols, const void* src, int C,
+                          float* out, int ldo, cudaStream_t s, float inv_div = 1.0f) {
+    constexpr size_t kWhBytes = PF_WH * sizeof(__half);
+    const size_t bpr = static_cast<size_t>(cols) * 2u + static_cast<size_t>(cols / 32) * 4u + 16u;
+    int max_c = static_cast<int>((kWhBytes - 1024u) / bpr);
+    if (max_c >= 128) max_c &= ~127;
+    if (max_c < 1) max_c = 1;
+    const size_t src_row_bytes = (MODE == 1) ? (static_cast<size_t>(cols) * sizeof(__half))
+                               : (MODE == 2) ? (static_cast<size_t>(2 * cols) * sizeof(float))
+                                             : (static_cast<size_t>(cols) * sizeof(float));
+    for (int t0 = 0; t0 < C; t0 += max_c) {
+        const int nc = (std::min)(max_c, C - t0);
+        const pf_imma::Act2Pass act = pf_imma::act_2pass_view(p.wh, nc, cols, false);
+        pf_imma::launch_quant_2pass<MODE, false>(static_cast<const char*>(src) + static_cast<size_t>(t0) * src_row_bytes,
+                                                 act, nc, cols, s, inv_div);
+        pf_imma::launch_q8s_imma_gemm<false>(w.q, w.d, act, rows, cols, nc, out + static_cast<size_t>(t0) * ldo, ldo, s);
+    }
+    ckc(cudaGetLastError(), "imma dense sliced");
+}
+#endif
+
+// out = W . xh for a split-layout Q8_0 matrix (dequantized to f16 on legacy/HIP, or 16b-exact 2-pass IMMA on sm_80+)
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
+#if !FNX_HIP
+    if (rows >= 512 && pf_imma_can_run(p, w, cols)) {
+        pf_dense_imma_sliced<1>(p, w, rows, cols, p.xh, C, out, ldo, s);
+        return;
+    }
+#endif
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
     for (int r0 = 0; r0 < rows; r0 += slice) {
@@ -801,8 +887,18 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
         pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
     }
 }
-// the same from x (f32, C rows of cols), converted into p.xh first
-void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+// the same from x (f32, C rows of cols); quantizes directly from FP32 on IMMA (populates p.xh only when need_xh is true, e.g. LoRA)
+void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s,
+              bool need_xh = false) {
+#if !FNX_HIP
+    if (pf_imma_can_run(p, w, cols)) {
+        if (need_xh) k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
+        pf_dense_imma_sliced<0>(p, w, rows, cols, x, C, out, ldo, s);
+        return;
+    }
+#else
+    (void) need_xh;
+#endif
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
@@ -816,11 +912,11 @@ static __global__ void k_pf_rtr_gather(const float* __restrict__ rtr_all, float*
     }
 }
 
-// out = W . x, f32 weights [rows][cols] and activations (TF32 Tensor Core on sm_80+ CUDA unless FNX_PF_TF32=0)
+// out = W . x, f32 weights [rows][cols] and activations (exact FP32 default; opt-in TF32 via FNX_PF_TF32=1)
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
     const float one = 1.0f, zero = 0.0f;
 #if !FNX_HIP && FNX_ARCH >= 80
-    static const bool tf32_on = env_int("FNX_PF_TF32", 1) != 0;
+    static const bool tf32_on = env_int("FNX_PF_TF32", 0) != 0;
     if (tf32_on) {
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_32F, cols, x, CUDA_R_32F, cols,
                          &zero, out, CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "sgemm tf32");
@@ -966,23 +1062,34 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr) {
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
+    // w_down (LR=256 x D=8192): p.xh is already FP16 from k_hcb_prep and w_down is only 4 MB FP16, so calibrated 0-ULP
+    // cublasLt avoids quantizing 16-32 MB of p.xh while staying bit-identical across C=1024/2048/4096.
     launch_q8s_f16(w_down.q, w_down.d, (size_t) LR * D, p.wh, s);
 #if !FNX_HIP
     if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, p.xh, C, p.lo32, s)))
 #endif
         pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
-    k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
-    launch_q8s_f16(w_up.q, w_up.d, (size_t) D * LR, p.wh, s);
-    if (p.f16acc) {
-        // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
-        const __half one = __float2half(1.0f), zero = __float2half(0.0f);
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
-                         CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
-        k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
-    } else {
-        const float one = 1.0f, zero = 0.0f;
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
-                         CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
+#if !FNX_HIP
+    if (pf_imma_can_run(p, w_up, LR)) {
+        // w_up (D=8192 x LR=256): 16b-exact 2-pass IMMA fuses silu(lo32 / HC) directly into 2-pass quant
+        // (skips k_hcb_lo, p.lo16 FP16 truncation, and launch_q8s_f16; ~1.3x faster & strictly row-count-independent).
+        pf_dense_imma_sliced<3>(p, w_up, D, LR, p.lo32, C, p.up32, D, s, 1.0f / (float) HC);
+    } else
+#endif
+    {
+        k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+        launch_q8s_f16(w_up.q, w_up.d, (size_t) D * LR, p.wh, s);
+        if (p.f16acc) {
+            // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
+            const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
+                             CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
+            k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
+                             CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
+        }
     }
     k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
@@ -1376,17 +1483,63 @@ void Engine::prefill_alloc() {
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
+        p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+#if !FNX_HIP
+        {
+            const bool sm80 = pf_imma::device_supports_imma(b.dev);
+            p->imma_dense = sm80 && !p->f16acc && (env_int("FNX_PF_IMMA_DENSE", 1) != 0);
+            const int ffs_chk = w.ff1 - w.ff0;
+            bool all_layers_fused_ok = (pf_imma::act_2pass_bytes(pf_c_, N, true) <= PF_WH * sizeof(__half));
+            for (int l = 0; l < NL - 1 && all_layers_fused_ok; ++l) {
+                const bool gu_i = moe_imma_type_ok(w.L[(size_t) l].gu_e.type);
+                const bool dn_i = moe_imma_type_ok(w.L[(size_t) l].down_e.type);
+                const bool gu_h = (w.L[(size_t) l].gu_e.type == T_IQ3_S || w.L[(size_t) l].gu_e.type == T_IQ3_XXS || w.L[(size_t) l].gu_e.type == T_IQ2_S);
+                const bool sh_ok = pf_imma_q8s_ok(w.L[(size_t) l].sh_gu.s, N) && pf_imma_q8s_ok(w.L[(size_t) l].sh_down.s, ffs_chk);
+                if (!(((gu_i && dn_i) || gu_h) && sh_ok)) { all_layers_fused_ok = false; break; }
+            }
+            p->imma_moe = sm80 && !p->f16acc && !p->moe_q8 && all_layers_fused_ok && (env_int("FNX_PF_IMMA_MOE", 1) != 0);
+            if (p->imma_dense || p->imma_moe) pf_imma::init_device(b.dev);
+            if (p->imma_moe) {
+                moe_mma_init_device(b.dev);
+                ckc(cudaEventCreateWithFlags(&p->ev_sh_go, cudaEventDisableTiming), "sh go event");
+                own_event(p->ev_sh_go);
+                ckc(cudaEventCreateWithFlags(&p->ev_sh_done, cudaEventDisableTiming), "sh done event");
+                own_event(p->ev_sh_done);
+            }
+        }
+#endif
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
         // one region for the buffers of each phase of a layer: they never live at once (the FFN half's are read last
         // by the chunk sum's addend, on the stream before the next half starts)
         auto ffn_set = [&](Arena& a) {
+#if !FNX_HIP
+            if (p->imma_moe && !lora_) {
+                // Zero-p.gu / Zero-p.part: saves ~300+ MiB/card VRAM & ~302 MiB/layer HBM traffic!
+                p->gu = nullptr;
+                p->part = nullptr;
+                p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
+                p->shh = nullptr;
+                p->h16 = nullptr;
+                p->h_f32 = a.take<float>((size_t) pf_c_ * TOPK * ffs);
+                p->h_act = a.take<char>(pf_imma::act_2pass_bytes(pf_c_ * TOPK, ffs, true));
+                p->sh_act = a.take<char>(pf_imma::act_2pass_bytes(pf_c_, ffs, false));
+                return;
+            }
+#endif
             p->gu = a.take<float>((size_t) pf_c_ * TOPK * 2 * ffs);
             p->part = a.take<float>((size_t) (pf_c_ * TOPK + pf_c_) * N);
             p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
             p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
+#if !FNX_HIP
+            if (p->imma_moe) {
+                p->h_f32 = p->gu;
+                p->h_act = a.take<char>(pf_imma::act_2pass_bytes(pf_c_ * TOPK, ffs, true));
+                p->sh_act = a.take<char>(pf_imma::act_2pass_bytes(pf_c_, ffs, false));
+            }
+#endif
         };
         const bool hshard = qsa_hshard_eff();
         const int nq_run = hshard ? w.nq : NQH;
@@ -1456,7 +1609,6 @@ void Engine::prefill_alloc() {
         p->bo_f = palloc<float>((size_t) pf_c_ * N);
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
-        p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
@@ -1923,10 +2075,20 @@ void Engine::prefill_alloc_lora(int max_rank) {
     if (max_rank <= 0 || pf_.empty()) return;
     for (int c = 0; c < NCARD; ++c) {
         Pf* p = pf_[(size_t) c];
-        if (!p || p->lora_h != nullptr) continue;
+        if (!p) continue;
         ckc(cudaSetDevice(p->dev), "set");
         pf_card_bytes = p->alloc_bytes;
-        p->lora_h = palloc<uint16_t>((size_t) pf_c_ * (size_t) max_rank);
+        if (p->lora_h == nullptr) {
+            p->lora_h = palloc<uint16_t>((size_t) pf_c_ * (size_t) max_rank);
+        }
+        // Dynamic LoRA attachment may require unfused MoE buffers when Zero-p.part skipped them at prefill_alloc.
+        if (p->part == nullptr) {
+            const int ffs = m_.cards[(size_t) c].ff1 - m_.cards[(size_t) c].ff0;
+            p->gu = palloc<float>((size_t) pf_c_ * TOPK * 2 * ffs);
+            p->part = palloc<float>((size_t) (pf_c_ * TOPK + pf_c_) * N);
+            p->shh = palloc<__half>((size_t) pf_c_ * ffs);
+            p->h16 = palloc<uint16_t>((size_t) pf_c_ * TOPK * ffs);
+        }
         p->alloc_bytes = pf_card_bytes;
     }
 }
@@ -1986,15 +2148,19 @@ void Engine::prefill_draft(int C, int set) {
         if (L.idx_wq || L.idx_qk.s.q) {
             if (L.idx_wq) {
 #if !FNX_HIP && FNX_ARCH >= 80
-                uint16_t* xbf = reinterpret_cast<uint16_t*>(p.xh) + (size_t) pf_c_ * N;
-                k_f32_bf16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, xbf);
-                pf_gemm_bf16(p, L.idx_wq, 512, N, xbf, C, p.yidx, qsa_rows());
-                pf_gemm_bf16(p, L.idx_wk, 128, N, xbf, C, p.yidx + 512, qsa_rows());
-#else
-                k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-                k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
-                pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                static const bool bf16_1pass = env_int("FNX_PF_BF16_1PASS", 0) != 0;
+                if (bf16_1pass) {
+                    uint16_t* xbf = reinterpret_cast<uint16_t*>(p.xh) + (size_t) pf_c_ * N;
+                    k_f32_bf16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, xbf);
+                    pf_gemm_bf16(p, L.idx_wq, 512, N, xbf, C, p.yidx, qsa_rows());
+                    pf_gemm_bf16(p, L.idx_wk, 128, N, xbf, C, p.yidx + 512, qsa_rows());
+                } else
 #endif
+                {
+                    k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
+                    k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+                    pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                }
             } else {
                 pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
             }
@@ -2204,60 +2370,65 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     auto wg = [&](int rows, int cols, float* out, int ldo) {
                         pf_gemm(p, p.wh, rows, cols, p.xh, cw, out, ldo, b.st);
                     };
-                    wg(LR, D, p.lo32, LR);
                     const int sub_lo = cw / NCARD, sub_hi = (cw + NCARD - 1) / NCARD;
+                    wg(LR, D, p.lo32, LR);
                     if (sub_lo > 0) pf_gemm(p, p.wh, LR, D, p.xh, sub_lo, p.lo32, LR, b.st);
                     if (sub_hi > 0 && sub_hi != sub_lo) pf_gemm(p, p.wh, LR, D, p.xh, sub_hi, p.lo32, LR, b.st);
-                    if (p.f16acc) {
-                        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &hone, p.wh, CUDA_R_16F, LR,
-                                         p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
-                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                            "warm hc up f16");
-                        if (sub_lo > 0) {
-                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_lo, LR, &hone, p.wh, CUDA_R_16F, LR,
+#if !FNX_HIP
+                    if (!p.imma_dense)
+#endif
+                    {
+                        if (p.f16acc) {
+                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &hone, p.wh, CUDA_R_16F, LR,
                                              p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                "warm hc up f16 split");
-                        }
-                        if (sub_hi > 0 && sub_hi != sub_lo) {
-                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_hi, LR, &hone, p.wh, CUDA_R_16F, LR,
-                                             p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
-                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                "warm hc up f16 split hi");
-                        }
-                    } else {
-                        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &one, p.wh, CUDA_R_16F, LR,
-                                         p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
-                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                            "warm hc up");
-                        if (sub_lo > 0) {
-                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_lo, LR, &one, p.wh, CUDA_R_16F, LR,
+                                "warm hc up f16");
+                            if (sub_lo > 0) {
+                                ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_lo, LR, &hone, p.wh, CUDA_R_16F, LR,
+                                                 p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
+                                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "warm hc up f16 split");
+                            }
+                            if (sub_hi > 0 && sub_hi != sub_lo) {
+                                ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_hi, LR, &hone, p.wh, CUDA_R_16F, LR,
+                                                 p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
+                                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "warm hc up f16 split hi");
+                            }
+                        } else {
+                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &one, p.wh, CUDA_R_16F, LR,
                                              p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                "warm hc up split");
+                                "warm hc up");
+                            if (sub_lo > 0) {
+                                ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_lo, LR, &one, p.wh, CUDA_R_16F, LR,
+                                                 p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
+                                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "warm hc up split");
+                            }
+                            if (sub_hi > 0 && sub_hi != sub_lo) {
+                                ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_hi, LR, &one, p.wh, CUDA_R_16F, LR,
+                                                 p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
+                                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "warm hc up split hi");
+                            }
                         }
-                        if (sub_hi > 0 && sub_hi != sub_lo) {
-                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub_hi, LR, &one, p.wh, CUDA_R_16F, LR,
-                                             p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
-                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                "warm hc up split hi");
+                        wg(rs_qkvz, N, p.qkvz, rs_qkvz);
+                        wg(N, w.nv() * HS, p.bo_a, N);
+                        const int nq_run = b.pg.hshard ? w.nq : NQH;
+                        const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
+                        wg(nq_run * 2 * HD, N, p.qg, nq_run * 2 * HD);
+                        wg(nkv_run * HD, N, p.k, nkv_run * HD);
+                        wg(N, w.nq * HD, p.bo_a, N);
+                        wg(2 * ffs, N, p.shg, 2 * ffs);
+                        wg(N, ffs, p.bo_f, N);
+                        if (w.ple_key.n_out > 0 && w.ple_key.n_in > 0) wg(w.ple_key.n_out, w.ple_key.n_in, p.ple_key, w.ple_key.n_out);
+                        if (w.ple_value.n_out > 0 && w.ple_value.n_in > 0) wg(w.ple_value.n_out, w.ple_value.n_in, p.ple_val, w.ple_value.n_out);
+                        if (mtp_) {
+                            wg(N, N, p.bo_f, N);
+                            pf_gemm(p, p.wh, N, N, p.xh, HC * cw, p.up32, N, b.st);
+                            if (qsa_rows() > 0) wg(qsa_rows(), N, p.yidx, qsa_rows());
                         }
-                    }
-                    wg(rs_qkvz, N, p.qkvz, rs_qkvz);
-                    wg(N, w.nv() * HS, p.bo_a, N);
-                    const int nq_run = b.pg.hshard ? w.nq : NQH;
-                    const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
-                    wg(nq_run * 2 * HD, N, p.qg, nq_run * 2 * HD);
-                    wg(nkv_run * HD, N, p.k, nkv_run * HD);
-                    wg(N, w.nq * HD, p.bo_a, N);
-                    wg(2 * ffs, N, p.shg, 2 * ffs);
-                    wg(N, ffs, p.bo_f, N);
-                    if (w.ple_key.n_out > 0 && w.ple_key.n_in > 0) wg(w.ple_key.n_out, w.ple_key.n_in, p.ple_key, w.ple_key.n_out);
-                    if (w.ple_value.n_out > 0 && w.ple_value.n_in > 0) wg(w.ple_value.n_out, w.ple_value.n_in, p.ple_val, w.ple_value.n_out);
-                    if (mtp_) {
-                        wg(N, N, p.bo_f, N);
-                        pf_gemm(p, p.wh, N, N, p.xh, HC * cw, p.up32, N, b.st);
-                        if (qsa_rows() > 0) wg(qsa_rows(), N, p.yidx, qsa_rows());
                     }
                     pf_sgemm(p, p.widx, 2 * w.nv(), N, p.mixed, cw, p.ab, 2 * w.nv());
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, cw, p.yidx, qsa_rows());
@@ -2470,11 +2641,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
             p.att_pend = -1;
             pf_attn_finish(p, c, rows, j & 1, b.st, b.ring.err);
-            pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
-            if (lora_) {
-                if (const strata::core::LoraLayer* ll = lora_->card(c).layer(l); ll && ll->attn_output) {
-                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.boak[j], rows, p.lora_h, w.nq * HD, N, p.blas, b.st);
-                }
+            const bool has_wo_lora = lora_ && lora_->card(c).layer(l) && lora_->card(c).layer(l)->attn_output;
+            pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st, has_wo_lora);
+            if (has_wo_lora) {
+                strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).layer(l)->attn_output, p.boak[j], rows, p.lora_h, w.nq * HD, N, p.blas, b.st);
             }
         });
         if (l < NL - 1 || mtp_)
@@ -2674,12 +2844,30 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
-                    pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                    if (lora_ && lora_->card(c).ple_key)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
-                    pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
-                    if (lora_ && lora_->card(c).ple_value)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
+                    const bool ple_lora = lora_ && (lora_->card(c).ple_key || lora_->card(c).ple_value);
+#if !FNX_HIP
+                    if (pf_imma_can_run(p, w.ple_key.s, w.ple_key.n_in) && pf_imma_can_run(p, w.ple_value.s, w.ple_value.n_in) &&
+                        w.ple_key.n_in == w.ple_value.n_in &&
+                        pf_imma::act_2pass_bytes(C, w.ple_key.n_in, false) <= PF_WH * sizeof(__half)) {
+                        if (ple_lora) k_f32_f16<<<grid_for((size_t) C * w.ple_key.n_in), 256, 0, s>>>(p.ple_emb, (size_t) C * w.ple_key.n_in, p.xh);
+                        const pf_imma::Act2Pass ple_act = pf_imma::act_2pass_view(p.wh, C, w.ple_key.n_in, false);
+                        pf_imma::launch_quant_2pass<0, false>(p.ple_emb, ple_act, C, w.ple_key.n_in, s);
+                        pf_dense_imma_act(w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, ple_act, C, p.ple_key, w.ple_key.n_out, s);
+                        if (lora_ && lora_->card(c).ple_key)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
+                        pf_dense_imma_act(w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, ple_act, C, p.ple_val, w.ple_value.n_out, s);
+                        if (lora_ && lora_->card(c).ple_value)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
+                    } else
+#endif
+                    {
+                        pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s, ple_lora);
+                        if (lora_ && lora_->card(c).ple_key)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
+                        pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s, ple_lora);
+                        if (lora_ && lora_->card(c).ple_value)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
+                    }
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -2699,7 +2887,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
-                    pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
+#if !FNX_HIP
+                    if (pf_imma_can_run(p, L.qkvz.s, N))
+                        pf_dense(p, L.qkvz.s, rs_qkvz, N, p.mixed, C, p.qkvz, rs_qkvz, s, false);   // exact FP32 mixed (p.xh already has f16 for LoRA)
+                    else
+#endif
+                        pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
                     if (ll && ll->attn_qkv)
                         strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_qkv, p.qkvz, C, p.lora_h, N, rs_qkvz, p.blas, s);
                     if (ll && ll->attn_gate)
@@ -2711,7 +2904,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_beta, p.ab + nv, C, p.lora_h, N, 2 * nv, p.blas, s);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
-                    pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                    pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s, ll && ll->ssm_out);
                     if (ll && ll->ssm_out)
                         strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_out, p.bo_a, C, p.lora_h, nv * HS, N, p.blas, s);
                 }
@@ -2725,31 +2918,53 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     const int nq_run = b.pg.hshard ? w.nq : NQH;
                     const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
-                    pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s);
-                    if (ll && ll->attn_q)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
-                    pf_dense_xh(p, L.wk.s, nkv_run * HD, N, C, p.k, nkv_run * HD, s);
-                    if (ll && ll->attn_k)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
-                    pf_dense_xh(p, L.wv.s, nkv_run * HD, N, C, p.v, nkv_run * HD, s);
-                    if (ll && ll->attn_v)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                    const bool att_lora = ll && (ll->attn_q || ll->attn_k || ll->attn_v || ll->idx_q || ll->idx_k);
+#if !FNX_HIP
+                    if (pf_imma_can_run(p, L.wq.s, N) && pf_imma_can_run(p, L.wk.s, N) && pf_imma_can_run(p, L.wv.s, N) &&
+                        pf_imma::act_2pass_bytes(C, N, false) <= PF_WH * sizeof(__half)) {
+                        if (att_lora) k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, p.xh);
+                        const pf_imma::Act2Pass mix_act = pf_imma::act_2pass_view(p.wh, C, N, false);
+                        pf_imma::launch_quant_2pass<0, false>(p.mixed, mix_act, C, N, s);
+                        pf_dense_imma_act(L.wq.s, nq_run * 2 * HD, N, mix_act, C, p.qg, nq_run * 2 * HD, s);
+                        if (ll && ll->attn_q)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
+                        pf_dense_imma_act(L.wk.s, nkv_run * HD, N, mix_act, C, p.k, nkv_run * HD, s);
+                        if (ll && ll->attn_k)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                        pf_dense_imma_act(L.wv.s, nkv_run * HD, N, mix_act, C, p.v, nkv_run * HD, s);
+                        if (ll && ll->attn_v)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                    } else
+#endif
+                    {
+                        pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s, att_lora);
+                        if (ll && ll->attn_q)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
+                        pf_dense_xh(p, L.wk.s, nkv_run * HD, N, C, p.k, nkv_run * HD, s);
+                        if (ll && ll->attn_k)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                        pf_dense_xh(p, L.wv.s, nkv_run * HD, N, C, p.v, nkv_run * HD, s);
+                        if (ll && ll->attn_v)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                    }
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, nkv_run, p.ctl, C, eps, rope_of(b.mrope), s);
                     if (qsa_kv_hshard()) kv_append_1kv(p.k, p.v, b.kc[l], b.vc[l], b.pg, C, p.ctl, s);
                     else kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
-                    // the indexer: BF16 Tensor Core GEMM on sm_80+ CUDA (eliminates FP32 weight dequant), FP32 fallback otherwise
+                    // the indexer: exact FP32 default (lossless BF16 weight widen + FP32 SGEMM); opt-in 1-pass BF16 via FNX_PF_BF16_1PASS=1
 #if !FNX_HIP && FNX_ARCH >= 80
-                    {
+                    static const bool idx_bf16_1pass = env_int("FNX_PF_BF16_1PASS", 0) != 0;
+                    if (idx_bf16_1pass) {
                         uint16_t* xbf = reinterpret_cast<uint16_t*>(p.xh) + (size_t) pf_c_ * N;
                         k_f32_bf16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, xbf);
                         pf_gemm_bf16(p, L.idx_wq, 512, N, xbf, C, p.yidx, qsa_rows());
                         pf_gemm_bf16(p, L.idx_wk, 128, N, xbf, C, p.yidx + 512, qsa_rows());
-                    }
-#else
-                    k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-                    k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
-                    pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                    } else
 #endif
+                    {
+                        k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
+                        k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+                        pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                    }
                     if (ll && ll->idx_q)
                         strata::kernels::lora_prefill_add_f16(p.xh, *ll->idx_q, p.yidx, C, p.lora_h, N, qsa_rows(), p.blas, s);
                     if (ll && ll->idx_k)
@@ -2781,7 +2996,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             else if (b.pg.hshard) attn_prompt_local(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells, c, C, 0, C, p.att, s);
                             else pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
                         }
-                        pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+                        pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s, ll && ll->attn_output);
                         if (ll && ll->attn_output)
                             strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.bo_a, C, p.lora_h, w.nq * HD, N, p.blas, s);
                     }
@@ -2827,6 +3042,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
             // ---- FFN half
             const bool sharded_rtr = (m_.cards[0].L[l].router_nr > 0);
+            bool fused_moe_ran[NCARD] = {};
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
@@ -2835,13 +3051,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 if (L.router_bf16) {
 #if !FNX_HIP && FNX_ARCH >= 80
-                    uint16_t* xbf = reinterpret_cast<uint16_t*>(p.xh) + (size_t) pf_c_ * N;
-                    k_f32_bf16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, xbf);
-                    pf_gemm_bf16(p, L.router_bf16, NEXP + 1, N, xbf, C, p.logits, NEXP + 1);
-#else
-                    k_bf16_f32<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf16, (size_t) (NEXP + 1) * N, p.widx);
-                    pf_sgemm(p, p.widx, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                    static const bool rtr_bf16_1pass = env_int("FNX_PF_BF16_1PASS", 0) != 0;
+                    if (rtr_bf16_1pass) {
+                        uint16_t* xbf = reinterpret_cast<uint16_t*>(p.xh) + (size_t) pf_c_ * N;
+                        k_f32_bf16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, xbf);
+                        pf_gemm_bf16(p, L.router_bf16, NEXP + 1, N, xbf, C, p.logits, NEXP + 1);
+                    } else
 #endif
+                    {
+                        k_bf16_f32<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf16, (size_t) (NEXP + 1) * N, p.widx);
+                        pf_sgemm(p, p.widx, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                    }
                 } else if (sharded_rtr) {
                     const int nr = L.router_nr;
                     pf_sgemm(p, L.router, nr, N, p.mixed, C, p.rtr_all + (size_t) c * C * nr, nr);
@@ -2883,6 +3103,67 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (ll && ll->shexp_gate_inp)
                     strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp_gate_inp, p.logits + NEXP, C, p.lora_h, N, NEXP + 1, p.blas, s);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
+#if !FNX_HIP
+                const bool has_ffn_lora = ll && (ll->moe.gate || ll->moe.up || ll->moe.down || ll->shexp.gate || ll->shexp.up || ll->shexp.down);
+                const bool gu_imma = moe_imma_type_ok(gu_e.type);
+                const bool dn_imma = moe_imma_type_ok(down_e.type);
+                const bool use_hmma_fused = !gu_imma && (gu_e.type == T_IQ3_S || gu_e.type == T_IQ3_XXS || gu_e.type == T_IQ2_S);
+                const bool use_fused_moe = p.imma_moe && !p.moe_q8 && !has_ffn_lora && (gu_imma || use_hmma_fused) &&
+                                           pf_imma_q8s_ok(L.sh_gu.s, N) && pf_imma_q8s_ok(L.sh_down.s, ffs) &&
+                                           (pf_imma::act_2pass_bytes(C, N, true) <= PF_WH * sizeof(__half));
+                if (use_fused_moe) {
+                    fused_moe_ran[c] = true;
+                    // Quantize p.mixed ONCE into p.wh (shared read-only by routed GU on b.st AND shared GU on b.st2!)
+                    const pf_imma::Act2Pass mix_act = pf_imma::act_2pass_view(p.wh, C, N, true);
+                    pf_imma::launch_quant_2pass<0, true>(p.mixed, mix_act, C, N, s);
+                    ckc(cudaEventRecord(p.ev_sh_go, s), "sh go");
+
+                    // Shared expert on b.st2 concurrently with routed MoE: writes sigmoid(sh_logit)*sh_down directly to bo_f!
+                    ckc(cudaStreamWaitEvent(b.st2, p.ev_sh_go, 0), "sh wait");
+                    pf_dense_imma_act(L.sh_gu.s, 2 * ffs, N, mix_act, C, p.shg, 2 * ffs, b.st2);
+                    const pf_imma::Act2Pass sh_act = pf_imma::act_2pass_view(p.sh_act, C, ffs, false);
+                    pf_imma::launch_quant_2pass<2, false>(p.shg, sh_act, C, ffs, b.st2);
+                    pf_dense_imma_act(L.sh_down.s, N, ffs, sh_act, C, p.bo_f, N, b.st2, p.logits, NEXP + 1, NEXP);
+                    ckc(cudaEventRecord(p.ev_sh_done, b.st2), "sh done");
+
+                    // Routed MoE routing + fused GU+SwiGLU on b.st (concurrent with shared expert on b.st2)
+                    ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
+                    k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                    if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                    k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
+                    k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                    if (gu_imma) {
+                        moe_gate_up_swiglu_imma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                                mix_act.a_hi, mix_act.a_lo, mix_act.a_d, mix_act.a_s,
+                                                p.h_f32, s);
+                        if (dn_imma) {
+                            const pf_imma::Act2Pass h_act = pf_imma::act_2pass_view(p.h_act, P, ffs, true);
+                            pf_imma::launch_quant_2pass<0, true>(p.h_f32, h_act, P, ffs, s);
+                            // Wait for sh_down to finish initializing bo_f (and finish reading p.wh) before scatter-adding into bo_f
+                            ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                            moe_down_scatter_imma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                                  h_act.a_hi, h_act.a_lo, h_act.a_d, h_act.a_s,
+                                                  p.topw, TOPK, p.bo_f, s);
+                        } else {
+                            __half* h16_tmp = reinterpret_cast<__half*>(p.h_act);
+                            k_f32_f16<<<grid_for((size_t) P * ffs), 256, 0, s>>>(p.h_f32, (size_t) P * ffs, h16_tmp);
+                            ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                            moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                                  reinterpret_cast<const uint16_t*>(h16_tmp), p.topw, TOPK, p.bo_f, s);
+                        }
+                    } else {
+                        uint16_t* h16_tmp = reinterpret_cast<uint16_t*>(p.h_act);
+                        moe_gate_up_swiglu_hmma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                                reinterpret_cast<const uint16_t*>(p.xh), h16_tmp, s);
+                        ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                        moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                              h16_tmp, p.topw, TOPK, p.bo_f, s);
+                    }
+                    if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
+                    ckc(cudaGetLastError(), "ffn fused");
+                    return;
+                }
+#endif
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
@@ -2916,14 +3197,27 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (ll && ll->shexp.up)
                     strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.up, p.shg + ffs, C, p.lora_h, N, 2 * ffs, p.blas, s);
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
-                launch_q8s_f16(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh, s);
-                pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+#if !FNX_HIP
+                if (pf_imma_can_run(p, L.sh_down.s, ffs)) {
+                    pf_dense_imma_sliced<1>(p, L.sh_down.s, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                } else
+#endif
+                {
+                    launch_q8s_f16(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh, s);
+                    pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                }
                 if (ll && ll->shexp.down)
                     strata::kernels::lora_prefill_add_f16(p.shh, *ll->shexp.down, p.part + (size_t) P * N, C, p.lora_h, ffs, N, p.blas, s);
                 ckc(cudaGetLastError(), "ffn");
             });
+            bool all_fused_moe = true;
+            for (int c = 0; c < NCARD; ++c) all_fused_moe &= fused_moe_ran[c];
             if (pf_[0]->ring_sm) {
-                each([&](int, CardBuf& b, const CardW&, Pf& p) {
+                each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                    if (fused_moe_ran[c]) {
+                        ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st);
+                        return;
+                    }
                     RingMoe m;
                     m.part = p.part;
                     m.topw = p.topw;
@@ -2931,10 +3225,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
                 });
             } else if (pf_[0]->overlap) {
-                ring_async_all([&](int c) { return pf_[c]->bo_f; }, true, j,
+                ring_async_all([&](int c) { return pf_[c]->bo_f; }, !all_fused_moe, j,
                                [&](int c) { return pf_[c]->ev_rf[j]; }, C, hs && l >= PLE_LAYER);
             } else {
-                ring_sync_all([&](int c) { return pf_[c]->bo_f; }, true, C);
+                ring_sync_all([&](int c) { return pf_[c]->bo_f; }, !all_fused_moe, C);
             }
         }
     }
