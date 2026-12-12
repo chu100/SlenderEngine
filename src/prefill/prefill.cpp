@@ -198,6 +198,18 @@ bool native_wide() { return false; }
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 }  // namespace strata::prefill::fused
+namespace strata::prefill::imma2 {
+bool moe_enabled() { return false; }
+bool moe_force_all() { return false; }
+size_t act_row_bytes(int64_t) { return 0; }
+size_t act_bytes(int64_t, int64_t) { return 0; }
+bool moe_supported(int, int, int, int) { return false; }
+void quantize_act_f32(const float*, int64_t, int64_t, void*, void*) {}
+void experts_native(const fused::Batch&, const fused::NativeGeom&, int, int64_t, const void*, const void*,
+                    const int32_t*, void*, float*, void*, const void*) {}
+void experts_native(const fused::WideBatch&, const fused::NativeGeom&, int, int64_t, const void*, const void*,
+                    const int32_t*, void*, float*, void*, const void*) {}
+}  // namespace strata::prefill::imma2
 #endif
 #ifndef STRATA_PREFILL_WS
 // the weight-stationary experts (moe_ws.hpp) are in the CUDA STRATA_EXPERIMENTAL_SM60 build only
@@ -307,7 +319,7 @@ bool qsa_dense_fast_on() {
 // directly on INT8 Tensor Cores (q8tc::gemm_q8_0) instead of dequantizing Q8_0 -> BF16 scratch 80-160x per chunk.
 bool hc_q8_tc_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_TC"); return v == nullptr || v[0] == '\0' || std::atoi(v) != 0; }();
-    return on;
+    return strata::prefill::pf_imma_2pass_force_all() || on;
 }
 // STRATA_PLE_COPY_STREAM (default 1, =0 disables): PLE rows go up on a stream of their own beside layer 0
 // instead of blocking the compute stream; 0-ULP identical bytes and kernels.
@@ -636,14 +648,68 @@ int64_t g_ring_small_max = 0;
 inline bool fused_nat_geom(int64_t n, int64_t ff) {
     return (n == 2560 && ff == 640) || (n == 2048 && ff == 512);
 }
+inline bool fused_nat_types_ok(int gu_type, int d_type, int n_embd, int n_ff) {
+    if (strata::prefill::imma2::moe_enabled() && strata::prefill::imma2::moe_supported(gu_type, d_type, n_embd, n_ff))
+        return true;
+    return strata::prefill::fused::native_supported(gu_type, d_type, n_embd, n_ff);
+}
+inline bool layer_use_imma2(const strata::kernels::cpu::ExpertLayout& lay, int64_t l, int n_embd, int n_ff,
+                            bool has_gu_lora) {
+    if (!strata::prefill::imma2::moe_enabled() || !lay.native || l < 0 || (size_t) l >= lay.fmt.size()) return false;
+    const int nt = lay.num_tiers(l);
+    bool all_legacy = true;
+    for (int ti = 0; ti < nt; ++ti) {
+        const auto& f = lay.tier_format(l, ti);
+        if (f.mixed_gu() || f.tail_off || !strata::prefill::imma2::moe_supported(f.gu_type, f.d_type, n_embd, n_ff))
+            return false;
+        if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type, n_embd, n_ff)) all_legacy = false;
+    }
+    if (strata::prefill::imma2::moe_force_all() || has_gu_lora) return true;
+    return !all_legacy;   // hybrid auto: engage 2-pass IMMA for all UD types legacy 1-pass doesn't cover
+}
+inline bool any_layer_uses_imma2() {
+    if (!strata::prefill::imma2::moe_enabled()) return false;
+    if (strata::prefill::imma2::moe_force_all()) return true;
+    bool any_lora_gu = false;
+#if defined(STRATA_HAVE_LORA)
+    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) any_lora_gu = true;
+#endif
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    const int64_t n_embd = lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : N;
+    const int64_t n_ff = lay.fmt[0].n_ff > 0 ? lay.fmt[0].n_ff : FF;
+    for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) n_embd;
+        const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) n_ff;
+        if (layer_use_imma2(lay, l, fn, fff, any_lora_gu)) return true;
+    }
+    return false;
+}
+inline size_t fused_nat_act_bytes_for(bool use_imma2, int64_t rows, int64_t cols) {
+    return use_imma2 ? strata::prefill::imma2::act_bytes(rows, cols)
+                     : strata::prefill::fused::act_bytes(rows, cols);
+}
+inline size_t fused_nat_act_bytes(int64_t rows, int64_t cols) {
+    return fused_nat_act_bytes_for(any_layer_uses_imma2(), rows, cols);
+}
+inline void fused_nat_quantize_act(bool use_imma2, const float* x, int64_t rows, int64_t cols, void* out, void* stream) {
+    if (use_imma2)
+        strata::prefill::imma2::quantize_act_f32(x, rows, cols, out, stream);
+    else
+        strata::prefill::fused::quantize_act_native(x, rows, cols, out, stream);
+}
 inline bool layer_fused_native_ok(const strata::kernels::cpu::ExpertLayout& lay, int64_t l, int n_embd, int n_ff) {
     if (!lay.native || l < 0 || (size_t) l >= lay.fmt.size()) return false;
     const int nt = lay.num_tiers(l);
+    bool all_legacy = true, all_imma2 = strata::prefill::imma2::moe_enabled();
     for (int ti = 0; ti < nt; ++ti) {
         const auto& f = lay.tier_format(l, ti);
-        if (f.mixed_gu() || f.tail_off || !fused::native_supported(f.gu_type, f.d_type, n_embd, n_ff)) return false;
+        if (f.mixed_gu() || f.tail_off) return false;
+        if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type, n_embd, n_ff)) all_legacy = false;
+        if (!all_imma2 || !strata::prefill::imma2::moe_supported(f.gu_type, f.d_type, n_embd, n_ff)) all_imma2 = false;
     }
-    return true;
+    return all_legacy || all_imma2;
 }
 
 inline bool layer_all_exl3(const strata::kernels::cpu::ExpertLayout& lay, int64_t l) {
@@ -2331,7 +2397,7 @@ const MmqPlan& mmq_plan(int device = -1) {
             }
             p.fallback = true;
             // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-            if (on && lay.native && fused_nat_geom(n_embd, n_ff) && fused::native_supported(gt, dt, (int) n_embd, (int) n_ff)) { p.fo[(size_t) l] = 1; p.any = true; }
+            if (on && lay.native && fused_nat_geom(n_embd, n_ff) && fused_nat_types_ok(gt, dt, (int) n_embd, (int) n_ff)) { p.fo[(size_t) l] = 1; p.any = true; }
             continue;
         }
         p.layer[(size_t) l] = 1;
@@ -2508,7 +2574,9 @@ uint64_t hc_set_bytes(size_t T, bool f16_io) {
 // (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
 bool fused_layout(size_t T, bool src, int device = -1) {
 #if defined(STRATA_HAVE_LORA)
-    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) return false;
+    if (const core::LoraSet* al = core::active_lora(); al != nullptr && al->has_any_moe_gu()) {
+        if (!imma2::moe_enabled() || !strata::kernels::cpu::expert_layout().native) return false;
+    }
 #endif
     if (all_exl3_fused(device)) return true;
     return src && fused_ring() && mmq_plan(device).any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
@@ -2534,8 +2602,8 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1, int 
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         const bool fz_room = fused::built() && fused_nat_geom(N, FF);
         const size_t gu_min = fz_room ? (size_t) ((fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4) : 0;
-        const size_t h_min = fz_room ? (size_t) ((fused::act_bytes((int64_t) (T * K), FF) + 3) / 4) : 0;
-        const size_t xq_min = fz_room ? fused::act_bytes((int64_t) T, N) : 0;
+        const size_t h_min = fz_room ? (size_t) ((fused_nat_act_bytes((int64_t) (T * K), FF) + 3) / 4) : 0;
+        const size_t xq_min = fz_room ? fused_nat_act_bytes((int64_t) T, N) : 0;
         return {(std::max)(gc * (size_t) FF2, gu_min),
                 (std::max)(gc * (size_t) FF, h_min),
                 (std::max)(mmq::q8_bytes((int64_t) (T * K), N), xq_min),
@@ -2546,8 +2614,8 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1, int 
     const int64_t tail_tokens = tail >= 0 ? (std::min)(tail, floor_cap) : floor_cap;
     const size_t ts = (size_t) (std::min)((int64_t) T, tail_tokens);   // MMQ's last small chunk (loan_rules.hpp)
     return {(std::max)(ts * (size_t) K * (size_t) FF2, (size_t) ((fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4)),
-            (std::max)(ts * (size_t) K * (size_t) FF, (size_t) ((fused::act_bytes((int64_t) (T * K), FF) + 3) / 4)),
-            (std::max)(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
+            (std::max)(ts * (size_t) K * (size_t) FF, (size_t) ((fused_nat_act_bytes((int64_t) (T * K), FF) + 3) / 4)),
+            (std::max)(mmq::q8_bytes((int64_t) (ts * K), N), fused_nat_act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), FF)};
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1, int device = -1) {
@@ -3526,7 +3594,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         if (!(mmq_plan(m.device).any && mmq_plan(m.device).layer[(size_t) l])) return false;   // the peer computes on MMQ only
         if (lay.native && fused_nat_geom(N, FF) &&
-            fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, (int) N, (int) FF)) return false;
+            fused_nat_types_ok(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, (int) N, (int) FF)) return false;
     }
     Impl& h = *helper_->impl_;
     // the helper's buffers must be laid out for this chunk (the serve path lends every stage's at once)
@@ -4124,7 +4192,7 @@ bool Prefill::nibble_prompt_check(std::string& why) {
         const char* w = !mmq_plan().any || (size_t) l >= mmq_plan().layer.size() || !mmq_plan().layer[(size_t) l]
                             ? "no prompt MMQ for it (the FP16 path dequantizes GGUF blocks)"
                         : mmq_plan().wmma_only[(size_t) l] ? "the WMMA tiles read GGUF blocks"
-                        : (fused_nat_geom(f.n_embd, f.n_ff) && fused::native_supported(f.gu_type, f.d_type, (int) f.n_embd, (int) f.n_ff))
+                        : (fused_nat_geom(f.n_embd, f.n_ff) && fused_nat_types_ok(f.gu_type, f.d_type, (int) f.n_embd, (int) f.n_ff))
                               ? "the fused prompt kernels read GGUF blocks"
                         : mmq::matrix_bytes(f.gu_type, 2 * f.n_ff, f.n_embd) != (size_t) core::nibble::kRows * f.gu_row ||
                                   mmq::matrix_bytes(f.d_type, f.n_embd, f.n_ff) != f.bytes - f.down_off
@@ -5121,7 +5189,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             const bool use_mmq_l = mmq_plan(m.device).any && mmq_plan(m.device).layer[(size_t) l];
             const bool fo_l = mmq_plan(m.device).any && mmq_plan(m.device).fo[(size_t) l];
-            if (!f.mixed_gu() && (use_mmq_l || fo_l) && fused_nat_geom(N, FF) &&
+            if (!layer_use_imma2(lay0, l, (int) N, (int) FF, false) && !f.mixed_gu() && (use_mmq_l || fo_l) && fused_nat_geom(N, FF) &&
                 layer_fused_native_ok(lay0, l, (int) N, (int) FF) &&
                 m.Xq != nullptr && m.GU != nullptr && m.H != nullptr && m.Dm != nullptr &&
                 m.xq_bytes >= fused::act_bytes(T, N) &&
@@ -6531,13 +6599,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool allow_fused = (m.group_cap == 0);
                     const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
-                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_gu && (use_mmq || fused_only) &&
+                    const bool imma2_on = layer_use_imma2(lay, l, (int) N, (int) FF, moe_lora_gu);
+                    const bool fused_nat = allow_fused && !mixed_gu && (!moe_lora_gu || imma2_on) && (use_mmq || fused_only) &&
                                            (stream_all || p2p_all_res_l) && no_peer && lay.native && !had_gu && !had_d &&
                                            fused_nat_geom(N, FF) && layer_fused_native_ok(lay, l, (int) N, (int) FF) &&
                                            m.Xq != nullptr && m.GU != nullptr && m.H != nullptr && m.Dm != nullptr &&
-                                           m.xq_bytes >= fused::act_bytes(T, N) &&
+                                           m.xq_bytes >= fused_nat_act_bytes_for(imma2_on, T, N) &&
                                            m.gu_bytes >= fused::group_bytes(T * K, (int) m.g->n_expert) &&
-                                           m.h_bytes >= fused::act_bytes(T * K, FF);
+                                           m.h_bytes >= fused_nat_act_bytes_for(imma2_on, T * K, FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                     const bool nvfp4_tc_l = allow_fused && !mixed_gu && !lay.has_cold(l) && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                             nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
@@ -6553,7 +6622,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                               strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                               m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
                                               m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert);
-                    const bool fused_l = allow_fused && (((!moe_lora_gu && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat)) || nvfp4_tc_l) || exl3_fused_l);
+                    const bool fused_l = allow_fused && (((!moe_lora_gu && use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l) || exl3_fused_l);
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -6602,6 +6671,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "slenderengine: prompt experts on the %s\n",
                                          exl3_fused_l ? "EXL3 Tensor-Core fused grouped kernel (SLENDER_EXL3_FUSED_PF=1)"
                                          : nvfp4_tc_l ? "NVFP4 Tensor Core grouped kernel (STRATA_PF_NVFP4_TC=1)"
+                                         : (fused_nat && imma2_on) ? "16-bit-exact 2-pass INT8 IMMA fused kernels (STRATA_PF_IMMA_2PASS=1)"
                                                       : "fused int8 kernels (STRATA_PF_FUSED=1, #136)");
                         }
                         pt.mark(kPfGather, cs);
@@ -6617,7 +6687,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else
 #endif
                         {
-                            if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            if (fused_nat) fused_nat_quantize_act(imma2_on, m.mixed, T, N, m.Xq, m.cs);
                             else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         }
@@ -6643,7 +6713,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int n = v ? std::atoi(v) : 0;
                             return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
                         }();
-                        const bool wide = fused_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+                        const bool wide = fused_nat && pf_batch > fused::kMaxBatch && (imma2_on || fused::native_wide());
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
@@ -6704,6 +6774,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else
 #endif
                             if (fused_nat) {
+#if defined(STRATA_HAVE_LORA)
+                                core::MoePrefillLora moe_lora_desc{};
+                                const void* moe_lora_ptr = nullptr;
+                                if (imma2_on && moe_lora_gu) {
+                                    moe_lora_desc.gate = ll_moe->moe.gate;
+                                    moe_lora_desc.up = ll_moe->moe.up;
+                                    moe_lora_desc.down = ll_moe->moe.down;
+                                    moe_lora_desc.expert_ids = nullptr;
+                                    moe_lora_ptr = &moe_lora_desc;
+                                }
+#else
+                                const void* moe_lora_ptr = nullptr;
+#endif
                                 if (lay.has_cold(l)) {
                                     const int nt = lay.num_tiers(l);
                                     for (int ti = 0; ti < nt; ++ti) {
@@ -6719,9 +6802,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 wbt.blob[ee - b.e0] = match ? blob[ee - b.e0] : nullptr;
                                                 any_t = any_t || match;
                                             }
-                                            if (any_t)
-                                                fused::experts_native(wbt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                                      m.H, m.Dm, m.cs);
+                                            if (any_t) {
+                                                if (imma2_on)
+                                                    imma2::experts_native(wbt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                                          m.H, m.Dm, m.cs, moe_lora_ptr);
+                                                else
+                                                    fused::experts_native(wbt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                                          m.H, m.Dm, m.cs);
+                                            }
                                         } else {
                                             fused::Batch bt;
                                             bt.e0 = b.e0;
@@ -6731,9 +6819,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 bt.blob[ee - b.e0] = match ? blob[ee - b.e0] : nullptr;
                                                 any_t = any_t || match;
                                             }
-                                            if (any_t)
-                                                fused::experts_native(bt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                                      m.Dm, m.cs);
+                                            if (any_t) {
+                                                if (imma2_on)
+                                                    imma2::experts_native(bt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                          m.Dm, m.cs, moe_lora_ptr);
+                                                else
+                                                    fused::experts_native(bt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                          m.Dm, m.cs);
+                                            }
                                         }
                                     }
                                 } else {
@@ -6742,11 +6835,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (wb) {
                                         wb->e0 = b.e0;
                                         wb->e1 = b.e1;
-                                        fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                              m.H, m.Dm, m.cs);
+                                        if (imma2_on)
+                                            imma2::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                                  m.H, m.Dm, m.cs, moe_lora_ptr);
+                                        else
+                                            fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                                  m.H, m.Dm, m.cs);
                                     } else {
-                                        fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                              m.Dm, m.cs);
+                                        if (imma2_on)
+                                            imma2::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                  m.Dm, m.cs, moe_lora_ptr);
+                                        else
+                                            fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                  m.Dm, m.cs);
                                     }
                                 }
                             } else {
@@ -6768,13 +6869,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
                                     nullptr, 1, 0, 0);
                             } else if (!nvfp4_tc_l) {
-                                const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
-                                                    ? strata::kernels::LoraXKind::F16
-                                                    : strata::kernels::LoraXKind::FusedI8_80B;
-                                strata::kernels::lora_moe_prefill_add_kind(
-                                    m.H, hk, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
-                                    (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
-                                    nullptr, 1, 0, 0);
+                                if (fused_nat && imma2_on) {
+                                    strata::kernels::lora_moe_prefill_add_imma2(
+                                        m.H, true, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
+                                        (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                        nullptr, 1, 0, 0);
+                                } else {
+                                    const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
+                                                        ? strata::kernels::LoraXKind::F16
+                                                        : strata::kernels::LoraXKind::FusedI8_80B;
+                                    strata::kernels::lora_moe_prefill_add_kind(
+                                        m.H, hk, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
+                                        (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                        nullptr, 1, 0, 0);
+                                }
                             }
                         }
 #endif
@@ -7222,7 +7330,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // P4-SMALL (fz_staged): a staged chunk's (< stream_all_min()) routed experts of a native layer the fused
                         // int8 kernels cover run directly where they sit (VRAM slot or staging ring slot) via group_bounds +
                         // experts_native, simultaneously with the CPU ExpertPool hybrid share (share_keeps_own_kernels).
-                        const bool fz_staged = !moe_lora_gu && !mixed_gu && !stream_all &&
+                        const bool fz_staged = (!moe_lora_gu || imma2_on) && !mixed_gu && !stream_all &&
                                                strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
                                                lay.native && !fused_l && !wmma_l && !had_gu && !had_d &&
                                                share_keeps_own_kernels(rows_cpu) &&
@@ -7233,8 +7341,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                fused_nat_geom(N, FF) &&
                                                m.GU != nullptr && m.Xq != nullptr && m.H != nullptr &&
                                                m.gu_bytes >= fused::group_bytes(rows_local, (int) (std::max)((size_t) 1, order.size())) &&
-                                               m.h_bytes >= fused::act_bytes(rows_local, FF) &&
-                                               m.xq_bytes >= fused::act_bytes(T, N) &&
+                                               m.h_bytes >= fused_nat_act_bytes_for(imma2_on, rows_local, FF) &&
+                                               m.xq_bytes >= fused_nat_act_bytes_for(imma2_on, T, N) &&
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
 #endif
@@ -7254,7 +7362,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const float* xsrc = m.mixed;
                         if (fz_staged) {
                             fz_staged_l = true;
-                            fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            fused_nat_quantize_act(imma2_on, m.mixed, T, N, m.Xq, m.cs);
                         } else if (exl3_staged) {
                             fz_staged_l = true;
                         }
@@ -7944,6 +8052,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
 #endif
                                 } else if (lay.has_cold(l)) {
+#if defined(STRATA_HAVE_LORA)
+                                    core::MoePrefillLora fz_lora_desc{};
+                                    const void* fz_lora_ptr = nullptr;
+                                    if (imma2_on && moe_lora_gu) {
+                                        fz_lora_desc.gate = ll_moe->moe.gate;
+                                        fz_lora_desc.up = ll_moe->moe.up;
+                                        fz_lora_desc.down = ll_moe->moe.down;
+                                        fz_lora_desc.expert_ids = m.pf_lora_eids;
+                                        fz_lora_ptr = &fz_lora_desc;
+                                    }
+#else
+                                    const void* fz_lora_ptr = nullptr;
+#endif
                                     const int nt = lay.num_tiers(l);
                                     for (int ti = 0; ti < nt; ++ti) {
                                         const auto& tf = lay.tier_format(l, ti);
@@ -7957,23 +8078,50 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
                                             any_t = any_t || match;
                                         }
-                                        if (any_t)
-                                            fused::experts_native(bt, ng, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                        if (any_t) {
+                                            if (imma2_on)
+                                                imma2::experts_native(bt, ng, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs, fz_lora_ptr);
+                                            else
+                                                fused::experts_native(bt, ng, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                        }
                                     }
                                 } else {
-                                    fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+#if defined(STRATA_HAVE_LORA)
+                                    core::MoePrefillLora fz_lora_desc{};
+                                    const void* fz_lora_ptr = nullptr;
+                                    if (imma2_on && moe_lora_gu) {
+                                        fz_lora_desc.gate = ll_moe->moe.gate;
+                                        fz_lora_desc.up = ll_moe->moe.up;
+                                        fz_lora_desc.down = ll_moe->moe.down;
+                                        fz_lora_desc.expert_ids = m.pf_lora_eids;
+                                        fz_lora_ptr = &fz_lora_desc;
+                                    }
+#else
+                                    const void* fz_lora_ptr = nullptr;
+#endif
+                                    if (imma2_on)
+                                        imma2::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs, fz_lora_ptr);
+                                    else
+                                        fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 }
 #if defined(STRATA_HAVE_LORA)
                                 if (!exl3_staged && moe_lora_down) {
-                                    const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
-                                                        ? strata::kernels::LoraXKind::F16
-                                                        : strata::kernels::LoraXKind::FusedI8_80B;
                                     const int32_t* fz_bnd = use_mmq ? (m.bounds_dev + fz_b.e0)
                                                                     : (m.pf_lora_eids + order.size() + fz_b.e0);
-                                    strata::kernels::lora_moe_prefill_add_kind(
-                                        m.H, hk, m.pf_lora_eids + fz_b.e0, fz_bnd,
-                                        fz_b.e1 - fz_b.e0, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
-                                        nullptr, 1, 0, 0);
+                                    if (imma2_on) {
+                                        strata::kernels::lora_moe_prefill_add_imma2(
+                                            m.H, true, m.pf_lora_eids + fz_b.e0, fz_bnd,
+                                            fz_b.e1 - fz_b.e0, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                            nullptr, 1, 0, 0);
+                                    } else {
+                                        const auto hk = (fused::act_bytes(1, 64) == 64u * sizeof(uint16_t))
+                                                            ? strata::kernels::LoraXKind::F16
+                                                            : strata::kernels::LoraXKind::FusedI8_80B;
+                                        strata::kernels::lora_moe_prefill_add_kind(
+                                            m.H, hk, m.pf_lora_eids + fz_b.e0, fz_bnd,
+                                            fz_b.e1 - fz_b.e0, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                            nullptr, 1, 0, 0);
+                                    }
                                 }
 #endif
                                 if (gg_nslots > 0) {   // staged blobs read: one event releases all ring slots of this batch
@@ -9454,7 +9602,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (mp.layer[(size_t) l]) ++n_mmq;
             all_lm_exl3_fused = false;
 #if defined(STRATA_HAVE_LORA)
-            const bool lora_moe_gu_mmq = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
+            const bool lora_moe_gu_mmq = !imma2::moe_enabled() && (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
 #else
             const bool lora_moe_gu_mmq = false;
 #endif
@@ -9576,7 +9724,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
                                : m.h_bytes;
         return m.GU != nullptr && m.H != nullptr &&
                gu_b >= fused::group_bytes(G_c, MMQ_GROUP) &&
-               h_b >= fused::act_bytes(G_c, FF);
+               h_b >= fused_nat_act_bytes(G_c, FF);
     };
     const auto can_omit_mixed = [&](int64_t tsub_c) -> bool {
         if (!lm_omit_mixed_env || !lm_cpu_rows_off || !all_lm_fused) return false;
@@ -9609,7 +9757,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const int64_t tab_ints = want_gpu_route ? lm_gpu_table_ints(s * K, G_sub, NE) : lm_table_ints(s * K, G_sub);
         const size_t tab_b = (size_t) tab_ints * 4u;
         const size_t xa_b = need_mixed_h ? (size_t) s * (size_t) N * 2u
-                          : any_fused ? fused::act_bytes(s, N) : (size_t) 0;
+                          : any_fused ? fused_nat_act_bytes(s, N) : (size_t) 0;
         const size_t idsw_b = align256((size_t) s * (size_t) K * 4u) + align256((size_t) s * (size_t) K * 4u);
         const bool drop_mixed = can_omit_mixed(tsub);
         out = LmPlace{};
@@ -9795,7 +9943,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             S = (std::min)(S, cap);
         }
         const int64_t G = lm_group_rows(m.T);
-        const size_t xa_per = need_mixed_h ? (size_t) N * 2u : any_fused ? fused::act_bytes(1, N) : (size_t) 0;
+        const size_t xa_per = need_mixed_h ? (size_t) N * 2u : any_fused ? fused_nat_act_bytes(1, N) : (size_t) 0;
         const bool drop_mixed_host = can_omit_mixed(m.T);
         const auto host_dev_bytes = [&](int64_t s) {
             const uint64_t per = (uint64_t) ((drop_mixed_host ? N : 2 * N) + HC + 2 * K) * 4ull + (uint64_t) xa_per;
@@ -9923,7 +10071,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.R2 = nullptr;
     } else {
         const size_t xa_b = need_mixed_h ? (size_t) s_use * (size_t) N * 2u
-                          : any_fused ? fused::act_bytes(s_use, N) : (size_t) 0;
+                          : any_fused ? fused_nat_act_bytes(s_use, N) : (size_t) 0;
         const size_t tab = (size_t) (want_gpu_route ? lm_gpu_table_ints(s_use * K, G, NE) : lm_table_ints(s_use * K, G));
         const bool drop_mixed_host = can_omit_mixed(m.T);
         const uint64_t bytes = (drop_mixed_host ? 1ull : 2ull) * align256((size_t) s_use * (size_t) N * 4u) +
@@ -10607,9 +10755,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const int64_t G = (m.group_cap > 0) ? (std::min)(tsub * K, m.group_cap) : tsub * K;   // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most
     auto lm_layer_fused = [&](int64_t l, int64_t Sn) -> bool {
         if (m.group_cap > 0) return false;
+        bool has_gu_lora_l = false;
 #if defined(STRATA_HAVE_LORA)
-        if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe_gu()) return false;
+        has_gu_lora_l = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
 #endif
+        const bool imma2_l = layer_use_imma2(lay, l, (int) N, (int) FF, has_gu_lora_l);
+        if (has_gu_lora_l && !imma2_l) return false;
         const auto& mp_lm = mmq_plan(m.device);
         if ((!mp_lm.layer[(size_t) l] && !mp_lm.fo[(size_t) l]) || !lay.native) return false;
         if (l < (int64_t) mp_lm.wmma_only.size() && mp_lm.wmma_only[(size_t) l]) return false;
@@ -10617,8 +10768,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                layer_fused_native_ok(lay, l, (int) N, (int) FF) &&
                m.GU != nullptr && m.H != nullptr &&
                m.gu_bytes >= fused::group_bytes(G, MMQ_GROUP) &&
-               m.h_bytes >= fused::act_bytes(G, FF) &&
-               lb.xa != nullptr && lb.xa_bytes >= fused::act_bytes(Sn, N);
+               m.h_bytes >= fused_nat_act_bytes_for(imma2_l, G, FF) &&
+               lb.xa != nullptr && lb.xa_bytes >= fused_nat_act_bytes_for(imma2_l, Sn, N);
     };
     auto lm_prefetch = [&](int64_t l, int64_t Sn) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
@@ -11204,6 +11355,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         fused::Batch fz_b{};
         int fz_rel_slots[RING_MAX];
         int fz_n_rel = 0;
+        const bool lm_imma2_on = layer_use_imma2(lay, l, (int) N, (int) FF, moe_lora_gu);
         if (lm_fused && n_gpu_ents > 0) {
             const auto& f = lay.fmt[(size_t) l];
             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};
@@ -11213,7 +11365,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     return false;
                 }
                 pt.mark(kPfGather, cs);
-                fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
+                fused_nat_quantize_act(lm_imma2_on, lb.mixed, Sn, N, lb.xa, cs);
             }
         } else if ((fp16_l || wmma_l || lm_exl3_fused) && n_gpu_ents > 0 && lb.mixed_h == nullptr) {
             err = "prefill (layer-major): missing FP16 mixed activations for layer " + std::to_string(l);
@@ -11298,6 +11450,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         eb, ngx, gp.nr, N, FF, 0,
                         m.GU, lb.mixed_h, d_row_tok + gp.r0, m.Hh, m.Dm, cs);
                 } else if (lay.has_cold(l)) {
+#if defined(STRATA_HAVE_LORA)
+                    core::MoePrefillLora lm_lora_desc{};
+                    const void* lm_lora_ptr = nullptr;
+                    if (lm_imma2_on && moe_lora_gu) {
+                        lm_lora_desc.gate = ll_moe->moe.gate;
+                        lm_lora_desc.up = ll_moe->moe.up;
+                        lm_lora_desc.down = ll_moe->moe.down;
+                        lm_lora_desc.expert_ids = m.pf_lora_eids + gp.j0;
+                        lm_lora_ptr = &lm_lora_desc;
+                    }
+#else
+                    const void* lm_lora_ptr = nullptr;
+#endif
                     const int nt = lay.num_tiers(l);
                     for (int ti = 0; ti < nt; ++ti) {
                         const auto& tf = lay.tier_format(l, ti);
@@ -11311,11 +11476,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
                             any_t = any_t || match;
                         }
-                        if (any_t)
-                            fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                        if (any_t) {
+                            if (lm_imma2_on)
+                                imma2::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, lm_lora_ptr);
+                            else
+                                fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                        }
                     }
                 } else {
-                    fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+#if defined(STRATA_HAVE_LORA)
+                    core::MoePrefillLora lm_lora_desc{};
+                    const void* lm_lora_ptr = nullptr;
+                    if (lm_imma2_on && moe_lora_gu) {
+                        lm_lora_desc.gate = ll_moe->moe.gate;
+                        lm_lora_desc.up = ll_moe->moe.up;
+                        lm_lora_desc.down = ll_moe->moe.down;
+                        lm_lora_desc.expert_ids = m.pf_lora_eids + gp.j0;
+                        lm_lora_ptr = &lm_lora_desc;
+                    }
+#else
+                    const void* lm_lora_ptr = nullptr;
+#endif
+                    if (lm_imma2_on)
+                        imma2::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, lm_lora_ptr);
+                    else
+                        fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 }
                 fz_sub_e0 = sub_e1;
                 fz_last_stream_k = -1;
@@ -11465,6 +11650,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             m.GU, lb.mixed_h, d_row_tok + gp.r0, m.Hh, m.Dm, cs);
                     } else {
                         fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+#if defined(STRATA_HAVE_LORA)
+                        core::MoePrefillLora lm_lora_desc{};
+                        const void* lm_lora_ptr = nullptr;
+                        if (lm_imma2_on && moe_lora_gu) {
+                            lm_lora_desc.gate = ll_moe->moe.gate;
+                            lm_lora_desc.up = ll_moe->moe.up;
+                            lm_lora_desc.down = ll_moe->moe.down;
+                            lm_lora_desc.expert_ids = m.pf_lora_eids + gp.j0;
+                            lm_lora_ptr = &lm_lora_desc;
+                        }
+#else
+                        const void* lm_lora_ptr = nullptr;
+#endif
                         if (lay.has_cold(l)) {
                             const int nt = lay.num_tiers(l);
                             for (int ti = 0; ti < nt; ++ti) {
@@ -11479,11 +11677,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
                                     any_t = any_t || match;
                                 }
-                                if (any_t)
-                                    fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                                if (any_t) {
+                                    if (lm_imma2_on)
+                                        imma2::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, lm_lora_ptr);
+                                    else
+                                        fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                                }
                             }
                         } else {
-                            fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                            if (lm_imma2_on)
+                                imma2::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs, lm_lora_ptr);
+                            else
+                                fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                         }
                     }
                     if (fz_n_rel > 0) {
@@ -11504,6 +11709,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (lm_exl3_fused) {
                         strata::kernels::lora_moe_prefill_add(
                             m.Hh, true, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
+                            ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
+                            nullptr, 1, 0, 0);
+                    } else if (lm_imma2_on) {
+                        strata::kernels::lora_moe_prefill_add_imma2(
+                            m.H, true, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
                             ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
                             nullptr, 1, 0, 0);
                     } else {
@@ -12923,8 +13133,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
                         if (lb.mixed == nullptr && lb.xa != nullptr) {
+                            bool sub_lora_gu = false;
+#if defined(STRATA_HAVE_LORA)
+                            sub_lora_gu = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
+#endif
+                            const bool sub_imma2 = layer_use_imma2(lay, l, (int) N, (int) FF, sub_lora_gu);
                             pt.mark(kPfGather, cs);
-                            fused::quantize_act_native(m.mixed, T, N, static_cast<uint8_t*>(lb.xa) + (size_t) t0 * fused::act_bytes(1, N), cs);
+                            fused_nat_quantize_act(sub_imma2, m.mixed, T, N,
+                                                   static_cast<uint8_t*>(lb.xa) + (size_t) t0 * fused_nat_act_bytes_for(sub_imma2, 1, N), cs);
                         }
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
@@ -12976,8 +13192,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const bool sub_quantized = (lb.mixed == nullptr && lb.xa != nullptr);
             const bool already_q = sub_quantized || (ids_copied && lm_layer_fused(l, Sn));
             if (!sub_quantized && already_q) {
+                bool q_lora_gu = false;
+#if defined(STRATA_HAVE_LORA)
+                q_lora_gu = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe_gu());
+#endif
+                const bool q_imma2 = layer_use_imma2(lay, l, (int) N, (int) FF, q_lora_gu);
                 pt.mark(kPfGather, cs);
-                fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
+                fused_nat_quantize_act(q_imma2, lb.mixed, Sn, N, lb.xa, cs);
             }
             if (!lm_experts(l, Sn, ids_copied, already_q, lm_use_issuer ? &lm_iss_ctx : nullptr)) return false;
         }

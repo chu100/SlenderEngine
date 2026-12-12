@@ -751,7 +751,7 @@ __device__ __forceinline__ void cp_wait() {
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r0), "=r"(r1)
@@ -1560,9 +1560,9 @@ struct GemmKqArgs {
     int T, K, num_segs;
 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-// Q6_K (type 14) 16-element half-sub-step using ldmatrix.x2: halves live B/A/MMA register footprint
-// (12 B + 2 A + 4 MMA regs instead of 24 + 4 + 8), eliminating the 160 B stack spill on sm_120 128x128
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Q6_K (type 14) 16-element half-sub-step using ldmatrix.x2 (sm_80+): halves live B/A/MMA register footprint
+// (12 B + 2 A + 4 MMA regs instead of 24 + 4 + 8), eliminating stack spills across sm_80/86/89/120
 // AND achieving 0-spill <=168 regs (3 CTAs/SM) on 64x64 single-stage with 100% compile-time constants.
 template <int HALF, int S_LOCAL, int H16, int MT, int NR>
 __device__ __forceinline__ void q6k_sub_step16(uint32_t aq_st_addr, const float* ad_st,
@@ -1621,8 +1621,8 @@ __device__ __forceinline__ void q6k_sub_step16(uint32_t aq_st_addr, const float*
 }
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
-// Runtime-s_local Q6_K sub-step for sm_86/sm_89 (0 stack / 0 spills on both 128x128 and 3-CTA/SM 64x64).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+// Fallback Q6_K sub-step for pre-sm_80 compilation.
 template <int HALF, int MT, int NR>
 __device__ __forceinline__ void q6k_sub_step_sm8x(int s_local, uint32_t aq_st_addr, const float* ad_st,
                                                   const uint8_t* b_st, int kb, int n0, int seg_N, uint32_t row_bytes,
@@ -1740,7 +1740,7 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
                                             int tig, int a_row, int a_col, float (&acc)[MT][NR][4]) {
     if constexpr (TYPE == 14) {
         (void) scales;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         q6k_sub_step16<HALF, S_LOCAL, 0, MT, NR>(aq_st_addr, ad_st, b_st, kb, n0, seg_N, row_bytes,
                                                  warp_m, warp_n, group, tig, a_row, acc);
         q6k_sub_step16<HALF, S_LOCAL, 1, MT, NR>(aq_st_addr, ad_st, b_st, kb, n0, seg_N, row_bytes,
@@ -1992,7 +1992,7 @@ __device__ __forceinline__ void kq_half_steps(uint32_t aq_st_addr, const float* 
                                               const uint8_t* b_st, const KqScales<NR, HoistScales>& scales, int kb,
                                               int n0, int seg_N, uint32_t row_bytes, int warp_m, int warp_n, int group,
                                               int tig, int a_row, int a_col, float (&acc)[MT][NR][4]) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
     if constexpr (TYPE == 14) {
         (void) scales;
 #pragma unroll 1

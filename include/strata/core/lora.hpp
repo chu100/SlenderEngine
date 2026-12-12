@@ -72,6 +72,18 @@ struct MoeExpertLora {
     bool any() const { return gate != nullptr || up != nullptr || down != nullptr; }
 };
 
+/// F04: Scoped MoE prefill LoRA descriptor passed directly into fused 2-pass IMMA MoE kernels.
+/// `expert_ids` maps local group index `g` -> global expert id (nullptr means identity `g`).
+struct MoePrefillLora {
+    const LoraMoeTensor* gate = nullptr;
+    const LoraMoeTensor* up = nullptr;
+    const LoraMoeTensor* down = nullptr;
+    const int32_t* expert_ids = nullptr;
+    bool has_gu() const { return gate != nullptr || up != nullptr; }
+    bool has_down() const { return down != nullptr; }
+    bool any() const { return gate != nullptr || up != nullptr || down != nullptr; }
+};
+
 struct LoraLayer {
     // GDN projections
     const LoraTensor* attn_qkv = nullptr;

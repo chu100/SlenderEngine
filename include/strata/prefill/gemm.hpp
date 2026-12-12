@@ -217,6 +217,7 @@ private:
     bool act_cache_enabled_ = false;
     bool act_cache_valid_ = false;
     bool act_cache_has_sum_ = false;
+    bool act_cache_is_2pass_ = false;
     const uint16_t* act_cache_x_ = nullptr;
     int64_t act_cache_t_ = 0;
     int64_t act_cache_k_ = 0;
@@ -239,6 +240,67 @@ bool prompt_f16();
 /// default; always off on HIP (its padded / MMQ paths use the scratch on the compute stream without the events).
 bool gemm_dequant_side();
 
+/// F04: Universal sm_80+ 16-bit-exact 2-pass INT8 IMMA dense + All-UD MoE engine.
+/// `STRATA_PF_IMMA_2PASS`:
+///   - `auto` / unset (default on CUDA sm_80+): hybrid mode (`1`) — keeps fast 1-pass IMMA on Q8S/Q4_K/Q5_K/Q6_K/IQ4_XS
+///     while auto-engaging 16b-exact 2-pass IMMA for all remaining 14 UD quant types, Full Gate+Up+Down LoRA MoE,
+///     non-256-aligned K (e.g. hc_up K=320), IQ4_XS dense, and automatically whenever `STRATA_PF_Q8_TC=0` or `STRATA_MMQ_KQ=0`.
+///   - `1`: full lossless mode (`2`) — 16-bit-exact 2-pass IMMA everywhere (`max_rel <= 2e-5` vs FP64, 0-KL).
+///   - `0`: disabled (`0`).
+int pf_imma_2pass_mode();
+bool pf_imma_2pass_enabled();
+bool pf_imma_2pass_force_all();
 
+namespace fused {
+struct Batch;
+struct WideBatch;
+struct NativeGeom;
+}  // namespace fused
+
+namespace imma2 {
+/// True when 2-pass IMMA MoE is available on the current CUDA sm_80+ device (`STRATA_PF_IMMA_2PASS != 0`).
+bool moe_enabled();
+/// True when 2-pass IMMA MoE is forced for ALL layers (`STRATA_PF_IMMA_2PASS=1` or `STRATA_MMQ_KQ=0`).
+bool moe_force_all();
+/// Row-contiguous 2-pass activation bytes for `rows` x `cols` (`cols % 64 == 0`):
+/// per row: `a_hi[cols]` + `a_lo[cols]` + `a_d[cols/32]` (float; per-256 for X, per-32 for H) + `a_s[cols/32]` (int32).
+inline size_t act_row_bytes(int64_t cols) {
+    return (cols > 0) ? static_cast<size_t>((cols / 64) * 144) : 0u;
+}
+inline size_t act_bytes(int64_t rows, int64_t cols) {
+    return (rows > 0 && cols > 0) ? static_cast<size_t>(rows) * act_row_bytes(cols) : 0u;
+}
+/// True when the 2-pass IMMA All-UD MoE kernels cover `(gu_type, d_type, n_embd, n_ff)` on the current device.
+bool moe_supported(int gu_type, int d_type, int n_embd = 2560, int n_ff = 640);
+/// Quantize FP32 `x[rows, cols]` into self-contained row-contiguous 2-pass IMMA rows (per-256 `a_d` + per-32 `a_s`).
+void quantize_act_f32(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
+/// Run 16-bit-exact 2-pass IMMA MoE (Gate+Up + optional folded Gate/Up LoRA + SwiGLU -> 2-pass `ha`, then Down -> `dm`).
+/// `lora` is `const strata::core::MoePrefillLora*` (opaque `const void*` to keep `gemm.hpp` header-independent).
+void experts_native(const fused::Batch& b, const fused::NativeGeom& g, int n_expert, int64_t n, const void* scratch,
+                    const void* xa, const int32_t* src, void* ha, float* dm, void* stream,
+                    const void* lora = nullptr);
+void experts_native(const fused::WideBatch& b, const fused::NativeGeom& g, int n_expert, int64_t n, const void* scratch,
+                    const void* xa, const int32_t* src, void* ha, float* dm, void* stream,
+                    const void* lora = nullptr);
+}  // namespace imma2
 
 }  // namespace strata::prefill
+
+namespace strata::core {
+struct LoraMoeTensor;
+}  // namespace strata::core
+
+namespace strata::kernels {
+#if defined(STRATA_HAVE_LORA)
+/// F04: Grouped 3D MoE prefill LoRA reading 16-bit-exact 2-pass IMMA row-contiguous activations (`144 B / 64 elems`).
+/// `per32_scale == true` for SwiGLU `ha` (per-32 `a_d`), `false` for `xa` (per-256 `a_d`).
+void lora_moe_prefill_add_imma2(const void* x_imma2, bool per32_scale, const int32_t* expert_ids,
+                                const int32_t* row_bounds, int n_groups, const strata::core::LoraMoeTensor& lt,
+                                float* y, int ldx, int ldy, void* stream, const int32_t* src_idx = nullptr,
+                                int out_col_stride = 1, int x_row_base = 0, int y_row_base = 0);
+#else
+inline void lora_moe_prefill_add_imma2(const void*, bool, const int32_t*, const int32_t*, int,
+                                       const strata::core::LoraMoeTensor&, float*, int, int, void*,
+                                       const int32_t* = nullptr, int = 1, int = 0, int = 0) {}
+#endif
+}  // namespace strata::kernels
