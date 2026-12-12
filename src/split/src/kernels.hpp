@@ -506,6 +506,8 @@ struct Ring {
     void* peer_pk[NCARD] = {};
     void* rtr_pk = nullptr;      // dedicated router AllGather mailbox (2 sets x NCARD x MAXT x (NEXP/NCARD) f32 + flags)
     void* peer_rtr_pk[NCARD] = {};
+    void* hc_pk = nullptr;       // dedicated sharded-hc_down P2P mailbox (2 sets x NCARD x MAXT x (HS_OWN*65+1) uint4 + flags + sync)
+    void* peer_hc_pk[NCARD] = {};
     bool peer = false;
     int pix_peer = -1;   // NCARD == 4 2x2 PIX topology: same-switch PIX partner
     int pxb_peer = -1;   // NCARD == 4 2x2 PIX topology: cross-switch PXB partner
@@ -540,6 +542,16 @@ inline void ring_call_check(int call, const char* who) {
 }
 // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
+// 2-chunk MoE down <-> ring_sum overlap (MG14, CUDA PLX P2P exact-FP32): AllReduces half 0 ([0, N/2)) or
+// half 1 ([N/2, N)) directly from 2-chunk packed m.part using disjoint payload/doorbell/sync slots in r.pk.
+void ring_sum_half(const Ring& r, float* x, int T, const unsigned* tag, int call, int half, void* st, const RingMoe& m);
+
+// Stream-parallel sharded-hc_down Hyper-Connections (MG14, CUDA PLX P2P, Qwen4 TP2/TP4):
+size_t hc_mailbox_bytes();
+bool hc_down_shard_on(int T);
+void hc_read_sharded(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
+                     const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch,
+                     const Ring& r, const unsigned* tag, int hc_call, int T, void* st, void* q8 = nullptr);
 
 // Row-sharded exact FP32 router + 1-hop P2P AllGather (dedicated mailbox r.rtr_pk, 0-ULP bit-exact with full FP32)
 size_t rtr_mailbox_bytes();
