@@ -25,6 +25,12 @@
 #include <thread>
 #include <vector>
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+void q80_bp_get_thread_nonfinite(uint32_t** out_nonfinite, int* nonfinite_stride) noexcept;   // q80_bitplane_head.cu
+}
+#endif
+
 namespace strata::core {
 
 // STRATA_HEAD_FAST_LOAD=1 (default ON; 0 reverts to pageable cudaMemcpy): upload the output head through two
@@ -413,7 +419,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
+        // STRATA_VHEAD_BITPLANE=1 asked for explicitly: the exact bit-plane head wins over the STRATA_Q6_PACKED copy
+        const char* vh_req_env = std::getenv("STRATA_VHEAD_BITPLANE");
+        const bool vh_req = vh_req_env != nullptr && vh_req_env[0] != '\0' && std::atoi(vh_req_env) != 0;
+        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !vh_req)   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
@@ -501,7 +510,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             const char* vh_env = std::getenv("STRATA_VHEAD_BITPLANE");
             const bool vh_explicit = (vh_env != nullptr && vh_env[0] != '\0');
             if ((type_ == 12 || type_ == 13 || type_ == 14) && host_ == nullptr &&
-                !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) &&
+                (vh_req || !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) &&
                 strata::kernels::vhead_bitplane_enabled() && n_in_ >= 256 && (n_in_ & 255) == 0) {
                 const size_t vh_b = strata::kernels::vhead_bitplane_estimate_bytes(type_, n_in_, n_out_);
                 const int max_cols = (std::max)(strata::kernels::kQ80BpMaxCols, strata::kernels::kVheadBpMaxT);
@@ -906,8 +915,13 @@ bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t
             err = "native head bitplane: unsupported ncols or n_in";
             return false;
         }
+        uint32_t* nf_out = out_nonfinite;   // #879: explicit arg or the verifier's m_nf_ rows armed per thread
+        int nf_stride = nonfinite_stride;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (nf_out == nullptr) strata::kernels::q80_bp_get_thread_nonfinite(&nf_out, &nf_stride);
+#endif
         if (!strata::kernels::vhead_bitplane_argmax(vhead_bp_, x_q8_1, ncols, out_ids, stream,
-                                                    out_nonfinite, nonfinite_stride, out_logits)) {
+                                                    nf_out, nf_stride, out_logits)) {
             err = "native head bitplane launch: vhead_bitplane_argmax failed";
             return false;
         }

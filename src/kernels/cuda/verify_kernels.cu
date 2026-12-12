@@ -1226,6 +1226,7 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
             if (rg == 0 && t >= t_out_begin)
                 y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
         }
+        __syncwarp();   // WAR: every lane has read sk/sq before the next token's stores overwrite them
     }
     pdl_trigger();
     if constexpr (!RO_STATE) {

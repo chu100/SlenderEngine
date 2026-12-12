@@ -19937,7 +19937,9 @@ int main(int argc, char** argv) {
                 a_err = true;
                 return nullptr;
             }
-            uint8_t* bb = src.exchange_buffer(a_cap + w.j);
+            // the bounce buffers sit above every out buffer of THIS round (j < a_eff_cap; a cold burst raises it above
+            // a_cap, so a_cap + j aliased the out buffers still holding copied-back experts), sized for `in`'s layer
+            uint8_t* bb = src.exchange_buffer(a_eff_cap + w.j, w.layer);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
                 std::fprintf(stderr, "slenderengine serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
                              (int) w.in);
@@ -20008,6 +20010,25 @@ int main(int argc, char** argv) {
                     any = true;
                 }
             if (any) a_mark(ahomes[(size_t) hi]);
+        };
+        // The residency table that drops the swapped-out experts is uploaded on the verifiers' streams; the copies in run on
+        // the (non-blocking) adapt streams and would overwrite a slot a queued/in-flight window still reads as resident.
+        // Fence every home's adapt stream behind its verifier stream's table upload before any copy in is queued.
+        std::vector<cudaEvent_t> a_res_ev;
+        auto a_res_fence = [&]() {
+            if (a_res_ev.size() < ahomes.size()) a_res_ev.resize(ahomes.size(), nullptr);
+            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                AHome& h = ahomes[hi];
+                const strata::core::OnDevice on(h.dev);
+                cudaStream_t vs = nullptr;
+                if (hi == 0) vs = d_res != nullptr ? ver.stream() : nullptr;
+                else if (hi - 1 < stages.size()) vs = stages[hi - 1]->ver.stream();
+                if (vs == nullptr) continue;
+                if (a_res_ev[hi] == nullptr &&
+                    cudaEventCreateWithFlags(&a_res_ev[hi], cudaEventDisableTiming) != cudaSuccess) { a_res_ev[hi] = nullptr; a_err = true; continue; }
+                if (cudaEventRecord(a_res_ev[hi], vs) != cudaSuccess ||
+                    cudaStreamWaitEvent(h.stream, a_res_ev[hi], 0) != cudaSuccess) a_err = true;
+            }
         };
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
             if (wait) ajob->wait();
@@ -20155,9 +20176,11 @@ int main(int argc, char** argv) {
                         const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                         if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j, w.out_layer)) {
-                            std::fprintf(stderr, "slenderengine serve: adaptive tier: stage_exchange refused layer %d in %d out_layer %d out %d\n",
+                            // refused (e.g. unequal block sizes): nothing was changed for this swap, so drop it alone -
+                            // aborting here left earlier swaps' override_ staged and killed the whole tier
+                            std::fprintf(stderr, "slenderengine serve: adaptive tier: stage_exchange refused layer %d in %d out_layer %d out %d (swap skipped)\n",
                                          (int) w.layer, (int) w.in, (int) w.out_layer, (int) w.out);
-                            return false;
+                            continue;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
                         drive.d.slru_reset_tail_hits(w.layer, w.in);
@@ -20177,7 +20200,7 @@ int main(int argc, char** argv) {
                         for (const ASwap& w : aswaps) a_in_due[(size_t) w.home] = 1;
                         ajob->post(a_stage_in);
                     } else {
-                        { const AtT at{at_res}; if (drain) res_upload(); else res_upload_async(); }
+                        { const AtT at{at_res}; if (drain) res_upload(); else res_upload_async(); a_res_fence(); }
                         a_lo = a_hi = a_bi = 0;
                         a_post_batch();
                     }

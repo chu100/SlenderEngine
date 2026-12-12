@@ -281,8 +281,19 @@ __global__ void combine_k_vec4_hits_mapped(const float4* mapped4_, const float4*
         if (need_wait) {
             if (threadIdx.x == 0) {
                 if (t_in_ != nullptr && blockIdx.x == 0 && blockIdx.y == 0) *t_in_ = moe_now_ns();
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                // system-scope acquire: the host's row stores are ordered before its flag store, and every later read of
+                // the mapped rows is ordered after this load
+                uint32_t wv;
+                do {
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(wv) : "l"(wait_flag_) : "memory");
+                    if (wv >= wait_val) break;
+                    strata_spin_pause();
+                } while (true);
+#else
                 const volatile uint32_t* wf = wait_flag_;
                 while (*wf < wait_val) strata_spin_pause();
+#endif
                 __threadfence_system();
             }
             __syncthreads();

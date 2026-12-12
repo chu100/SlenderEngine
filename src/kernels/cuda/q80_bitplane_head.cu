@@ -6183,6 +6183,13 @@ void q80_bp_set_thread_nonfinite(uint32_t* out_nonfinite, int nonfinite_stride) 
     st.stride = nonfinite_stride;
 }
 
+// #879: the pointer/stride the verifier armed for this thread (the 4-bit vhead bit-plane path reads it too)
+void q80_bp_get_thread_nonfinite(uint32_t** out_nonfinite, int* nonfinite_stride) noexcept {
+    const auto& st = bp_thread_nonfinite();
+    *out_nonfinite = st.out;
+    *nonfinite_stride = st.stride;
+}
+
 bool q80_bp_supported(int n_in, int ncols) noexcept {
     return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= kQ80BpMaxCols;
 }

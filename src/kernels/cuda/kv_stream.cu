@@ -1160,6 +1160,12 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     const int pshift = kv_page_shift((int) s.page_size);
     const Runs r = runs_of(slots, host, fmt, s);
     if (kv_stream_fast_on()) {
+        // the fast copy moves 16 B words: a run that is not a multiple of 16 B would lose its tail silently
+        for (int i = 0; i < r.n; ++i)
+            if ((r.len[i] & 15) != 0) {
+                std::fprintf(stderr, "kv_stream: run %d (%d B per block) is not a multiple of 16 bytes\n", i, r.len[i]);
+                std::exit(1);
+            }
         const bool do_flush = wh_flush && (n_q <= kKvWriteHeadMaxTok);
         resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.n_head_kv,
                                               (int) s.page_size, pshift, mtp_share, phys_slots, wh_preclaim,
