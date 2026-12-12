@@ -7379,19 +7379,104 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // Auto --kv-resident for QSA long-context on single 8-16 GB GPUs (0-ULP exact; explicit --kv-resident 0 forces all-VRAM):
-    //   <= 9.5 GiB (8 GB class): 16384 cells/layer; <= 17 GiB (12-16 GB class): 32768 cells/layer (preserves peak 50K hit rate).
+    // Auto --kv-resident for QSA long-context on single <=17 GiB GPUs (0-ULP exact; explicit --kv-resident 0 forces all-VRAM):
+    // Format- & VRAM-aware elastic cap (STRATA_KV_ELASTIC_CAP=1 default ON; =0 restores legacy fixed 16K/32K policy):
+    //   Computes exact bytes/cell (2048 f16, 1056 int8, 816 k8v4, 576 q4_0/nvfp4) from QsaShapes and stays in
+    //   zero-overhead identity-mapped VRAM (kv_mode=0) whenever max_context fits within kv_vram_cap:
+    //     <= 9.5 GiB  (8 GB class):  ~0.36 GiB cap (368 MiB)
+    //     <= 13.0 GiB (12 GB class):  0.75 GiB cap (768 MiB: covers 50K int8/nvfp4 & 36K f16; streams 150K f16)
+    //     <= 17.0 GiB (16 GB class):  1.05 GiB cap (1075 MiB: covers 50K f16 & 150K nvfp4 in VRAM; streams 150K f16)
     if (!o.kv_resident_given && o.kv_resident == 0 && !o.kv_grow && !o.shared_kv_pool &&
         !multi_gpu && o.peer_device < 0 && !remote_caches &&
         o.max_context > 32768 && g.n_qsa_layers() > 0 && g.has_indexer() && init_vram_total > 0) {
         constexpr uint64_t k8GbClassBytes  = (uint64_t) (9.5 * 1073741824.0);
+        constexpr uint64_t k12GbClassBytes = (uint64_t) (13.0 * 1073741824.0);
         constexpr uint64_t k16GbClassBytes = 17ull << 30;
-        if (init_vram_total <= k8GbClassBytes) {
-            o.kv_resident = 16384;
-            o.kv_resident_auto = true;
+        const char* elastic_cap_env = slender::env_get("KV_ELASTIC_CAP");
+        const bool elastic_cap_on = (elastic_cap_env == nullptr || elastic_cap_env[0] == '\0' || std::atoi(elastic_cap_env) != 0);
+        if (!elastic_cap_on) {
+            if (init_vram_total <= k8GbClassBytes) {
+                o.kv_resident = 16384;
+                o.kv_resident_auto = true;
+            } else if (init_vram_total <= k16GbClassBytes) {
+                o.kv_resident = 32768;
+                o.kv_resident_auto = true;
+            }
         } else if (init_vram_total <= k16GbClassBytes) {
-            o.kv_resident = 32768;
-            o.kv_resident_auto = true;
+            uint64_t kv_vram_cap = 0;
+            uint64_t stream_vram_budget = 0;
+            if (init_vram_total <= k8GbClassBytes) {
+                kv_vram_cap = 368ull << 20;
+                stream_vram_budget = 320ull << 20;
+            } else if (init_vram_total <= k12GbClassBytes) {
+                kv_vram_cap = 768ull << 20;
+                stream_vram_budget = 640ull << 20;
+            } else {
+                kv_vram_cap = (uint64_t) (1.05 * 1073741824.0);
+                stream_vram_budget = 640ull << 20;
+            }
+            if (const char* cap_ov = slender::env_get("KV_VRAM_CAP_MIB"); cap_ov != nullptr && std::atoll(cap_ov) > 0) {
+                kv_vram_cap = (uint64_t) std::atoll(cap_ov) << 20;
+                stream_vram_budget = (std::min)(kv_vram_cap, uint64_t{640ull << 20});
+            }
+            const strata::kernels::QsaShapes qsa_s = strata::core::qsa_shapes(g);
+            const int kv_fmt = o.kv == "k8v4"  ? strata::kernels::kKvHybrid
+                             : o.kv == "nvfp4" ? strata::kernels::kKvNvfp4
+                             : o.kv == "q4_0"  ? strata::kernels::kKvQ4
+                             : o.kv == "int8"  ? strata::kernels::kKvInt8
+                                               : strata::kernels::kKvF16;
+            const uint64_t blk_bytes = strata::kernels::kv_block_bytes(qsa_s, kv_fmt);
+            const uint64_t page_sz = (uint64_t) (std::max)(qsa_s.page_size, int64_t{1});
+            const uint64_t bytes_per_cell_all = (uint64_t) g.n_qsa_layers() * (blk_bytes / page_sz);
+            const uint64_t full_pages = (uint64_t) ((o.max_context + qsa_s.page_size - 1) / qsa_s.page_size);
+            const uint64_t full_kv_bytes = (uint64_t) g.n_qsa_layers() * full_pages * blk_bytes;
+            if (full_kv_bytes <= kv_vram_cap) {
+                // In bounded single-shot CLI runs (!o.serve), commit physical VMM chunks only for live
+                // prompt+generation cells (+64 headroom) when >= 64 MiB of uncommitted tail KV would
+                // otherwise steal GPU expert cache slots; reserves full max_context VA with kv_mode=0.
+                int64_t vmm_live = 0;
+                const strata::core::OnDevice on_vmm(primary_device);
+                if (!o.serve && o.batch == 0 && strata::core::vmm_available()) {
+                    const int64_t live_need = (std::min)(o.max_context, (int64_t) o.tokens.size() + o.max_new + 64);
+                    if (live_need > 0 && live_need < o.max_context) {
+                        const uint64_t saved_bytes = (uint64_t) (o.max_context - live_need) * bytes_per_cell_all;
+                        if (saved_bytes >= (64ull << 20)) {
+                            vmm_live = live_need;
+                            slender::env_set_raw("STRATA_KV_VMM_LIVE_CELLS", std::to_string(vmm_live).c_str());
+                        }
+                    }
+                } else if (o.serve && !o.resident_cpu_experts && !o.expert_profile.empty() &&
+                           o.batch == 0 && !o.vram_elastic && strata::core::vmm_available() &&
+                           full_kv_bytes > (384ull << 20)) {
+                    // In serve mode with full RAM arena, auto-enable dynamic unified VMM --kv-grow so
+                    // idle/short requests never steal GPU expert slots for unused tail context.
+                    o.kv_grow = true;
+                }
+                if (vmm_live > 0) {
+                    std::fprintf(stderr,
+                                 "slenderengine: KV elastic cap: %lld cells %s (%.1f MiB <= %.1f MiB cap) stays 100%% VRAM identity-mapped (kv_mode=0, VMM live-commit %lld cells)\n",
+                                 (long long) o.max_context, o.kv.c_str(),
+                                 (double) full_kv_bytes / 1048576.0, (double) kv_vram_cap / 1048576.0,
+                                 (long long) vmm_live);
+                } else {
+                    std::fprintf(stderr,
+                                 "slenderengine: KV elastic cap: %lld cells %s (%.1f MiB <= %.1f MiB cap) stays 100%% VRAM identity-mapped (kv_mode=0%s)\n",
+                                 (long long) o.max_context, o.kv.c_str(),
+                                 (double) full_kv_bytes / 1048576.0, (double) kv_vram_cap / 1048576.0,
+                                 o.kv_grow ? ", VMM elastic --kv-grow" : "");
+                }
+            } else {
+                const int64_t min_res = (std::max)(strata::core::qsa_kv_resident_min(), int64_t{4096});
+                const int64_t raw_cells = bytes_per_cell_all > 0
+                                              ? (int64_t) (stream_vram_budget / bytes_per_cell_all)
+                                              : int64_t{32768};
+                const int64_t aligned_cells = (raw_cells / 4096) * 4096;
+                const int64_t target_res = (std::min)(int64_t{65536}, (std::max)(min_res, aligned_cells));
+                if (target_res < o.max_context) {
+                    o.kv_resident = target_res;
+                    o.kv_resident_auto = true;
+                }
+            }
         }
         if (o.kv_resident_auto) {
             strata::core::qsa_set_kv_resident(o.kv_resident);
@@ -26846,9 +26931,13 @@ int main(int argc, char** argv) {
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }
-                std::fprintf(stderr, "slenderengine serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
+                const uint64_t blk_bytes = strata::kernels::kv_block_bytes(
+                    strata::core::qsa_shapes(g),
+                    strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()]));
+                std::fprintf(stderr, "slenderengine serve: KV streaming: %.2f%% of %llu block reads hit VRAM (%llu misses), %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                             (unsigned long long) look, (unsigned long long) miss,
+                             (double) miss * (double) blk_bytes / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)
@@ -29443,6 +29532,25 @@ int main(int argc, char** argv) {
             std::printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
                         drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
                         drive.d.ms_run / rounds);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            uint64_t miss = 0, look = 0, calls = 0;
+            bool over = false;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const strata::kernels::KvStreamCounters c =
+                    strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                miss += c.misses; look += c.lookups; calls += c.calls; over = over || c.overflow;
+            }
+            const uint64_t blk_bytes = strata::kernels::kv_block_bytes(
+                strata::core::qsa_shapes(g),
+                strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()]));
+            std::printf("%-24s %.2f%% hit (%llu misses / %llu lookups, %llu calls), %.1f MiB read from RAM (%llu B/blk)%s\n",
+                        "kv_stream_counters",
+                        look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                        (unsigned long long) miss, (unsigned long long) look, (unsigned long long) calls,
+                        (double) miss * (double) blk_bytes / 1048576.0,
+                        (unsigned long long) blk_bytes,
+                        over ? " - OVERFLOW (too few resident cells)" : "");
+        }
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
