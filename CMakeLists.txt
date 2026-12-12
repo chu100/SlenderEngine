@@ -1022,6 +1022,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
+    if(NOT STRATA_HIP_GFX906)
+      target_sources(strata_prefill PRIVATE src/prefill/p2p_prefill_pool.cu)
+      target_compile_definitions(strata_prefill PUBLIC STRATA_HAS_P2P_PREFILL_POOL=1)
+    endif()
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
