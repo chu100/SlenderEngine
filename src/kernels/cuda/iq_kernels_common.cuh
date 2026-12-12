@@ -59,6 +59,121 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+
+// Universal sm_80+ L2::evict_first streaming weight loaders (zero L1/L2 thrash on cold MoE weights; fallback to __ldg/plain on <sm_80 / HIP).
+__device__ __forceinline__ uint64_t iq_l2_ef_policy() {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+__device__ __forceinline__ uint4 iq_ld_ef_u4(const void* p, uint64_t pol) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+    return r;
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+__device__ __forceinline__ uint2 iq_ld_ef_u2(const void* p, uint64_t pol) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+        : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
+    return r;
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+__device__ __forceinline__ uint32_t iq_ld_ef_u32(const void* p, uint64_t pol) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(r) : "l"(p), "l"(pol));
+    return r;
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
+}
+__device__ __forceinline__ uint16_t iq_ld_ef_u16(const void* p, uint64_t pol) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
+        : "=h"(r) : "l"(p), "l"(pol));
+    return r;
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint16_t*>(p);
+#endif
+}
+__device__ __forceinline__ uint8_t iq_ld_ef_u8(const void* p, uint64_t pol) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;"
+        : "=r"(r) : "l"(p), "l"(pol));
+    return static_cast<uint8_t>(r);
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint8_t*>(p);
+#endif
+}
+__device__ __forceinline__ int iq_ld_ef_b2(const void* x, int i32, uint64_t pol) {
+    const uint16_t* x16 = (const uint16_t*) x;
+    const uint32_t lo = iq_ld_ef_u16(x16 + 2 * i32 + 0, pol);
+    const uint32_t hi = iq_ld_ef_u16(x16 + 2 * i32 + 1, pol);
+    return (int) (lo | (hi << 16));
+}
+__device__ __forceinline__ int iq_ld_ef_b4(const void* x, int i32, uint64_t pol) {
+    return (int) iq_ld_ef_u32((const uint32_t*) x + i32, pol);
+}
+__device__ __forceinline__ int iq_ld_ef_b1_i32(const uint8_t* p, uint64_t pol) {
+    if (((uintptr_t) p & 3u) == 0u) return (int) iq_ld_ef_u32(p, pol);
+    const uint32_t b0 = iq_ld_ef_u8(p + 0, pol);
+    const uint32_t b1 = iq_ld_ef_u8(p + 1, pol);
+    const uint32_t b2 = iq_ld_ef_u8(p + 2, pol);
+    const uint32_t b3 = iq_ld_ef_u8(p + 3, pol);
+    return (int) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+__device__ __forceinline__ float iq_ld_ef_half_f32(const half* p, uint64_t pol) {
+    return __half2float(__ushort_as_half(iq_ld_ef_u16(p, pol)));
+}
+__device__ __forceinline__ half2 iq_u32_to_half2(uint32_t u) {
+    return __halves2half2(__ushort_as_half((unsigned short) (u & 0xFFFFu)),
+                          __ushort_as_half((unsigned short) (u >> 16)));
+}
+__device__ __forceinline__ half2 iq_ld_ef_half2(const half2* p, uint64_t pol) {
+    return iq_u32_to_half2(iq_ld_ef_u32(p, pol));
+}
+__device__ __forceinline__ uint4 iq_ld_ef_hdr16(const void* p, uint64_t pol) {
+    if (((uintptr_t) p & 15u) == 0u) return iq_ld_ef_u4(p, pol);
+    const uint32_t* p32 = (const uint32_t*) p;
+    return make_uint4(iq_ld_ef_u32(p32 + 0, pol), iq_ld_ef_u32(p32 + 1, pol),
+                      iq_ld_ef_u32(p32 + 2, pol), iq_ld_ef_u32(p32 + 3, pol));
+}
+__device__ __forceinline__ void iq_k_scale_min_from_u4(uint4 hd, int bq8_offset, uint16_t aux[2]) {
+    const int j = bq8_offset >> 1;
+    const int jm = j & 1;
+    const uint32_t s0 = jm ? (hd.y >> 16) : (hd.y & 0xFFFFu);
+    const uint32_t s2 = jm ? (hd.z >> 16) : (hd.z & 0xFFFFu);
+    const uint32_t s4 = jm ? (hd.w >> 16) : (hd.w & 0xFFFFu);
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+    aux[0] = (uint16_t) (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+}
+// Constant-index selectors (prevent NVCC from placing tiny local arrays s2/s3/s4 in .local stack memory).
+__device__ __forceinline__ float iq_pick2(const float (&s)[2], int i) { return i == 0 ? s[0] : s[1]; }
+__device__ __forceinline__ float iq_pick3(const float (&s)[3], int i) { return i == 0 ? s[0] : (i == 1 ? s[1] : s[2]); }
+__device__ __forceinline__ float iq_pick4(const float (&s)[4], int i) {
+    return i < 2 ? (i == 0 ? s[0] : s[1]) : (i == 2 ? s[2] : s[3]);
+}
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -713,6 +828,27 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
     return sum;
 }
 
+// MXFP4 (ggml type 39): 32 values per block, 1-byte E8M0 scale + 16-byte E2M1 split-half nibbles (17 B/block).
+__device__ __forceinline__ float e8m0_to_f32_half(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (0x00200000u << x) : (static_cast<uint32_t>(x - 1) << 23);
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    (void) iqs;
+    const block_mxfp4* b = (const block_mxfp4*) vbq + kbx;
+    const uint64_t pol = iq_l2_ef_policy();
+    const float dm = e8m0_to_f32_half(iq_ld_ef_u8(&b->e, pol));
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16(iq_ld_ef_b1_i32(b->qs + 4 * j, pol), kvalues_fp4);
+        sumi = ggml_cuda_dp4a(v.x, get_int_b4(bq8_1->qs, j + 0), sumi);
+        sumi = ggml_cuda_dp4a(v.y, get_int_b4(bq8_1->qs, j + 4), sumi);
+    }
+    return dm * __low2float(bq8_1->ds) * (float) sumi;
+}
+
 // ---------------------------------------------------------------- APR trellis types (ggml 144 TQ2_T, 145 TQK6, 146 TQK7)
 // Transcribed from the agention llama.cpp fork's ggml-cuda/tq.cuh (6d3f2b1b8; format in ggml-common-tq.h).  A
 // 128-value block is 8 lanes of 4 trellis steps (16 values); the dot of lane l reads q8_1 block l/2, ints 4(l&1)..
@@ -950,21 +1086,23 @@ STRATA_TQP_FMT(149)
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
-// Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ1-IQ3 downs: Qwen3.6 / Qwen4 (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
+// Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ1-IQ3 / MXFP4 downs: Qwen3.6 / Qwen4 (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
 #ifdef STRATA_Q6K_EXPERTS
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #else
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #endif
+template<> struct Fmt<39> { static constexpr int qk = 32, ipb = 1, step = 1;     // MXFP4: 1 call of 32 values
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -1037,16 +1175,17 @@ template<> struct Split<16> {   // IQ2_XXS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
-        const int q2 = get_int_b2(bq2->qs, iqs);
-        const uint8_t* aux8 = (const uint8_t*) &q2;
-        const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t q2 = (uint32_t) iq_ld_ef_b2(bq2->qs, iqs, pol);
+        const uint32_t aux32 = (uint32_t) iq_ld_ef_b2(bq2->qs, iqs + 1, pol);
         const uint2* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
         else grid_lut = (const uint2*) iq2xxs_grid;
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const uint2 grid_pos = grid_lut[aux8[k0 / 2]];
+            const uint32_t gidx = (q2 >> (4 * k0)) & 0xFFu;
+            const uint2 grid_pos = grid_lut[gidx];
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[k0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -1054,7 +1193,7 @@ template<> struct Split<16> {   // IQ2_XXS
             r.g[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
         r.ls = aux32 >> 27 | 1;
-        r.dw = __half2float(bq2->d);
+        r.dw = iq_ld_ef_half_f32(&bq2->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1105,24 +1244,28 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
-        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
-        const uint16_t* q2 = (const uint16_t*) &q2_packed;
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t q2_lo = (uint32_t) iq_ld_ef_b2(bq2->qs, iqs + 0, pol);
+        const uint32_t q2_hi = (uint32_t) iq_ld_ef_b2(bq2->qs, iqs + 1, pol);
         const uint2* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
         else grid_lut = (const uint2*) iq2xs_grid;
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        const uint8_t scb = iq_ld_ef_u8(bq2->scales + iqs / 2, pol);
+        r.ls0 = scb & 0x0F;
+        r.ls1 = scb >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+            const uint32_t qw = (l0 < 4) ? q2_lo : q2_hi;
+            const uint32_t q16 = (qw >> (16 * ((l0 >> 1) & 1))) & 0xFFFFu;
+            const uint2 grid_pos = grid_lut[q16 & 0x1FFu];
+            const uint32_t signs = unpack_ksigns((uint8_t) (q16 >> 9));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        r.dw = __half2float(bq2->d);
+        r.dw = iq_ld_ef_half_f32(&bq2->d, pol);
         return r;
     }
 };
@@ -1131,26 +1274,28 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-        const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq2->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t qs_packed = (uint32_t) iq_ld_ef_b2(bq2->qs, iqs / 2, pol);
+        const int qh = (int) iq_ld_ef_u8(bq2->qh + iqs / 2, pol);
+        const uint32_t signs_packed_32 = (uint32_t) iq_ld_ef_b2(bq2->qs, QK_K / 32 + iqs / 2, pol);
         const uint64_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint64_t*) s_grid;
         else grid_lut = iq2s_grid;
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        const uint8_t scb = iq_ld_ef_u8(bq2->scales + iqs / 2, pol);
+        r.ls0 = scb & 0x0F;
+        r.ls1 = scb >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid_lut + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
-            const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+            const uint32_t qb = (qs_packed >> (4 * l0)) & 0xFFu;
+            const uint32_t sb = (signs_packed_32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid_lut + (qb | ((qh << (8 - l0)) & 0x300)));
+            const int signs0 = __vcmpne4(((sb & 0x03u) << 7) | ((sb & 0x0Cu) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((sb & 0x30u) << 3) | ((sb & 0xC0u) << 17), 0x00000000);
             r.g[l0 + 0] = __vsub4(grid_pos[0] ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
         }
-        r.dw = __half2float(bq2->d);
+        r.dw = iq_ld_ef_half_f32(&bq2->d, pol);
         return r;
     }
 };
@@ -1160,17 +1305,18 @@ template<> struct Split<18> {   // IQ3_XXS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* q3 = (const uint8_t*) &q3_packed;
-        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t q3_lo = (uint32_t) iq_ld_ef_b2(bq3->qs, iqs, pol);
+        const uint32_t q3_hi = (uint32_t) iq_ld_ef_b2(bq3->qs, iqs + 1, pol);
+        const uint32_t aux32 = (uint32_t) iq_ld_ef_b2(bq3->qs, QK_K / 16 + iqs / 2, pol);
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3xxs_grid;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
+            const uint32_t qw = (l0 < 4) ? q3_lo : q3_hi;
+            const uint32_t sh = (uint32_t) (8 * (l0 & 3));
+            const int2 grid_pos = make_int2(grid[(qw >> sh) & 0xFFu], grid[(qw >> (sh + 8u)) & 0xFFu]);
             if constexpr (STAGE_GRID) {
-                // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
-                // first sign, which unpack_ksigns cancels, so masking it off is the same value.
                 const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
                 const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
                 r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
@@ -1184,7 +1330,7 @@ template<> struct Split<18> {   // IQ3_XXS
             }
         }
         r.ls = aux32 >> 28;
-        r.dw = __half2float(bq3->d);
+        r.dw = iq_ld_ef_half_f32(&bq3->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1210,32 +1356,35 @@ template<> struct Split<21> {   // IQ3_S
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t qs_lo = (uint32_t) iq_ld_ef_b2(bq3->qs, iqs + 0, pol);
+        const uint32_t qs_hi = (uint32_t) iq_ld_ef_b2(bq3->qs, iqs + 1, pol);
+        const int qh = (int) iq_ld_ef_u8(bq3->qh + iqs / 2, pol);
+        const uint32_t signs_packed_32 = (uint32_t) iq_ld_ef_b2(bq3->signs, iqs / 2, pol);
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3s_grid;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                            grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t qw = (l0 < 4) ? qs_lo : qs_hi;
+            const uint32_t sh = (uint32_t) (8 * (l0 & 3));
+            const uint32_t q0 = (qw >> sh) & 0xFFu;
+            const uint32_t q1 = (qw >> (sh + 8u)) & 0xFFu;
+            const uint32_t sb = (signs_packed_32 >> (4 * l0)) & 0xFFu;
+            const int2 grid_pos = make_int2(grid[q0 | ((qh << (8 - l0)) & 0x100)],
+                                            grid[q1 | ((qh << (7 - l0)) & 0x100)]);
             if constexpr (STAGE_GRID) {
-                // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
-                // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
-                const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
+                const uint32_t ml = s_grid[512 + sb], mh = s_grid[768 + sb];
                 r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
                 r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
             } else {
-                const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-                const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+                const int signs0 = __vcmpne4(((sb & 0x03u) << 7) | ((sb & 0x0Cu) << 21), 0x00000000);
+                const int signs1 = __vcmpne4(((sb & 0x30u) << 3) | ((sb & 0xC0u) << 17), 0x00000000);
                 r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
             }
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        r.dw = __half2float(bq3->d);
+        r.ls = 1 + 2 * ((iq_ld_ef_u8(bq3->scales + iqs / 4, pol) >> ((iqs << 1) & 0x04)) & 0x0F);
+        r.dw = iq_ld_ef_half_f32(&bq3->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1261,25 +1410,29 @@ template<> struct Split<29> {   // IQ1_M
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
-        const int qs_packed = get_int_b4(bq1->qs, iqs);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t qs_packed = (uint32_t) iq_ld_ef_b4(bq1->qs, iqs, pol);
         const uint32_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = s_grid;
         else grid_lut = iq1s_grid_gpu;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int qhl = bq1->qh[2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
-            const int grid = grid_lut[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+            const int qhl = iq_ld_ef_u8(bq1->qh + 2 * iqs + l0 / 4, pol) >> (4 * ((l0 / 2) % 2));
+            const uint32_t qb = (qs_packed >> (4 * l0)) & 0xFFu;
+            const int grid = grid_lut[qb | ((qhl & 0x07) << 8)];
             r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
             r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
             r.delta[l0 / 2] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
         }
         const uint16_t* sc = (const uint16_t*) bq1->scales;
-        iq1m_scale_t scale;
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-        r.dw = __half2float(scale.f16);
-        const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+        const uint16_t sc_0 = iq_ld_ef_u16(sc + 0, pol);
+        const uint16_t sc_1 = iq_ld_ef_u16(sc + 1, pol);
+        const uint16_t sc_2 = iq_ld_ef_u16(sc + 2, pol);
+        const uint16_t sc_3 = iq_ld_ef_u16(sc + 3, pol);
+        const uint16_t scale_u16 = (uint16_t) ((sc_0 >> 12) | ((sc_1 >> 8) & 0x00F0u) | ((sc_2 >> 4) & 0x0F00u) | (sc_3 & 0xF000u));
+        r.dw = __half2float(__ushort_as_half(scale_u16));
+        const int tmp = iq_ld_ef_u16(sc + iqs / 2, pol) >> (6 * (iqs % 2));
         r.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
         r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
         return r;
@@ -1308,22 +1461,23 @@ template<> struct Split<19> {   // IQ1_S
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
-        const int qs_packed = get_int_b2(bq1->qs, iqs);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq1->qh[iqs];
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t qs_packed = (uint32_t) iq_ld_ef_b2(bq1->qs, iqs, pol);
+        const int qh = (int) iq_ld_ef_u16(bq1->qh + iqs, pol);
         const uint32_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = s_grid;
         else grid_lut = iq1s_grid_gpu;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int grid = grid_lut[qs[l0 / 2] | (((qh >> (3 * (l0 / 2))) & 0x07) << 8)];
+            const uint32_t qb = (qs_packed >> (4 * l0)) & 0xFFu;
+            const int grid = grid_lut[qb | (((qh >> (3 * (l0 / 2))) & 0x07) << 8)];
             r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
             r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
         }
         r.delta = (qh & 0x8000) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;
         r.sc = 2 * ((qh >> 12) & 0x07) + 1;
-        r.dw = __half2float(bq1->d);
+        r.dw = iq_ld_ef_half_f32(&bq1->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1348,10 +1502,11 @@ template<> struct Split<20> {   // IQ4_NL
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
 #pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
-        r.dw = __half2float(bq4->d);
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(iq_ld_ef_b2(bq4->qs, iqs + l, pol), kvalues_iq4nl);
+        r.dw = iq_ld_ef_half_f32(&bq4->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1382,11 +1537,36 @@ template<> struct Split<23> {   // IQ4_XS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(bq4->qs) + iqs;
+        uint4 qv;
+        if (((uintptr_t) qp & 15u) == 0u) {
+            qv = iq_ld_ef_u4(qp, pol);
+        } else if (((uintptr_t) qp & 7u) == 0u) {
+            const uint2 lo = iq_ld_ef_u2(qp + 0, pol);
+            const uint2 hi = iq_ld_ef_u2(qp + 2, pol);
+            qv = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            qv = make_uint4(iq_ld_ef_u32(qp + 0, pol), iq_ld_ef_u32(qp + 1, pol),
+                            iq_ld_ef_u32(qp + 2, pol), iq_ld_ef_u32(qp + 3, pol));
+        }
         W r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
-        r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
-        r.dw = __half2float(bq4->d);
+        r.v[0] = get_int_from_table_16((int) qv.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16((int) qv.y, kvalues_iq4nl);
+        r.v[2] = get_int_from_table_16((int) qv.z, kvalues_iq4nl);
+        r.v[3] = get_int_from_table_16((int) qv.w, kvalues_iq4nl);
+        uint32_t hdr0, hdr1;
+        if (((uintptr_t) bq4 & 7u) == 0u) {
+            const uint2 h = iq_ld_ef_u2(bq4, pol);
+            hdr0 = h.x; hdr1 = h.y;
+        } else {
+            hdr0 = iq_ld_ef_u32(reinterpret_cast<const uint32_t*>(bq4) + 0, pol);
+            hdr1 = iq_ld_ef_u32(reinterpret_cast<const uint32_t*>(bq4) + 1, pol);
+        }
+        const uint32_t scales_h = hdr0 >> 16;
+        const uint32_t sl_byte = (hdr1 >> (8 * (iqs >> 3))) & 0xFFu;
+        r.ls = (int) (((sl_byte >> (iqs & 0x04)) & 0x0Fu) | (((scales_h >> (iqs >> 1)) & 0x03u) << 4));
+        r.dw = __half2float(__ushort_as_half((unsigned short) (hdr0 & 0xFFFFu)));
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1447,21 +1627,22 @@ template<> struct Split<42> {   // Q2_0
     }
 };
 template<int TY> struct S27;
-template<> struct S27<10> {   // Q2_K: matches vec_dot_q2_K_q8_1 bitwise
+template<> struct S27<10> {   // Q2_K: matches vec_dot_q2_K_q8_1 bitwise (L2::evict_first)
     struct W { int vi[QR2_K]; uint8_t sc[QR2_K]; uint8_t m[QR2_K]; half2 dm; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
-        const uint32_t v = (uint32_t) get_int_b4(b->qs, iqs);
+        const uint32_t v = (uint32_t) iq_ld_ef_b4(b->qs, iqs, pol);
         W r;
 #pragma unroll
         for (int i = 0; i < QR2_K; ++i) {
             r.vi[i] = (int) ((v >> (2 * i)) & 0x03030303u);
-            const uint8_t sb = b->scales[scale_offset + 2 * i];
+            const uint8_t sb = iq_ld_ef_u8(b->scales + scale_offset + 2 * i, pol);
             r.sc[i] = sb & 0x0F;
             r.m[i] = sb >> 4;
         }
-        r.dm = b->dm;
+        r.dm = iq_ld_ef_half2(&b->dm, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1483,26 +1664,27 @@ template<> struct S27<10> {   // Q2_K: matches vec_dot_q2_K_q8_1 bitwise
         return dm2f.x * sumf_d - dm2f.y * sumf_m;
     }
 };
-template<> struct S27<11> {   // Q3_K: matches vec_dot_q3_K_q8_1 bitwise
+template<> struct S27<11> {   // Q3_K: matches vec_dot_q3_K_q8_1 bitwise (L2::evict_first)
     struct W { int vi[QR3_K]; int sc[QR3_K]; float d; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         const int bq8_offset = QR3_K * (iqs / (QI3_K / 2));
         const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
-        const uint32_t vl = (uint32_t) get_int_b2(b->qs, iqs);
-        const uint32_t vh = (~(uint32_t) get_int_b2(b->hmask, iqs % (QI3_K / 2))) >> bq8_offset;
+        const uint32_t vl = (uint32_t) iq_ld_ef_b2(b->qs, iqs, pol);
+        const uint32_t vh = (~(uint32_t) iq_ld_ef_b2(b->hmask, iqs % (QI3_K / 2), pol)) >> bq8_offset;
         W r;
 #pragma unroll
         for (int i = 0; i < QR3_K; ++i) {
             const int isc = scale_offset + 2 * i;
-            const int sc_low = (b->scales[isc % 8] >> (4 * (isc / 8))) & 0xf;
-            const int sc_high = ((b->scales[8 + (isc % 4)] >> (2 * (isc / 4))) & 3) << 4;
+            const int sc_low = (iq_ld_ef_u8(b->scales + (isc % 8), pol) >> (4 * (isc / 8))) & 0xf;
+            const int sc_high = ((iq_ld_ef_u8(b->scales + 8 + (isc % 4), pol) >> (2 * (isc / 4))) & 3) << 4;
             r.sc[i] = (sc_low | sc_high) - 32;
             const int vil = (int) ((vl >> (2 * i)) & 0x03030303u);
             const int vih = (int) (((vh >> i) << 2) & 0x04040404u);
             r.vi[i] = __vsubss4(vil, vih);
         }
-        r.d = __half2float(b->d);
+        r.d = iq_ld_ef_half_f32(&b->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1519,23 +1701,24 @@ template<> struct S27<11> {   // Q3_K: matches vec_dot_q3_K_q8_1 bitwise
         return r.d * sumf;
     }
 };
-template<> struct S27<12> {   // Q4_K
-    // Pre-unpack the four 4-bit weight words once in load (like S27<13>: eliminates 6 shift/mask ops per extra token
-    // in apply while keeping exact bitwise parity with vec_dot_q4_K_q8_1).
+template<> struct S27<12> {   // Q4_K: 16B uint4 header + L2::evict_first, zero address-taken locals
     struct W { int v[2 * QR4_K]; uint16_t aux[2]; half2 dm; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q4_K* b = (const block_q4_K*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
-        const int* q4 = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-        const int v0 = q4[0], v1 = q4[4];
+        const uint32_t* q4 = (const uint32_t*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        const int v0 = (int) iq_ld_ef_u32(q4 + 0, pol);
+        const int v1 = (int) iq_ld_ef_u32(q4 + 4, pol);
 #pragma unroll
         for (int i = 0; i < QR4_K; ++i) {
             r.v[2 * i + 0] = (v0 >> (4 * i)) & 0x0F0F0F0F;
             r.v[2 * i + 1] = (v1 >> (4 * i)) & 0x0F0F0F0F;
         }
-        k_scale_min(b->scales, bq8_offset, r.aux);
-        r.dm = b->dm;
+        const uint4 hd = iq_ld_ef_hdr16(b, pol);
+        iq_k_scale_min_from_u4(hd, bq8_offset, r.aux);
+        r.dm = iq_u32_to_half2(hd.x);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1550,33 +1733,33 @@ template<> struct S27<12> {   // Q4_K
             u[2 * i + 0] = q8[0];
             u[2 * i + 1] = q8[4];
         }
-        const uint8_t* sc = (const uint8_t*) r.aux;
-        const uint8_t* m = sc + 2;
         float sumf_d = 0.0f;
         float sumf_m = 0.0f;
 #pragma unroll
         for (int i = 0; i < QR4_K; ++i) {
+            const int sci = (int) ((r.aux[0] >> (8 * i)) & 0xFFu);
+            const int mi  = (int) ((r.aux[1] >> (8 * i)) & 0xFFu);
             const int dot1 = ggml_cuda_dp4a(r.v[2 * i + 1], u[2 * i + 1], ggml_cuda_dp4a(r.v[2 * i + 0], u[2 * i + 0], 0));
             const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
-            sumf_d += d8[i] * (dot1 * sc[i]);
-            sumf_m += d8[i] * (dot2 * m[i]);
+            sumf_d += d8[i] * (dot1 * sci);
+            sumf_m += d8[i] * (dot2 * mi);
         }
         const float2 dm4f = __half22float2(r.dm);
         return dm4f.x * sumf_d - dm4f.y * sumf_m;
     }
 };
-template<> struct S27<13> {   // Q5_K
-    // Pre-unpack the four 5-bit weight words once in load (same 4 ints as vl[2]+vh[2]: zero extra registers,
-    // eliminates 14 bit-unpack ops per extra token in apply while keeping exact bitwise parity with vec_dot_q5_K_q8_1).
+template<> struct S27<13> {   // Q5_K: 16B uint4 header + L2::evict_first, zero address-taken locals
     struct W { int v[2 * QR5_K]; uint16_t aux[2]; half2 dm; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
-        const int* ql = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-        const int* qh = (const int*) (b->qh + 4 * ((iqs / 2) % 4));
-        const int vl0 = ql[0], vl1 = ql[4];
-        const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+        const uint32_t* ql = (const uint32_t*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        const uint32_t* qh = (const uint32_t*) (b->qh + 4 * ((iqs / 2) % 4));
+        const int vl0 = (int) iq_ld_ef_u32(ql + 0, pol), vl1 = (int) iq_ld_ef_u32(ql + 4, pol);
+        const int vh0 = ((int) iq_ld_ef_u32(qh + 0, pol)) >> bq8_offset;
+        const int vh1 = ((int) iq_ld_ef_u32(qh + 4, pol)) >> bq8_offset;
 #pragma unroll
         for (int i = 0; i < QR5_K; ++i) {
             const int vl0i = (vl0 >> (4 * i)) & 0x0F0F0F0F;
@@ -1586,8 +1769,9 @@ template<> struct S27<13> {   // Q5_K
             r.v[2 * i + 0] = vl0i | vh0i;
             r.v[2 * i + 1] = vl1i | vh1i;
         }
-        k_scale_min(b->scales, bq8_offset, r.aux);
-        r.dm = b->dm;
+        const uint4 hd = iq_ld_ef_hdr16(b, pol);
+        iq_k_scale_min_from_u4(hd, bq8_offset, r.aux);
+        r.dm = iq_u32_to_half2(hd.x);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1602,29 +1786,30 @@ template<> struct S27<13> {   // Q5_K
             u[2 * i + 0] = q8[0];
             u[2 * i + 1] = q8[4];
         }
-        const uint8_t* sc = (const uint8_t*) r.aux;
-        const uint8_t* m = sc + 2;
         float sumf_d = 0.0f;
         float sumf_m = 0.0f;
 #pragma unroll
         for (int i = 0; i < QR5_K; ++i) {
+            const int sci = (int) ((r.aux[0] >> (8 * i)) & 0xFFu);
+            const int mi  = (int) ((r.aux[1] >> (8 * i)) & 0xFFu);
             const int dot1 = ggml_cuda_dp4a(r.v[2 * i + 0], u[2 * i + 0], ggml_cuda_dp4a(r.v[2 * i + 1], u[2 * i + 1], 0));
             const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 0], ggml_cuda_dp4a(0x01010101, u[2 * i + 1], 0));
-            sumf_d += d8[i] * (dot1 * sc[i]);
-            sumf_m += d8[i] * (dot2 * m[i]);
+            sumf_d += d8[i] * (dot1 * sci);
+            sumf_m += d8[i] * (dot2 * mi);
         }
         const float2 dm5f = __half22float2(r.dm);
         return dm5f.x * sumf_d - dm5f.y * sumf_m;
     }
 };
-template<> struct S27<14> {   // Q6_K: matches vec_dot_q6_K_q8_1 / vec_dot_q6_K_q8_1_impl_mmvq bitwise
+template<> struct S27<14> {   // Q6_K: matches vec_dot_q6_K_q8_1 bitwise (L2::evict_first)
     struct W { int vi[QR6_K]; int sc[QR6_K]; float d; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q6_K* b = (const block_q6_K*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
         const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
-        const int vl = get_int_b2(b->ql, iqs);
-        const int vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        const int vl = iq_ld_ef_b2(b->ql, iqs, pol);
+        const int vh = iq_ld_ef_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4), pol) >> vh_shift;
         const int8_t* scales = b->scales + scale_offset;
         W r;
 #pragma unroll
@@ -1632,9 +1817,9 @@ template<> struct S27<14> {   // Q6_K: matches vec_dot_q6_K_q8_1 / vec_dot_q6_K_
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
             r.vi[i] = __vsubss4(vil | vih, 0x20202020);
-            r.sc[i] = scales[4 * i];
+            r.sc[i] = (int) (int8_t) iq_ld_ef_u8(scales + 4 * i, pol);
         }
-        r.d = __half2float(b->d);
+        r.d = iq_ld_ef_half_f32(&b->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1650,15 +1835,16 @@ template<> struct S27<14> {   // Q6_K: matches vec_dot_q6_K_q8_1 / vec_dot_q6_K_
         return r.d * sumf;
     }
 };
-template<> struct S27<7> {   // Q5_1: pre-unpack 5-bit weights in load; explicit fmaf matches vec_dot_q5_1_q8_1 bitwise
+template<> struct S27<7> {   // Q5_1: pre-unpack 5-bit weights in load (L2::evict_first)
     struct W { int vi[2 * VDR_Q5_1]; half2 dm; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
-        const int qh = get_int_b4(b->qh, 0);
+        const uint64_t pol = iq_l2_ef_policy();
+        const int qh = iq_ld_ef_b4(b->qh, 0, pol);
         W r;
 #pragma unroll
         for (int i = 0; i < VDR_Q5_1; ++i) {
-            const int vl = get_int_b4(b->qs, iqs + i);
+            const int vl = iq_ld_ef_b4(b->qs, iqs + i, pol);
             const int vh = qh >> (4 * (iqs + i));
             int vi0 = (vl >> 0) & 0x0F0F0F0F;
             vi0 |= (vh << 4) & 0x00000010;
@@ -1673,7 +1859,7 @@ template<> struct S27<7> {   // Q5_1: pre-unpack 5-bit weights in load; explicit
             vi1 |= (vh << 9) & 0x10000000;
             r.vi[2 * i + 1] = vi1;
         }
-        r.dm = b->dm;
+        r.dm = iq_ld_ef_half2(&b->dm, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1690,15 +1876,16 @@ template<> struct S27<7> {   // Q5_1: pre-unpack 5-bit weights in load; explicit
         return fmaf((float) sumi, dm5.x * d8, (float) sumu * (dm5.y * d8));
     }
 };
-template<> struct S27<6> {   // Q5_0: pre-unpack 5-bit weights in load (2-byte aligned 22-byte blocks); matches vec_dot_q5_0_q8_1 bitwise
+template<> struct S27<6> {   // Q5_0: pre-unpack 5-bit weights in load (L2::evict_first)
     struct W { int vi[2 * VDR_Q5_0]; float d; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q5_0* b = (const block_q5_0*) vbq + kbx;
-        const int qh = get_int_b2(b->qh, 0);
+        const uint64_t pol = iq_l2_ef_policy();
+        const int qh = iq_ld_ef_b2(b->qh, 0, pol);
         W r;
 #pragma unroll
         for (int i = 0; i < VDR_Q5_0; ++i) {
-            const int vl = get_int_b2(b->qs, iqs + i);
+            const int vl = iq_ld_ef_b2(b->qs, iqs + i, pol);
             const int vh = qh >> (4 * (iqs + i));
             int vi0 = (vl >> 0) & 0x0F0F0F0F;
             vi0 |= (vh << 4) & 0x00000010;
@@ -1713,7 +1900,7 @@ template<> struct S27<6> {   // Q5_0: pre-unpack 5-bit weights in load (2-byte a
             vi1 |= (vh << 9) & 0x10000000;
             r.vi[2 * i + 1] = vi1;
         }
-        r.d = __half2float(b->d);
+        r.d = iq_ld_ef_half_f32(&b->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1729,18 +1916,19 @@ template<> struct S27<6> {   // Q5_0: pre-unpack 5-bit weights in load (2-byte a
         return r.d * d8 * (float) (sumi - 16 * sumu);
     }
 };
-template<> struct S27<2> {   // Q4_0: pre-unpack centred 4-bit weights in load (2-byte aligned 18-byte blocks); matches vec_dot_q4_0_q8_1 bitwise
+template<> struct S27<2> {   // Q4_0: pre-unpack centred 4-bit weights in load (L2::evict_first)
     struct W { int vi[2 * VDR_Q4_0]; float d; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
 #pragma unroll
         for (int i = 0; i < VDR_Q4_0; ++i) {
-            const int v = get_int_b2(bq4->qs, iqs + i);
+            const int v = iq_ld_ef_b2(bq4->qs, iqs + i, pol);
             r.vi[2 * i + 0] = q4_0_centred((v >> 0) & 0x0F0F0F0F);
             r.vi[2 * i + 1] = q4_0_centred((v >> 4) & 0x0F0F0F0F);
         }
-        r.d = __half2float(bq4->d);
+        r.d = iq_ld_ef_half_f32(&bq4->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1753,14 +1941,44 @@ template<> struct S27<2> {   // Q4_0: pre-unpack centred 4-bit weights in load (
         return r.d * __low2float(bq8_1->ds) * sumi;
     }
 };
-template<> struct S27<8> {   // Q8_0
+template<> struct S27<3> {   // Q4_1: matches vec_dot_q4_1_q8_1 bitwise (L2::evict_first)
+    struct W { int vi[2 * VDR_Q4_1]; half2 dm; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q4_1* bq4 = (const block_q4_1*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
+        W r;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_1; ++i) {
+            const int v = iq_ld_ef_b4(bq4->qs, iqs + i, pol);
+            r.vi[2 * i + 0] = (v >> 0) & 0x0F0F0F0F;
+            r.vi[2 * i + 1] = (v >> 4) & 0x0F0F0F0F;
+        }
+        r.dm = iq_ld_ef_half2(&bq4->dm, pol);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0, sumu = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_1; ++i) {
+            const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+            sumi = ggml_cuda_dp4a(r.vi[2 * i + 0], u0, sumi);
+            sumi = ggml_cuda_dp4a(r.vi[2 * i + 1], u1, sumi);
+            sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
+        }
+        const float2 dm4 = __half22float2(r.dm);
+        const float d8 = __low2float(bq8_1->ds);
+        return sumi * (dm4.x * d8) + sumu * (dm4.y * d8);
+    }
+};
+template<> struct S27<8> {   // Q8_0 (L2::evict_first)
     struct W { int q[VDR_Q8_0]; float d; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q8_0* b = (const block_q8_0*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = get_int_b2(b->qs, iqs + i);
-        r.d = __half2float(b->d);
+        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = iq_ld_ef_b2(b->qs, iqs + i, pol);
+        r.d = iq_ld_ef_half_f32(&b->d, pol);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1771,10 +1989,7 @@ template<> struct S27<8> {   // Q8_0
         return r.d * d8_1 * ((float) sumi);
     }
 };
-// K-quants and Q4_0 / Q5_0 / Q5_1 / Q8_0 (UD-Q4_K_XL & plain Q4_0): the S27 load / apply (below the same file used them first for the V2K
-// grouped kernels) as Split traits, so the generic multi-column kernels decode a weight once per call for these
-// formats too.  Bitwise the old per-column Fmt<TY>::dot (the S27 apply is that dot's own expression; iq_multi_parity).
-// STRATA_OLD_IQ_MMVQ=1 keeps the old kernels; STRATA_KQ_SPLIT=0 keeps them for these four formats only.
+// K-quants and Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0: the S27 load / apply as Split traits.
 template<int TY> struct SplitK : S27<TY> {
     template<bool STAGE_GRID = false>
     __device__ static typename S27<TY>::W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
@@ -1782,6 +1997,7 @@ template<int TY> struct SplitK : S27<TY> {
     }
 };
 template<> inline constexpr bool kSplit<2> = true;
+template<> inline constexpr bool kSplit<3> = true;
 template<> inline constexpr bool kSplit<6> = true;
 template<> inline constexpr bool kSplit<7> = true;
 template<> inline constexpr bool kSplit<10> = true;
@@ -1793,6 +2009,7 @@ template<> inline constexpr bool kSplit<14> = true;
 #endif
 template<> inline constexpr bool kSplit<8> = true;
 template<> struct Split<2> : SplitK<2> {};
+template<> struct Split<3> : SplitK<3> {};
 template<> struct Split<6> : SplitK<6> {};
 template<> struct Split<7> : SplitK<7> {};
 template<> struct Split<10> : SplitK<10> {};
@@ -1806,23 +2023,58 @@ template<> struct Split<8> : SplitK<8> {};
 // Single source of truth for 16-lane sub-warp rows on Qwen3.6 / Qwen4 (N=2048 gate/up and FF=512 down):
 // every format below has kSplit<TY> == true and K_2048 in {64, 128, 256}, K_512 in {16, 32, 64}.
 template<int TY> inline constexpr bool kGuSub16_2048 =
-    TY == 2 || TY == 6 || TY == 7 || TY == 8 || TY == 10 || TY == 11 || TY == 12 || TY == 13 || TY == 14 ||
+    TY == 2 || TY == 3 || TY == 6 || TY == 7 || TY == 8 || TY == 10 || TY == 11 || TY == 12 || TY == 13 || TY == 14 ||
     TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 20 || TY == 21 || TY == 22 || TY == 23 ||
-    TY == 29 || TY == 40 || TY == 42;
+    TY == 29 || TY == 39 || TY == 40 || TY == 42;
 template<int TY> inline constexpr bool kSub16D512 = kGuSub16_2048<TY>;
+template<> inline constexpr bool kSplit<39> = true;
+template<> struct Split<39> {   // MXFP4: 1 block = 32 values, 1-byte E8M0 scale + 16-byte E2M1 split-half nibbles
+    struct W { int2 v[4]; float dm; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        (void) iqs;
+        const block_mxfp4* b = (const block_mxfp4*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
+        W r;
+        r.dm = e8m0_to_f32_half(iq_ld_ef_u8(&b->e, pol));
+        if (((uintptr_t) b->qs & 15u) == 0u) {
+            const uint4 qv = iq_ld_ef_u4(b->qs, pol);
+            r.v[0] = get_int_from_table_16((int) qv.x, kvalues_fp4);
+            r.v[1] = get_int_from_table_16((int) qv.y, kvalues_fp4);
+            r.v[2] = get_int_from_table_16((int) qv.z, kvalues_fp4);
+            r.v[3] = get_int_from_table_16((int) qv.w, kvalues_fp4);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                r.v[j] = get_int_from_table_16(iq_ld_ef_b1_i32(b->qs + 4 * j, pol), kvalues_fp4);
+        }
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        (void) iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, get_int_b4(bq8_1->qs, j + 0), sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, get_int_b4(bq8_1->qs, j + 4), sumi);
+        }
+        return r.dm * __low2float(bq8_1->ds) * (float) sumi;
+    }
+};
 template<> inline constexpr bool kSplit<40> = true;
-template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
+template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call (L2::evict_first)
     struct W { int2 v0[2], v1[2]; float sc[2]; };
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_nvfp4* bq4 = (const block_nvfp4*) vbq + kbx;
+        const uint64_t pol = iq_l2_ef_policy();
         W r;
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
-            r.v0[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_fp4);
-            r.v1[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_fp4);
-            r.sc[i] = ue4m3_to_f32_half(bq4->d[is]);
+            r.v0[i] = get_int_from_table_16(iq_ld_ef_b4(bq4->qs, iqs0, pol), kvalues_fp4);
+            r.v1[i] = get_int_from_table_16(iq_ld_ef_b4(bq4->qs, iqs1, pol), kvalues_fp4);
+            r.sc[i] = ue4m3_to_f32_half(iq_ld_ef_u8(bq4->d + is, pol));
         }
         return r;
     }

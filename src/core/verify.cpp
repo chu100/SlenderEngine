@@ -2957,8 +2957,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     struct Sh9State {
         bool active = false;
+        bool exl3_sh9 = false;
         bool inline_q8 = false;
         bool forked = false;
+        int bpw_g = 0;
+        int bpw_u = 0;
+        int bpw_d = 0;
         const void* gate = nullptr;
         const void* up = nullptr;
         const void* down = nullptr;
@@ -3029,6 +3033,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!gpu_hit_overlap || !lay_win.native) return false;
         int no_fork_layers = 0;
         const bool sh9_on = strata::kernels::native_expert_sh9_enabled();
+        const bool exl3_sh9_on = T == 1 && strata::kernels::exl3_sh9_enabled() &&
+                                 strata::kernels::exl3_sh9_supported(N, g.n_ff, 0) &&
+                                 lfuse_on(T) && g_lfuse_gate();
         const bool sh_inl_on = sh_inline_on() && T <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(T) && g_lfuse_gate();
         const int64_t n_stage = le_ - lb_;
         for (int64_t l = lb_; l < le_; ++l) {
@@ -3038,7 +3045,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 ++no_fork_layers;
                 continue;
             }
-            if (sh_inl_on) {
+            if (sh_inl_on || exl3_sh9_on) {
                 const LayerView lv(wt, l);
                 const WeightRef *tsg = lv.get("ffn_gate_shexp.weight"), *tsu = lv.get("ffn_up_shexp.weight"),
                                 *tsd = lv.get("ffn_down_shexp.weight"), *tsgi = lv.get("ffn_gate_inp_shexp.weight");
@@ -4702,6 +4709,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }();
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         bool sh9_want = false;
+        bool exl3_sh9_want = false;
+        int exl3_bpw_g = 0, exl3_bpw_u = 0, exl3_bpw_d = 0;
         bool sh_inline_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
@@ -4734,7 +4743,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sh9_want = true;
 #endif
                     }
-                    if (!sh9_want && sh_inline_on()) {
+                    if (!sh9_want && n == 1 &&
+                        strata::kernels::exl3_sh9_enabled() &&
+                        strata::kernels::exl3_sh9_supported(N, g.n_ff, 0)) {
+                        const int nt = lay_sh9.num_tiers(l);
+                        bool all_exl3_sh9 = (nt > 0);
+                        int bg_u = 0, bu_u = 0, bd_u = 0;
+                        for (int ti = 0; ti < nt && all_exl3_sh9; ++ti) {
+                            const auto& tf = lay_sh9.tier_format(l, ti);
+                            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
+                                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
+                                !strata::kernels::is_exl3_type(tf.d_type) ||
+                                tf.n_embd != 2048 || tf.n_ff != 512) {
+                                all_exl3_sh9 = false;
+                                break;
+                            }
+                            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
+                            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
+                            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+                            if (ti == 0) {
+                                bg_u = bg; bu_u = bu; bd_u = bd;
+                            } else {
+                                if (bg != bg_u) bg_u = 0;
+                                if (bu != bu_u) bu_u = 0;
+                                if (bd != bd_u) bd_u = 0;
+                            }
+                        }
+                        if (all_exl3_sh9) {
+                            exl3_sh9_want = true;
+                            exl3_bpw_g = bg_u;
+                            exl3_bpw_u = bu_u;
+                            exl3_bpw_d = bd_u;
+                        }
+                    }
+                    if (!sh9_want && !exl3_sh9_want && sh_inline_on()) {
                         sh_inline_want = true;
                     }
                 }
@@ -4744,7 +4786,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         const bool sh_fork =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            !sh9_want && !sh_inline_want &&
+            !sh9_want && !exl3_sh9_want && !sh_inline_want &&
 #endif
             sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -5039,13 +5081,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (sh9_want && sg_ready) {
-                sh9_[grp] = {true, false, false, wsg->native_data, wsu->native_data, wsd->native_data, nullptr};
+                sh9_[grp] = {true, false, false, false, 0, 0, 0, wsg->native_data, wsu->native_data, wsd->native_data, nullptr};
+                sg_gated_[grp] = true;
+            } else if (exl3_sh9_want && sg_ready) {
+                const void* xq_in = (sh_use_nat_xq && !layer_had_gu)
+                                        ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36)
+                                        : nullptr;
+                sh9_[grp] = {false, true, false, false, exl3_bpw_g, exl3_bpw_u, exl3_bpw_d,
+                             wsg->native_data, wsu->native_data, wsd->native_data, xq_in};
                 sg_gated_[grp] = true;
             } else if (sh_inline_want && sg_ready) {
                 const void* xq_in = (sh_use_nat_xq && !layer_had_gu)
                                         ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36)
                                         : nullptr;
-                sh9_[grp] = {false, true, false, wsg->native_data, wsu->native_data, wsd->native_data, xq_in};
+                sh9_[grp] = {false, false, true, false, 0, 0, 0, wsg->native_data, wsu->native_data, wsd->native_data, xq_in};
                 sg_gated_[grp] = true;
             } else
 #endif
@@ -5243,7 +5292,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // 120 empty PCIe grouped + rebase + resident_hits_plan nodes! When sh9 IS active (UD-Q4_K_M) or under heavy
         // demand PCIe, keeping VRAM hits overlapped on h_ptr avoids exposing m_flagA_/PCIe stall while fused
         // fetch_blobs_narrow/lookahead still eliminates 40-80 rebase_ptrs / lookahead_match nodes via last-block rebase!
-        const bool uni_hidden_sh = !sh9_[grp].active && sh9_[grp].inline_q8;
+        const bool uni_hidden_sh = !sh9_[grp].active && !sh9_[grp].exl3_sh9 && sh9_[grp].inline_q8;
 #else
         const bool uni_hidden_sh = false;
 #endif
@@ -5298,6 +5347,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                             sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
                                                             sh_xq_, shared_ + tb * N, cs)) {
                 err = "verify: inline Q8_0 shared expert launch failed";
+                return false;
+            }
+            return true;
+        };
+        auto run_exl3_sh9 = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
+                                const int32_t* gdst, const int32_t* gtok, float* dst_buf) -> bool {
+            if (!strata::kernels::exl3_expert_grouped_sh9(
+                    N, g.n_ff, 0, sh9_[grp].bpw_g, sh9_[grp].bpw_u, sh9_[grp].bpw_d,
+                    gp, gs, gn, gdst, gtok, cap, cap,
+                    xm_post, sh9_[grp].x_q8_1, hit_scratch_, dst_buf,
+                    sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                    sh_xq_, shared_ + tb * N, n, cs)) {
+                err = "verify: fused exl3_sh9 launch declined after skipping shared_expert_multi";
                 return false;
             }
             return true;
@@ -5384,6 +5446,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                     return false;
                 }
+            } else if (sh9_[grp].exl3_sh9) {
+                if (!run_exl3_sh9(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out)) return false;
             } else {
                 if (!run_sh_inline()) return false;
                 grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
@@ -5553,7 +5617,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // pcie_cs_ plan copy/match, then join ev_pcie_join_ and compute ALL VRAM hits + PCIe-landed
                     // experts in ONE single grouped dispatch (eliminating 40-80 empty PCIe grouped nodes per window).
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    if (!sh9_[grp].active && sh9_[grp].inline_q8) {
+                    if (!sh9_[grp].active && !sh9_[grp].exl3_sh9 && sh9_[grp].inline_q8) {
                         if (!run_sh_inline()) return false;
                     }
 #endif
@@ -5574,6 +5638,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                             return false;
                         }
+                    } else if (sh9_[grp].exl3_sh9) {
+                        if (!run_exl3_sh9(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out)) return false;
                     } else {
                         grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                     }
@@ -5607,6 +5673,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                             return false;
                         }
+                    } else if (sh9_[grp].exl3_sh9) {
+                        if (!run_exl3_sh9(h_ptr, h_start, h_counts, h_dst, h_tok, hit_out)) return false;
                     } else {
                         if (!run_sh_inline()) return false;
                         grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
@@ -5647,6 +5715,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                             return false;
                         }
+                    } else if (sh9_[grp].exl3_sh9) {
+                        if (!run_exl3_sh9(h_ptr, h_start, h_counts, h_dst, h_tok, hit_out)) return false;
                     } else {
                         if (!run_sh_inline()) return false;
                         grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);

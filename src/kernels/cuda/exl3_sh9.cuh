@@ -57,16 +57,40 @@ struct ShQ80ChunkRaw {
     uint32_t wa, wb, w_tail;
 };
 
-// Coalesced 32-bit 8-block Q8_0 burst loader (272 B = 68 uint32_t, 4-byte aligned; ZERO LDG.U16!).
+// Universal sm_80+ L2::evict_first loader for inline Q8_0 shared expert weights.
+__device__ __forceinline__ uint64_t sh_l2_ef_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint32_t sh_ld_ef_u32(const uint32_t* p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(r) : "l"(p), "l"(pol));
+    return r;
+#else
+    (void) pol;
+    return __ldg(p);
+#endif
+}
+
+// Coalesced 32-bit 8-block Q8_0 burst loader (272 B = 68 uint32_t, 4-byte aligned; ZERO LDG.U16!, L2::evict_first on sm_80+).
 __device__ __forceinline__ ShQ80ChunkRaw sh_q80_load_chunk_raw(const ShQ80Block* __restrict__ chunk_ptr, int lane) {
     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(chunk_ptr);
+    const uint64_t pol = sh_l2_ef_policy();
     const int b = lane >> 2;
     const int p = lane & 3;
     const int qs_w = (34 * b + 2 + 8 * p) >> 2;
     ShQ80ChunkRaw r;
-    r.wa = __ldg(p32 + qs_w);
-    r.wb = __ldg(p32 + qs_w + 1);
-    r.w_tail = ((lane & 7) == 3) ? __ldg(p32 + qs_w + 2) : 0u;
+    r.wa = sh_ld_ef_u32(p32 + qs_w, pol);
+    r.wb = sh_ld_ef_u32(p32 + qs_w + 1, pol);
+    r.w_tail = ((lane & 7) == 3) ? sh_ld_ef_u32(p32 + qs_w + 2, pol) : 0u;
     return r;
 }
 
