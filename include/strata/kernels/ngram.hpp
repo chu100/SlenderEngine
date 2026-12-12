@@ -245,6 +245,8 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
+    /// True when `--ple-io ram` is backed by true 2 MiB hugepages (Linux anonymous THP or Windows MEM_LARGE_PAGES).
+    bool hugepage_backed() const;
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).
