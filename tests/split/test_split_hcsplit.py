@@ -31,7 +31,7 @@ class HcSplit(unittest.TestCase):
         # mode 1 (exact): a pass is split only when every chunk is a whole 4096 rows, the sizes the algorithm was calibrated at
         self.assertRegex(s, r"hcs_mode == 1 && \(!pf_\[0\]->down_lt \|\| \(int\) ck\.tokens\.size\(\) != 4096\)")
         self.assertIn("if (n != 4096 && n != 2048) return false;", s)
-        self.assertRegex(s, r'env_int\("FNX_PF_HCSPLIT_MIN", 3\)')   # fewer than 3 chunks in a pass: not split
+        self.assertRegex(s, r'env_int\("FNX_PF_HCSPLIT_MIN",\s*(?:#if !FNX_HIP\s*pf_\[0\]->hcs_peer \? 1 : 3\s*#else\s*)?3')   # non-P2P: <3 chunks not split; CUDA P2P: >=1 chunk
 
     def test_nvidia_only(self):
         s = text("prefill.cu")
