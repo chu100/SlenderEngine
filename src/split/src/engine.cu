@@ -1148,7 +1148,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                              "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
     recover_ssm_ = env_int("FNX_RECOVER_SSM", FNX_QWEN4 ? 1 : 0) != 0;
-    const bool recover_skip_snap = recover_ssm_ && env_int("FNX_RECOVER_SSM_NO_SNAP", (FNX_QWEN4 && lanes <= 1) ? 1 : 0) != 0;
+    const bool recover_skip_snap = recover_ssm_ && env_int("FNX_RECOVER_SSM_NO_SNAP", (FNX_QWEN4 && (lanes <= 1 || ragged_batch_on())) ? 1 : 0) != 0;
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -1731,6 +1731,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
+    if (ragged_batch_on()) rag_init();
 }
 
 void Engine::clear_rings() {
@@ -3259,6 +3260,945 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
 }
 
+// ---- MG13: 16 Topology-Invariant Ragged-Lane Batched Graphs + Batched RecoverSSM ---------------------------------
+#if !FNX_HIP && !FNX_27B
+namespace {
+
+constexpr int RAG_GDN_Q = 8;
+constexpr int RAG_GDN_QC = HS / RAG_GDN_Q;
+constexpr int RAG_GDN_THREADS = 128;
+constexpr int RAG_N_REC_MAX = NL - NL / 4;
+constexpr int RAG_N_ATTN_MAX = NL / 4;
+constexpr int RAG_QSA_POOL = 4;
+constexpr int RAG_QSA_DIM = QSA_KEY;
+constexpr int RAG_QSA_ROT = NROT;
+constexpr int RAG_QSA_ROWS = QSA_HEADS * RAG_QSA_DIM + RAG_QSA_DIM;
+
+static_assert(RAG_GDN_Q * RAG_GDN_QC == HS && RAG_GDN_QC == 16 && RAG_GDN_THREADS == 128, "MG13 ragged GDN geometry");
+
+struct RaggedBatchDesc {
+    int n_segs;
+    int seg_row0[MAXT];
+    int seg_len[MAXT];
+    unsigned seg_parity[MAXT];
+    int row_pos[MAXT];
+    const int* row_pt[MAXT];
+    const int* row_mrope[MAXT];
+    float* seg_ple_hist[MAXT];
+    float* gdn_S[RAG_N_REC_MAX][MAXT];
+    float* gdn_chist[RAG_N_REC_MAX][MAXT];
+    uint16_t* qsa_ring[RAG_N_ATTN_MAX][MAXT];
+};
+
+struct RecCommitBatchDesc {
+    int n_lanes;
+    int row0[MAXT];
+    int n_keep[MAXT];
+    float* const* S_arr[MAXT];
+};
+
+__device__ __forceinline__ float rag_wsum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float rag_wmax(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float rag_block_sum(float v, float* sh) {
+    v = rag_wsum(v);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = (blockDim.x + 31) >> 5;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < nw; ++i) s += sh[i];
+    return s;
+}
+__device__ __forceinline__ float rag_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float rag_silu(float x) { return x / (1.0f + __expf(-x)); }
+
+__device__ __forceinline__ void rag_norm_rope(float* x, const float* w, int pos, float eps, const Rope& base, float* sh) {
+    const int i = threadIdx.x;
+    const float v = x[i];
+    const float ms = rag_block_sum(v * v, sh) / (float) HD;
+    const float y = v * rsqrtf(ms + eps) * w[i];
+    __syncthreads();
+    x[i] = y;
+    __syncthreads();
+    if (i < NROT / 2) {
+        const float theta = (float) rope_pos(base, pos, i) * rope_unit_freq(base, i, NROT);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        sn *= base.mscale; cs *= base.mscale;
+        const float x0 = x[i], x1 = x[i + NROT / 2];
+        x[i] = x0 * cs - x1 * sn;
+        x[i + NROT / 2] = x0 * sn + x1 * cs;
+    }
+}
+
+__device__ __forceinline__ float rag_idx_norm_rope(float v, const float* w, int pos, float eps, const Rope& base, float* sh, float* buf) {
+    const int i = threadIdx.x;
+    const float ms = rag_block_sum(v * v, sh) / (float) RAG_QSA_DIM;
+    const float y = v * rsqrtf(ms + eps) * w[i];
+    buf[i] = y;
+    __syncthreads();
+    float out = y;
+    if (i < RAG_QSA_ROT) {
+        const int k = i % (RAG_QSA_ROT / 2);
+        const float theta = (float) rope_pos(base, pos, k) * rope_unit_freq(base, k, RAG_QSA_ROT);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        sn *= base.mscale; cs *= base.mscale;
+        const float x0 = buf[k], x1 = buf[k + RAG_QSA_ROT / 2];
+        out = i < RAG_QSA_ROT / 2 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    return out;
+}
+
+// Topology-invariant PLE part 1 (identical arithmetic to k_ple_gate)
+__global__ void __launch_bounds__(1024) k_ple_gate_ragged(const float* R, const float* key, const float* value, const float* nk,
+                                                          const float* nq, const float* nc, float* gated, float* normd, float eps) {
+    const int t = blockIdx.y, c = blockIdx.x;
+    __shared__ float sh[32];
+    float kk[3], qq[3], vv[3];
+    float sk = 0.f, sq = 0.f;
+    for (int r = 0; r < 3; ++r) {
+        const int i = threadIdx.x + r * 1024;
+        kk[r] = i < N ? key[(size_t) t * D + c * N + i] : 0.f;
+        qq[r] = i < N ? R[(size_t) t * D + c * N + i] : 0.f;
+        vv[r] = i < N ? value[(size_t) t * N + i] : 0.f;
+        sk += kk[r] * kk[r];
+        sq += qq[r] * qq[r];
+    }
+    const float rk = rsqrtf(rag_block_sum(sk, sh) / (float) N + eps);
+    const float rq = rsqrtf(rag_block_sum(sq, sh) / (float) N + eps);
+    float dot = 0.f;
+    for (int r = 0; r < 3; ++r) {
+        const int i = threadIdx.x + r * 1024;
+        if (i < N) dot += (kk[r] * rk * nk[c * N + i]) * (qq[r] * rq * nq[c * N + i]);
+    }
+    const float s = rag_block_sum(dot, sh) / sqrtf((float) N);
+    const float gate = rag_sigm((s > 0.f ? 1.f : (s < 0.f ? -1.f : 0.f)) * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+    float sg = 0.f;
+    for (int r = 0; r < 3; ++r) {
+        vv[r] *= gate;
+        sg += vv[r] * vv[r];
+    }
+    const float rg = rsqrtf(rag_block_sum(sg, sh) / (float) N + eps);
+    for (int r = 0; r < 3; ++r) {
+        const int i = threadIdx.x + r * 1024;
+        if (i < N) {
+            gated[(size_t) t * D + c * N + i] = vv[r];
+            normd[(size_t) t * D + c * N + i] = vv[r] * rg * nc[c * N + i];
+        }
+    }
+}
+
+// Topology-invariant ragged PLE part 2: 0 B STACK, grid = ((D+255)/256, T), early-exit for seg >= desc->n_segs
+__global__ void __launch_bounds__(256) k_ple_conv_ragged(float* R, const float* gated, const float* normd, const float* w,
+                                                         float* hsnap, const RaggedBatchDesc* __restrict__ desc) {
+    const int seg = (int) blockIdx.y;
+    if (seg >= desc->n_segs) return;
+    const int ch = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (ch >= D) return;
+    const int r0 = desc->seg_row0[seg];
+    const int len = desc->seg_len[seg];
+    float* hist = desc->seg_ple_hist[seg];
+    constexpr int H = 9;
+    float h0 = hist[0 * D + ch], h1 = hist[1 * D + ch], h2 = hist[2 * D + ch];
+    float h3 = hist[3 * D + ch], h4 = hist[4 * D + ch], h5 = hist[5 * D + ch];
+    float h6 = hist[6 * D + ch], h7 = hist[7 * D + ch], h8 = hist[8 * D + ch];
+    const float w0 = w[ch * 4 + 0], w1 = w[ch * 4 + 1], w2 = w[ch * 4 + 2], w3 = w[ch * 4 + 3];
+#pragma unroll 1
+    for (int t = 0; t < len; ++t) {
+        const int row = r0 + t;
+        const float xt = normd[(size_t) row * D + ch];
+        const float s = w0 * h0 + w1 * h3 + w2 * h6 + w3 * xt;
+        R[(size_t) row * D + ch] += gated[(size_t) row * D + ch] + rag_silu(s);
+        h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = xt;
+        if (t + 1 < len) {
+            const size_t base = (size_t) row * H * D + ch;
+            hsnap[base + 0 * D] = h0; hsnap[base + 1 * D] = h1; hsnap[base + 2 * D] = h2;
+            hsnap[base + 3 * D] = h3; hsnap[base + 4 * D] = h4; hsnap[base + 5 * D] = h5;
+            hsnap[base + 6 * D] = h6; hsnap[base + 7 * D] = h7; hsnap[base + 8 * D] = h8;
+        }
+    }
+    hist[0 * D + ch] = h0; hist[1 * D + ch] = h1; hist[2 * D + ch] = h2;
+    hist[3 * D + ch] = h3; hist[4 * D + ch] = h4; hist[5 * D + ch] = h5;
+    hist[6 * D + ch] = h6; hist[7 * D + ch] = h7; hist[8 * D + ch] = h8;
+}
+
+// Topology-invariant ragged coalesced-float4 GDN core with integrated Batched RecoverSSM (0 B STACK, 0-ULP bit-exact):
+//   - grid = dim3(nv * RAG_GDN_Q, MAX_LEN), block = 128 threads, __launch_bounds__(128, 4)
+//   - Handles ANY ragged mix of 1..MAX_LEN segments with arbitrary lengths summing to MAX_LEN in ONE kernel launch!
+//   - For len == 1 segments: updates S in-place directly (zero commit work needed later, supports step() & 0-draft lanes).
+//   - For len > 1 segments with rec_corr != nullptr: leaves S untouched and records tiny (corr, k_norm, decay) vectors
+//     at window row index (r0 + t) for single-launch batched RecoverSSM commit in commit_rows().
+template <int MAX_LEN>
+__global__ void __launch_bounds__(RAG_GDN_THREADS, 4) k_gdn_core_ragged(
+    const float* __restrict__ qkvz, const float* __restrict__ ab,
+    const float* __restrict__ convw, const float* __restrict__ dt,
+    const float* __restrict__ a, const float* __restrict__ nw,
+    EngQ8_1Blk* __restrict__ yq, float* __restrict__ scratch,
+    float* __restrict__ rec_corr, float* __restrict__ rec_k_norm, float* __restrict__ rec_decay,
+    float* __restrict__ snap, float* __restrict__ hsnap,
+    int nk, int nv, const int* __restrict__ vmap, float eps,
+    int8_t* __restrict__ tq, float* __restrict__ td, float* __restrict__ y32,
+    const RaggedBatchDesc* __restrict__ desc, int rec_idx) {
+    const int seg = (int) blockIdx.y;
+    if (seg >= desc->n_segs) return;
+    const int r0 = desc->seg_row0[seg];
+    const int len = desc->seg_len[seg];
+    const int lv = (int) blockIdx.x / RAG_GDN_Q;
+    const int qq = (int) blockIdx.x % RAG_GDN_Q;
+    const int vm = vmap[lv], kh = vm & 255, s0 = vm >> 8, tid = (int) threadIdx.x;
+    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
+
+    float* S = desc->gdn_S[rec_idx][seg];
+    float* hist = desc->gdn_chist[rec_idx][seg];
+    const unsigned parity = desc->seg_parity[seg] & 1u;
+    const bool do_rec = (MAX_LEN > 1) && (rec_corr != nullptr) && (len > 1);
+
+    qkvz += (size_t) r0 * row_stride;
+    ab += (size_t) r0 * 2 * nv;
+    yq += (size_t) r0 * (nv * HS / 32);
+    if (tq) tq += (size_t) r0 * nv * HS, td += (size_t) r0 * (nv * HS / 32);
+    if (y32) y32 += (size_t) r0 * nv * HS;
+    if (snap) snap += (size_t) r0 * nv * HS * HS;
+    if (hsnap) hsnap += (size_t) r0 * 3 * ch;
+
+    const float* hin = hist + (size_t) parity * 3 * ch;
+    float* hout = hist + (size_t) (parity ^ 1u) * 3 * ch;
+    float* o_all = scratch + (size_t) r0 * nv * HS;
+    float* sq_all = scratch + (size_t) MAXT * nv * HS + (size_t) r0 * RAG_GDN_Q;
+    unsigned* counters = (unsigned*) (scratch + (size_t) MAXT * nv * HS + (size_t) nv * MAXT * RAG_GDN_Q) + (size_t) r0 * nv;
+
+    __shared__ __align__(16) float qs[MAX_LEN][HS];
+    __shared__ __align__(16) float ks[MAX_LEN][HS];
+    __shared__ __align__(16) float vs[MAX_LEN][RAG_GDN_QC];
+    __shared__ __align__(16) float at_w[4][MAX_LEN][RAG_GDN_QC];
+    __shared__ __align__(16) float kvd_w[2][4][RAG_GDN_QC];
+    __shared__ float gates[MAX_LEN][2];
+
+    if (tid < len) {
+        const float* abt = ab + (size_t) tid * 2 * nv;
+        const double xd = (double) (abt[lv] + dt[lv]);
+        const double sp = (xd > 20.0) ? xd : log1p(exp(xd));
+        gates[tid][0] = (float) exp(sp * (double) a[lv]);
+        gates[tid][1] = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+        if constexpr (MAX_LEN > 1) {
+            if (do_rec && qq == 0) rec_decay[(size_t) (r0 + tid) * nv + lv] = gates[tid][0];
+        }
+    }
+    for (int e = tid; e < 2 * HS + RAG_GDN_QC; e += RAG_GDN_THREADS) {
+        const int part = e < HS ? 0 : (e < 2 * HS ? 1 : 2);
+        const int i = part == 0 ? e : (part == 1 ? e - HS : e - 2 * HS);
+        const int c = part == 0 ? kh * HS + i : (part == 1 ? nk * HS + kh * HS + i : 2 * nk * HS + lv * HS + qq * RAG_GDN_QC + i);
+        float p0 = hin[0 * ch + c], p1 = hin[1 * ch + c], p2 = hin[2 * ch + c];
+        const float4 cw = *reinterpret_cast<const float4*>(convw + (size_t) c * 4);
+        const bool write_h = (part == 2) || (s0 && qq == 0);
+#pragma unroll 1
+        for (int t = 0; t < len; ++t) {
+            const float xin = qkvz[(size_t) t * row_stride + c];
+            const float x = cw.x * p0 + cw.y * p1 + cw.z * p2 + cw.w * xin;
+            const float y = x / (1.0f + __expf(-x));
+            if (part == 0) qs[t][i] = y;
+            else if (part == 1) ks[t][i] = y;
+            else vs[t][i] = y;
+            p0 = p1; p1 = p2; p2 = xin;
+            if constexpr (MAX_LEN > 1) {
+                if (write_h && hsnap && t < len - 1) {
+                    hsnap[((size_t) t * 3 + 0) * ch + c] = p0;
+                    hsnap[((size_t) t * 3 + 1) * ch + c] = p1;
+                    hsnap[((size_t) t * 3 + 2) * ch + c] = p2;
+                }
+            }
+        }
+        if (write_h) {
+            hout[0 * ch + c] = p0;
+            hout[1 * ch + c] = p1;
+            hout[2 * ch + c] = p2;
+        }
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+#pragma unroll 1
+    for (int w = warp; w < 2 * len; w += 4) {
+        const int is_k = w & 1;
+        const int t = w >> 1;
+        float* vec = is_k ? ks[t] : qs[t];
+        const float4 v = *reinterpret_cast<const float4*>(vec + lane * 4);
+        const float sq = rag_wsum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+        const float rn = rsqrtf(sq + 1e-6f);
+        const float4 vn = make_float4(v.x * rn, v.y * rn, v.z * rn, v.w * rn);
+        *reinterpret_cast<float4*>(vec + lane * 4) = vn;
+        if constexpr (MAX_LEN > 1) {
+            if (is_k && do_rec && s0 && qq == 0)
+                *reinterpret_cast<float4*>(rec_k_norm + ((size_t) (r0 + t) * nk + kh) * HS + lane * 4) = vn;
+        }
+    }
+    __syncthreads();
+    const int rg = tid >> 2, cg = tid & 3, r_w = lane >> 2;
+    const int col0 = qq * RAG_GDN_QC + cg * 4;
+    float* st = S + (size_t) lv * HS * HS + (size_t) (4 * rg) * HS + col0;
+    float s[4][4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float4 v = *reinterpret_cast<const float4*>(st + (size_t) r * HS);
+        s[r][0] = v.x; s[r][1] = v.y; s[r][2] = v.z; s[r][3] = v.w;
+    }
+    const float scale = rsqrtf((float) HS);
+#pragma unroll 1
+    for (int t = 0; t < len; ++t) {
+        const float gv = gates[t][0], bv = gates[t][1];
+        const float4 kv = *reinterpret_cast<const float4*>(&ks[t][4 * rg]);
+        float kvd0 = fmaf(s[0][0], kv.x, fmaf(s[1][0], kv.y, fmaf(s[2][0], kv.z, s[3][0] * kv.w)));
+        float kvd1 = fmaf(s[0][1], kv.x, fmaf(s[1][1], kv.y, fmaf(s[2][1], kv.z, s[3][1] * kv.w)));
+        float kvd2 = fmaf(s[0][2], kv.x, fmaf(s[1][2], kv.y, fmaf(s[2][2], kv.z, s[3][2] * kv.w)));
+        float kvd3 = fmaf(s[0][3], kv.x, fmaf(s[1][3], kv.y, fmaf(s[2][3], kv.z, s[3][3] * kv.w)));
+#pragma unroll
+        for (int o = 4; o < 32; o <<= 1) {
+            kvd0 += __shfl_xor_sync(0xffffffffu, kvd0, o);
+            kvd1 += __shfl_xor_sync(0xffffffffu, kvd1, o);
+            kvd2 += __shfl_xor_sync(0xffffffffu, kvd2, o);
+            kvd3 += __shfl_xor_sync(0xffffffffu, kvd3, o);
+        }
+        const int kb = t & 1;
+        if (r_w == 0) *reinterpret_cast<float4*>(&kvd_w[kb][warp][cg * 4]) = make_float4(kvd0, kvd1, kvd2, kvd3);
+        __syncthreads();
+        const float4 w0 = *reinterpret_cast<const float4*>(&kvd_w[kb][0][cg * 4]);
+        const float4 w1 = *reinterpret_cast<const float4*>(&kvd_w[kb][1][cg * 4]);
+        const float4 w2 = *reinterpret_cast<const float4*>(&kvd_w[kb][2][cg * 4]);
+        const float4 w3 = *reinterpret_cast<const float4*>(&kvd_w[kb][3][cg * 4]);
+        const float4 vv = *reinterpret_cast<const float4*>(&vs[t][cg * 4]);
+        const float d0 = (vv.x - gv * ((w0.x + w1.x) + (w2.x + w3.x))) * bv;
+        const float d1 = (vv.y - gv * ((w0.y + w1.y) + (w2.y + w3.y))) * bv;
+        const float d2 = (vv.z - gv * ((w0.z + w1.z) + (w2.z + w3.z))) * bv;
+        const float d3 = (vv.w - gv * ((w0.w + w1.w) + (w2.w + w3.w))) * bv;
+        if constexpr (MAX_LEN > 1) {
+            if (do_rec && rg == 0)
+                *reinterpret_cast<float4*>(rec_corr + ((size_t) (r0 + t) * nv + lv) * HS + col0) = make_float4(d0, d1, d2, d3);
+        }
+        const float4 qv = *reinterpret_cast<const float4*>(&qs[t][4 * rg]);
+        float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
+        const float kf[4] = {kv.x, kv.y, kv.z, kv.w};
+        const float qf[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s[r][0] = fmaf(gv, s[r][0], kf[r] * d0); at0 = fmaf(s[r][0], qf[r], at0);
+            s[r][1] = fmaf(gv, s[r][1], kf[r] * d1); at1 = fmaf(s[r][1], qf[r], at1);
+            s[r][2] = fmaf(gv, s[r][2], kf[r] * d2); at2 = fmaf(s[r][2], qf[r], at2);
+            s[r][3] = fmaf(gv, s[r][3], kf[r] * d3); at3 = fmaf(s[r][3], qf[r], at3);
+        }
+#pragma unroll
+        for (int o = 4; o < 32; o <<= 1) {
+            at0 += __shfl_xor_sync(0xffffffffu, at0, o);
+            at1 += __shfl_xor_sync(0xffffffffu, at1, o);
+            at2 += __shfl_xor_sync(0xffffffffu, at2, o);
+            at3 += __shfl_xor_sync(0xffffffffu, at3, o);
+        }
+        if (r_w == 0) *reinterpret_cast<float4*>(&at_w[warp][t][cg * 4]) = make_float4(at0 * scale, at1 * scale, at2 * scale, at3 * scale);
+        if constexpr (MAX_LEN > 1) {
+            if (!do_rec && t < len - 1 && snap) {
+                float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<float4*>(sp + (size_t) r * HS) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+            }
+        }
+    }
+    if (!do_rec) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            *reinterpret_cast<float4*>(st + (size_t) r * HS) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+    }
+    __syncthreads();
+    {
+        const int ts = rg < len ? rg : 0;
+        const float4 a0 = *reinterpret_cast<const float4*>(&at_w[0][ts][cg * 4]);
+        const float4 a1 = *reinterpret_cast<const float4*>(&at_w[1][ts][cg * 4]);
+        const float4 a2 = *reinterpret_cast<const float4*>(&at_w[2][ts][cg * 4]);
+        const float4 a3 = *reinterpret_cast<const float4*>(&at_w[3][ts][cg * 4]);
+        const float4 ov = make_float4((a0.x + a1.x) + (a2.x + a3.x), (a0.y + a1.y) + (a2.y + a3.y),
+                                      (a0.z + a1.z) + (a2.z + a3.z), (a0.w + a1.w) + (a2.w + a3.w));
+        if (rg < len) *reinterpret_cast<float4*>(o_all + (size_t) rg * nv * HS + lv * HS + col0) = ov;
+        float ss = fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w)));
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        if (rg < len && cg == 0) sq_all[((size_t) lv * MAXT + rg) * RAG_GDN_Q + qq] = ss;
+    }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&counters[lv], 1u) == RAG_GDN_Q - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int w = warp; w < 4 * len; w += RAG_GDN_THREADS / 32) {
+        const int t = w / 4, b = w % 4, c = b * 32 + lane;
+        const volatile float* sqv = sq_all + ((size_t) lv * MAXT + t) * RAG_GDN_Q;
+        float ss_tot = 0.f;
+#pragma unroll
+        for (int q = 0; q < RAG_GDN_Q; ++q) ss_tot += sqv[q];
+        const float ms = ss_tot / (float) HS;
+        const float v = ((const volatile float*) o_all)[(size_t) t * nv * HS + lv * HS + c];
+        const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
+        const float xi = v * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
+        if (y32) y32[(size_t) t * nv * HS + lv * HS + c] = xi;
+        const float amax = rag_wmax(fabsf(xi)), sm = rag_wsum(xi);
+        const float d = amax / 127.0f;
+        EngQ8_1Blk& q = yq[(size_t) t * (nv * HS / 32) + lv * 4 + b];
+        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+        q.qs[lane] = qv;
+        if (lane == 0) q.ds = make_half2(__float2half(d), __float2half(sm));
+        if (tq) {
+            tq[(size_t) t * nv * HS + lv * HS + b * 32 + lane] = qv;
+            if (lane == 0) td[(size_t) t * (nv * HS / 32) + lv * 4 + b] = __half2float(__float2half(d));
+        }
+    }
+    if (tid == 0) counters[lv] = 0u;
+}
+
+// Single-launch batched RecoverSSM commit across ALL multi-row lanes AND ALL n_rec recurrent layers (0 B STACK, 0-ULP):
+//   grid = dim3(nv, HS / 32, n_rec * n_commit_lanes), block = 128 threads.
+__global__ void __launch_bounds__(128) k_gdn_recover_ssm_commit_batch(
+    const RecCommitBatchDesc* __restrict__ cdesc,
+    const float* __restrict__ corr_all,
+    const float* __restrict__ k_norm_all,
+    const float* __restrict__ decay_all,
+    const int* __restrict__ vmap,
+    int nk, int nv, int n_rec) {
+    static_assert(HS == 128, "k_gdn_recover_ssm_commit_batch assumes HS == 128");
+    const int lv = (int) blockIdx.x;
+    const int r0_s = (int) blockIdx.y * 32;
+    const int z = (int) blockIdx.z;
+    const int lane_j = z / n_rec;
+    const int rec_idx = z % n_rec;
+    if (lane_j >= cdesc->n_lanes) return;
+    const int win_r0 = cdesc->row0[lane_j];
+    const int n_keep = cdesc->n_keep[lane_j];
+    if (n_keep <= 0) return;
+
+    const int tid = (int) threadIdx.x;
+    const int lane_c = tid & 15;
+    const int row_g = tid >> 4;
+    const int col0 = lane_c * 8;
+    const int r_base = r0_s + row_g * 4;
+    const int kh = vmap ? (vmap[lv] & 255) : lv;
+    const int k_heads = vmap ? nk : nv;
+
+    float* S = cdesc->S_arr[lane_j][rec_idx];
+    const float* corr = corr_all + (size_t) rec_idx * MAXT * nv * HS;
+    const float* k_norm = k_norm_all + (size_t) rec_idx * MAXT * k_heads * HS;
+    const float* decay = decay_all + (size_t) rec_idx * MAXT * nv;
+
+    float* row_ptr = S + (size_t) lv * HS * HS + (size_t) r_base * HS + col0;
+    float s[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float4 v0 = *reinterpret_cast<const float4*>(row_ptr + (size_t) r * HS);
+        const float4 v1 = *reinterpret_cast<const float4*>(row_ptr + (size_t) r * HS + 4);
+        s[r][0] = v0.x; s[r][1] = v0.y; s[r][2] = v0.z; s[r][3] = v0.w;
+        s[r][4] = v1.x; s[r][5] = v1.y; s[r][6] = v1.z; s[r][7] = v1.w;
+    }
+
+#pragma unroll 1
+    for (int t = 0; t < n_keep; ++t) {
+        const int row = win_r0 + t;
+        const float g_t = __ldg(&decay[(size_t) row * nv + lv]);
+        const float4 k4 = __ldg(reinterpret_cast<const float4*>(k_norm + ((size_t) row * k_heads + kh) * HS + r_base));
+        const float4 c0 = __ldg(reinterpret_cast<const float4*>(corr + ((size_t) row * nv + lv) * HS + col0));
+        const float4 c1 = __ldg(reinterpret_cast<const float4*>(corr + ((size_t) row * nv + lv) * HS + col0 + 4));
+        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s[r][0] = fmaf(g_t, s[r][0], kv[r] * c0.x);
+            s[r][1] = fmaf(g_t, s[r][1], kv[r] * c0.y);
+            s[r][2] = fmaf(g_t, s[r][2], kv[r] * c0.z);
+            s[r][3] = fmaf(g_t, s[r][3], kv[r] * c0.w);
+            s[r][4] = fmaf(g_t, s[r][4], kv[r] * c1.x);
+            s[r][5] = fmaf(g_t, s[r][5], kv[r] * c1.y);
+            s[r][6] = fmaf(g_t, s[r][6], kv[r] * c1.z);
+            s[r][7] = fmaf(g_t, s[r][7], kv[r] * c1.w);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        *reinterpret_cast<float4*>(row_ptr + (size_t) r * HS) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+        *reinterpret_cast<float4*>(row_ptr + (size_t) r * HS + 4) = make_float4(s[r][4], s[r][5], s[r][6], s[r][7]);
+    }
+}
+
+#if (FNX_NCARD == 2 || FNX_NCARD == 4)
+template <bool PIX2D>
+__global__ void __launch_bounds__(HD) k_attn_prep_append_1kv_ragged(
+    float* qg, float* k, const float* v, const float* qn, const float* kn,
+    __half* kc, __half* vc, KvPages g, float eps, Rope base, int card,
+    const RaggedBatchDesc* __restrict__ desc) {
+    constexpr int NQ_RUN = PIX2D ? ATT_QPK_1KV : ATT_OWN_1KV;
+    const int t = (int) blockIdx.y, h = (int) blockIdx.x, i = (int) threadIdx.x;
+    const int p = desc->row_pos[t];
+    g.pt = desc->row_pt[t];
+    base.tab = desc->row_mrope[t];
+    __shared__ float sh[32];
+    if (h < NQ_RUN) {
+        e1kv_norm_rope(qg + ((size_t) t * NQ_RUN + h) * 2 * HD, qn, p, eps, base, sh);
+        return;
+    }
+    if constexpr (PIX2D) {
+        if (((p >> 2) & 1) != (card & 1)) return;
+    }
+    const int r = PIX2D ? (((p >> 2) >> 1) * 4 + (p & 3)) : p;
+    const bool is_k = (h == NQ_RUN);
+    float x;
+    if (is_k) {
+        float* kr = k + (size_t) t * HD;
+        e1kv_norm_rope(kr, kn, p, eps, base, sh);
+        __syncthreads();
+        x = kr[i];
+    } else {
+        x = v[(size_t) t * HD + i];
+    }
+    __half* cache = is_k ? kc : vc;
+    if (g.q8 == KV_NVFP4) {
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(cache) + kv4_row_1h(g, r), i, x);
+        return;
+    }
+    if (g.q8 == KV_Q8) {
+        const float d = e1kv_wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        reinterpret_cast<int8_t*>(cache)[kvq_row_1h(g, r) + i] = (int8_t) roundf(x * id);
+        if ((i & 31) == 0) cache[kvq_scale_1h(g, r) + i / KV8_GROUP] = __float2half_rn(d);
+        return;
+    }
+    cache[kvp_row_1h(g, r) + i] = __float2half_rn(x);
+}
+#endif
+
+__global__ void __launch_bounds__(HD) k_attn_prep_append_general_ragged(
+    float* qg, float* k, const float* v, const float* qn, const float* kn,
+    __half* kc, __half* vc, KvPages g, int card, float eps, Rope base,
+    const RaggedBatchDesc* __restrict__ desc) {
+    const int t = (int) blockIdx.y, h = (int) blockIdx.x, i = (int) threadIdx.x;
+    const int p = desc->row_pos[t], j = p / 4;
+    g.pt = desc->row_pt[t];
+    base.tab = desc->row_mrope[t];
+    const int nq = g.hshard ? (NQH / NCARD) : NQH;
+    __shared__ float sh[32];
+    if (h < nq) {
+        rag_norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, p, eps, base, sh);
+        return;
+    }
+    const bool is_k = h < nq + NKVH;
+    const int kh = h - nq - (is_k ? 0 : NKVH), e = kh * HD + i;
+    float x;
+    if (is_k) {
+        float* kr = k + ((size_t) t * NKVH + kh) * HD;
+        rag_norm_rope(kr, kn, p, eps, base, sh);
+        __syncthreads();
+        x = kr[i];
+    } else {
+        x = v[(size_t) t * NKVH * HD + e];
+    }
+    if (!g.hshard && kv_card(j) != card) return;
+    const int r = g.hshard ? p : (kv_local_block(j) * 4 + p % 4);
+    __half* cache = is_k ? kc : vc;
+    if (g.q8 == KV_NVFP4) {
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(cache) + kv4_row(g, r, kh), i, x);
+        return;
+    }
+    if (g.q8 == KV_Q8) {
+        static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
+        const float d = rag_wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
+        if ((e & 31) == 0) cache[kvq_scale(g, r) + e / KV8_GROUP] = __float2half_rn(d);
+        return;
+    }
+    cache[kvp_row(g, r) + e] = __float2half_rn(x);
+}
+
+__global__ void __launch_bounds__(RAG_QSA_DIM) k_idx_prep_ragged(
+    const float* __restrict__ y, const float* __restrict__ qn, int ring_rows,
+    float* __restrict__ q, float eps, Rope base, const RaggedBatchDesc* __restrict__ desc, int attn_idx) {
+    const int t = (int) blockIdx.x, part = (int) blockIdx.y, i = (int) threadIdx.x;
+    const int p = desc->row_pos[t];
+    base.tab = desc->row_mrope[t];
+    __shared__ float sh[32];
+    __shared__ float buf[RAG_QSA_DIM];
+    const float* yt = y + (size_t) t * RAG_QSA_ROWS;
+    if (part < QSA_HEADS) {
+        q[(size_t) t * QSA_HEADS * RAG_QSA_DIM + part * RAG_QSA_DIM + i] =
+            rag_idx_norm_rope(yt[part * RAG_QSA_DIM + i], qn, p, eps, base, sh, buf);
+    } else {
+        __half* ring = reinterpret_cast<__half*>(desc->qsa_ring[attn_idx][t]);
+        ring[(size_t) (p % ring_rows) * RAG_QSA_DIM + i] = __float2half_rn(yt[QSA_HEADS * RAG_QSA_DIM + i]);
+    }
+}
+
+__global__ void __launch_bounds__(RAG_QSA_DIM) k_idx_pool_ragged(
+    int ring_rows, const float* __restrict__ kn, __half* pooled, KvPages g,
+    float eps, Rope base, const RaggedBatchDesc* __restrict__ desc, int attn_idx) {
+    const int t = (int) blockIdx.x, i = (int) threadIdx.x;
+    const int p = desc->row_pos[t];
+    if ((p + 1) % RAG_QSA_POOL != 0) return;
+    const __half* ring = reinterpret_cast<const __half*>(desc->qsa_ring[attn_idx][t]);
+    g.pt = desc->row_pt[t];
+    base.tab = desc->row_mrope[t];
+    __shared__ float sh[32];
+    __shared__ float buf[RAG_QSA_DIM];
+    float v = 0.f;
+#pragma unroll
+    for (int m = 0; m < RAG_QSA_POOL; ++m)
+        v += __half2float(ring[(size_t) ((p - (RAG_QSA_POOL - 1) + m) % ring_rows) * RAG_QSA_DIM + i]);
+    v *= 1.0f / (float) RAG_QSA_POOL;
+    const int j = (p + 1) / RAG_QSA_POOL - 1;
+    pooled[kvp_block(g, j) + i] = __float2half_rn(rag_idx_norm_rope(v, kn, p - (RAG_QSA_POOL - 1), eps, base, sh, buf));
+}
+
+void launch_gdn_core_ragged(int T, const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a,
+                            const float* nw, void* yq, float* scratch, float* rec_corr, float* rec_k_norm, float* rec_decay,
+                            float* snap, float* hsnap, int nk, int nv, const int* vmap, float eps, float* y32,
+                            const RaggedBatchDesc* desc, int rec_idx, cudaStream_t st) {
+    EngQ8_1Blk* y = reinterpret_cast<EngQ8_1Blk*>(yq);
+    int8_t* tq = nullptr;
+    float* td = nullptr;
+    eng_twin_of(yq, nv * HS, tq, td);
+    const dim3 grid((unsigned) (nv * RAG_GDN_Q), (unsigned) T);
+#define FNX_RAG_GDN(M) \
+    k_gdn_core_ragged<M><<<grid, RAG_GDN_THREADS, 0, st>>>(qkvz, ab, convw, dt, a, nw, y, scratch, \
+        rec_corr, rec_k_norm, rec_decay, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, desc, rec_idx)
+    switch (T) {
+        case 1: FNX_RAG_GDN(1); break;
+        case 2: FNX_RAG_GDN(2); break;
+        case 3: FNX_RAG_GDN(3); break;
+        case 4: FNX_RAG_GDN(4); break;
+        case 5: FNX_RAG_GDN(5); break;
+        case 6: FNX_RAG_GDN(6); break;
+        case 7: FNX_RAG_GDN(7); break;
+        case 8: FNX_RAG_GDN(8); break;
+        case 9: FNX_RAG_GDN(9); break;
+        case 10: FNX_RAG_GDN(10); break;
+        case 11: FNX_RAG_GDN(11); break;
+        case 12: FNX_RAG_GDN(12); break;
+        case 13: FNX_RAG_GDN(13); break;
+        case 14: FNX_RAG_GDN(14); break;
+        case 15: FNX_RAG_GDN(15); break;
+        case 16: FNX_RAG_GDN(16); break;
+        default: throw std::runtime_error("launch_gdn_core_ragged: T out of range");
+    }
+#undef FNX_RAG_GDN
+    ck(cudaGetLastError(), "k_gdn_core_ragged");
+}
+
+}  // namespace
+
+struct Engine::RaggedBatchState {
+    RaggedBatchDesc* h_desc[NCARD] = {};
+    RaggedBatchDesc* d_desc[NCARD] = {};
+    const int** d_pos_ptrs[NCARD] = {};        // fixed [MAXT] pointers into &d_desc[c]->row_pos[r]
+    RecCommitBatchDesc* h_cdesc[NCARD] = {};
+    RecCommitBatchDesc* d_cdesc[NCARD] = {};
+    cudaEvent_t cdesc_ev[NCARD] = {};
+};
+
+bool Engine::ragged_batch_on() const {
+    static const bool on = env_int("FNX_RAGGED_BATCH", 1) != 0;
+    return on;
+}
+
+void Engine::rag_init() {
+    if (rag_) return;
+    auto st = std::make_shared<RaggedBatchState>();
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        st->h_desc[c] = halloc<RaggedBatchDesc>(1);
+        std::memset(st->h_desc[c], 0, sizeof(RaggedBatchDesc));
+        st->d_desc[c] = dalloc<RaggedBatchDesc>(1);
+        st->d_pos_ptrs[c] = dalloc<const int*>(MAXT);
+        const int* ptrs[MAXT];
+        for (int r = 0; r < MAXT; ++r) ptrs[r] = &st->d_desc[c]->row_pos[r];
+        ck(cudaMemcpy(st->d_pos_ptrs[c], ptrs, sizeof(ptrs), cudaMemcpyHostToDevice), "rag pos ptrs");
+        st->h_cdesc[c] = halloc<RecCommitBatchDesc>(1);
+        std::memset(st->h_cdesc[c], 0, sizeof(RecCommitBatchDesc));
+        st->d_cdesc[c] = dalloc<RecCommitBatchDesc>(1);
+        ck(cudaEventCreateWithFlags(&st->cdesc_ev[c], cudaEventDisableTiming), "rag commit event");
+        own_event(st->cdesc_ev[c]);
+    }
+    ck(cudaSetDevice(cb_[0]->dev), "set");
+    rag_ = std::move(st);
+}
+
+void Engine::rag_upload_desc(int c, const std::vector<int>& lanes, const std::vector<int>& counts,
+                             const std::vector<int>& row_pos, const std::vector<unsigned>& tags) {
+    if (!rag_) throw std::runtime_error("rag_upload_desc: ragged batch state not initialized");
+    CardBuf& b = *cb_[c];
+    RaggedBatchDesc& d = *rag_->h_desc[c];
+    const int nl = (int) lanes.size();
+    d.n_segs = nl;
+    int r = 0;
+    for (int s = 0; s < nl; ++s) {
+        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) s]];
+        const int k = counts[(size_t) s];
+        d.seg_row0[s] = r;
+        d.seg_len[s] = k;
+        d.seg_parity[s] = tags[(size_t) s] & 1u;
+        d.seg_ple_hist[s] = LD.ple_hist;
+        int ri = 0, ai = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (is_attn(l)) {
+                for (int j = 0; j < k; ++j) d.qsa_ring[ai][r + j] = LD.ring[(size_t) l];
+                ++ai;
+            } else {
+                d.gdn_S[ri][s] = LD.S[(size_t) l];
+                d.gdn_chist[ri][s] = LD.chist[(size_t) l];
+                ++ri;
+            }
+        }
+        for (int j = 0; j < k; ++j) {
+            d.row_pos[r + j] = row_pos[(size_t) (r + j)];
+            d.row_pt[r + j] = LD.pt;
+            d.row_mrope[r + j] = LD.mrope;
+        }
+        r += k;
+    }
+    ck(cudaMemcpyAsync(rag_->d_desc[c], rag_->h_desc[c], sizeof(RaggedBatchDesc), cudaMemcpyHostToDevice, b.st), "rag desc");
+}
+
+void Engine::enqueue_rows_ragged(int T) {
+    if (!rag_) rag_init();
+    const float eps = m_.eps;
+    int call = 0;
+    auto each = [&](auto&& f) {
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            f(c, *cb_[c], m_.cards[c]);
+        }
+    };
+    int rec_idx = 0, attn_idx = 0;
+    for (int l = 0; l < NL; ++l) {
+        const bool attn_layer = is_attn(l);
+        each([&](int c, CardBuf& b, const CardW& w) {
+            const LayerW& L = w.L[l];
+            const RaggedBatchDesc* desc = rag_->d_desc[c];
+            bool apply = l > 0;
+            if (l == PLE_LAYER) {
+                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+                apply = false;
+                quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+                dense(w.ple_key, b.xq, b.ple_key, b, T);
+                if (lora_ && lora_->card(c).ple_key)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
+                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                if (lora_ && lora_->card(c).ple_value)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
+                float* gated = b.ple_key + (size_t) MAXT * D;
+                float* normd = gated + (size_t) T * D;
+                k_ple_gate_ragged<<<dim3(HC, T), 1024, 0, b.st>>>(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query,
+                                                                   w.ple_norm_conv, gated, normd, eps);
+                k_ple_conv_ragged<<<dim3((D + 255) / 256, T), 256, 0, b.st>>>(b.R, gated, normd, w.ple_conv, b.ple_hsnap, desc);
+                ck(cudaGetLastError(), "ple_ragged");
+            }
+            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
+            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+            if (!attn_layer) {
+                const int nv = w.nv(), ch = w.conv_ch();
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
+                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                } else {
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                }
+                if (ll) {
+                    const int rs_qkvz = ch + nv * HS;
+                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                }
+                float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
+                float* rc = nullptr;
+                float* rk = nullptr;
+                float* rd = nullptr;
+                if (recover_ssm_ && T > 1) {
+                    rc = b.rec_corr + (size_t) rec_idx * MAXT * nv * HS;
+                    rk = b.rec_k_norm + (size_t) rec_idx * MAXT * w.nk * HS;
+                    rd = b.rec_decay + (size_t) rec_idx * MAXT * nv;
+                } else if (T > 1 && !b.snap[l]) {
+                    throw std::runtime_error("FNX_RECOVER_SSM: multi-row verify_rows requires RecoverSSM or snap_block");
+                }
+                launch_gdn_core_ragged(T, b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch,
+                                       rc, rk, rd, b.snap[l], b.hsnap[l], w.nk, nv, w.vmap, eps, y32, desc, rec_idx, b.st);
+                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                if (ll && ll->ssm_out) {
+                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                }
+            } else {
+                const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
+                if (use_qsa) {
+                    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                    else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+                    if (ll) {
+                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                    }
+                }
+                if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
+                    const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+                    const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+                    float* const outs[3] = {b.qg, b.k, b.v};
+                    q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+                } else {
+                    dense(L.wq, b.xq, b.qg, b, T);
+                    dense(L.wk, b.xq, b.k, b, T);
+                    dense(L.wv, b.xq, b.v, b, T);
+                }
+                if (ll) {
+                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+                }
+                const int mp = max_ctx_ / 4;
+                if (use_qsa) {
+                    k_idx_prep_ragged<<<dim3(T, QSA_HEADS + 1), RAG_QSA_DIM, 0, b.st>>>(
+                        b.qsa_y, L.idx_qn, qsa_ring_rows(), b.qsa_q, eps, rope_, desc, attn_idx);
+                    k_idx_pool_ragged<<<T, RAG_QSA_DIM, 0, b.st>>>(
+                        qsa_ring_rows(), L.idx_kn, reinterpret_cast<__half*>(b.qsa_pooled[l]), b.pg, eps, rope_, desc, attn_idx);
+                    ck(cudaGetLastError(), "qsa_index_ragged");
+                }
+                if (qsa_kv_hshard()) {
+#if (FNX_NCARD == 2 || FNX_NCARD == 4)
+                    k_attn_prep_append_1kv_ragged<false><<<dim3(ATT_OWN_1KV + 2, T), HD, 0, b.st>>>(
+                        b.qg, b.k, b.v, L.q_norm, L.k_norm, reinterpret_cast<__half*>(b.kc[l]),
+                        reinterpret_cast<__half*>(b.vc[l]), b.pg, eps, rope_, 0, desc);
+                    ck(cudaGetLastError(), "attn_prep_append_1kv_ragged");
+#else
+                    throw std::runtime_error("attn_prep_append_1kv_ragged: only valid on NCARD == 2 or 4");
+#endif
+                } else if (qsa_pix2d()) {
+#if (FNX_NCARD == 2 || FNX_NCARD == 4)
+                    k_attn_prep_append_1kv_ragged<true><<<dim3(ATT_QPK_1KV + 2, T), HD, 0, b.st>>>(
+                        b.qg, b.k, b.v, L.q_norm, L.k_norm, reinterpret_cast<__half*>(b.kc[l]),
+                        reinterpret_cast<__half*>(b.vc[l]), b.pg, eps, rope_, b.att_ring.card, desc);
+                    ck(cudaGetLastError(), "attn_prep_append_pix2d_ragged");
+#else
+                    throw std::runtime_error("attn_prep_append_pix2d_ragged: only valid on NCARD == 4");
+#endif
+                } else {
+                    const int nq = b.pg.hshard ? (NQH / NCARD) : NQH;
+                    k_attn_prep_append_general_ragged<<<dim3(nq + 2 * NKVH, T), HD, 0, b.st>>>(
+                        b.qg, b.k, b.v, L.q_norm, L.k_norm, reinterpret_cast<__half*>(b.kc[l]),
+                        reinterpret_cast<__half*>(b.vc[l]), b.pg, b.att_ring.card, eps, rope_, desc);
+                    ck(cudaGetLastError(), "attn_prep_append_general_ragged");
+                }
+                const LaneRows lr{rag_->d_pos_ptrs[c], desc->row_pt};
+                if (use_qsa)
+#if FNX_ARCH >= 80
+                    qsa_select_lanes_fast(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+#else
+                    qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+#endif
+                const bool want_f32_att = (ll && ll->attn_output != nullptr);
+                if (qsa_kv_hshard()) {
+                    attn_part_lanes_1kv(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                        use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+                    attn_finish_1kv_q8(b.qg, want_f32_att ? b.att : nullptr, b.xq, T, b.att_part, b.st);
+                } else if (qsa_pix2d()) {
+                    attn_part_lanes_pix2d(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_ring.card, b.att_part, b.st,
+                                          use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+                    attn_finish_pix2d_q8(b.qg, want_f32_att ? b.att : nullptr, b.xq, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                } else {
+                    attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                    use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
+                    attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+                }
+                dense(L.wo, b.xq, b.bo_a, b, T);
+                if (ll && ll->attn_output) {
+                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                }
+            }
+            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+        });
+        if (!attn_layer) ++rec_idx;
+        else ++attn_idx;
+        ++call;
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
+#if FNX_DF2
+        if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
+        ++call;
+    }
+#if FNX_DF2 && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (df2_ && df2_->overlap_on()) {
+        ck(cudaSetDevice(cb_[0]->dev), "set");
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cb_[0]->st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+            ck(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st, cudaEventRecordExternal), "df2 taps event");
+        } else {
+            ck(cudaEventRecord(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st), "df2 taps event");
+        }
+    }
+#endif
+    each([&](int c, CardBuf& b, const CardW& w) {
+        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (head_screen_on_ && T <= 8) {
+            // Head runs via decoupled per-(mode, T) CUDA graph.
+        } else {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            if (lora_ && lora_->card(c).output_weight) {
+                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+            }
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
+    });
+    if (split_capturing_p2p_argmax()) {
+        split_emit_p2p_argmax(this, cb_, T, false);
+    }
+}
+
+void Engine::rag_commit_recover_ssm(int c, const std::vector<int>& lanes, const std::vector<int>& counts,
+                                    const std::vector<int>& keep, const std::vector<int>& r0) {
+    if (!rag_) throw std::runtime_error("rag_commit_recover_ssm: ragged batch state not initialized");
+    CardBuf& b = *cb_[c];
+    const CardW& w = m_.cards[c];
+    ck(cudaEventSynchronize(rag_->cdesc_ev[c]), "rag commit desc");
+    RecCommitBatchDesc& cd = *rag_->h_cdesc[c];
+    int n_cl = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (counts[i] <= 1) continue;
+        cd.row0[n_cl] = r0[i];
+        cd.n_keep[n_cl] = keep[i];
+        cd.S_arr[n_cl] = b.lanes[(size_t) lanes[i]].rec_S_dev;
+        ++n_cl;
+    }
+    if (n_cl == 0 || b.rec_n <= 0) return;
+    cd.n_lanes = n_cl;
+    ck(cudaMemcpyAsync(rag_->d_cdesc[c], rag_->h_cdesc[c], sizeof(RecCommitBatchDesc), cudaMemcpyHostToDevice, b.st), "rag commit desc");
+    ck(cudaEventRecord(rag_->cdesc_ev[c], b.st), "rag commit event");
+    const dim3 grid((unsigned) w.nv(), (unsigned) (HS / 32), (unsigned) (b.rec_n * n_cl));
+    k_gdn_recover_ssm_commit_batch<<<grid, 128, 0, b.st>>>(
+        rag_->d_cdesc[c], b.rec_corr, b.rec_k_norm, b.rec_decay, w.vmap, w.nk, w.nv(), b.rec_n);
+    ck(cudaGetLastError(), "k_gdn_recover_ssm_commit_batch");
+}
+
+#else
+struct Engine::RaggedBatchState {};
+bool Engine::ragged_batch_on() const { return false; }
+void Engine::rag_init() {}
+void Engine::rag_upload_desc(int, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&, const std::vector<unsigned>&) {}
+void Engine::enqueue_rows_ragged(int) {}
+void Engine::rag_commit_recover_ssm(int, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&) {}
+#endif
+
 }  // namespace fnx
 
 namespace FNX_NS {
@@ -3424,6 +4364,7 @@ k_df2_shard_wait_merge(const float* cand_val, const int32_t* cand_tok,
 }
 
 struct Df2ShardState {
+    int n_lanes = 1;
     int devs[NCARD] = {};
     const void* screen[NCARD] = {};
     const int8_t* wq_s[NCARD] = {};
@@ -3434,25 +4375,37 @@ struct Df2ShardState {
     unsigned* err[NCARD] = {};
     int k_cand = 128;
 
-    // Card 0 P2P staging
-    float* cand_val = nullptr;
-    int32_t* cand_tok = nullptr;
-    unsigned* done_flag = nullptr;
-    unsigned* seq0 = nullptr;
+    // Per-lane Card 0 streams & P2P staging (enables overlapped multi-lane graphed DFlash2!)
+    std::vector<cudaStream_t> lane_st;
+    std::vector<void*> scr0;
+    std::vector<float*> cand_val;
+    std::vector<int32_t*> cand_tok;
+    std::vector<unsigned*> done_flag;
+    std::vector<unsigned*> seq0;
 
-    // Remote cards 1..NCARD-1 P2P staging & pre-captured graphs
-    uint8_t* xq_peer[NCARD] = {};
-    unsigned* go_flag[NCARD] = {};
-    unsigned* seq_r[NCARD] = {};
-    float* local_val[NCARD] = {};
-    int32_t* local_tok[NCARD] = {};
+    // Remote cards 1..NCARD-1: single serialized remote stream per card + per-lane P2P staging & pre-captured graphs
+    std::vector<uint8_t*> xq_peer[NCARD];
+    std::vector<unsigned*> go_flag[NCARD];
+    std::vector<unsigned*> seq_r[NCARD];
+    std::vector<float*> local_val[NCARD];
+    std::vector<int32_t*> local_tok[NCARD];
     cudaStream_t st[NCARD] = {};
-    cudaGraphExec_t graph[NCARD] = {};
+    std::vector<cudaGraphExec_t> graph[NCARD];
     int captured_ncols = 0;
 };
 
+thread_local int tl_df2_launch_lane = 0;
+
 }  // namespace
 #endif
+
+void Engine::df2_set_launch_lane(int lane) {
+#if FNX_DF2 && FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    tl_df2_launch_lane = lane;
+#else
+    (void) lane;
+#endif
+}
 
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows inside the window's graph:
 // `block-input` taps layer l's post-HC attention input `mixed` (Qwen4); `output` taps layer l's post-FFN stream mean (Flash-Next).
@@ -3507,6 +4460,8 @@ void Engine::df2_attach(df2::Bridge& br) {
             std::fprintf(stderr, "slenderengine: DFlash2 sharded head unavailable (no P2P): fell back to card 0 head\n");
         } else {
             auto st = std::make_shared<Df2ShardState>();
+            const int n_lanes = std::max(1, br.lanes());
+            st->n_lanes = n_lanes;
             const int def_k = (NCARD == 2) ? 192 : 128;
             int k_val = def_k;
             if (const char* ek = env_raw("FNX_DF2_SHARD_K"); ek && ek[0]) k_val = (int) env_int("FNX_DF2_SHARD_K", def_k);
@@ -3524,36 +4479,59 @@ void Engine::df2_attach(df2::Bridge& br) {
                 st->err[c] = cb_[c]->ring.err;
             }
             ck(cudaSetDevice(st->devs[0]), "set");
-            st->cand_val = (float*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(float));
-            st->cand_tok = (int32_t*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(int32_t));
-            st->done_flag = (unsigned*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * 32u * sizeof(unsigned));
-            st->seq0 = dalloc<unsigned>(1);
-            if (!st->cand_val || !st->cand_tok || !st->done_flag)
-                throw std::runtime_error("df2_attach: failed to allocate Card 0 P2P staging for sharded DFlash2 head");
+            st->lane_st.resize((size_t) n_lanes, nullptr);
+            st->scr0.resize((size_t) n_lanes, nullptr);
+            st->cand_val.resize((size_t) n_lanes, nullptr);
+            st->cand_tok.resize((size_t) n_lanes, nullptr);
+            st->done_flag.resize((size_t) n_lanes, nullptr);
+            st->seq0.resize((size_t) n_lanes, nullptr);
+            const size_t scr0_bytes = strata::kernels::q80_screen_topk_scratch_bytes(st->n_rows[0], 8);
+            for (int li = 0; li < n_lanes; ++li) {
+                st->lane_st[(size_t) li] = static_cast<cudaStream_t>(br.stream(li));
+                st->scr0[(size_t) li] = (li == 0) ? st->scr[0] : (void*) dalloc<uint8_t>(scr0_bytes);
+                st->cand_val[(size_t) li] = (float*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(float));
+                st->cand_tok[(size_t) li] = (int32_t*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(int32_t));
+                st->done_flag[(size_t) li] = (unsigned*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * 32u * sizeof(unsigned));
+                st->seq0[(size_t) li] = dalloc<unsigned>(1);
+                if (!st->cand_val[(size_t) li] || !st->cand_tok[(size_t) li] || !st->done_flag[(size_t) li])
+                    throw std::runtime_error("df2_attach: failed to allocate Card 0 P2P staging for sharded DFlash2 head");
+            }
             for (int c = 1; c < NCARD; ++c) {
                 ck(cudaSetDevice(st->devs[c]), "set");
-                st->xq_peer[c] = (uint8_t*) strata::kernels::strata_cuda_peer_alloc((size_t) df2::kDrafts * q8_1_bytes(N));
-                st->go_flag[c] = (unsigned*) strata::kernels::strata_cuda_peer_alloc(32u * sizeof(unsigned));
-                st->seq_r[c] = dalloc<unsigned>(1);
-                st->local_val[c] = dalloc<float>((size_t) DF2_SHARD_CARD_STRIDE);
-                st->local_tok[c] = dalloc<int32_t>((size_t) DF2_SHARD_CARD_STRIDE);
-                if (!st->xq_peer[c] || !st->go_flag[c])
-                    throw std::runtime_error("df2_attach: failed to allocate remote P2P staging for sharded DFlash2 head");
+                st->xq_peer[c].resize((size_t) n_lanes, nullptr);
+                st->go_flag[c].resize((size_t) n_lanes, nullptr);
+                st->seq_r[c].resize((size_t) n_lanes, nullptr);
+                st->local_val[c].resize((size_t) n_lanes, nullptr);
+                st->local_tok[c].resize((size_t) n_lanes, nullptr);
+                st->graph[c].resize((size_t) n_lanes, nullptr);
+                for (int li = 0; li < n_lanes; ++li) {
+                    st->xq_peer[c][(size_t) li] = (uint8_t*) strata::kernels::strata_cuda_peer_alloc((size_t) df2::kDrafts * q8_1_bytes(N));
+                    st->go_flag[c][(size_t) li] = (unsigned*) strata::kernels::strata_cuda_peer_alloc(32u * sizeof(unsigned));
+                    st->seq_r[c][(size_t) li] = dalloc<unsigned>(1);
+                    st->local_val[c][(size_t) li] = dalloc<float>((size_t) DF2_SHARD_CARD_STRIDE);
+                    st->local_tok[c][(size_t) li] = dalloc<int32_t>((size_t) DF2_SHARD_CARD_STRIDE);
+                    if (!st->xq_peer[c][(size_t) li] || !st->go_flag[c][(size_t) li])
+                        throw std::runtime_error("df2_attach: failed to allocate remote P2P staging for sharded DFlash2 head");
+                }
                 ck(cudaStreamCreateWithFlags(&st->st[c], cudaStreamNonBlocking), "df2 remote stream");
             }
             ck(cudaSetDevice(st->devs[0]), "set");
             own([st] {
                 cudaSetDevice(st->devs[0]);
-                if (st->cand_val) strata::kernels::strata_cuda_peer_free(st->cand_val);
-                if (st->cand_tok) strata::kernels::strata_cuda_peer_free(st->cand_tok);
-                if (st->done_flag) strata::kernels::strata_cuda_peer_free(st->done_flag);
+                for (int li = 0; li < st->n_lanes; ++li) {
+                    if (st->cand_val[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->cand_val[(size_t) li]);
+                    if (st->cand_tok[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->cand_tok[(size_t) li]);
+                    if (st->done_flag[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->done_flag[(size_t) li]);
+                }
                 for (int c = 1; c < NCARD; ++c) {
                     cudaSetDevice(st->devs[c]);
                     if (st->st[c]) cudaStreamSynchronize(st->st[c]);
-                    if (st->graph[c]) cudaGraphExecDestroy(st->graph[c]);
+                    for (int li = 0; li < st->n_lanes; ++li) {
+                        if (st->graph[c][(size_t) li]) cudaGraphExecDestroy(st->graph[c][(size_t) li]);
+                        if (st->xq_peer[c][(size_t) li]) strata::kernels::strata_cuda_peer_free(st->xq_peer[c][(size_t) li]);
+                        if (st->go_flag[c][(size_t) li]) strata::kernels::strata_cuda_peer_free(st->go_flag[c][(size_t) li]);
+                    }
                     if (st->st[c]) cudaStreamDestroy(st->st[c]);
-                    if (st->xq_peer[c]) strata::kernels::strata_cuda_peer_free(st->xq_peer[c]);
-                    if (st->go_flag[c]) strata::kernels::strata_cuda_peer_free(st->go_flag[c]);
                 }
             });
 
@@ -3561,28 +4539,30 @@ void Engine::df2_attach(df2::Bridge& br) {
                 if (st->captured_ncols == nc) return;
                 for (int c = 1; c < NCARD; ++c) {
                     ck(cudaSetDevice(st->devs[c]), "set");
-                    if (st->graph[c]) {
-                        cudaStreamSynchronize(st->st[c]);
-                        cudaGraphExecDestroy(st->graph[c]);
-                        st->graph[c] = nullptr;
+                    cudaStreamSynchronize(st->st[c]);
+                    for (int li = 0; li < st->n_lanes; ++li) {
+                        if (st->graph[c][(size_t) li]) {
+                            cudaGraphExecDestroy(st->graph[c][(size_t) li]);
+                            st->graph[c][(size_t) li] = nullptr;
+                        }
+                        const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
+                        ck(cudaStreamBeginCapture(st->st[c], cudaStreamCaptureModeThreadLocal), "df2 remote capture begin");
+                        k_df2_shard_wait_go<<<1, 32, 0, st->st[c]>>>(st->go_flag[c][(size_t) li], st->seq_r[c][(size_t) li], st->err[c]);
+                        strata::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c][(size_t) li], N,
+                                                         st->n_rows[c], nc, DF2_SHARD_TOPK, st->k_cand, st->v0[c],
+                                                         st->scr[c], st->local_val[c][(size_t) li], st->local_tok[c][(size_t) li], st->st[c]);
+                        fnx_pdl::launch_pdl(k_df2_shard_push_res, dim3(1), dim3(128), 0, st->st[c],
+                                            st->local_val[c][(size_t) li], st->local_tok[c][(size_t) li], nc * DF2_SHARD_TOPK,
+                                            st->cand_val[(size_t) li] + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                                            st->cand_tok[(size_t) li] + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                                            st->done_flag[(size_t) li] + (size_t) c * 32u, st->seq_r[c][(size_t) li]);
+                        cudaGraph_t g = nullptr;
+                        ck(cudaStreamEndCapture(st->st[c], &g), "df2 remote capture end");
+                        if (fnx_pdl::pdl_supported()) fnx_pdl::upgrade_and_count_pdl_edges(g);
+                        ck(cudaGraphInstantiate(&st->graph[c][(size_t) li], g, 0), "df2 remote instantiate");
+                        cudaGraphDestroy(g);
+                        cudaGraphUpload(st->graph[c][(size_t) li], st->st[c]);
                     }
-                    const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
-                    ck(cudaStreamBeginCapture(st->st[c], cudaStreamCaptureModeThreadLocal), "df2 remote capture begin");
-                    k_df2_shard_wait_go<<<1, 32, 0, st->st[c]>>>(st->go_flag[c], st->seq_r[c], st->err[c]);
-                    strata::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c], N,
-                                                     st->n_rows[c], nc, DF2_SHARD_TOPK, st->k_cand, st->v0[c],
-                                                     st->scr[c], st->local_val[c], st->local_tok[c], st->st[c]);
-                    fnx_pdl::launch_pdl(k_df2_shard_push_res, dim3(1), dim3(128), 0, st->st[c],
-                                        st->local_val[c], st->local_tok[c], nc * DF2_SHARD_TOPK,
-                                        st->cand_val + (size_t) c * DF2_SHARD_CARD_STRIDE,
-                                        st->cand_tok + (size_t) c * DF2_SHARD_CARD_STRIDE,
-                                        st->done_flag + (size_t) c * 32u, st->seq_r[c]);
-                    cudaGraph_t g = nullptr;
-                    ck(cudaStreamEndCapture(st->st[c], &g), "df2 remote capture end");
-                    if (fnx_pdl::pdl_supported()) fnx_pdl::upgrade_and_count_pdl_edges(g);
-                    ck(cudaGraphInstantiate(&st->graph[c], g, 0), "df2 remote instantiate");
-                    cudaGraphDestroy(g);
-                    cudaGraphUpload(st->graph[c], st->st[c]);
                     ck(cudaStreamSynchronize(st->st[c]), "df2 remote upload sync");
                 }
                 ck(cudaSetDevice(st->devs[0]), "set");
@@ -3594,44 +4574,51 @@ void Engine::df2_attach(df2::Bridge& br) {
             Engine* eng_ptr = this;
             auto head_fn = [st](const void* x_q8_1, int ncols, int topk, float* out_val, int32_t* out_tok, void* stream) {
                 cudaStream_t cs = static_cast<cudaStream_t>(stream);
+                int li = 0;
+                for (int i = 0; i < st->n_lanes; ++i) {
+                    if (st->lane_st[(size_t) i] == cs) { li = i; break; }
+                }
                 Df2BcastPeers peers{};
                 for (int c = 1; c < NCARD; ++c) {
-                    peers.xq[c] = st->xq_peer[c];
-                    peers.flag[c] = st->go_flag[c];
+                    peers.xq[c] = st->xq_peer[c][(size_t) li];
+                    peers.flag[c] = st->go_flag[c][(size_t) li];
                 }
                 const int nbytes = (int) ((size_t) ncols * q8_1_bytes(N));
                 fnx_pdl::launch_pdl(k_df2_shard_bcast_doorbell, dim3(1), dim3(256), 0, cs,
-                                    static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0);
+                                    static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0[(size_t) li]);
                 strata::kernels::q8s_screen_topk(st->screen[0], st->wq_s[0], st->wd_s[0], x_q8_1, N, st->n_rows[0],
-                                                 ncols, topk, st->k_cand, st->v0[0], st->scr[0],
-                                                 st->cand_val, st->cand_tok, cs);
+                                                 ncols, topk, st->k_cand, st->v0[0], st->scr0[(size_t) li],
+                                                 st->cand_val[(size_t) li], st->cand_tok[(size_t) li], cs);
                 const unsigned merge_threads = (unsigned) ((std::min)(ncols, 8) * 64);
                 fnx_pdl::launch_pdl(k_df2_shard_wait_merge, dim3(1), dim3(merge_threads), 0, cs,
-                                    st->cand_val, st->cand_tok, st->done_flag, st->seq0, ncols, topk, out_val, out_tok, st->err[0]);
+                                    st->cand_val[(size_t) li], st->cand_tok[(size_t) li], st->done_flag[(size_t) li],
+                                    st->seq0[(size_t) li], ncols, topk, out_val, out_tok, st->err[0]);
             };
             auto pre_launch = [st, br_ptr, eng_ptr, ensure_remote_graphs]() {
                 const int nc = (std::max)(1, (std::min)(br_ptr->max_drafts(), df2::kDrafts));
                 ensure_remote_graphs(nc);
+                const int li = (tl_df2_launch_lane >= 0 && tl_df2_launch_lane < st->n_lanes) ? tl_df2_launch_lane : 0;
                 eng_ptr->on_cards([&](int c) {
                     if (c == 0) return;
-                    ck(cudaGraphLaunch(st->graph[c], st->st[c]), "df2 remote launch");
+                    ck(cudaGraphLaunch(st->graph[c][(size_t) li], st->st[c]), "df2 remote launch");
 #if defined(_WIN32)
                     (void) cudaStreamQuery(st->st[c]);
 #endif
                 });
             };
             // Card 0's k_df2_shard_wait_merge already synchronized with every remote card's done_flag
-            // (the final instruction of st->graph[c]); skip redundant blocking remote cudaStreamSynchronize.
+            // (the final instruction of st->graph[c][li]); skip redundant blocking remote cudaStreamSynchronize.
             auto post_finish = []() {};
             br.set_external_head(std::move(head_fn), std::move(pre_launch), std::move(post_finish));
             df2_shard_head_ = true;
-            std::fprintf(stderr, "slenderengine: DFlash2 shared sharded Q8S 2-bit screen active across %d cards (K_cand=%d/card, ~%.0f MiB Card-0 VRAM saved)\n",
-                         NCARD, st->k_cand, (double) (515.3 + 151.6 - (double) m_.cards[0].head_screen_bytes / 1048576.0));
+            std::fprintf(stderr, "slenderengine: DFlash2 shared sharded Q8S 2-bit screen active across %d cards x %d lanes (K_cand=%d/card, ~%.0f MiB Card-0 VRAM saved)\n",
+                         NCARD, n_lanes, st->k_cand, (double) (515.3 + 151.6 - (double) m_.cards[0].head_screen_bytes / 1048576.0));
         }
     }
 #endif
 }
 #else
+void Engine::df2_set_launch_lane(int) {}
 void Engine::df2_tap_window(int, int) {}
 void Engine::df2_attach(df2::Bridge&) { throw std::runtime_error("this engine was built without DFlash2"); }
 #endif

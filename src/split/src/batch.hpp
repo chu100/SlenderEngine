@@ -84,6 +84,14 @@ private:
     void draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                    const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     bool batched_draft_ = false;
+    // MG13: live RowCost calibration from measured verify_rows / draft wall times
+    bool live_cost_ = false;
+    bool df2_call_env_ = false;
+    double df2_lane_ms_ = 1.2;
+    int last_df2_lanes_ = 0;
+    double verify_ema_[MAXT + 1] = {};
+    int verify_cnt_[MAXT + 1] = {};
+    void update_row_cost(int T, double verify_ms, bool captured, bool df2, int df2_lanes, double draft_ms, int draft_calls);
 };
 
 }  // namespace fnx
