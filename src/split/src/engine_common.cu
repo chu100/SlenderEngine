@@ -6,6 +6,9 @@
 #include "split_wht_head.cuh"
 #endif
 #include "split_pdl.cuh"
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "ple_p2p.cuh"
+#endif
 #include "strata/kernels/lora.hpp"
 #include "win_compat.hpp"
 
@@ -522,6 +525,9 @@ std::vector<std::function<void()>> take_owned() {
 // destructor must not throw, and the process may be on its way out)
 Engine::~Engine() {
     split_fast_destroy(this);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    ple_p2p::destroy(this);
+#endif
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
@@ -551,6 +557,11 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (ple_p2p::cpu_embed_on(cb_)) {
+        ple_p2p::dequant_q8_0_row(row, out, N);
+    } else
+#endif
     for (int b = 0; b < N / 32; ++b) {
         uint16_t dh;
         std::memcpy(&dh, row + b * 34, 2);
@@ -970,6 +981,30 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         h_.err = halloc<unsigned>(NCARD);
     }
     const int h0 = (int) history_.size();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool use_ple_p2p = !dump && !use_while && ple_p2p::decode_on(this, cb_);
+    int64_t ple_ctx[MAXT][PLE_ORDERS];
+    if (use_ple_p2p) {
+        auto tok_at_cell = [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; };
+        auto tok_at_ple = [&](int q) -> int64_t {
+            const int tk = tok_at_cell(q);
+            return tk >= IMAGE_TOK ? m_.ple_image : (int64_t) tk;
+        };
+        float* emb_dst = ple_p2p::decode_emb_host_buf(this, cb_, 0u);
+        for (int t = 0; t < T; ++t) {
+            const int p = pos_ + t;
+            embed_token(tok_at_cell(p), p, emb_dst + (size_t) t * N);
+            ple_ctx[t][0] = tok_at_ple(p);
+            bool cut = false;
+            for (int s = 1; s < PLE_ORDERS; ++s) {
+                const int q = p - s;
+                const int64_t tk = q >= 0 ? tok_at_ple(q) : -1;
+                cut = cut || tk < 0 || tk == m_.ple_eos;
+                ple_ctx[t][s] = cut ? m_.ple_eos : tk;
+            }
+        }
+    } else
+#endif
     {
         struct InVerifyGuard {
             bool prev;
@@ -987,6 +1022,12 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     };
     h_.ctl[0] = pos_;
     h_.ctl[1] = (int) take_tags(1);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_ple_p2p) {
+        float* emb_dst = ple_p2p::decode_emb_host_buf(this, cb_, 0u);
+        std::memcpy(emb_dst + (size_t) T * N, h_.ctl, 2 * sizeof(int));
+    }
+#endif
 
     if (use_while) {
         const std::vector<int> key = graph_key({cur_});
@@ -1015,10 +1056,20 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     int* bi = h_.bi;
     P2pArgmaxHostOut* p2p_out = use_p2p_am ? split_fast_ensure(this, cb_) : nullptr;
     const bool p2p_active = (p2p_out != nullptr);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool pack_active = !use_ple_p2p && use_pack && p2p_active;
+#else
     const bool pack_active = use_pack && p2p_active;
+#endif
     if (pack_active) split_pack_ingest_prepare(this, h_.R0, h_.ple, h_.ctl, T);
     auto upload = [&](int c, CardBuf& b, const CardW&) {
         if (want_timing) ck(cudaEventRecord(b.ev0, b.st), "event");
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (use_ple_p2p) {
+            if (c == 0) ple_p2p::decode_upload_emb_card0(this, b, T, 0u);
+            return;
+        }
+#endif
         if (pack_active) {
             split_pack_ingest_upload(this, b, c, T);
         } else {
@@ -1075,7 +1126,11 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         if (cb_[0]->win_graphs[T].key != key || !cb_[0]->win_graphs[T].exec) {   // capturing queues no work
             const auto tc = std::chrono::steady_clock::now();
             const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            split_capturing_ingest_mode() = use_ple_p2p ? 3 : (pack_active ? 1 : 0);
+#else
             split_capturing_ingest_mode() = pack_active ? 1 : 0;
+#endif
 #if !FNX_HIP && !FNX_27B
             split_capturing_p2p_argmax() = p2p_active && !use_split_head;
 #else
@@ -1120,6 +1175,14 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
 #endif
         });
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (use_ple_p2p) {
+            const unsigned ple_tag = (unsigned) h_.ctl[1];
+            float* ple_dst = ple_p2p::decode_ple_host_buf(this, cb_, ple_tag);
+            ple_p2p::embed_ple_from_ctx(m_, T, ple_ctx, ple_dst);
+            ple_p2p::decode_launch_ple_async(this, cb_, T, ple_tag);
+        }
+#endif
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
         if (df2_ && !warming_ && cur_ == 0 && T <= df2::kRows && df2_->overlap_on() &&
             df2_->tap_buf(0) == df2_tapw_ && df2_->ring_hi(0) == (int64_t) pos_) {
@@ -1148,6 +1211,10 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             std::atomic_thread_fence(std::memory_order_acquire);
             err = p2p_out->err;
         }
+    }
+    if (err & (32u | 64u)) {
+        std::fprintf(stderr, "slenderengine: MG12 timeout diag: err=0x%x (32=emb_recv, 64=ple_wait) T=%d tag=%u\n",
+                     err, T, (unsigned) h_.ctl[1]);
     }
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
 #if !FNX_HIP && !FNX_27B
@@ -1210,6 +1277,11 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     static const bool want_timing = env_flag("FNX_TIMING");
     P2pArgmaxHostOut* p2p_out = split_p2p_argmax_on(this, cb_) ? split_fast_ensure(this, cb_) : nullptr;
     const bool p2p_active = (p2p_out != nullptr);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool use_ple_p2p = p2p_active && ple_p2p::decode_on(this, cb_);
+    int64_t ple_ctx[MAXT][PLE_ORDERS];
+    float* emb_dst_step = use_ple_p2p ? ple_p2p::decode_emb_host_buf(this, cb_, 0u) : nullptr;
+#endif
     std::vector<int> lane_ctl((size_t) 2 * T);
     try {
         for (int r = 0; r < T; ++r) {
@@ -1218,6 +1290,23 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             ensure_pages_of(lanes[r], L.pos + 1);
             const std::vector<int>& h = L.history;
             const int tok = tokens[r], h0 = (int) h.size();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (use_ple_p2p) {
+                embed_token(tok, L.pos, emb_dst_step + (size_t) r * N);
+                auto tok_at_ple = [&](int q) -> int64_t {
+                    const int tk = q < h0 ? h[(size_t) q] : tok;
+                    return tk >= IMAGE_TOK ? m_.ple_image : (int64_t) tk;
+                };
+                ple_ctx[r][0] = tok_at_ple(L.pos);
+                bool cut = false;
+                for (int s = 1; s < PLE_ORDERS; ++s) {
+                    const int q = L.pos - s;
+                    const int64_t tk = q >= 0 ? tok_at_ple(q) : -1;
+                    cut = cut || tk < 0 || tk == m_.ple_eos;
+                    ple_ctx[r][s] = cut ? m_.ple_eos : tk;
+                }
+            } else
+#endif
             embed_into(r, 1, L.pos, [&](int q) -> int { return q < h0 ? h[(size_t) q] : tok; }, "step");
             // the lane's recurrent history half flips, as a window of its own would
             L.tag = L.tag + 1u;
@@ -1230,6 +1319,9 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     }
     h_.ctl[0] = 0;
     h_.ctl[1] = (int) ring_tag();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_ple_p2p) std::memcpy(emb_dst_step + (size_t) T * N, h_.ctl, 2 * sizeof(int));
+#endif
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -1239,8 +1331,15 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         if (want_timing) ck(cudaEventRecord(b.ev0, b.st), "event");
-        rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (use_ple_p2p) {
+            if (c == 0) ple_p2p::decode_upload_emb_card0(this, b, T, 0u);
+        } else
+#endif
+        {
+            rows_upload(b, T);
+            ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+        }
         for (int r = 0; r < T; ++r)
             ck(cudaMemcpyAsync(b.lanes[(size_t) lanes[r]].ctl, &lane_ctl[(size_t) 2 * r], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st),
                "lane ctl");
@@ -1302,12 +1401,16 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         });
         {
             const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            split_capturing_ingest_mode() = use_ple_p2p ? 3 : 0;
+#endif
 #if !FNX_HIP && !FNX_27B
             split_capturing_p2p_argmax() = p2p_active && !use_split_head;
 #else
             split_capturing_p2p_argmax() = p2p_active;
 #endif
             enqueue_batch(lanes);
+            split_capturing_ingest_mode() = 0;
             split_capturing_p2p_argmax() = false;
         }
         each([&](int c, CardBuf& b, const CardW&) {
@@ -1334,6 +1437,14 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         (void) cudaStreamQuery(b.st);
 #endif
     });
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_ple_p2p) {
+        const unsigned ple_tag = (unsigned) h_.ctl[1];
+        float* ple_dst = ple_p2p::decode_ple_host_buf(this, cb_, ple_tag);
+        ple_p2p::embed_ple_from_ctx(m_, T, ple_ctx, ple_dst);
+        ple_p2p::decode_launch_ple_async(this, cb_, T, ple_tag);
+    }
+#endif
     unsigned err = 0;
     float gpu_ms = 0.f;
     if (p2p_active && !want_timing) {
@@ -1477,6 +1588,11 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     static const bool want_timing = env_flag("FNX_TIMING") || env_flag("FNX_BATCH_STATS");
     P2pArgmaxHostOut* p2p_out = split_p2p_argmax_on(this, cb_) ? split_fast_ensure(this, cb_) : nullptr;
     const bool p2p_active = (p2p_out != nullptr);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    const bool use_ple_p2p = p2p_active && ple_p2p::decode_on(this, cb_);
+    int64_t ple_ctx[MAXT][PLE_ORDERS];
+    float* emb_dst_vr = use_ple_p2p ? ple_p2p::decode_emb_host_buf(this, cb_, 0u) : nullptr;
+#endif
     for (CardBuf* b : cb_)
         if (!b->row_pos) {
             ck(cudaSetDevice(b->dev), "set");
@@ -1493,6 +1609,27 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             ensure_pages_of(lanes[i], L.pos + k);
             const std::vector<int>& h = L.history;
             const int h0 = (int) h.size();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            if (use_ple_p2p) {
+                auto tok_at_cell = [&](int q) -> int { return q < h0 ? h[(size_t) q] : tokens[(size_t) (r + q - h0)]; };
+                auto tok_at_ple = [&](int q) -> int64_t {
+                    const int tk = tok_at_cell(q);
+                    return tk >= IMAGE_TOK ? m_.ple_image : (int64_t) tk;
+                };
+                for (int j = 0; j < k; ++j) {
+                    const int p = L.pos + j;
+                    embed_token(tok_at_cell(p), p, emb_dst_vr + (size_t) (r + j) * N);
+                    ple_ctx[r + j][0] = tok_at_ple(p);
+                    bool cut = false;
+                    for (int s = 1; s < PLE_ORDERS; ++s) {
+                        const int q = p - s;
+                        const int64_t tk = q >= 0 ? tok_at_ple(q) : -1;
+                        cut = cut || tk < 0 || tk == m_.ple_eos;
+                        ple_ctx[r + j][s] = cut ? m_.ple_eos : tk;
+                    }
+                }
+            } else
+#endif
             embed_into(r, k, L.pos, [&](int q) -> int { return q < h0 ? h[(size_t) q] : tokens[(size_t) (r + q - h0)]; }, "verify_rows");
             // the lane's recurrent history half flips, as a window of its own would
             tags[(size_t) i] = L.tag + 1u;
@@ -1507,6 +1644,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     for (int i = 0; i < nl; ++i) lanes_[(size_t) lanes[i]].tag = tags[(size_t) i];
     h_.ctl[0] = 0;
     h_.ctl[1] = (int) ring_tag();
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_ple_p2p) std::memcpy(emb_dst_vr + (size_t) T * N, h_.ctl, 2 * sizeof(int));
+#endif
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -1516,8 +1656,15 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         if (want_timing) ck(cudaEventRecord(b.ev0, b.st), "event");
-        rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (use_ple_p2p) {
+            if (c == 0) ple_p2p::decode_upload_emb_card0(this, b, T, 0u);
+        } else
+#endif
+        {
+            rows_upload(b, T);
+            ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+        }
         for (int i = 0; i < nl; ++i)
             ck(cudaMemcpyAsync(b.lanes[(size_t) lanes[i]].ctl, &lane_ctl[(size_t) 2 * i], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st),
                "lane ctl");
@@ -1608,12 +1755,22 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         });
         {
             const fnx_pdl::ScopeGuard pdl_g(!eager && fnx_pdl::pdl_supported());
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            split_capturing_ingest_mode() = use_ple_p2p ? 3 : 0;
+            if (use_ple_p2p && eager) {
+                const unsigned ple_tag = (unsigned) h_.ctl[1];
+                float* ple_dst = ple_p2p::decode_ple_host_buf(this, cb_, ple_tag);
+                ple_p2p::embed_ple_from_ctx(m_, T, ple_ctx, ple_dst);
+                ple_p2p::decode_launch_ple_async(this, cb_, T, ple_tag);
+            }
+#endif
 #if !FNX_HIP && !FNX_27B
             split_capturing_p2p_argmax() = p2p_active && !use_split_head;
 #else
             split_capturing_p2p_argmax() = p2p_active;
 #endif
             enqueue_rows(lanes, counts);
+            split_capturing_ingest_mode() = 0;
             split_capturing_p2p_argmax() = false;
         }
         if (eager) {
@@ -1709,6 +1866,14 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         (void) cudaStreamQuery(b.st);
 #endif
     });
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (use_ple_p2p && !eager) {
+        const unsigned ple_tag = (unsigned) h_.ctl[1];
+        float* ple_dst = ple_p2p::decode_ple_host_buf(this, cb_, ple_tag);
+        ple_p2p::embed_ple_from_ctx(m_, T, ple_ctx, ple_dst);
+        ple_p2p::decode_launch_ple_async(this, cb_, T, ple_tag);
+    }
+#endif
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (df2_ && !warming_ && !eager && nl == 1 && lanes[0] == 0 && T <= df2::kRows && df2_->overlap_on() &&
         df2_->tap_buf(0) == df2_tapw_ && df2_->ring_hi(0) == (int64_t) lane_ctl[0]) {
