@@ -2,6 +2,7 @@
 // engines share is engine_common.cu's (engine_parts.hpp).
 #include <cstdlib>
 #include "engine.hpp"
+#include "exl3_pack.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
@@ -656,7 +657,6 @@ __global__ void __launch_bounds__(HD) k_attn_pix2d_merge_q8(void* __restrict__ l
         }
         s_send[hl][i] = acc;
         if (i == 0) { s_mz[hl][0] = mx; s_mz[hl][1] = z; }
->>>>>>> 9b01eed8 (split(mg07): TP4 2D PIX-pair QSA sharding + vectorized decode attn+q8_1 + lossless L2-native 1Q prompt attn + sharded 0-ULP 1-pass qsa_select)
     }
     __syncthreads();
 
@@ -2678,7 +2678,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
-    const bool sh_in = !sh_lora && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    const bool exl3_layer = (m_.exl3_pack != nullptr) && (lyr >= 0 && lyr < NL);
+    const bool sh_in = !exl3_layer && !sh_lora && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     if (sh_lora) {
         // Shared-expert LoRA runs on b.st so b.lora_h and b.lora_y32 never race across streams.
         q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st);
@@ -2732,19 +2733,23 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
-    static const bool moe_fuse_act = env_int("FNX_MOE_FUSE_ACT", FNX_QWEN4 ? 1 : 0) != 0;
-    const bool fuse_act = !moe_lora && moe_fuse_act && (ffs % 32 == 0) && (ffs <= FF_CARD_MAX) && (P <= MAXT * TOPK);
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, fuse_act);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, fuse_act);
-    if (ll && ll->moe.gate) {
-        lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.gate, b.gu, N, 2 * ffs, b.st);
-    }
-    if (ll && ll->moe.up) {
-        lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.up, b.gu + ffs, N, 2 * ffs, b.st);
-    }
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
-    if (ll && ll->moe.down) {
-        lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
+    if (exl3_layer) {
+        m_.exl3_pack->run_decode(b.ring.card, lyr, T, b.jobs_gu, b.njobs, b.mixed, b.part, b.st);
+    } else {
+        static const bool moe_fuse_act = env_int("FNX_MOE_FUSE_ACT", FNX_QWEN4 ? 1 : 0) != 0;
+        const bool fuse_act = !moe_lora && moe_fuse_act && (ffs % 32 == 0) && (ffs <= FF_CARD_MAX) && (P <= MAXT * TOPK);
+        if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, fuse_act);
+        else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, fuse_act);
+        if (ll && ll->moe.gate) {
+            lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.gate, b.gu, N, 2 * ffs, b.st);
+        }
+        if (ll && ll->moe.up) {
+            lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.up, b.gu + ffs, N, 2 * ffs, b.st);
+        }
+        moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
+        if (ll && ll->moe.down) {
+            lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
+        }
     }
     if (!sh_in && !sh_lora) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;

@@ -10,6 +10,7 @@
 #include "pf_common.cuh"
 #include "pf_imma_dense.cuh"
 #include "engine.hpp"
+#include "exl3_pack.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
@@ -2931,13 +2932,14 @@ void Engine::prefill_alloc() {
             const bool sm80 = pf_imma::device_supports_imma(b.dev);
             p->imma_dense = sm80 && !p->f16acc && (env_int("FNX_PF_IMMA_DENSE", 1) != 0);
             const int ffs_chk = w.ff1 - w.ff0;
-            bool all_layers_fused_ok = (pf_imma::act_2pass_bytes(pf_c_, N, true) <= PF_WH * sizeof(__half));
+            bool all_layers_fused_ok = !m_.exl3_pack && (pf_imma::act_2pass_bytes(pf_c_, N, true) <= PF_WH * sizeof(__half));
             for (int l = 0; l < NL - 1 && all_layers_fused_ok; ++l) {
                 const bool gu_i = moe_imma_type_ok(w.L[(size_t) l].gu_e.type);
-                const bool dn_i = moe_imma_type_ok(w.L[(size_t) l].down_e.type);
+                const uint32_t dt = w.L[(size_t) l].down_e.type;
+                const bool dn_ok = moe_imma_type_ok(dt) || dt == T_Q4_K_128 || dt == T_Q5_K_128 || dt == T_IQ4_XS_128;
                 const bool gu_h = (w.L[(size_t) l].gu_e.type == T_IQ3_S || w.L[(size_t) l].gu_e.type == T_IQ3_XXS || w.L[(size_t) l].gu_e.type == T_IQ2_S);
                 const bool sh_ok = pf_imma_q8s_ok(w.L[(size_t) l].sh_gu.s, N) && pf_imma_q8s_ok(w.L[(size_t) l].sh_down.s, ffs_chk);
-                if (!(((gu_i && dn_i) || gu_h) && sh_ok)) { all_layers_fused_ok = false; break; }
+                if (!(((gu_i && dn_ok) || gu_h) && sh_ok)) { all_layers_fused_ok = false; break; }
             }
             p->imma_moe = sm80 && !p->f16acc && !p->moe_q8 && all_layers_fused_ok && (env_int("FNX_PF_IMMA_MOE", 1) != 0);
             if (p->imma_dense || p->imma_moe) pf_imma::init_device(b.dev);
@@ -3052,6 +3054,8 @@ void Engine::prefill_alloc() {
         p->bo_f = palloc<float>((size_t) pf_c_ * N);
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
+        p->moe_q8 = !m_.exl3_pack && env_flag("FNX_PF_MOE_Q8");
+        if (m_.exl3_pack) m_.exl3_pack->alloc_prefill(c, pf_c_);
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
@@ -4650,91 +4654,99 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (ll && ll->shexp_gate_inp)
                     strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp_gate_inp, p.logits + NEXP, C, p.lora_h, N, NEXP + 1, p.blas, s);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
+                if (m_.exl3_pack) {
+                    if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                    const size_t h16_bytes = (size_t) pf_c_ * TOPK * (size_t) ffs * sizeof(uint16_t);
+                    const size_t gu_bytes  = (size_t) pf_c_ * TOPK * 2u * (size_t) ffs * sizeof(float);
+                    m_.exl3_pack->run_prefill(c, l, C, reinterpret_cast<const uint16_t*>(p.xh), p.topi,
+                                              p.h16, h16_bytes, p.gu, gu_bytes, p.part, s);
+                } else {
 #if !FNX_HIP
-                const bool has_ffn_lora = ll && (ll->moe.gate || ll->moe.up || ll->moe.down || ll->shexp.gate || ll->shexp.up || ll->shexp.down);
-                const bool gu_imma = moe_imma_type_ok(gu_e.type);
-                const bool dn_imma = moe_imma_type_ok(down_e.type);
-                const bool use_hmma_fused = !gu_imma && (gu_e.type == T_IQ3_S || gu_e.type == T_IQ3_XXS || gu_e.type == T_IQ2_S);
-                const bool use_fused_moe = p.imma_moe && !p.moe_q8 && !has_ffn_lora && (gu_imma || use_hmma_fused) &&
-                                           pf_imma_q8s_ok(L.sh_gu.s, N) && pf_imma_q8s_ok(L.sh_down.s, ffs) &&
-                                           (pf_imma::act_2pass_bytes(C, N, true) <= PF_WH * sizeof(__half));
-                if (use_fused_moe) {
-                    fused_moe_ran[c] = true;
-                    // Quantize p.mixed ONCE into p.wh (shared read-only by routed GU on b.st AND shared GU on b.st2!)
-                    const pf_imma::Act2Pass mix_act = pf_imma::act_2pass_view(p.wh, C, N, true);
-                    pf_imma::launch_quant_2pass<0, true>(p.mixed, mix_act, C, N, s);
-                    ckc(cudaEventRecord(p.ev_sh_go, s), "sh go");
+                    const bool has_ffn_lora = ll && (ll->moe.gate || ll->moe.up || ll->moe.down || ll->shexp.gate || ll->shexp.up || ll->shexp.down);
+                    const bool gu_imma = moe_imma_type_ok(gu_e.type);
+                    const bool dn_imma = moe_imma_type_ok(down_e.type);
+                    const bool use_hmma_fused = !gu_imma && (gu_e.type == T_IQ3_S || gu_e.type == T_IQ3_XXS || gu_e.type == T_IQ2_S);
+                    const bool use_fused_moe = p.imma_moe && !p.moe_q8 && !has_ffn_lora && (gu_imma || use_hmma_fused) &&
+                                               pf_imma_q8s_ok(L.sh_gu.s, N) && pf_imma_q8s_ok(L.sh_down.s, ffs) &&
+                                               (pf_imma::act_2pass_bytes(C, N, true) <= PF_WH * sizeof(__half));
+                    if (use_fused_moe) {
+                        fused_moe_ran[c] = true;
+                        // Quantize p.mixed ONCE into p.wh (shared read-only by routed GU on b.st AND shared GU on b.st2!)
+                        const pf_imma::Act2Pass mix_act = pf_imma::act_2pass_view(p.wh, C, N, true);
+                        pf_imma::launch_quant_2pass<0, true>(p.mixed, mix_act, C, N, s);
+                        ckc(cudaEventRecord(p.ev_sh_go, s), "sh go");
 
-                    // Shared expert on b.st2 concurrently with routed MoE: writes sigmoid(sh_logit)*sh_down directly to bo_f!
-                    ckc(cudaStreamWaitEvent(b.st2, p.ev_sh_go, 0), "sh wait");
-                    pf_dense_imma_act(L.sh_gu.s, 2 * ffs, N, mix_act, C, p.shg, 2 * ffs, b.st2);
-                    const pf_imma::Act2Pass sh_act = pf_imma::act_2pass_view(p.sh_act, C, ffs, false);
-                    pf_imma::launch_quant_2pass<2, false>(p.shg, sh_act, C, ffs, b.st2);
-                    pf_dense_imma_act(L.sh_down.s, N, ffs, sh_act, C, p.bo_f, N, b.st2, p.logits, NEXP + 1, NEXP);
-                    ckc(cudaEventRecord(p.ev_sh_done, b.st2), "sh done");
+                        // Shared expert on b.st2 concurrently with routed MoE: writes sigmoid(sh_logit)*sh_down directly to bo_f!
+                        ckc(cudaStreamWaitEvent(b.st2, p.ev_sh_go, 0), "sh wait");
+                        pf_dense_imma_act(L.sh_gu.s, 2 * ffs, N, mix_act, C, p.shg, 2 * ffs, b.st2);
+                        const pf_imma::Act2Pass sh_act = pf_imma::act_2pass_view(p.sh_act, C, ffs, false);
+                        pf_imma::launch_quant_2pass<2, false>(p.shg, sh_act, C, ffs, b.st2);
+                        pf_dense_imma_act(L.sh_down.s, N, ffs, sh_act, C, p.bo_f, N, b.st2, p.logits, NEXP + 1, NEXP);
+                        ckc(cudaEventRecord(p.ev_sh_done, b.st2), "sh done");
 
-                    // Routed MoE routing + fused GU+SwiGLU on b.st (concurrent with shared expert on b.st2)
+                        // Routed MoE routing + fused GU+SwiGLU on b.st (concurrent with shared expert on b.st2)
+                        ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
+                        k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                        if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                        k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
+                        k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                        if (gu_imma) {
+                            moe_gate_up_swiglu_imma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                                    mix_act.a_hi, mix_act.a_lo, mix_act.a_d, mix_act.a_s,
+                                                    p.h_f32, s);
+                            if (dn_imma) {
+                                const pf_imma::Act2Pass h_act = pf_imma::act_2pass_view(p.h_act, P, ffs, true);
+                                pf_imma::launch_quant_2pass<0, true>(p.h_f32, h_act, P, ffs, s);
+                                // Wait for sh_down to finish initializing bo_f (and finish reading p.wh) before scatter-adding into bo_f
+                                ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                                moe_down_scatter_imma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                                      h_act.a_hi, h_act.a_lo, h_act.a_d, h_act.a_s,
+                                                      p.topw, TOPK, p.bo_f, s);
+                            } else {
+                                __half* h16_tmp = reinterpret_cast<__half*>(p.h_act);
+                                k_f32_f16<<<grid_for((size_t) P * ffs), 256, 0, s>>>(p.h_f32, (size_t) P * ffs, h16_tmp);
+                                ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                                moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                                      reinterpret_cast<const uint16_t*>(h16_tmp), p.topw, TOPK, p.bo_f, s);
+                            }
+                        } else {
+                            uint16_t* h16_tmp = reinterpret_cast<uint16_t*>(p.h_act);
+                            moe_gate_up_swiglu_hmma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                                    reinterpret_cast<const uint16_t*>(p.xh), h16_tmp, s);
+                            ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
+                            moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
+                                                  h16_tmp, p.topw, TOPK, p.bo_f, s);
+                        }
+                        if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
+                        ckc(cudaGetLastError(), "ffn fused");
+                        return;
+                    }
+#endif
                     ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                     k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
-                    if (gu_imma) {
-                        moe_gate_up_swiglu_imma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
-                                                mix_act.a_hi, mix_act.a_lo, mix_act.a_d, mix_act.a_s,
-                                                p.h_f32, s);
-                        if (dn_imma) {
-                            const pf_imma::Act2Pass h_act = pf_imma::act_2pass_view(p.h_act, P, ffs, true);
-                            pf_imma::launch_quant_2pass<0, true>(p.h_f32, h_act, P, ffs, s);
-                            // Wait for sh_down to finish initializing bo_f (and finish reading p.wh) before scatter-adding into bo_f
-                            ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
-                            moe_down_scatter_imma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
-                                                  h_act.a_hi, h_act.a_lo, h_act.a_d, h_act.a_s,
-                                                  p.topw, TOPK, p.bo_f, s);
-                        } else {
-                            __half* h16_tmp = reinterpret_cast<__half*>(p.h_act);
-                            k_f32_f16<<<grid_for((size_t) P * ffs), 256, 0, s>>>(p.h_f32, (size_t) P * ffs, h16_tmp);
-                            ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
-                            moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
-                                                  reinterpret_cast<const uint16_t*>(h16_tmp), p.topw, TOPK, p.bo_f, s);
-                        }
+                    if (p.moe_q8) {
+                        moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
+                        if (ll && ll->moe.gate)
+                            lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
+                        if (ll && ll->moe.up)
+                            lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
+                        moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+                        if (ll && ll->moe.down)
+                            lora_moe_jobs_add<BigJob>(p.gu, false, true, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, 2 * ffs, N, s);
                     } else {
-                        uint16_t* h16_tmp = reinterpret_cast<uint16_t*>(p.h_act);
-                        moe_gate_up_swiglu_hmma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
-                                                reinterpret_cast<const uint16_t*>(p.xh), h16_tmp, s);
-                        ckc(cudaStreamWaitEvent(s, p.ev_sh_done, 0), "sh join");
-                        moe_down_scatter_hmma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_,
-                                              h16_tmp, p.topw, TOPK, p.bo_f, s);
+                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                        if (ll && ll->moe.gate)
+                            lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
+                        if (ll && ll->moe.up)
+                            lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
+                        swiglu_h16(p.gu, ffs, P, p.h16, s);
+                        moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                        if (ll && ll->moe.down)
+                            lora_moe_jobs_add<BigJob>(p.h16, true, false, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, ffs, N, s);
                     }
-                    if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
-                    ckc(cudaGetLastError(), "ffn fused");
-                    return;
-                }
-#endif
-                ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
-                k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
-                if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
-                k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
-                k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
-                if (p.moe_q8) {
-                    moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
-                    if (ll && ll->moe.gate)
-                        lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
-                    if (ll && ll->moe.up)
-                        lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
-                    moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
-                    if (ll && ll->moe.down)
-                        lora_moe_jobs_add<BigJob>(p.gu, false, true, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, 2 * ffs, N, s);
-                } else {
-                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
-                    if (ll && ll->moe.gate)
-                        lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
-                    if (ll && ll->moe.up)
-                        lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
-                    swiglu_h16(p.gu, ffs, P, p.h16, s);
-                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
-                    if (ll && ll->moe.down)
-                        lora_moe_jobs_add<BigJob>(p.h16, true, false, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, ffs, N, s);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part

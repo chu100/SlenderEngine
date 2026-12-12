@@ -307,6 +307,7 @@ struct Mtp {
 };
 
 struct Store;
+struct Exl3SplitPack;
 // How a Model loads: PLAIN (bin/sfnx, fnx_run: everything its own); HOLD (the lab's holder, tools/fnx_hold.cpp: the
 // weights into the Store's shared memory, every routed expert to a host copy, none placed); ATTACH (a lab worker,
 // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
@@ -337,8 +338,9 @@ struct Model {
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
+    std::shared_ptr<Exl3SplitPack> exl3_pack;   // optional native EXL3 routed experts (--pack DIR, 100% resident in VRAM)
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr,
-                   const std::string& ple_gguf = "");
+                   const std::string& ple_gguf = "", const std::string& pack_dir = "");
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its

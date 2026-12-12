@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "exl3_pack.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
 #include "kernels.hpp"
@@ -302,8 +303,9 @@ void lock_in_ram(const Tensor& t) {
 
 // the stager's groups for load_card: group l every tensor of layer l, group NL the output head's. The head is read
 // through the page cache: the draft layer (Mtp) takes its rows of output.weight from the mapping after the load
-std::vector<Stager::Group> stage_groups(const Gguf& g) {
+std::vector<Stager::Group> stage_groups(const Gguf& g, bool skip_routed_experts = false) {
 #if FNX_27B
+    (void) skip_routed_experts;
     // and group NL + 1 the draft layer, blk.NL (Flash-Next's comes from separate files, Mtp)
     std::vector<Stager::Group> gs(NL + 2);
     for (const auto& kv : g.tensors()) {
@@ -316,7 +318,13 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     std::vector<Stager::Group> gs(NL + 1);
     for (const auto& kv : g.tensors()) {
         int l = -1, n = 0;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) gs[(size_t) l].names.push_back(kv.first);
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) {
+            if (skip_routed_experts && kv.first.find("_exps.weight") != std::string::npos &&
+                kv.first.find("shexp") == std::string::npos) {
+                continue;
+            }
+            gs[(size_t) l].names.push_back(kv.first);
+        }
     }
     gs[NL].names = {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight"};
 #endif
@@ -1501,7 +1509,8 @@ struct RepStage {
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts, int card_idx = 0, RepStage* rep_src = nullptr, bool rep_skip = false) {
+               Store* store, bool host_experts, int card_idx = 0, RepStage* rep_src = nullptr, bool rep_skip = false,
+               bool skip_routed_experts = false) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1735,12 +1744,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
             }
         }
-        if (const Tensor* t_ge = L_opt(l, "ffn_gate_exps.weight")) {
-            w.gu_e = up.expert_rows2(*t_ge, L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
-        } else {
-            w.gu_e = up.expert_rows_gu(L(l, "ffn_gate_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
+        if (!skip_routed_experts) {
+            if (const Tensor* t_ge = L_opt(l, "ffn_gate_exps.weight")) {
+                w.gu_e = up.expert_rows2(*t_ge, L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
+            } else {
+                w.gu_e = up.expert_rows_gu(L(l, "ffn_gate_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
+            }
+            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         }
-        w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("slenderengine: the shared expert is not Q8_0");
@@ -2519,8 +2530,16 @@ static void check_supported(const Gguf& g) {
     }
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image, const std::string& ple_gguf)
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image, const std::string& ple_gguf,
+             const std::string& pack_dir)
     : g(path, ple_gguf.empty() ? Gguf::OpenMode::AllShards : Gguf::OpenMode::AllowMissingPle) {
+    const bool use_exl3_pack = !pack_dir.empty();
+    if (use_exl3_pack && !exl3_pack_dir_is_exl3(pack_dir)) {
+        throw std::runtime_error("slenderengine: --pack " + pack_dir +
+                                 " is not a native EXL3 pack (missing EXL3 native_experts.txt)");
+    }
+    const bool exl3_ep_mode = use_exl3_pack &&
+                              (env_int("FNX_SPLIT_EXL3_EP", 0) != 0 || env_int("FNX_EXL3_EP", 0) != 0);
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -2535,7 +2554,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         caps.resize(NCARD);
         for (int c = 0; c < NCARD; ++c) caps[(size_t) c] = card_cap(c);
     }
-    check_supported(g);
+    if (!use_exl3_pack) check_supported(g);
 #if FNX_27B
     const std::string p = "qwen35.";
     // block_count holds the draft (nextn) layer too
@@ -2683,12 +2702,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #endif
     cards.resize(NCARD);
     // Estimate sharded vs fixed-per-card VRAM for BW/VRAM-weighted TP auto-sizing (exclude RAM-resident embeddings).
-    double sharded_bytes = 0.0;
+    double sharded_bytes = use_exl3_pack ? (double) exl3_pack_experts_file_bytes(pack_dir) : 0.0;
     double fixed_per_card = 2.0 * (double) (1ull << 30);   // baseline CUDA context + KV + scratch per card
     for (const auto& kv : g.tensors()) {
         const std::string& nm = kv.first;
         const double nb = (double) kv.second.nbytes;
         if (nm == "token_embd.weight" || nm == "per_layer_token_embd.weight") continue;
+        if (use_exl3_pack && nm.find("_exps.weight") != std::string::npos && nm.find("shexp") == std::string::npos) continue;
         if (nm == "output.weight" ||
             nm.find("ffn_gate") != std::string::npos || nm.find("ffn_up") != std::string::npos ||
             nm.find("ffn_down") != std::string::npos || nm.find("attn_qkv") != std::string::npos ||
@@ -2744,6 +2764,27 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         for (int c = 0; c < NCARD; ++c) {
             vrange[c][0] = c * vstep;
             vrange[c][1] = (std::min)(vocab, (c + 1) * vstep);
+        }
+    }
+    if (use_exl3_pack && !exl3_ep_mode) {
+        bool ff_128_ok = true;
+        for (int c = 0; c < NCARD; ++c) {
+            if ((ffparts[c][0] % 128) != 0 || (ffparts[c][1] % 128) != 0 || ffparts[c][1] <= ffparts[c][0]) {
+                ff_128_ok = false;
+                break;
+            }
+        }
+        if (!ff_128_ok) {
+            for (int c = 0; c < NCARD; ++c) {
+                ffparts[c][0] = ff_lo(NCARD, c);
+                ffparts[c][1] = ff_hi(NCARD, c);
+            }
+            for (int c = 0; c < NCARD; ++c) {
+                if ((ffparts[c][0] % 128) != 0 || (ffparts[c][1] % 128) != 0 || ffparts[c][1] <= ffparts[c][0]) {
+                    throw std::runtime_error("slenderengine: EXL3 TP sharding requires 128-aligned FF slices (H_128); "
+                                             "set SLENDER_SPLIT_EXL3_EP=1 for expert-parallel mode");
+                }
+            }
         }
     }
     for (int c = 0; c < NCARD; ++c) {
@@ -2811,7 +2852,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
     if (how == Load::HOLD && !store) throw std::runtime_error("slenderengine: holding needs a store");
 #if !FNX_27B
-    if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
+    if (how == Load::PLAIN && !use_exl3_pack) choose_residency();   // the holder leaves that to its workers; EXL3 keeps all routed experts in VRAM
 #endif
     const auto t0 = std::chrono::steady_clock::now();
     // Early PLX P2P initialization so replicated model weights broadcast GPU0 -> peers over PLX P2P
@@ -2834,7 +2875,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #endif
     RepStage rep_stage;
-    Stager st(g, stage_groups(g), NCARD);
+    Stager st(g, stage_groups(g, use_exl3_pack), NCARD);
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
@@ -2843,7 +2884,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
                           how == Load::HOLD || !resident.empty(), c,
                           (p2p_bcast && c == 0) ? &rep_stage : nullptr,
-                          (p2p_bcast && c > 0));
+                          (p2p_bcast && c > 0), use_exl3_pack);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -2854,6 +2895,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
     if (p2p_bcast) {
         rep_stage.broadcast(cards, is_2x2_pix, pix_peer, pxb_peer);
+    }
+    if (use_exl3_pack) {
+        exl3_pack = Exl3SplitPack::load(pack_dir, cards, exl3_ep_mode);
+        for (int c = 0; c < NCARD; ++c) cards[c].bytes += exl3_pack->card_bytes(c);
     }
 #if !FNX_27B
     if (ple_lock_thr.joinable()) {

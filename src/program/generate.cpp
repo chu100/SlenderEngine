@@ -4166,6 +4166,7 @@ int main(int argc, char** argv) {
         int tp_n = 0;
         std::string gpu_arg;
         std::string model_arg;
+        std::string pack_arg;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
                 has_help = true;
@@ -4191,6 +4192,8 @@ int main(int argc, char** argv) {
             } else if ((std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 ||
                         std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
                 model_arg = argv[++i];
+            } else if (std::strcmp(argv[i], "--pack") == 0 && i + 1 < argc) {
+                pack_arg = argv[++i];
             }
         }
         if (want_tp && !has_help) {
@@ -4219,7 +4222,37 @@ int main(int argc, char** argv) {
             }
             bool prefer_flash_next = false;
             bool routed_quant_ok = true;
-            uint64_t est_sharded_bytes = 0;
+            bool has_exl3_pack = false;
+            uint64_t exl3_pack_bytes = 0;
+            if (!pack_arg.empty()) {
+                std::ifstream pin(std::filesystem::path(pack_arg) / "native_experts.txt");
+                std::string pline;
+                while (pin && std::getline(pin, pline)) {
+                    if (pline.empty() || pline[0] == '#') continue;
+                    std::istringstream pss(pline);
+                    long long pl = -1;
+                    std::string pgt, pdt;
+                    if (pss >> pl >> pgt >> pdt) {
+                        auto tok_is_exl3 = [](const std::string& tok) -> bool {
+                            if (tok.rfind("EXL3_", 0) == 0) return true;
+                            const size_t c = tok.find(',');
+                            const std::string t0 = (c == std::string::npos) ? tok : tok.substr(0, c);
+                            if (t0.rfind("EXL3_", 0) == 0) return true;
+                            char* ep = nullptr;
+                            const long v = std::strtol(t0.c_str(), &ep, 10);
+                            return ep != t0.c_str() && *ep == '\0' && v >= 238 && v <= 248;
+                        };
+                        has_exl3_pack = tok_is_exl3(pgt) && tok_is_exl3(pdt);
+                    }
+                    break;
+                }
+                if (has_exl3_pack) {
+                    std::error_code pec;
+                    const auto sz = std::filesystem::file_size(std::filesystem::path(pack_arg) / "experts.bin", pec);
+                    if (!pec) exl3_pack_bytes = static_cast<uint64_t>(sz);
+                }
+            }
+            uint64_t est_sharded_bytes = has_exl3_pack ? exl3_pack_bytes : 0;
             uint64_t est_fixed_per_card = (uint64_t) (2ull << 30);
             if (!model_arg.empty()) {
                 try {
@@ -4249,8 +4282,11 @@ int main(int argc, char** argv) {
                                 for (const auto& t : sf.tensors()) {
                                     const std::string& nm = t.name;
                                     if (nm == "token_embd.weight" || nm == "per_layer_token_embd.weight") continue;
+                                    const bool is_routed_exp = nm.find("_exps.weight") != std::string::npos &&
+                                                               nm.find("shexp") == std::string::npos;
+                                    if (has_exl3_pack && is_routed_exp) continue;
                                     const uint64_t nb = strata::tensor_payload_bytes(t);
-                                    if (!saw_routed && (nm == "blk.0.ffn_gate_exps.weight" || nm == "blk.0.ffn_gate_up_exps.weight")) {
+                                    if (!has_exl3_pack && !saw_routed && (nm == "blk.0.ffn_gate_exps.weight" || nm == "blk.0.ffn_gate_up_exps.weight")) {
                                         saw_routed = true;
                                         if (!split_q_ok(t.type)) routed_quant_ok = false;
                                     }
@@ -4491,6 +4527,11 @@ int main(int argc, char** argv) {
                     if (std::strcmp(a, "--lora-scaled") == 0) {
                         child_args.emplace_back(a);
                         if (i + 1 < argc) child_args.emplace_back(argv[++i]);
+                        if (i + 1 < argc) child_args.emplace_back(argv[++i]);
+                        continue;
+                    }
+                    if (has_exl3_pack && std::strcmp(a, "--pack") == 0) {
+                        child_args.emplace_back(a);
                         if (i + 1 < argc) child_args.emplace_back(argv[++i]);
                         continue;
                     }

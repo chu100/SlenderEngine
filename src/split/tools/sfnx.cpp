@@ -77,7 +77,7 @@ void say(const std::string& line) {
 }
 
 struct Args {
-    std::string gguf, ple_gguf, mtp_dir, draft_vocab, mmproj_path;
+    std::string gguf, ple_gguf, pack_dir, mtp_dir, draft_vocab, mmproj_path;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     std::vector<std::pair<std::string, float>> lora_specs;   // --lora FILE[:SCALE] / --lora-scaled FILE SCALE (repeatable)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1, vision_max_tokens = 4096;
@@ -137,6 +137,7 @@ Args parse_args(int argc, char** argv) {
         if (k == "--serve") serve = true;
         else if (k == "--native" || k == "--model" || k == "-m") a.gguf = val();
         else if (k == "--ple-gguf") a.ple_gguf = val();
+        else if (k == "--pack") a.pack_dir = val();
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab" || k == "--mtp-draft-vocab") a.draft_vocab = val();
         else if (k == "--kv") {
@@ -1551,7 +1552,7 @@ int main(int argc, char** argv) {
 #endif
     bool vision_inproc = false;
     try {
-        m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf);
+        m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf, a.pack_dir);
         if (!a.lora_specs.empty()) {
             lora.emplace();
             std::string lerr;
