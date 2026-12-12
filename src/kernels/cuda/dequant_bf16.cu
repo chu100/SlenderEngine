@@ -5,6 +5,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
 
@@ -461,6 +462,32 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 
+// S05: 0-ULP bit-identical Q8S (in-place SoA [qs: int8[n_out, n_in] | d: half[n_out, nb]]) dequantizer.
+template <typename T>
+__global__ void dequant_q8s_kernel(const int8_t* __restrict__ qs, const uint16_t* __restrict__ d_plane,
+                                   int64_t row0, int64_t rows, int64_t groups_per_row, int64_t ld,
+                                   T* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups_per_row * 4) return;
+    const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
+    const int piece = (int) (i & 3);
+    const int64_t gr = row0 + r;
+    const float d = __half2float(__ushort_as_half(d_plane[gr * groups_per_row + gi]));
+    const int8_t* qp = qs + (gr * groups_per_row + gi) * 32 + 8 * piece;
+    __align__(16) T v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) put(v, k, (float) qp[k] * d);
+    T* dst = out + r * ld + gi * 32 + 8 * piece;
+    if (((uintptr_t) dst & 15u) == 0) {
+        uint4* o = (uint4*) dst;
+#pragma unroll
+        for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[k] = v[k];
+    }
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
@@ -495,6 +522,16 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
+    if (type == 8) {
+        Q8SoaView soa{};
+        if (native_q8_0_soa_lookup(blocks, soa) && soa.n_in == cols && row0 >= 0 && row0 + rows <= soa.n_out) {
+            dequant_q8s_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(
+                soa.qs, soa.d, row0, rows, gpr, ld, out);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "dequant q8s launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+    }
     if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
         dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);

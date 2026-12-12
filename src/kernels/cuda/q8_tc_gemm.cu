@@ -10,6 +10,7 @@
 // suffers heavy wave quantization; STRATA_Q8TC_SPLITK=0 disables) and 1..3-segment fused multi-weight launches.
 
 #include "strata/kernels/q8_tc_gemm.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -877,6 +878,7 @@ quantize_q8_act_f16_kernel(const uint16_t* __restrict__ x_f16, int8_t* __restric
 // ---------------------------------------------------------------------------------------------------------------
 struct GemmQ8Args {
     const uint8_t* w_q8[3];
+    const uint16_t* w_d[3];
     float* Y[3];
     int N[3];
     int ldy[3];
@@ -886,14 +888,16 @@ struct GemmQ8Args {
     int T, K, num_segs;
 };
 
-template <int S, int MT, int NR>
+template <int S, int MT, int NR, bool IsSoa = false>
 __device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad_st, const uint8_t* b_st,
                                             int shift, int warp_m, int warp_n, int group, int tig, int lane,
                                             int a_row, int a_col, float (&acc)[MT][NR][4]) {
     const int shfl_c0 = tig << 3;
     const int shfl_c1 = shfl_c0 + 4;
     constexpr bool kAligned = ((S & 1) == 1);
-    const uint8_t* b_row0 = b_st + (warp_n * (NR * 8) + group) * kBRowStride + shift + S * 34;
+    const uint8_t* b_row0 = IsSoa
+        ? (b_st + (warp_n * (NR * 8) + group) * kBRowStride)
+        : (b_st + (warp_n * (NR * 8) + group) * kBRowStride + shift + S * 34);
 
     uint32_t b0[NR], b1[NR];
     float bd0[NR], bd1[NR];
@@ -901,7 +905,11 @@ __device__ __forceinline__ void q8_sub_step(uint32_t aq_st_addr, const float* ad
     for (int r = 0; r < NR; ++r) {
         const uint8_t* bp = b_row0 + r * (8 * kBRowStride);
         float bd_self;
-        if constexpr (kAligned) {
+        if constexpr (IsSoa) {
+            bd_self = __half2float(*reinterpret_cast<const __half*>(bp + 128 + S * 2));
+            b0[r] = *reinterpret_cast<const uint32_t*>(bp + S * 32 + 4 * tig);
+            b1[r] = *reinterpret_cast<const uint32_t*>(bp + S * 32 + 16 + 4 * tig);
+        } else if constexpr (kAligned) {
             bd_self = __half2float(*reinterpret_cast<const __half*>(bp));
             b0[r] = load_u32_smem<true>(bp + 2 + 4 * tig);
             b1[r] = load_u32_smem<true>(bp + 18 + 4 * tig);
@@ -1004,7 +1012,7 @@ __device__ __forceinline__ void store_epilogue(float* y_ptr, int T, int seg_N, i
 //   SingleStage=true : 27 KiB static SMEM (1 B stage + 2 A stages), 3 CTAs/SM (12 warps/SM)
 //   SingleStage=false: 36 KiB static SMEM (2 B stages + 2 A stages), 2 CTAs/SM (8 warps/SM)
 // ---------------------------------------------------------------------------------------------------------------
-template <bool SingleStage, bool SplitK>
+template <bool SingleStage, bool SplitK, bool IsSoa = false>
 __global__ __launch_bounds__(kThreads, SingleStage ? 3 : 2)
 void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1035,6 +1043,7 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
         }
     }
     const uint8_t* w_ptr = (seg == 0) ? p.w_q8[0] : ((seg == 1) ? p.w_q8[1] : p.w_q8[2]);
+    const uint16_t* wd_ptr = (seg == 0) ? p.w_d[0] : ((seg == 1) ? p.w_d[1] : p.w_d[2]);
     float* y_ptr = (seg == 0) ? p.Y[0] : ((seg == 1) ? p.Y[1] : p.Y[2]);
     const int seg_N = (seg == 0) ? p.N[0] : ((seg == 1) ? p.N[1] : p.N[2]);
     const int seg_ldy = (seg == 0) ? p.ldy[0] : ((seg == 1) ? p.ldy[1] : p.ldy[2]);
@@ -1086,14 +1095,30 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
 
     auto load_b = [&](int bst, int kt) {
         uint8_t* b_st = SingleStage ? b_base : (b_base + bst * kBStage);
-        const int shift = (kt & 1) * 8;
+        if constexpr (IsSoa) {
+            const int k0 = kt * kBK;
 #pragma unroll
-        for (int i = tid; i < kBN * kBRowChunks; i += kThreads) {
-            const int r = i / kBRowChunks;
-            const int c = i - r * kBRowChunks;
-            const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
-            const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
-            cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            for (int i = 0; i < 4; ++i) {
+                const int q = tid + i * kThreads;
+                const int r = q >> 3, c16 = q & 7;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                cp_async16_cg(b_st + r * kBRowStride + c16 * 16, w_ptr + (size_t) gr * p.K + k0 + c16 * 16);
+            }
+            if (tid < kBN) {
+                const int gr = (n0 + tid < seg_N) ? (n0 + tid) : (seg_N - 1);
+                *reinterpret_cast<uint2*>(b_st + tid * kBRowStride + 128) =
+                    __ldg(reinterpret_cast<const uint2*>(wd_ptr + (size_t) gr * nb + kt * 4));
+            }
+        } else {
+            const int shift = (kt & 1) * 8;
+#pragma unroll
+            for (int i = tid; i < kBN * kBRowChunks; i += kThreads) {
+                const int r = i / kBRowChunks;
+                const int c = i - r * kBRowChunks;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
+                cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            }
         }
     };
 
@@ -1118,10 +1143,10 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
             const float* ad_st = ad_base + ast * (kBT * 4);
             const int shift = (kt & 1) * 8;
 
-            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<0, 4, 2, IsSoa>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<1, 4, 2, IsSoa>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<2, 4, 2, IsSoa>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<3, 4, 2, IsSoa>(aq_st_addr, ad_st, b_base, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
 
             if (has_next) __syncthreads();
         }
@@ -1147,10 +1172,10 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
             const uint8_t* b_st = b_base + st * kBStage;
             const int shift = (kt & 1) * 8;
 
-            q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-            q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<0, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<1, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<2, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+            q8_sub_step<3, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
 
             if (has_next) __syncthreads();
         }
@@ -1165,6 +1190,7 @@ void q8_0_gemm_tc_kernel(const GemmQ8Args p) {
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel 3: Large-tile Q8_0 128x128x128 (8 warps = 2M x 4N, MT=4 NR=4, 72 KiB dynamic SMEM, 0 stack/spills)
 // ---------------------------------------------------------------------------------------------------------------
+template <bool IsSoa = false>
 __global__ __launch_bounds__(kThreads128, 1)
 void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1195,6 +1221,7 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
         }
     }
     const uint8_t* w_ptr = (seg == 0) ? p.w_q8[0] : ((seg == 1) ? p.w_q8[1] : p.w_q8[2]);
+    const uint16_t* wd_ptr = (seg == 0) ? p.w_d[0] : ((seg == 1) ? p.w_d[1] : p.w_d[2]);
     float* y_ptr = (seg == 0) ? p.Y[0] : ((seg == 1) ? p.Y[1] : p.Y[2]);
     const int seg_N = (seg == 0) ? p.N[0] : ((seg == 1) ? p.N[1] : p.N[2]);
     const int seg_ldy = (seg == 0) ? p.ldy[0] : ((seg == 1) ? p.ldy[1] : p.ldy[2]);
@@ -1230,14 +1257,30 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
             const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
             cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
         }
-        const int shift = (kt & 1) * 8;
+        if constexpr (IsSoa) {
+            const uint16_t* wd_ptr = (seg == 0) ? p.w_d[0] : ((seg == 1) ? p.w_d[1] : p.w_d[2]);
 #pragma unroll
-        for (int i = tid; i < kBN128 * kBRowChunks; i += kThreads128) {
-            const int r = i / kBRowChunks;
-            const int c = i - r * kBRowChunks;
-            const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
-            const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
-            cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            for (int i = 0; i < 4; ++i) {
+                const int q = tid + i * kThreads128;
+                const int r = q >> 3, c16 = q & 7;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                cp_async16_cg(b_st + r * kBRowStride + c16 * 16, w_ptr + (size_t) gr * p.K + k0 + c16 * 16);
+            }
+            if (tid < kBN128) {
+                const int gr = (n0 + tid < seg_N) ? (n0 + tid) : (seg_N - 1);
+                *reinterpret_cast<uint2*>(b_st + tid * kBRowStride + 128) =
+                    __ldg(reinterpret_cast<const uint2*>(wd_ptr + (size_t) gr * nb + kt * 4));
+            }
+        } else {
+            const int shift = (kt & 1) * 8;
+#pragma unroll
+            for (int i = tid; i < kBN128 * kBRowChunks; i += kThreads128) {
+                const int r = i / kBRowChunks;
+                const int c = i - r * kBRowChunks;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
+                cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            }
         }
         cp_commit();
     };
@@ -1256,10 +1299,10 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
         const uint8_t* b_st = b_base + st * kBStage128;
         const int shift = (kt & 1) * 8;
 
-        q8_sub_step<0, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<1, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<2, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<3, 4, 4>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<0, 4, 4, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<1, 4, 4, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<2, 4, 4, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<3, 4, 4, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
     }
 
     store_epilogue<4, 4, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
@@ -1272,6 +1315,7 @@ void q8_0_gemm_128x128_kernel(const GemmQ8Args p) {
 // Kernel 3B: Medium-N Q8_0 128x64x128 (8 warps = 2M x 4N, MT=4 NR=2, <=128 regs, 54 KiB dynamic SMEM, full A+B DB)
 // Targets 256 <= total_n < 2048 (hc_down N=256, shared GU N=1024, qsa k/v N=512..1024), eliminating 64x64 SingleStage!
 // ---------------------------------------------------------------------------------------------------------------
+template <bool IsSoa = false>
 __global__ __launch_bounds__(kThreads128, 1)
 void q8_0_gemm_128x64_kernel(const GemmQ8Args p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1302,6 +1346,7 @@ void q8_0_gemm_128x64_kernel(const GemmQ8Args p) {
         }
     }
     const uint8_t* w_ptr = (seg == 0) ? p.w_q8[0] : ((seg == 1) ? p.w_q8[1] : p.w_q8[2]);
+    const uint16_t* wd_ptr = (seg == 0) ? p.w_d[0] : ((seg == 1) ? p.w_d[1] : p.w_d[2]);
     float* y_ptr = (seg == 0) ? p.Y[0] : ((seg == 1) ? p.Y[1] : p.Y[2]);
     const int seg_N = (seg == 0) ? p.N[0] : ((seg == 1) ? p.N[1] : p.N[2]);
     const int seg_ldy = (seg == 0) ? p.ldy[0] : ((seg == 1) ? p.ldy[1] : p.ldy[2]);
@@ -1337,14 +1382,30 @@ void q8_0_gemm_128x64_kernel(const GemmQ8Args p) {
             const int tr = (t0 + tid < p.T) ? (t0 + tid) : (p.T - 1);
             cp_async16_cg(ad_st + tid * 4, p.act_d + (size_t) tr * nb + kt * 4);
         }
-        const int shift = (kt & 1) * 8;
+        if constexpr (IsSoa) {
+            const uint16_t* wd_ptr = (seg == 0) ? p.w_d[0] : ((seg == 1) ? p.w_d[1] : p.w_d[2]);
 #pragma unroll
-        for (int i = tid; i < kBN * kBRowChunks; i += kThreads128) {
-            const int r = i / kBRowChunks;
-            const int c = i - r * kBRowChunks;
-            const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
-            const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
-            cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            for (int i = 0; i < 2; ++i) {
+                const int q = tid + i * kThreads128;
+                const int r = q >> 3, c16 = q & 7;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                cp_async16_cg(b_st + r * kBRowStride + c16 * 16, w_ptr + (size_t) gr * p.K + k0 + c16 * 16);
+            }
+            if (tid < kBN) {
+                const int gr = (n0 + tid < seg_N) ? (n0 + tid) : (seg_N - 1);
+                *reinterpret_cast<uint2*>(b_st + tid * kBRowStride + 128) =
+                    __ldg(reinterpret_cast<const uint2*>(wd_ptr + (size_t) gr * nb + kt * 4));
+            }
+        } else {
+            const int shift = (kt & 1) * 8;
+#pragma unroll
+            for (int i = tid; i < kBN * kBRowChunks; i += kThreads128) {
+                const int r = i / kBRowChunks;
+                const int c = i - r * kBRowChunks;
+                const int gr = (n0 + r < seg_N) ? (n0 + r) : (seg_N - 1);
+                const uint8_t* src = w_ptr + (size_t) gr * row_bytes + (size_t) kt * kBRowBytes - shift + c * 16;
+                cp_async16_cg(b_st + r * kBRowStride + c * 16, src);
+            }
         }
         cp_commit();
     };
@@ -1363,10 +1424,10 @@ void q8_0_gemm_128x64_kernel(const GemmQ8Args p) {
         const uint8_t* b_st = b_base + st * kBStage;
         const int shift = (kt & 1) * 8;
 
-        q8_sub_step<0, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<1, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<2, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
-        q8_sub_step<3, 4, 2>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<0, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<1, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<2, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
+        q8_sub_step<3, 4, 2, IsSoa>(aq_st_addr, ad_st, b_st, shift, warp_m, warp_n, group, tig, lane, a_row, a_col, acc);
     }
 
     store_epilogue<4, 2, false>(y_ptr, p.T, seg_N, seg_ldy, t0, n0, warp_m, warp_n, group, tig, acc);
@@ -2525,10 +2586,14 @@ void configure_q8_64x64_current(int dev) {
     if (g_cfg64_q8[dev].load(std::memory_order_acquire) != 0) return;
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_cfg64_q8[dev].load(std::memory_order_relaxed) != 0) return;
-    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<true, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_tc_kernel<false, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaGetLastError();
     g_cfg64_q8[dev].store(1, std::memory_order_release);
 }
@@ -2540,10 +2605,14 @@ bool configure_q8_128x128_current(int dev) {
     st = g_cfg128_q8[dev].load(std::memory_order_relaxed);
     if (st != 0) return st == 2;
     cudaFuncAttributes attr{};
-    (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x128_kernel) == cudaSuccess &&
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x128_kernel<false>) == cudaSuccess &&
                     attr.ptxVersion >= 80 &&
-                    cudaFuncSetAttribute(q8_0_gemm_128x128_kernel,
+                    cudaFuncSetAttribute(q8_0_gemm_128x128_kernel<false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         kQ8Smem128) == cudaSuccess &&
+                    cudaFuncSetAttribute(q8_0_gemm_128x128_kernel<true>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          kQ8Smem128) == cudaSuccess;
     if (!ok) (void) cudaGetLastError();
@@ -2558,10 +2627,14 @@ bool configure_q8_128x64_current(int dev) {
     st = g_cfg128x64_q8[dev].load(std::memory_order_relaxed);
     if (st != 0) return st == 2;
     cudaFuncAttributes attr{};
-    (void) cudaFuncSetAttribute(q8_0_gemm_128x64_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x64_kernel) == cudaSuccess &&
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x64_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(q8_0_gemm_128x64_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    const bool ok = cudaFuncGetAttributes(&attr, q8_0_gemm_128x64_kernel<false>) == cudaSuccess &&
                     attr.ptxVersion >= 80 &&
-                    cudaFuncSetAttribute(q8_0_gemm_128x64_kernel,
+                    cudaFuncSetAttribute(q8_0_gemm_128x64_kernel<false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         kQ8Smem128x64) == cudaSuccess &&
+                    cudaFuncSetAttribute(q8_0_gemm_128x64_kernel<true>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          kQ8Smem128x64) == cudaSuccess;
     if (!ok) (void) cudaGetLastError();
@@ -2623,6 +2696,7 @@ void configure_kq_64x64_current(int dev) {
     g_cfg64_kq[idx][dev].store(1, std::memory_order_release);
 }
 
+template <bool IsSoa>
 inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
     int dev = -1;
     const bool have_dev = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
@@ -2636,8 +2710,8 @@ inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
         }
         const int t_tiles = (p.T + kBT128 - 1) / kBT128;
         if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
-            q8_0_gemm_128x128_kernel<<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128,
-                                       (cudaStream_t) stream>>>(p);
+            q8_0_gemm_128x128_kernel<IsSoa><<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128,
+                                              (cudaStream_t) stream>>>(p);
             return;
         }
     }
@@ -2650,8 +2724,8 @@ inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
         }
         const int t_tiles = (p.T + kBT128 - 1) / kBT128;
         if (num_sms <= 0 || acc_nt * t_tiles * 4 >= num_sms * 3) {
-            q8_0_gemm_128x64_kernel<<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128x64,
-                                      (cudaStream_t) stream>>>(p);
+            q8_0_gemm_128x64_kernel<IsSoa><<<(unsigned) (acc_nt * t_tiles), kThreads128, kQ8Smem128x64,
+                                             (cudaStream_t) stream>>>(p);
             return;
         }
     }
@@ -2671,11 +2745,11 @@ inline void launch_q8_args(GemmQ8Args& p, int total_n, void* stream) {
     if (sk > 1) {
         zero_output_segs(p.Y, p.N, p.ldy, p.num_segs, p.T, stream);
         const dim3 grid((unsigned) base_ctas, (unsigned) sk);
-        if (ss) q8_0_gemm_tc_kernel<true, true><<<grid, kThreads, 0, (cudaStream_t) stream>>>(p);
-        else q8_0_gemm_tc_kernel<false, true><<<grid, kThreads, 0, (cudaStream_t) stream>>>(p);
+        if (ss) q8_0_gemm_tc_kernel<true, true, IsSoa><<<grid, kThreads, 0, (cudaStream_t) stream>>>(p);
+        else q8_0_gemm_tc_kernel<false, true, IsSoa><<<grid, kThreads, 0, (cudaStream_t) stream>>>(p);
     } else {
-        if (ss) q8_0_gemm_tc_kernel<true, false><<<(unsigned) base_ctas, kThreads, 0, (cudaStream_t) stream>>>(p);
-        else q8_0_gemm_tc_kernel<false, false><<<(unsigned) base_ctas, kThreads, 0, (cudaStream_t) stream>>>(p);
+        if (ss) q8_0_gemm_tc_kernel<true, false, IsSoa><<<(unsigned) base_ctas, kThreads, 0, (cudaStream_t) stream>>>(p);
+        else q8_0_gemm_tc_kernel<false, false, IsSoa><<<(unsigned) base_ctas, kThreads, 0, (cudaStream_t) stream>>>(p);
     }
 }
 
@@ -2837,9 +2911,20 @@ void gemm_q8_0_multi(const MultiSeg* segs, int num_segs, const void* act_buf, in
     p.K = K;
     int valid = 0;
     int total_n = 0;
+    int soa_count = 0;
     for (int s = 0; s < num_segs; ++s) {
         if (segs[s].N <= 0) continue;
-        p.w_q8[valid] = static_cast<const uint8_t*>(segs[s].W);
+        strata::kernels::Q8SoaView sv{};
+        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(segs[s].W, sv) &&
+                            sv.n_in == K && sv.n_out == segs[s].N;
+        if (is_soa) {
+            p.w_q8[valid] = reinterpret_cast<const uint8_t*>(sv.qs);
+            p.w_d[valid] = sv.d;
+            ++soa_count;
+        } else {
+            p.w_q8[valid] = static_cast<const uint8_t*>(segs[s].W);
+            p.w_d[valid] = nullptr;
+        }
         p.Y[valid] = segs[s].Y;
         p.N[valid] = segs[s].N;
         p.ldy[valid] = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
@@ -2847,8 +2932,15 @@ void gemm_q8_0_multi(const MultiSeg* segs, int num_segs, const void* act_buf, in
         ++valid;
     }
     if (valid == 0) return;
+    if (soa_count > 0 && soa_count < valid) {
+        for (int s = 0; s < num_segs; ++s) {
+            if (segs[s].N > 0) gemm_q8_0(segs[s].W, act_buf, segs[s].Y, T, segs[s].N, K, segs[s].ldy, stream);
+        }
+        return;
+    }
     p.num_segs = valid;
-    launch_q8_args(p, total_n, stream);
+    if (soa_count == valid) launch_q8_args<true>(p, total_n, stream);
+    else launch_q8_args<false>(p, total_n, stream);
 }
 
 void gemm_kq(int ggml_type, const void* W_kq, const void* act_buf, float* Y, int T, int N, int K, int ldy,

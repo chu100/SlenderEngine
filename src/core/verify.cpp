@@ -4120,6 +4120,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
+                if (!kv_fused && !prof_on_ && wk->native_type == 8 && wv->native_type == 8 && n <= 16) {
+                    if (!side_proj && !qbr && wq->native_type == 8) {
+                        const strata::kernels::Q8SegDesc segs[3] = {
+                            {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        if (strata::kernels::native_mmvq_q8s_segs(segs, 3, xq_, (int) N, n, cs)) {
+                            kv_fused = true;
+                            q_proj_done = true;
+                        }
+                    } else {
+                        const strata::kernels::Q8SegDesc segs[2] = {
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        kv_fused = strata::kernels::native_mmvq_q8s_segs(segs, 2, xq_, (int) N, n, cs);
+                    }
+                }
                 if (!kv_fused && !prof_on_ && n == 1 && wk->native_type == wv->native_type) {
                     kv_fused = strata::kernels::native_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_,
                                                                  kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,

@@ -13,6 +13,7 @@
 //     Q6_K LM heads (248,320 rows) and dense projections.
 //   - K-quants & IQ4: high-occupancy 8-warp K-split INT8 TC decode kernel.
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -1525,6 +1526,10 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
+    if (ggml_type == kTypeQ8_0) {
+        Q8SoaView soa{};
+        if (native_q8_0_soa_lookup(weights, soa)) return false;
+    }
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
@@ -1646,6 +1651,8 @@ bool dense_i8_tc_q8_multi(const DenseQ8Seg* segs, int n_segs, const void* x_q8_1
     for (int i = 0; i < n_segs; ++i) {
         if (segs[i].weights == nullptr || segs[i].y == nullptr || segs[i].n_out <= 0) return false;
         if (((uintptr_t) segs[i].weights & 15u) != 0) return false;
+        Q8SoaView soa{};
+        if (native_q8_0_soa_lookup(segs[i].weights, soa)) return false;
     }
     DenseQ8MultiArgs args{};
     args.n_segs = n_segs;
