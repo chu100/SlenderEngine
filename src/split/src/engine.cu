@@ -891,13 +891,23 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const int card_numa = strata::platform::gpu_numa_node(c);
         b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT), card_numa);
         b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT), card_numa);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        b->ring.f32 = (peer_on && (peer_parts & 1) && env_raw("FNX_RING_F32") == nullptr) ? true : ring_f32();
+#else
         b->ring.f32 = ring_f32();
+#endif
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
         const size_t rtr_bytes = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
-            b->ring.pk = try_pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+            constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 12u) * 32u * sizeof(unsigned);
+#else
+            constexpr size_t pk_bytes = pk_base_bytes;
+#endif
+            b->ring.pk = try_pxalloc(pk_bytes);
             if (!b->ring.pk) peer_alloc_ok = false;
         }
         if (rtr_bytes > 0) {
@@ -932,6 +942,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->ring.pk = nullptr;
             const size_t rtr_b = (!m.cards[c].L.empty() && m.cards[c].L[0].router_nr > 0) ? rtr_mailbox_bytes() : 0;
             if (rtr_b > 0) cb_[c]->ring.rtr_pk = hxalloc<uint8_t>(rtr_b);
+            cb_[c]->ring.f32 = ring_f32();
             if (peer_parts & 2) cb_[c]->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
         }
     }
@@ -949,38 +960,59 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->ring.peer_in[d] = cb_[d]->ring.in;
             cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
         }
-        // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
-        // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
-        const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
-        cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         bool all_pk = peer_on;
         for (int d = 0; d < NCARD; ++d) {
             cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
             cb_[c]->ring.peer_rtr_pk[d] = cb_[d]->ring.rtr_pk;
             if (!cb_[d]->ring.pk) all_pk = false;
         }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        const bool cuda_peer_f32 = all_pk && cb_[c]->ring.f32;
+#else
+        const bool cuda_peer_f32 = false;
+#endif
+        // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
+        // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
+        const bool onehop_req = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0;
+        const bool onehop = onehop_req && (!cb_[c]->ring.f32 || cuda_peer_f32);
+        const bool att_onehop = onehop_req && (!cb_[c]->ring.f32 || (peer_on && (peer_parts & 2) != 0));
+        cb_[c]->ring.onehop = onehop;
+        cb_[c]->att_ring.onehop = att_onehop;
         cb_[c]->ring.peer = onehop && all_pk;
-        cb_[c]->att_ring.peer = onehop && peer_on && (peer_parts & 2) != 0;
+        cb_[c]->att_ring.peer = att_onehop && peer_on && (peer_parts & 2) != 0;
     }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (cb_[0]->ring.peer) {
+        std::fprintf(stderr, "slenderengine: CUDA PLX P2P ring: %s (single-fence XOR, 1-CTA T<=2)\n",
+                     cb_[0]->ring.f32 ? "exact-FP32 lossless" : "FP16-wire 0-ULP");
+    }
+#endif
 #if FNX_NCARD == 4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-    if (is_2x2_pix_ && cb_[0]->ring.peer) {
-        // Default 0 (flat 1-barrier all-to-all): empirically wins end-to-end tg on BOTH 50K & 150K
-        // with zero intermediate FP16 pair rounding (Mode 1 saves -0.24 ms/round raw verify at T=7
-        // but loses speculative acceptance from intermediate FP16 rounding; Mode 1/2 remain opt-in).
-        int hmode = 0;
+    if (cb_[0]->ring.peer) {
+        // Exact-FP32 default (-1 = auto): 1-shot XOR exact-FP32 for T<3, 3-phase exact-FP32 RS/Exch/AG for T>=3 (0 FP16 rounding).
+        // FP16-wire default (0): flat 1-barrier XOR all-to-all (zero intermediate FP16 pair double-rounding; Mode 1/2 opt-in).
+        int hmode = cb_[0]->ring.f32 ? -1 : 0;
         if (const char* hm = env_raw("FNX_TP4_HIER_AR"); hm != nullptr && hm[0] != '\0' && std::strcmp(hm, "auto") != 0) {
             const long long v = env_int("FNX_TP4_HIER_AR", 0);
             if (v < 0 || v > 2) throw std::runtime_error("SLENDER_TP4_HIER_AR: want 0, 1, 2 or auto, got " + std::string(hm));
             hmode = (int) v;
         }
         for (int c = 0; c < NCARD; ++c) {
-            cb_[c]->ring.pix_peer = pix_peer_[c];
-            cb_[c]->ring.pxb_peer = pxb_peer_[c];
+            cb_[c]->ring.pix_peer = is_2x2_pix_ ? pix_peer_[c] : (c ^ 1);
+            cb_[c]->ring.pxb_peer = is_2x2_pix_ ? pxb_peer_[c] : (c ^ 2);
             cb_[c]->ring.hier_mode = hmode;
         }
-        std::fprintf(stderr, "slenderengine: 2x2 PIX topology detected (pairs (%d,%d) and (%d,%d)): TP4_HIER_AR=%d (%s)\n",
-                     0, pix_peer_[0], pxb_peer_[0], pix_peer_[pxb_peer_[0]], hmode,
-                     hmode == 0 ? "flat all-to-all" : (hmode == 1 ? "2-phase PIX-first -50% PXB" : "3-phase PIX-RS/PXB-exch/PIX-AG -75% PXB"));
+        const int p0 = cb_[0]->ring.pix_peer;
+        const int q0 = cb_[0]->ring.pxb_peer;
+        const int q1 = cb_[q0]->ring.pix_peer;
+        std::fprintf(stderr, "slenderengine: TP4 %s topology (pairs (%d,%d) and (%d,%d)): TP4_HIER_AR=%s (%s)\n",
+                     is_2x2_pix_ ? "2x2 PIX" : "4x4 PLX crossbar", 0, p0, q0, q1,
+                     hmode < 0 ? "auto" : std::to_string(hmode).c_str(),
+                     hmode < 0 ? "exact-FP32 flat T<3 / 3-phase RS-Exch-AG T>=3"
+                               : (hmode == 0 ? "flat XOR all-to-all"
+                                             : (hmode == 1 ? "2-phase PIX-first -50% PXB"
+                                                           : (cb_[0]->ring.f32 ? "3-phase exact-FP32 RS/Exch/AG"
+                                                                               : "3-phase FP16 PIX-RS/PXB-exch/PIX-AG"))));
     }
 #endif
 #if FNX_NCARD == 3 && !FNX_HIP
@@ -1016,7 +1048,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
     }
 #endif
-    if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
+    if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32 && !cb_[0]->ring.peer)
         std::fprintf(stderr, "slenderengine: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
     {
@@ -1263,7 +1295,15 @@ void Engine::clear_rings() {
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
-        if (b.ring.pk) ck(cudaMemset(b.ring.pk, 0, (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long)), "ring clear");
+        if (b.ring.pk) {
+            constexpr size_t pk_base_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            constexpr size_t pk_bytes = pk_base_bytes + ((size_t) 2 * NCARD * MAXT + 12u) * 32u * sizeof(unsigned);
+#else
+            constexpr size_t pk_bytes = pk_base_bytes;
+#endif
+            ck(cudaMemset(b.ring.pk, 0, pk_bytes), "ring clear");
+        }
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }

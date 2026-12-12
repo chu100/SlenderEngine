@@ -848,6 +848,33 @@ __device__ __forceinline__ unsigned peer_ld_acquire_u32(const unsigned* p) {
     return *(const volatile unsigned*) p;
 #endif
 }
+__device__ __forceinline__ void peer_fence_acq_rel_sys() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+#else
+    __threadfence_system();
+#endif
+}
+__device__ __forceinline__ void peer_st_relaxed_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ unsigned peer_ld_relaxed_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile unsigned*) p;
+#endif
+}
+__device__ __forceinline__ int peer_step_dst(int g, int s) {
+    if constexpr ((NCARD & (NCARD - 1)) == 0) return g ^ s;
+    else return (g + s) % NCARD;
+}
 __device__ __forceinline__ unsigned local_atomic_add_acq_rel_gpu(unsigned* p, unsigned v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned old;
@@ -1459,83 +1486,105 @@ __device__ __forceinline__ void ring_x8(const float* x, const RingMoe& m, int T,
     b.w = fmaf(sw, s1.w, b.w);
 }
 
-// One-hop all-reduce v2 (CUDA PLX P2P): vectorized uint4 (8x FP16 = 16 B) bulk push into first half of Ring::pk
-// + single per-row block __threadfence_system() + st.release.sys doorbell + ld.acquire.sys with __nanosleep(32).
-// Cuts wire traffic 2x (eliminates 32-bit per-pair tags), removes per-element system fences, and stays 0-ULP bit-exact.
-__global__ void __launch_bounds__(256)
-k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
-    const int g = r.card;
-    const int t = blockIdx.x;
-    if (t >= T) return;
-    const int tid = threadIdx.x;
-    const int set = (int) (tag & 1u);
-    static_assert(N % 8 == 0, "N must be a multiple of 8 for uint4 FP16 P2P push");
-    constexpr int NVEC = N / 8;  // 256 for Qwen4 N=2048 (1 iter!), 320 for Flash-Next N=2560 (2 iters)
-    constexpr int NITERS = (NVEC + 255) / 256;
-    static_assert(NITERS <= 2, "NVEC must fit 2 iterations of 256 threads");
-    constexpr size_t slot_v = (size_t) MAXT * NVEC;
-    constexpr size_t set_v = (size_t) NCARD * slot_v;
-    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
-    constexpr size_t flag_stride_u32 = 32u;  // 128-byte cacheline per flag
-    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-    static_assert(payload_bytes + flag_bytes <= alloc_bytes, "k_ring_a2a_push_v2 fits inside Ring::pk");
-
-    auto flag_ptr = [&](void* base, int src) -> unsigned* {
-        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
-               + (((size_t) set * NCARD + src) * MAXT + t) * flag_stride_u32;
-    };
-
-    // 1. Pack 8 floats -> 4 half2 -> 1 uint4 per thread (via float4 ring_x8) and push to every peer card's device memory.
-    uint4 my_v[NITERS];
+// Vectorized float4 (4 contiguous floats, 16-byte aligned at i = 4*v) local addend for exact-FP32 P2P:
+// 0-ULP bit-exact with 4 calls to ring_x (identical fmaf order k=0..TOPK-1 + shared gate).
+__device__ __forceinline__ float4 ring_x4(const float* x, const RingMoe& m, int T, int t, int i) {
+    if (!m.part) return *reinterpret_cast<const float4*>(x + (size_t) t * N + i);
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    const float* topw_t = m.topw + t * TOPK;
+    const float* part_t = m.part + (size_t) t * TOPK * N + i;
 #pragma unroll
-    for (int iter = 0; iter < NITERS; ++iter) {
-        const int v = tid + iter * 256;
-        if (v < NVEC) {
-            float4 a, b;
-            ring_x8(x, m, T, t, v * 8, a, b);
-            if (!(fabsf(a.x) <= RING_MAX && fabsf(a.y) <= RING_MAX &&
-                  fabsf(a.z) <= RING_MAX && fabsf(a.w) <= RING_MAX &&
-                  fabsf(b.x) <= RING_MAX && fabsf(b.y) <= RING_MAX &&
-                  fabsf(b.z) <= RING_MAX && fabsf(b.w) <= RING_MAX)) {
-                atomicOr(r.err, 2u);
-            }
-            const __half2 h0 = __floats2half2_rn(a.x, a.y);
-            const __half2 h1 = __floats2half2_rn(a.z, a.w);
-            const __half2 h2 = __floats2half2_rn(b.x, b.y);
-            const __half2 h3 = __floats2half2_rn(b.z, b.w);
-            uint4 pack;
-            pack.x = *reinterpret_cast<const unsigned*>(&h0);
-            pack.y = *reinterpret_cast<const unsigned*>(&h1);
-            pack.z = *reinterpret_cast<const unsigned*>(&h2);
-            pack.w = *reinterpret_cast<const unsigned*>(&h3);
-            my_v[iter] = pack;
-            const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) t * NVEC + v;
+    for (int k = 0; k < TOPK; ++k) {
+        const float w = topw_t[k];
+        const float4 p0 = *reinterpret_cast<const float4*>(part_t + (size_t) k * N);
+        a.x = fmaf(w, p0.x, a.x);
+        a.y = fmaf(w, p0.y, a.y);
+        a.z = fmaf(w, p0.z, a.z);
+        a.w = fmaf(w, p0.w, a.w);
+    }
+    const float sw = sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]);
+    const float4 s0 = *reinterpret_cast<const float4*>(m.part + ((size_t) T * TOPK + t) * N + i);
+    a.x = fmaf(sw, s0.x, a.x);
+    a.y = fmaf(sw, s0.y, a.y);
+    a.z = fmaf(sw, s0.z, a.z);
+    a.w = fmaf(sw, s0.w, a.w);
+    return a;
+}
+
+__device__ __forceinline__ uint4 f4_to_u4(float4 f) {
+    return make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w));
+}
+__device__ __forceinline__ float4 u4_to_f4(uint4 u) {
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+__device__ __forceinline__ uint4 pack_f32x8_to_u4(float2 s0, float2 s1, float2 s2, float2 s3, unsigned* err) {
+    if (!(fabsf(s0.x) <= RING_MAX && fabsf(s0.y) <= RING_MAX &&
+          fabsf(s1.x) <= RING_MAX && fabsf(s1.y) <= RING_MAX &&
+          fabsf(s2.x) <= RING_MAX && fabsf(s2.y) <= RING_MAX &&
+          fabsf(s3.x) <= RING_MAX && fabsf(s3.y) <= RING_MAX)) {
+        atomicOr(err, 2u);
+    }
+    const __half2 h0 = __floats2half2_rn(s0.x, s0.y);
+    const __half2 h1 = __floats2half2_rn(s1.x, s1.y);
+    const __half2 h2 = __floats2half2_rn(s2.x, s2.y);
+    const __half2 h3 = __floats2half2_rn(s3.x, s3.y);
+    uint4 out;
+    out.x = *reinterpret_cast<const unsigned*>(&h0);
+    out.y = *reinterpret_cast<const unsigned*>(&h1);
+    out.z = *reinterpret_cast<const unsigned*>(&h2);
+    out.w = *reinterpret_cast<const unsigned*>(&h3);
+    return out;
+}
+
+// Unified Ring::pk layout for CUDA PLX P2P (matches engine.cu allocation & clear_rings):
+//   [0, RING_PK_BASE_BYTES): 2 sets x NCARD slots x MAXT x N x 4 B (full exact-FP32 payload capacity)
+//   [RING_PK_BASE_BYTES, +RING_PK_FLAG_BYTES): 2 sets x NCARD x MAXT x 128 B cacheline-isolated doorbells
+//   [+RING_PK_FLAG_BYTES, +RING_PK_SYNC_BYTES): 2 sets x 3 phases x (local_done, local_go) x 128 B
+constexpr size_t RING_PK_BASE_BYTES = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+constexpr size_t RING_PK_FLAG_STRIDE_U32 = 32u;  // 128-byte cacheline per flag/counter
+constexpr size_t RING_PK_FLAG_BYTES = (size_t) 2 * NCARD * MAXT * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+constexpr size_t RING_PK_SYNC_BYTES = (size_t) 2 * 3 * 2 * RING_PK_FLAG_STRIDE_U32 * sizeof(unsigned);
+
+// Emit peer doorbells with minimal fences:
+//   - NCARD == 2 (1 peer): single st.release.sys (1 fence, ZERO CCTL.IVALL on send!).
+//   - NCARD > 2  (3+ peers): ONE fence.acq_rel.sys followed by (NCARD-1) parallel st.relaxed.sys in XOR order.
+template <typename FlagPtrFn>
+__device__ __forceinline__ void peer_emit_doorbells(const Ring& r, int g, unsigned tag, FlagPtrFn flag_ptr) {
+    if constexpr (NCARD == 2) {
+        const int d = g ^ 1;
+        peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
+    } else {
+        peer_fence_acq_rel_sys();
 #pragma unroll
-            for (int d = 0; d < NCARD; ++d) {
-                if (d != g) {
-                    uint4* dst = reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v;
-                    peer_st_v4_u32(dst, pack);
-                }
-            }
+        for (int s = 1; s < NCARD; ++s) {
+            const int d = peer_step_dst(g, s);
+            peer_st_relaxed_u32(flag_ptr(r.peer_pk[d], g), tag);
         }
     }
+}
 
-    // 2. Single block fence + release doorbell per peer, then round-robin hot-spin bitmask wait on all peers' doorbells.
+// Single-CTA all-peers barrier (PTX 8.x sound):
+//   bar.sync -> peer_emit_doorbells (1 fence total!) -> hot-spin ld.acquire.sys bitmask wait -> bar.sync.
+// Zero local_done/local_go global atomics, 1 system fence total.
+__device__ __forceinline__ void peer_a2a_barrier_1b(const Ring& r, int set, unsigned tag, int hotspin) {
+    const int g = r.card;
+    auto flag_ptr = [&](void* base, int src) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
+    };
     __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-#pragma unroll
-        for (int d = 0; d < NCARD; ++d) {
-            if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
-        }
+    if (threadIdx.x == 0) {
+        peer_emit_doorbells(r, g, tag, flag_ptr);
         const long long t0 = clock64();
         unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
         int spin = 0;
         while (pending) {
 #pragma unroll
-            for (int src = 0; src < NCARD; ++src) {
+            for (int s = 1; s < NCARD; ++s) {
+                const int src = peer_step_dst(g, s);
                 if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
                     pending &= ~(1u << src);
                 }
@@ -1551,117 +1600,35 @@ k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
         }
     }
     __syncthreads();
-    if (*(const volatile unsigned*) r.err & 1u) return;
-
-    // 3. Reduce local mailbox in exact card order 0..NCARD-1 in FP32 and write 2x float4 back to x.
-    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
-#pragma unroll
-    for (int iter = 0; iter < NITERS; ++iter) {
-        const int v = tid + iter * 256;
-        if (v < NVEC) {
-            float2 s0 = make_float2(0.f, 0.f), s1 = make_float2(0.f, 0.f);
-            float2 s2 = make_float2(0.f, 0.f), s3 = make_float2(0.f, 0.f);
-#pragma unroll
-            for (int src = 0; src < NCARD; ++src) {
-                const uint4 pk = (src == g) ? my_v[iter]
-                                            : peer_ld_v4_u32(mine_set + (size_t) src * slot_v + (size_t) t * NVEC + v);
-                const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
-                const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
-                const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
-                const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
-                if (src == 0) { s0 = w0; s1 = w1; s2 = w2; s3 = w3; }
-                else { s0 = add2(s0, w0); s1 = add2(s1, w1); s2 = add2(s2, w2); s3 = add2(s3, w3); }
-            }
-            float* dst = x + (size_t) t * N + (size_t) v * 8;
-            *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
-            *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
-        }
-    }
 }
 
-// Multi-CTA, single-doorbell all-reduce v2 for T <= 8 (CUDA PLX P2P):
-// Spreads float4 ring_x8 combine, P2P uint4 stores, and deterministic FP32 reduce across 4..10 SMs
-// with nblk * nth >= T * NVEC (1 uint4 per thread -> scalar my_v, 0 local-memory spills) while
-// keeping ONE peer doorbell per peer via a local intra-GPU arrival counter + release tag in Ring::pk.
-// 0-ULP bit-exact with k_ring_a2a_push_v2 and k_ring_a2a_push_v2_1b.
-__global__ void __launch_bounds__(256)
-k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+// Multi-CTA single-doorbell all-peers barrier (PTX 8.x mixed-scope transitivity sound):
+//   Non-last CTAs synchronize with leader via atom.acq_rel.gpu (no per-CTA system fence).
+//   Single leader CTA calls peer_emit_doorbells (1 fence total!), polls all peers via ld.acquire.sys,
+//   and releases local_go via st.release.gpu.
+__device__ __forceinline__ void peer_a2a_barrier_mc(const Ring& r, int set, unsigned tag, int hotspin) {
     const int g = r.card;
-    const int tid = threadIdx.x;
-    const int e = blockIdx.x * blockDim.x + tid;
-    const int set = (int) (tag & 1u);
-    static_assert(N % 8 == 0, "N must be a multiple of 8 for uint4 FP16 P2P push");
-    constexpr int NVEC = N / 8;  // 256 for Qwen4 N=2048, 320 for Flash-Next N=2560
-    constexpr size_t slot_v = (size_t) MAXT * NVEC;
-    constexpr size_t set_v = (size_t) NCARD * slot_v;
-    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
-    constexpr size_t flag_stride_u32 = 32u;  // 128-byte cacheline per flag
-    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t sync_bytes = (size_t) 4 * flag_stride_u32 * sizeof(unsigned);  // 2 sets x (local_done, local_go)
-    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-    static_assert(payload_bytes + flag_bytes + sync_bytes <= alloc_bytes, "k_ring_a2a_push_v2_mc fits inside Ring::pk");
-
     auto flag_ptr = [&](void* base, int src) -> unsigned* {
-        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
-               + (((size_t) set * NCARD + src) * MAXT) * flag_stride_u32;
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) src) * MAXT) * RING_PK_FLAG_STRIDE_U32;
     };
-    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + payload_bytes + flag_bytes);
-    unsigned* local_done = sync_base + (size_t) (set * 2 + 0) * flag_stride_u32;
-    unsigned* local_go = sync_base + (size_t) (set * 2 + 1) * flag_stride_u32;
+    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES);
+    unsigned* local_done = sync_base + (size_t) (set * 2 + 0) * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_go = sync_base + (size_t) (set * 2 + 1) * RING_PK_FLAG_STRIDE_U32;
 
-    const int total = T * NVEC;
-    uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
-    if (e < total) {
-        const int t = e / NVEC;
-        const int v = e - t * NVEC;
-        float4 a, b;
-        ring_x8(x, m, T, t, v * 8, a, b);
-        if (!(fabsf(a.x) <= RING_MAX && fabsf(a.y) <= RING_MAX &&
-              fabsf(a.z) <= RING_MAX && fabsf(a.w) <= RING_MAX &&
-              fabsf(b.x) <= RING_MAX && fabsf(b.y) <= RING_MAX &&
-              fabsf(b.z) <= RING_MAX && fabsf(b.w) <= RING_MAX)) {
-            atomicOr(r.err, 2u);
-        }
-        const __half2 h0 = __floats2half2_rn(a.x, a.y);
-        const __half2 h1 = __floats2half2_rn(a.z, a.w);
-        const __half2 h2 = __floats2half2_rn(b.x, b.y);
-        const __half2 h3 = __floats2half2_rn(b.z, b.w);
-        my_v.x = *reinterpret_cast<const unsigned*>(&h0);
-        my_v.y = *reinterpret_cast<const unsigned*>(&h1);
-        my_v.z = *reinterpret_cast<const unsigned*>(&h2);
-        my_v.w = *reinterpret_cast<const unsigned*>(&h3);
-        const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) e;
-#pragma unroll
-        for (int d = 0; d < NCARD; ++d) {
-            if (d != g) {
-                uint4* dst = reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v;
-                peer_st_v4_u32(dst, my_v);
-            }
-        }
-    }
-
-    // Every CTA fences its P2P stores (__threadfence_system) and arrives on local_done[set] (atom.acq_rel.gpu).
-    // Because every CTA has already flushed its peer PCIe writes to system scope before incrementing local_done[set],
-    // the last arriving CTA's tid==0 observes all CTAs' fences via GPU-scoped acq_rel, resets local_done[set]=0,
-    // sends 1 release.sys doorbell per peer (no redundant 2nd __threadfence_system needed), waits on all peers via
-    // acquire.sys, and wakes local CTAs via GPU-scoped release/acquire on local_go[set]=tag.
     __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
+    if (threadIdx.x == 0) {
         const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
         if (arrived == (unsigned) (gridDim.x - 1)) {
             local_st_relaxed_gpu_u32(local_done, 0u);
-#pragma unroll
-            for (int d = 0; d < NCARD; ++d) {
-                if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
-            }
+            peer_emit_doorbells(r, g, tag, flag_ptr);
             const long long t0 = clock64();
             unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
             int spin = 0;
             while (pending) {
 #pragma unroll
-                for (int src = 0; src < NCARD; ++src) {
+                for (int s = 1; s < NCARD; ++s) {
+                    const int src = peer_step_dst(g, s);
                     if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
                         pending &= ~(1u << src);
                     }
@@ -1691,6 +1658,133 @@ k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
         }
     }
     __syncthreads();
+}
+
+// One-hop all-reduce v2 per-row fallback (CUDA PLX P2P, FP16-wire):
+// Vectorized uint4 (8x FP16 = 16 B) XOR-staggered push + single-fence relaxed doorbells, 0-spill, 0-ULP bit-exact.
+__global__ void __launch_bounds__(256)
+k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 8 == 0, "N must be a multiple of 8 for uint4 FP16 P2P push");
+    constexpr int NVEC = N / 8;  // 256 for Qwen4 N=2048 (1 iter), 320 for Flash-Next N=2560 (2 iters)
+    constexpr int NITERS = (NVEC + 255) / 256;
+    static_assert(NITERS <= 2, "NVEC must fit 2 iterations of 256 threads");
+    constexpr size_t slot_v = (size_t) MAXT * NVEC;
+    constexpr size_t set_v = (size_t) NCARD * slot_v;
+
+    auto flag_ptr = [&](void* base, int src) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) src) * MAXT + (size_t) t) * RING_PK_FLAG_STRIDE_U32;
+    };
+
+    auto pack_push = [&](int v, uint4& out_v) {
+        if (v < NVEC) {
+            float4 a, b;
+            ring_x8(x, m, T, t, v * 8, a, b);
+            out_v = pack_f32x8_to_u4(make_float2(a.x, a.y), make_float2(a.z, a.w),
+                                     make_float2(b.x, b.y), make_float2(b.z, b.w), r.err);
+            const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) t * NVEC + (size_t) v;
+#pragma unroll
+            for (int s = 1; s < NCARD; ++s) {
+                const int d = peer_step_dst(g, s);
+                peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, out_v);
+            }
+        }
+    };
+
+    uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
+    pack_push(tid, v0);
+    if constexpr (NITERS >= 2) pack_push(tid + 256, v1);
+
+    __syncthreads();
+    if (tid == 0) {
+        peer_emit_doorbells(r, g, tag, flag_ptr);
+        const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+        int spin = 0;
+        while (pending) {
+#pragma unroll
+            for (int s = 1; s < NCARD; ++s) {
+                const int src = peer_step_dst(g, s);
+                if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
+                    pending &= ~(1u << src);
+                }
+            }
+            if (!pending) break;
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(r.err, 1u);
+                break;
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin > hotspin) __nanosleep(32);
+#endif
+        }
+    }
+    __syncthreads();
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+    auto reduce_store = [&](int v, uint4 my_v) {
+        if (v < NVEC) {
+            float2 s0 = make_float2(0.f, 0.f), s1 = make_float2(0.f, 0.f);
+            float2 s2 = make_float2(0.f, 0.f), s3 = make_float2(0.f, 0.f);
+#pragma unroll
+            for (int src = 0; src < NCARD; ++src) {
+                const uint4 pk = (src == g) ? my_v
+                                            : peer_ld_v4_u32(mine_set + (size_t) src * slot_v + (size_t) t * NVEC + (size_t) v);
+                const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+                const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+                const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
+                const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
+                if (src == 0) { s0 = w0; s1 = w1; s2 = w2; s3 = w3; }
+                else { s0 = add2(s0, w0); s1 = add2(s1, w1); s2 = add2(s2, w2); s3 = add2(s3, w3); }
+            }
+            float* dst = x + (size_t) t * N + (size_t) v * 8;
+            *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
+        }
+    };
+    reduce_store(tid, v0);
+    if constexpr (NITERS >= 2) reduce_store(tid + 256, v1);
+}
+
+// Multi-CTA, single-doorbell, single-fence XOR all-reduce v2 for T=5..16 (CUDA PLX P2P, FP16-wire):
+// Eliminates the T=9..16 48-doorbell storm and per-CTA/per-peer serial system fences; 0-spill, 0-ULP bit-exact.
+__global__ void __launch_bounds__(256)
+k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 8 == 0, "N must be a multiple of 8 for uint4 FP16 P2P push");
+    constexpr int NVEC = N / 8;
+    constexpr size_t slot_v = (size_t) MAXT * NVEC;
+    constexpr size_t set_v = (size_t) NCARD * slot_v;
+
+    const int total = T * NVEC;
+    uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
+    if (e < total) {
+        const int t = e / NVEC;
+        const int v = e - t * NVEC;
+        float4 a, b;
+        ring_x8(x, m, T, t, v * 8, a, b);
+        my_v = pack_f32x8_to_u4(make_float2(a.x, a.y), make_float2(a.z, a.w),
+                                make_float2(b.x, b.y), make_float2(b.z, b.w), r.err);
+        const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) e;
+#pragma unroll
+        for (int s = 1; s < NCARD; ++s) {
+            const int d = peer_step_dst(g, s);
+            peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, my_v);
+        }
+    }
+
+    peer_a2a_barrier_mc(r, set, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     if (e < total) {
@@ -1714,84 +1808,253 @@ k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
     }
 }
 
-// Single-block, single-doorbell all-reduce v2 for T <= 8 (CUDA PLX P2P):
-// 1 block of min(1024, T*256) threads pushes all T rows of uint4 FP16 chunks, then emits
-// ONE __threadfence_system() + (NCARD-1) st.release.sys doorbells (3 instead of 15..24 on TP4!).
-// 0-ULP bit-exact with k_ring_a2a_push_v2.
+// Single-CTA, zero-spill, single-fence XOR all-reduce v2 for T=1..4 (CUDA PLX P2P, FP16-wire):
+// Explicit scalar register slots (0 B STACK / 0 B LOCAL), vectorized ring_x8, zero local_done/local_go atomics,
+// ONE send fence + XOR relaxed doorbells + ONE recv fence; 0-ULP bit-exact with k_ring_a2a_push_v2.
+template <int MAX_IT>
 __global__ void __launch_bounds__(1024)
 k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    static_assert(MAX_IT >= 1 && MAX_IT <= 3, "MAX_IT must be 1..3");
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card;
     const int tid = threadIdx.x;
     const int nth = blockDim.x;
     const int set = (int) (tag & 1u);
     static_assert(N % 8 == 0, "N must be a multiple of 8 for uint4 FP16 P2P push");
-    constexpr int NVEC = N / 8;  // 256 for Qwen4 N=2048, 320 for Flash-Next N=2560
-    static_assert((8 * NVEC + 1023) / 1024 <= 3, "T<=8 fits 3 iterations of 1024 threads");
+    constexpr int NVEC = N / 8;
     constexpr size_t slot_v = (size_t) MAXT * NVEC;
     constexpr size_t set_v = (size_t) NCARD * slot_v;
-    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
-    constexpr size_t flag_stride_u32 = 32u;  // 128-byte cacheline per flag
-    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-    static_assert(payload_bytes + flag_bytes <= alloc_bytes, "k_ring_a2a_push_v2_1b fits inside Ring::pk");
+    const int total = T * NVEC;
 
-    auto flag_ptr = [&](void* base, int src) -> unsigned* {
-        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
-               + (((size_t) set * NCARD + src) * MAXT) * flag_stride_u32;
+    auto pack_push = [&](int e, uint4& out_v) {
+        if (e < total) {
+            const int t = e / NVEC;
+            const int v = e - t * NVEC;
+            float4 a, b;
+            ring_x8(x, m, T, t, v * 8, a, b);
+            out_v = pack_f32x8_to_u4(make_float2(a.x, a.y), make_float2(a.z, a.w),
+                                     make_float2(b.x, b.y), make_float2(b.z, b.w), r.err);
+            const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) e;
+#pragma unroll
+            for (int s = 1; s < NCARD; ++s) {
+                const int d = peer_step_dst(g, s);
+                peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, out_v);
+            }
+        }
     };
 
-    const int total = T * NVEC;
-    uint4 my_v[3];
-    int iter = 0;
-    for (int e = tid; e < total; e += nth, ++iter) {
-        const int t = e / NVEC;
-        const int v = e - t * NVEC;
-        const int p0 = v * 4;
-        const float2 f0 = ring_x2(x, m, T, t, p0 + 0);
-        const float2 f1 = ring_x2(x, m, T, t, p0 + 1);
-        const float2 f2 = ring_x2(x, m, T, t, p0 + 2);
-        const float2 f3 = ring_x2(x, m, T, t, p0 + 3);
-        if (!(fabsf(f0.x) <= RING_MAX && fabsf(f0.y) <= RING_MAX &&
-              fabsf(f1.x) <= RING_MAX && fabsf(f1.y) <= RING_MAX &&
-              fabsf(f2.x) <= RING_MAX && fabsf(f2.y) <= RING_MAX &&
-              fabsf(f3.x) <= RING_MAX && fabsf(f3.y) <= RING_MAX)) {
+    uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v2 = make_uint4(0u, 0u, 0u, 0u);
+    pack_push(tid, v0);
+    if constexpr (MAX_IT >= 2) pack_push(tid + nth, v1);
+    if constexpr (MAX_IT >= 3) pack_push(tid + 2 * nth, v2);
+
+    peer_a2a_barrier_1b(r, set, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+    auto reduce_store = [&](int e, uint4 my_v) {
+        if (e < total) {
+            float2 s0 = make_float2(0.f, 0.f), s1 = make_float2(0.f, 0.f);
+            float2 s2 = make_float2(0.f, 0.f), s3 = make_float2(0.f, 0.f);
+#pragma unroll
+            for (int src = 0; src < NCARD; ++src) {
+                const uint4 pk = (src == g) ? my_v
+                                            : peer_ld_v4_u32(mine_set + (size_t) src * slot_v + (size_t) e);
+                const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+                const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+                const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
+                const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
+                if (src == 0) { s0 = w0; s1 = w1; s2 = w2; s3 = w3; }
+                else { s0 = add2(s0, w0); s1 = add2(s1, w1); s2 = add2(s2, w2); s3 = add2(s3, w3); }
+            }
+            float* dst = x + (size_t) e * 8;
+            *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
+        }
+    };
+    reduce_store(tid, v0);
+    if constexpr (MAX_IT >= 2) reduce_store(tid + nth, v1);
+    if constexpr (MAX_IT >= 3) reduce_store(tid + 2 * nth, v2);
+}
+
+// Exact-FP32 reduction across NCARD cards:
+//   - NCARD == 4: balanced pairwise tree (v[p0] + v[p1]) + (v[q0] + v[q1]) — 0-ULP bit-identical across
+//     flat 1-CTA (T<=2), flat multi-CTA, per-row fallback, and 3-phase PIX-RS/PXB-Exch/PIX-AG (T>=3),
+//     giving zero speculative divergence between T=1/2 draft and T=7 verify + lower FP32 rounding error!
+//   - NCARD != 4: deterministic card order 0..NCARD-1.
+__device__ __forceinline__ float4 peer_reduce_f32(const Ring& r, const uint4* mine_set, size_t slot_v32, size_t idx, float4 my_f) {
+    const int g = r.card;
+    if constexpr (NCARD == 4) {
+        const int p = (r.pix_peer >= 0) ? r.pix_peer : (g ^ 1);
+        const int q = (r.pxb_peer >= 0) ? r.pxb_peer : (g ^ 2);
+        const int o = 6 - g - p - q;
+        const float4 fp = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) p * slot_v32 + idx));
+        const float4 fq = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) q * slot_v32 + idx));
+        const float4 fo = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) o * slot_v32 + idx));
+        const float4 s_gp = (g < p) ? add4(my_f, fp) : add4(fp, my_f);
+        const float4 s_qo = (q < o) ? add4(fq, fo) : add4(fo, fq);
+        return (g < q) ? add4(s_gp, s_qo) : add4(s_qo, s_gp);
+    } else {
+        float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int src = 0; src < NCARD; ++src) {
+            const float4 w = (src == g) ? my_f
+                                        : u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) src * slot_v32 + idx));
+            sum = (src == 0) ? w : add4(sum, w);
+        }
+        return sum;
+    }
+}
+
+// ---------------------------------------------------------------- Exact-FP32 PLX P2P AllReduce (0-spill, 0 FP16 rounding)
+// Single-CTA, zero-spill, single-fence XOR Exact-FP32 AllReduce (T=1..2 on Qwen4: 1 float4/thread; MAX_IT=2 up to T=4).
+// 0-ULP bit-exact across all cards and across all T=1..16 (matches k_ring_hier3_f32_mc bit-for-bit on NCARD==4).
+template <int MAX_IT>
+__global__ void __launch_bounds__(1024)
+k_ring_a2a_f32_1b(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    static_assert(MAX_IT >= 1 && MAX_IT <= 2, "MAX_IT must be 1..2");
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 4 == 0, "N must be a multiple of 4 for float4 FP32 P2P push");
+    constexpr int NVEC32 = N / 4;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+    static_assert((size_t) 2 * set_v32 * sizeof(uint4) == RING_PK_BASE_BYTES, "FP32 payload matches RING_PK_BASE_BYTES");
+    const int total = T * NVEC32;
+
+    auto load_push = [&](int e, float4& out_f) {
+        if (e < total) {
+            const int t = e / NVEC32;
+            const int v = e - t * NVEC32;
+            out_f = ring_x4(x, m, T, t, v * 4);
+            if (!(isfinite(out_f.x) && isfinite(out_f.y) && isfinite(out_f.z) && isfinite(out_f.w))) {
+                atomicOr(r.err, 2u);
+            }
+            const uint4 pk = f4_to_u4(out_f);
+            const size_t off_v = (size_t) set * set_v32 + (size_t) g * slot_v32 + (size_t) e;
+#pragma unroll
+            for (int s = 1; s < NCARD; ++s) {
+                const int d = peer_step_dst(g, s);
+                peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, pk);
+            }
+        }
+    };
+
+    float4 f0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 f1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    load_push(tid, f0);
+    if constexpr (MAX_IT >= 2) load_push(tid + nth, f1);
+
+    peer_a2a_barrier_1b(r, set, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+    auto reduce_store = [&](int e, float4 my_f) {
+        if (e < total) {
+            *reinterpret_cast<float4*>(x + (size_t) e * 4) = peer_reduce_f32(r, mine_set, slot_v32, (size_t) e, my_f);
+        }
+    };
+    reduce_store(tid, f0);
+    if constexpr (MAX_IT >= 2) reduce_store(tid + nth, f1);
+}
+
+// Multi-CTA, single-doorbell, single-fence XOR Exact-FP32 AllReduce (1 float4/thread, 0-spill).
+__global__ void __launch_bounds__(512)
+k_ring_a2a_f32_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 4 == 0, "N must be a multiple of 4 for float4 FP32 P2P push");
+    constexpr int NVEC32 = N / 4;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+    const int total = T * NVEC32;
+
+    float4 my_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (e < total) {
+        const int t = e / NVEC32;
+        const int v = e - t * NVEC32;
+        my_f = ring_x4(x, m, T, t, v * 4);
+        if (!(isfinite(my_f.x) && isfinite(my_f.y) && isfinite(my_f.z) && isfinite(my_f.w))) {
             atomicOr(r.err, 2u);
         }
-        const __half2 h0 = __floats2half2_rn(f0.x, f0.y);
-        const __half2 h1 = __floats2half2_rn(f1.x, f1.y);
-        const __half2 h2 = __floats2half2_rn(f2.x, f2.y);
-        const __half2 h3 = __floats2half2_rn(f3.x, f3.y);
-        uint4 pack;
-        pack.x = *reinterpret_cast<const unsigned*>(&h0);
-        pack.y = *reinterpret_cast<const unsigned*>(&h1);
-        pack.z = *reinterpret_cast<const unsigned*>(&h2);
-        pack.w = *reinterpret_cast<const unsigned*>(&h3);
-        my_v[iter] = pack;
-        const size_t off_v = (size_t) set * set_v + (size_t) g * slot_v + (size_t) e;
+        const uint4 pk = f4_to_u4(my_f);
+        const size_t off_v = (size_t) set * set_v32 + (size_t) g * slot_v32 + (size_t) e;
 #pragma unroll
-        for (int d = 0; d < NCARD; ++d) {
-            if (d != g) {
-                uint4* dst = reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v;
-                peer_st_v4_u32(dst, pack);
-            }
+        for (int s = 1; s < NCARD; ++s) {
+            const int d = peer_step_dst(g, s);
+            peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, pk);
         }
     }
 
-    // Single __threadfence_system() + 1 release doorbell per peer for ALL T rows, then round-robin hot-spin bitmask wait.
+    peer_a2a_barrier_mc(r, set, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        *reinterpret_cast<float4*>(x + (size_t) e * 4) = peer_reduce_f32(r, mine_set, slot_v32, (size_t) e, my_f);
+    }
+}
+
+// Per-row Exact-FP32 fallback (for huge N > 2560 at high T): single-fence XOR, 0-spill.
+__global__ void __launch_bounds__(512)
+k_ring_a2a_f32_row(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int set = (int) (tag & 1u);
+    constexpr int NVEC32 = N / 4;
+    constexpr int NITERS = (NVEC32 + 511) / 512;
+    static_assert(NITERS <= 3, "NVEC32 must fit 3 iterations of 512 threads");
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+
+    auto flag_ptr = [&](void* base, int src) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) src) * MAXT + (size_t) t) * RING_PK_FLAG_STRIDE_U32;
+    };
+
+    auto load_push = [&](int v, float4& out_f) {
+        if (v < NVEC32) {
+            out_f = ring_x4(x, m, T, t, v * 4);
+            if (!(isfinite(out_f.x) && isfinite(out_f.y) && isfinite(out_f.z) && isfinite(out_f.w))) {
+                atomicOr(r.err, 2u);
+            }
+            const uint4 pk = f4_to_u4(out_f);
+            const size_t off_v = (size_t) set * set_v32 + (size_t) g * slot_v32 + (size_t) t * NVEC32 + (size_t) v;
+#pragma unroll
+            for (int s = 1; s < NCARD; ++s) {
+                const int d = peer_step_dst(g, s);
+                peer_st_v4_u32(reinterpret_cast<uint4*>(r.peer_pk[d]) + off_v, pk);
+            }
+        }
+    };
+
+    float4 f0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 f1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 f2 = make_float4(0.f, 0.f, 0.f, 0.f);
+    load_push(tid, f0);
+    if constexpr (NITERS >= 2) load_push(tid + 512, f1);
+    if constexpr (NITERS >= 3) load_push(tid + 1024, f2);
+
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-#pragma unroll
-        for (int d = 0; d < NCARD; ++d) {
-            if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
-        }
+        peer_emit_doorbells(r, g, tag, flag_ptr);
         const long long t0 = clock64();
         unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
         int spin = 0;
         while (pending) {
 #pragma unroll
-            for (int src = 0; src < NCARD; ++src) {
+            for (int s = 1; s < NCARD; ++s) {
+                const int src = peer_step_dst(g, s);
                 if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
                     pending &= ~(1u << src);
                 }
@@ -1809,47 +2072,41 @@ k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, R
     __syncthreads();
     if (*(const volatile unsigned*) r.err & 1u) return;
 
-    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
-    iter = 0;
-    for (int e = tid; e < total; e += nth, ++iter) {
-        float2 s0 = make_float2(0.f, 0.f), s1 = make_float2(0.f, 0.f);
-        float2 s2 = make_float2(0.f, 0.f), s3 = make_float2(0.f, 0.f);
-#pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            const uint4 pk = (src == g) ? my_v[iter]
-                                        : peer_ld_v4_u32(mine_set + (size_t) src * slot_v + (size_t) e);
-            const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
-            const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
-            const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
-            const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
-            if (src == 0) { s0 = w0; s1 = w1; s2 = w2; s3 = w3; }
-            else { s0 = add2(s0, w0); s1 = add2(s1, w1); s2 = add2(s2, w2); s3 = add2(s3, w3); }
+    const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+    auto reduce_store = [&](int v, float4 my_f) {
+        if (v < NVEC32) {
+            *reinterpret_cast<float4*>(x + (size_t) t * N + (size_t) v * 4) =
+                peer_reduce_f32(r, mine_set, slot_v32, (size_t) t * NVEC32 + (size_t) v, my_f);
         }
-        float* dst = x + (size_t) e * 8;
-        *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
-        *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
-    }
+    };
+    reduce_store(tid, f0);
+    if constexpr (NITERS >= 2) reduce_store(tid + 512, f1);
+    if constexpr (NITERS >= 3) reduce_store(tid + 1024, f2);
 }
 
 #if FNX_NCARD == 4
-// Shared single-peer multi-CTA phase barrier inside Ring::pk for 4-card hierarchical all-reduce.
-__device__ __forceinline__ void hier_phase_barrier(const Ring& r, int set, int ph, int peer_id, unsigned tag,
-                                                   int hotspin, size_t payload_bytes, size_t flag_bytes) {
-    constexpr size_t flag_stride_u32 = 32u;
+// Single-fence single-peer multi-CTA phase barrier inside Ring::pk for 4-card hierarchical all-reduce.
+__device__ __forceinline__ void hier_phase_barrier(const Ring& r, int set, int ph, int peer_id, unsigned tag, int hotspin) {
     auto flag_ptr = [&](void* base) -> unsigned* {
-        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
-               + (((size_t) set * NCARD + (size_t) ph) * MAXT) * flag_stride_u32;
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + RING_PK_BASE_BYTES)
+               + (((size_t) set * NCARD + (size_t) ph) * MAXT) * RING_PK_FLAG_STRIDE_U32;
     };
-    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + payload_bytes + flag_bytes);
-    unsigned* local_done = sync_base + (size_t) ((set * 3 + ph) * 2 + 0) * flag_stride_u32;
-    unsigned* local_go = sync_base + (size_t) ((set * 3 + ph) * 2 + 1) * flag_stride_u32;
+    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + RING_PK_BASE_BYTES + RING_PK_FLAG_BYTES);
+    unsigned* local_done = sync_base + (size_t) ((set * 3 + ph) * 2 + 0) * RING_PK_FLAG_STRIDE_U32;
+    unsigned* local_go = sync_base + (size_t) ((set * 3 + ph) * 2 + 1) * RING_PK_FLAG_STRIDE_U32;
 
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
-        if (arrived == (unsigned) (gridDim.x - 1)) {
-            local_st_relaxed_gpu_u32(local_done, 0u);
+        bool is_leader = (gridDim.x == 1);
+        if (!is_leader) {
+            const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
+            if (arrived == (unsigned) (gridDim.x - 1)) {
+                local_st_relaxed_gpu_u32(local_done, 0u);
+                is_leader = true;
+            }
+        }
+        if (is_leader) {
+            // Single-peer phase: st.release.sys is 1 release fence with ZERO CCTL.IVALL on send!
             peer_st_release_u32(flag_ptr(r.peer_pk[peer_id]), tag);
             const long long t0 = clock64();
             int spin = 0;
@@ -1862,7 +2119,7 @@ __device__ __forceinline__ void hier_phase_barrier(const Ring& r, int set, int p
                 if (++spin > hotspin) __nanosleep(32);
 #endif
             }
-            local_st_release_gpu_u32(local_go, tag);
+            if (gridDim.x > 1) local_st_release_gpu_u32(local_go, tag);
         } else {
             const long long t0 = clock64();
             int spin = 0;
@@ -1880,44 +2137,92 @@ __device__ __forceinline__ void hier_phase_barrier(const Ring& r, int set, int p
     __syncthreads();
 }
 
-__device__ __forceinline__ uint4 pack_f32x8_to_u4(float2 s0, float2 s1, float2 s2, float2 s3, unsigned* err) {
-    if (!(fabsf(s0.x) <= RING_MAX && fabsf(s0.y) <= RING_MAX &&
-          fabsf(s1.x) <= RING_MAX && fabsf(s1.y) <= RING_MAX &&
-          fabsf(s2.x) <= RING_MAX && fabsf(s2.y) <= RING_MAX &&
-          fabsf(s3.x) <= RING_MAX && fabsf(s3.y) <= RING_MAX)) {
-        atomicOr(err, 2u);
+// Exact-FP32 3-phase PIX-RS / PXB-Exch / PIX-AG for NCARD == 4 (T >= 4, 2x2 PIX+PXB or 4x4 PEX88096 crossbar):
+//   Phase 1 (PIX RS):   0.5 * 4 B/elem exact FP32 to pix_peer (p)
+//   Phase 2 (PXB Exch): exact FP32 pair sum (ZERO intermediate FP16 rounding!), 0.5 * 4 B/elem to pxb_peer (q)
+//   Phase 3 (PIX AG):   exact FP32 final sum -> store owned half to x + 0.5 * 4 B/elem to pix_peer (p)
+// Total egress: 6 B/elem (same as flat FP16, half of flat FP32!), 0 FP16 rounding, 0-spill, 0-ULP identical across all 4 cards.
+__global__ void __launch_bounds__(512)
+k_ring_hier3_f32_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int p = (r.pix_peer >= 0) ? r.pix_peer : (g ^ 1);
+    const int q = (r.pxb_peer >= 0) ? r.pxb_peer : (g ^ 2);
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    static_assert(N % 8 == 0, "N must be a multiple of 8 so total = T*(N/4) is even");
+    constexpr int NVEC32 = N / 4;
+    constexpr size_t slot_v32 = (size_t) MAXT * NVEC32;
+    constexpr size_t set_v32 = (size_t) NCARD * slot_v32;
+
+    const int total = T * NVEC32;
+    const int half = total >> 1;
+    const bool is_lo = (g < p);
+    const bool in_my_half = is_lo ? (e < half) : (e >= half);
+
+    float4 my_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (e < total) {
+        const int t = e / NVEC32;
+        const int v = e - t * NVEC32;
+        my_f = ring_x4(x, m, T, t, v * 4);
+        if (!(isfinite(my_f.x) && isfinite(my_f.y) && isfinite(my_f.z) && isfinite(my_f.w))) {
+            atomicOr(r.err, 2u);
+        }
+        if (!in_my_half) {
+            uint4* dst0 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v32 + (size_t) e;
+            peer_st_v4_u32(dst0, f4_to_u4(my_f));
+        }
     }
-    const __half2 h0 = __floats2half2_rn(s0.x, s0.y);
-    const __half2 h1 = __floats2half2_rn(s1.x, s1.y);
-    const __half2 h2 = __floats2half2_rn(s2.x, s2.y);
-    const __half2 h3 = __floats2half2_rn(s3.x, s3.y);
-    uint4 out;
-    out.x = *reinterpret_cast<const unsigned*>(&h0);
-    out.y = *reinterpret_cast<const unsigned*>(&h1);
-    out.z = *reinterpret_cast<const unsigned*>(&h2);
-    out.w = *reinterpret_cast<const unsigned*>(&h3);
-    return out;
+
+    // Phase 1 barrier: PIX reduce-scatter (exact FP32, half vector per card).
+    hier_phase_barrier(r, set, 0, p, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    float4 pair_f = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (e < total && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 pix_f = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) e));
+        pair_f = is_lo ? add4(my_f, pix_f) : add4(pix_f, my_f);
+        uint4* dst1 = reinterpret_cast<uint4*>(r.peer_pk[q]) + (size_t) set * set_v32 + slot_v32 + (size_t) e;
+        peer_st_v4_u32(dst1, f4_to_u4(pair_f));
+    }
+
+    // Phase 2 barrier: PXB half-vector exchange (exact FP32 pair sums, 0 FP16 rounding).
+    hier_phase_barrier(r, set, 1, q, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 other_f = u4_to_f4(peer_ld_v4_u32(mine_set + slot_v32 + (size_t) e));
+        const float4 sum_f = (g < q) ? add4(pair_f, other_f) : add4(other_f, pair_f);
+        *reinterpret_cast<float4*>(x + (size_t) e * 4) = sum_f;
+        uint4* dst2 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v32 + (size_t) 2 * slot_v32 + (size_t) e;
+        peer_st_v4_u32(dst2, f4_to_u4(sum_f));
+    }
+
+    // Phase 3 barrier: PIX exact FP32 all-gather.
+    hier_phase_barrier(r, set, 2, p, tag, hotspin);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total && !in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v32;
+        const float4 sum_f = u4_to_f4(peer_ld_v4_u32(mine_set + (size_t) 2 * slot_v32 + (size_t) e));
+        *reinterpret_cast<float4*>(x + (size_t) e * 4) = sum_f;
+    }
 }
 
-// Mode 1 (SLENDER_TP4_HIER_AR=1): 2-phase PIX-first pairwise all-reduce (-50% PXB traffic, 2 barriers, 0 extra VRAM).
-// Deterministic FP32 sum order across all 4 cards; 0 local arrays (STACK 0 / LOCAL 0).
+// Mode 1 (SLENDER_TP4_HIER_AR=1, FP16-wire opt-in): 2-phase PIX-first pairwise all-reduce (-50% PXB traffic, 2 barriers).
 __global__ void __launch_bounds__(256)
 k_ring_hier2_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card;
-    const int p = r.pix_peer;
-    const int q = r.pxb_peer;
+    const int p = (r.pix_peer >= 0) ? r.pix_peer : (g ^ 1);
+    const int q = (r.pxb_peer >= 0) ? r.pxb_peer : (g ^ 2);
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     const int set = (int) (tag & 1u);
     constexpr int NVEC = N / 8;
     constexpr size_t slot_v = (size_t) MAXT * NVEC;
     constexpr size_t set_v = (size_t) NCARD * slot_v;
-    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
-    constexpr size_t flag_stride_u32 = 32u;
-    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t sync_bytes = (size_t) 2 * 3 * 2 * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-    static_assert(payload_bytes + flag_bytes + sync_bytes <= alloc_bytes, "k_ring_hier2_v2_mc fits inside Ring::pk");
 
     const int total = T * NVEC;
     uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
@@ -1932,8 +2237,7 @@ k_ring_hier2_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
         peer_st_v4_u32(dst0, my_v);
     }
 
-    // Phase 1 barrier: PIX pair exchange.
-    hier_phase_barrier(r, set, 0, p, tag, hotspin, payload_bytes, flag_bytes);
+    hier_phase_barrier(r, set, 0, p, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     uint4 pair_v = make_uint4(0u, 0u, 0u, 0u);
@@ -1955,8 +2259,7 @@ k_ring_hier2_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
         peer_st_v4_u32(dst1, pair_v);
     }
 
-    // Phase 2 barrier: PXB pairwise exchange (-50% PXB traffic).
-    hier_phase_barrier(r, set, 1, q, tag, hotspin, payload_bytes, flag_bytes);
+    hier_phase_barrier(r, set, 1, q, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     if (e < total) {
@@ -1978,25 +2281,18 @@ k_ring_hier2_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
     }
 }
 
-// Mode 2 (SLENDER_TP4_HIER_AR=2): 3-phase PIX-RS / PXB-exch / PIX-AG (-75% PXB traffic, 3 barriers, 0 extra VRAM).
-// Phase 3 transfers exact FP32 results over fast PIX so output is 0-ULP bit-exact with Mode 1 across all 4 cards.
+// Mode 2 (SLENDER_TP4_HIER_AR=2, FP16-wire opt-in): 3-phase PIX-RS / PXB-exch / PIX-AG (-75% PXB traffic, 3 barriers).
 __global__ void __launch_bounds__(256)
 k_ring_hier3_rs_ag_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card;
-    const int p = r.pix_peer;
-    const int q = r.pxb_peer;
+    const int p = (r.pix_peer >= 0) ? r.pix_peer : (g ^ 1);
+    const int q = (r.pxb_peer >= 0) ? r.pxb_peer : (g ^ 2);
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     const int set = (int) (tag & 1u);
     constexpr int NVEC = N / 8;
     constexpr size_t slot_v = (size_t) MAXT * NVEC;
     constexpr size_t set_v = (size_t) NCARD * slot_v;
-    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
-    constexpr size_t flag_stride_u32 = 32u;
-    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t sync_bytes = (size_t) 2 * 3 * 2 * flag_stride_u32 * sizeof(unsigned);
-    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
-    static_assert(payload_bytes + flag_bytes + sync_bytes <= alloc_bytes, "k_ring_hier3_rs_ag_mc fits inside Ring::pk");
 
     const int total = T * NVEC;
     const int half = total >> 1;
@@ -2019,8 +2315,7 @@ k_ring_hier3_rs_ag_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
         }
     }
 
-    // Phase 1 barrier: PIX reduce-scatter (half vector per card).
-    hier_phase_barrier(r, set, 0, p, tag, hotspin, payload_bytes, flag_bytes);
+    hier_phase_barrier(r, set, 0, p, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     uint4 pair_v = make_uint4(0u, 0u, 0u, 0u);
@@ -2042,8 +2337,7 @@ k_ring_hier3_rs_ag_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
         peer_st_v4_u32(dst1, pair_v);
     }
 
-    // Phase 2 barrier: PXB half-vector exchange (-75% PXB traffic).
-    hier_phase_barrier(r, set, 1, q, tag, hotspin, payload_bytes, flag_bytes);
+    hier_phase_barrier(r, set, 1, q, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     if (e < total && in_my_half) {
@@ -2072,8 +2366,7 @@ k_ring_hier3_rs_ag_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
         peer_st_v4_u32(dst2 + 1, u1);
     }
 
-    // Phase 3 barrier: PIX exact FP32 all-gather.
-    hier_phase_barrier(r, set, 2, p, tag, hotspin, payload_bytes, flag_bytes);
+    hier_phase_barrier(r, set, 2, p, tag, hotspin);
     if (*(const volatile unsigned*) r.err & 1u) return;
 
     if (e < total && !in_my_half) {
@@ -2811,35 +3104,62 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
 #endif
     if (r.peer && T <= MAXT) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (r.f32) {
+            const int hs = peer_hotspin_iters();
+            constexpr int NVEC32 = N / 4;
+            const int total32 = T * NVEC32;
+#if FNX_NCARD == 4
+            static const int hier3_min_t = (int) env_int("FNX_HIER3_F32_MINT", 3);
+            if ((r.hier_mode == 2 || (r.hier_mode < 0 && T >= hier3_min_t)) && total32 <= 16 * 512) {
+                const int nth = total32 <= 4096 ? 256 : 512;
+                const int nblk = (total32 + nth - 1) / nth;
+                k_ring_hier3_f32_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+                ck_launch("ring_sum (hier3 exact-f32)");
+                return;
+            }
+#endif
+            if (total32 <= 1024) {
+                const int nth = ((total32 + 31) / 32) * 32;
+                k_ring_a2a_f32_1b<1><<<1, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            } else if (NCARD == 2 && T >= 12) {
+                k_ring_a2a_f32_row<<<T, 512, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            } else if (total32 <= 16 * 512) {
+                const int nth = total32 <= 4096 ? 256 : 512;
+                const int nblk = (total32 + nth - 1) / nth;
+                k_ring_a2a_f32_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            } else {
+                k_ring_a2a_f32_row<<<T, 512, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            }
+            ck_launch("ring_sum (one hop, peer exact-f32)");
+            return;
+        }
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
         if (peer_v2) {
             const int hs = peer_hotspin_iters();
-            if (T <= 8) {
+            constexpr int NVEC = N / 8;
+            const int total = T * NVEC;
 #if FNX_NCARD == 4
-                if (r.hier_mode > 0 && r.pix_peer >= 0 && r.pxb_peer >= 0) {
-                    constexpr int NVEC = N / 8;
-                    const int total = T * NVEC;
-                    const int nblk = total <= 512 ? 4 : (total <= 2048 ? 8 : (total + 255) / 256);
-                    const int nth = (((total + nblk - 1) / nblk + 31) / 32) * 32;
-                    if (r.hier_mode == 1)
-                        k_ring_hier2_v2_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
-                    else
-                        k_ring_hier3_rs_ag_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
-                    ck_launch("ring_sum (hier PIX-first v2)");
-                    return;
-                }
+            if (r.hier_mode > 0 && total <= 20 * 256) {
+                const int nblk = (total + 255) / 256;
+                const int nth = nblk == 1 ? ((total + 31) / 32) * 32 : 256;
+                if (r.hier_mode == 1)
+                    k_ring_hier2_v2_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+                else
+                    k_ring_hier3_rs_ag_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+                ck_launch("ring_sum (hier PIX-first v2)");
+                return;
+            }
 #endif
-                static const bool ring_x4 = env_int("FNX_RING_X4", 1) != 0;
-                if (ring_x4) {
-                    constexpr int NVEC = N / 8;
-                    const int total = T * NVEC;
-                    const int nblk = total <= 512 ? 4 : (total <= 2048 ? 8 : (total + 255) / 256);
-                    const int nth = (((total + nblk - 1) / nblk + 31) / 32) * 32;
-                    k_ring_a2a_push_v2_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
-                } else {
-                    const int nth = std::min(1024, T * 256);
-                    k_ring_a2a_push_v2_1b<<<1, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
-                }
+            if (T <= 2 && total <= 1024) {
+                const int nth = ((total + 31) / 32) * 32;
+                k_ring_a2a_push_v2_1b<1><<<1, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            } else if (NCARD == 2 && T >= 9) {
+                // On TP2 (1 peer), per-row pipelining avoids global atomic barrier without any doorbell storm.
+                k_ring_a2a_push_v2<<<T, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+            } else if (total <= 20 * 256) {
+                const int nblk = total <= 2048 ? 8 : (total + 255) / 256;
+                const int nth = (((total + nblk - 1) / nblk + 31) / 32) * 32;
+                k_ring_a2a_push_v2_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
             } else {
                 k_ring_a2a_push_v2<<<T, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
             }
