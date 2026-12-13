@@ -58,6 +58,57 @@ int main() {
     CHECK(default_share_memory_verdict(m).arm);
     m.avail_ram = kUnknown; m.inplace_bytes = 500 * G;
     CHECK(default_share_memory_verdict(m).arm);                                   // RAM unknown: never blocks
+
+    // Pillar A02: link_rule_enabled unlocked on discrete HIP (RDNA2/3/4) while preserving CUDA & APU guards
+    // Discrete HIP RDNA2 (gfx103x -> 10.3), RDNA3 (gfx110x -> 11.0), RDNA4 (gfx120x -> 12.0) enabled by default (env=-1)
+    CHECK(link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 10, 3, -1));
+    CHECK(link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 11, 0, -1));
+    CHECK(link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 12, 0, -1));
+    // Older HIP gfx906 (9.0) stays off by default, opt-in with env=1
+    CHECK(!link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 9, 0, -1));
+    CHECK(link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 9, 0, 1));
+    // Integrated HIP APU (Strix Halo / Phoenix), unprobed link, and env=0 MUST stay disabled
+    CHECK(!link_rule_enabled(/*cuda=*/false, /*discrete=*/false, /*link_probed=*/true, 11, 5, -1));
+    CHECK(!link_rule_enabled(/*cuda=*/false, /*discrete=*/false, /*link_probed=*/true, 11, 5, 1));
+    CHECK(!link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/false, 10, 3, -1));
+    CHECK(!link_rule_enabled(/*cuda=*/false, /*discrete=*/true, /*link_probed=*/true, 10, 3, 0));
+    // CUDA sm_86 / sm_89 / sm_120 preserved identically; older sm_70 stays opt-in (=1)
+    CHECK(link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 12, 0, -1));
+    CHECK(link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 8, 9, -1));
+    CHECK(link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 8, 6, -1));
+    CHECK(!link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 7, 0, -1));
+    CHECK(link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 7, 0, 1));
+    CHECK(!link_rule_enabled(/*cuda=*/true, /*discrete=*/true, /*link_probed=*/true, 12, 0, 0));
+
+    // Pillar A02: link_rule calibration on RX 6600 PCIe 3.0x8 (6.5 GB/s, 6C AVX2) vs PCIe 4.0x16 (14+ GB/s)
+    {
+        LinkRuleIn rx6600_pcie3{};
+        rx6600_pcie3.link_gbps = 6.5;
+        rx6600_pcie3.pool_workers = 6;
+        rx6600_pcie3.resident = 3000;
+        rx6600_pcie3.total = 10240;
+        rx6600_pcie3.blob_mb = 1.85;   // ~13.4 GB non-resident -> F ~ 2060 ms
+        const LinkRule r = link_rule(rx6600_pcie3);
+        CHECK(r.arm);
+        CHECK(r.floor_ms > 2000.0);
+        CHECK(r.nt == kLinkNtWide);    // NT=64 on slow PCIe 3.0x8
+        CHECK(r.limit >= 4096 && r.limit <= kShareLimitMax);
+        CHECK((r.limit % kShareLimitGrid) == 0);
+    }
+    {
+        LinkRuleIn pcie4_fast{};
+        pcie4_fast.link_gbps = 26.0;
+        pcie4_fast.pool_workers = 16;
+        pcie4_fast.resident = 6000;
+        pcie4_fast.total = 10240;
+        pcie4_fast.blob_mb = 1.30;     // ~5.5 GB non-resident -> F ~ 212 ms (< 800 ms)
+        const LinkRule r = link_rule(pcie4_fast);
+        CHECK(r.arm);
+        CHECK(r.floor_ms < kLinkWideFloorMs);
+        CHECK(r.limit == kShareLimitNew);
+        CHECK(r.nt == 0);              // fast link keeps default MAXT (8)
+    }
+
     if (failed == 0) std::printf("share_rules_test: ok\n");
     return failed ? 1 : 0;
 }

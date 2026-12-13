@@ -1,5 +1,6 @@
-// src/core/pcie_share_rule_test.cpp - the decode miss share's rule, its ceiling and the 0.2.10.1 defaults (no GPU needed).
+// src/core/pcie_share_rule_test.cpp - the decode miss share's rule, its ceiling, PcieModel shared-bus physics, and the 0.2.10.1 defaults (no GPU needed).
 #include "strata/core/pcie_share_rule.hpp"
+#include "strata/core/expert_source.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -58,6 +59,90 @@ int main() {
     CHECK(pcie_auto_split_default(true, true, false, "1"));
     CHECK(pcie_auto_split_default(false, false, false, "1"));
     CHECK(pcie_auto_split_default(false, true, false, ""));   // empty = unset
+
+    // Pillar A02: serial slow-PCIe initial share (link_gbps < 10.0 && PCIE_OVERLAP == 0 -> 0.0)
+    CHECK(near(pcie_initial_frac_for_link(6.5, 0.55, /*pcie_overlap=*/false), 0.0));
+    CHECK(near(pcie_initial_frac_for_link(9.9, 0.55, /*pcie_overlap=*/false), 0.0));
+    // Overlapped PCIe 3.0x8 or fast PCIe 4.0x8/x16 (>= 10 GB/s) keeps proportional auto-tuning start
+    CHECK(near(pcie_initial_frac_for_link(6.5, 0.55, /*pcie_overlap=*/true), 0.55 * 6.5 / 20.0));
+    CHECK(near(pcie_initial_frac_for_link(10.0, 0.55, /*pcie_overlap=*/false), 0.55 * 10.0 / 20.0));
+    CHECK(near(pcie_initial_frac_for_link(14.3, 0.55, /*pcie_overlap=*/false), 0.55 * 14.3 / 20.0));
+    CHECK(near(pcie_initial_frac_for_link(26.0, 0.55, /*pcie_overlap=*/true), 0.55));
+    CHECK(near(pcie_initial_frac_for_link(0.0, 0.55, /*pcie_overlap=*/false), 0.55));
+    CHECK(!pcie_overlap_default_on(/*hip_build=*/true, false, nullptr));
+    CHECK(pcie_overlap_default_on(/*hip_build=*/true, false, "1"));
+    CHECK(pcie_overlap_default_on(/*hip_build=*/false, false, nullptr));
+    CHECK(!pcie_overlap_default_on(/*hip_build=*/false, false, "0"));
+    CHECK(!pcie_overlap_default_on(/*hip_build=*/false, true, "1"));
+
+    // Pillar A02: PcieModel shared-DDR4 contention (d >= c) on PCIe 3.0x8 (6.5 GB/s, PCIE_OVERLAP=0)
+    // vs PCIe 4.0x16 (24 GB/s, PCIE_OVERLAP=1).
+    {
+        strata::core::PcieModel pm;
+        pm.on = true;
+        pm.link_gbps = 6.5;
+        pm.pcie_overlap = false;
+        // True physics: DDR4-2666 CPU = 0.02 + 0.05*n_c + 0.05*n_p (1:1 shared DDR contention, d == c),
+        // serial PCIe 3.0x8 GPU = 0.12 + 0.25*n_p.
+        for (int i = 0; i < 40; ++i) {
+            const int nc = 2 + (i % 5);
+            const int np = i % 3;
+            const double p_ms = 0.02 + 0.05 * nc + 0.05 * np;
+            const double g_ms = 0.12 + 0.25 * np;
+            pm.sample(nc, np, p_ms, g_ms);
+        }
+        pm.solve();
+        CHECK(pm.ready());
+        // d MUST NOT be artificially clamped to 0.65*c (~0.0325); it must recover ~0.05 (d > 0.85*c).
+        CHECK(pm.c > 0.04 && pm.c < 0.06);
+        CHECK(pm.d > 0.85 * pm.c);
+        // For nmiss = 6 (CPU = 0.32 ms, GPU(0) = 0.12 ms, GPU(1) = 0.37 ms) and nmiss = 8 (CPU = 0.42 ms,
+        // GPU(1) = 0.37 ms, CPU(1) = 0.42 ms): optimal PCIe count MUST be 0!
+        pm.explore = 1; pm.explore_zero = 1;
+        CHECK(pm.pick(6, 0, /*want_min1=*/false) == 0);
+        pm.explore = 1; pm.explore_zero = 1;
+        CHECK(pm.pick(8, 0, /*want_min1=*/false) == 0);
+    }
+    {
+        // Fast PCIe 4.0x16 (24 GB/s, PCIE_OVERLAP=1) with compute-bound CPU: d cap keeps anti-oscillation,
+        // and PcieModel shifts misses onto the fast overlapped PCIe lane.
+        strata::core::PcieModel pm;
+        pm.on = true;
+        pm.link_gbps = 24.0;
+        pm.pcie_overlap = true;
+        for (int i = 0; i < 40; ++i) {
+            const int nc = 1 + (i % 5);
+            const int np = i % 4;
+            const double p_ms = 0.02 + 0.08 * nc + 0.07 * np;   // noisy high d -> capped at 0.65*c on fast overlap
+            const double g_ms = np == 0 ? 0.14 : std::max(0.14, 0.10 + 0.04 * np);
+            pm.sample(nc, np, p_ms, g_ms);
+        }
+        pm.solve();
+        CHECK(pm.ready());
+        CHECK(pm.d <= 0.65 * pm.c + 1e-6);
+        pm.explore = 1; pm.explore_zero = 1;
+        CHECK(pm.pick(6, 0, /*want_min1=*/false) >= 2);
+    }
+    {
+        // Serial PCIe 4.0x8 (14.3 GB/s, PCIE_OVERLAP=0) with a compute-bound weak CPU (d == 0, c == 0.08 ms):
+        // real speedup > 20% cleanly passes the serial hysteresis margin and offloads >= 2 misses to PCIe.
+        strata::core::PcieModel pm;
+        pm.on = true;
+        pm.link_gbps = 14.3;
+        pm.pcie_overlap = false;
+        for (int i = 0; i < 40; ++i) {
+            const int nc = 2 + (i % 5);
+            const int np = i % 4;
+            const double p_ms = 0.02 + 0.08 * nc;
+            const double g_ms = 0.12 + 0.12 * np;
+            pm.sample(nc, np, p_ms, g_ms);
+        }
+        pm.solve();
+        CHECK(pm.ready());
+        pm.explore = 1; pm.explore_zero = 1;
+        CHECK(pm.pick(8, 0, /*want_min1=*/false) >= 2);
+    }
+
     if (fails == 0) std::printf("pcie_share_rule_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
