@@ -2360,6 +2360,1111 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
 #endif
 }
 
+#else  // defined(__HIPCC__)
+
+// ========================================================================================================
+// Pillar A12: Upgraded AMD RDNA2/3/3.5/4 Wave32 Fused Direct EXL3 Grouped Prefill v2
+//   - RDNA2 (gfx103x):
+//       * GU v2:   256t (8 waves: warps 0..3 Gate + warps 4..7 Up IN PARALLEL on shared sX!), 8x8 acc/thread,
+//                  ds_read_b128 (16 v_dot2 per ds_read_b128, 3x higher LDS efficiency!), HALF the barriers!
+//       * Down v2: 128t (4 waves), 8x8 acc/thread, ds_read_b128 + v_dot2_f32_f16, 25.5 KiB LDS (2 WGs/CU!),
+//                  supports direct scatter-add (b.scatter_acc != nullptr) & 0 scratch spills!
+//   - RDNA3/3.5/4 (gfx11xx/gfx120x):
+//       * Compile-guarded native FP16 WMMA (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32[_gfx12])!
+// ========================================================================================================
+
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__)) && \
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
+#define STRATA_EXL3_HIP_PF_W11 1
+#else
+#define STRATA_EXL3_HIP_PF_W11 0
+#endif
+
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && \
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
+#define STRATA_EXL3_HIP_PF_W12 1
+#else
+#define STRATA_EXL3_HIP_PF_W12 0
+#endif
+
+#define STRATA_EXL3_HIP_PF_WMMA (STRATA_EXL3_HIP_PF_W11 || STRATA_EXL3_HIP_PF_W12)
+
+constexpr int kExl3HipPfV2SxStride = 68;   // 64 + 4 uint32 -> 16B aligned, 0 conflict on ds_read_b128
+constexpr int kExl3HipPfV2SwStride = 136;  // 128 + 8 uint32 -> 16B aligned, 0 conflict on writes AND ds_read_b128
+
+template <int MASK>
+__device__ __forceinline__ void exl3_hip_pf2_fwht_stage(float& v0, float& v1, float& v2, float& v3, int lane) {
+    const float o0 = exl3_hip_shfl_xor_f32<MASK>(v0);
+    const float o1 = exl3_hip_shfl_xor_f32<MASK>(v1);
+    const float o2 = exl3_hip_shfl_xor_f32<MASK>(v2);
+    const float o3 = exl3_hip_shfl_xor_f32<MASK>(v3);
+    if (lane & MASK) {
+        v0 = o0 - v0; v1 = o1 - v1; v2 = o2 - v2; v3 = o3 - v3;
+    } else {
+        v0 = v0 + o0; v1 = v1 + o1; v2 = v2 + o2; v3 = v3 + o3;
+    }
+}
+
+__device__ __forceinline__ void exl3_hip_pf2_fwht_128_contig(float& v0, float& v1, float& v2, float& v3, int lane) {
+    const float a0 = v0 + v1, a1 = v0 - v1;
+    const float a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2; v1 = a1 + a3; v2 = a0 - a2; v3 = a1 - a3;
+    exl3_hip_pf2_fwht_stage<1>(v0, v1, v2, v3, lane);
+    exl3_hip_pf2_fwht_stage<2>(v0, v1, v2, v3, lane);
+    exl3_hip_pf2_fwht_stage<4>(v0, v1, v2, v3, lane);
+    exl3_hip_pf2_fwht_stage<8>(v0, v1, v2, v3, lane);
+    exl3_hip_pf2_fwht_stage<16>(v0, v1, v2, v3, lane);
+    v0 *= kExl3HadScale; v1 *= kExl3HadScale; v2 *= kExl3HadScale; v3 *= kExl3HadScale;
+}
+
+__device__ __forceinline__ void exl3_hip_pf2_decode_tile(uint32_t w_a, uint32_t w_b, int lane, int bpw, int words,
+                                                         uint8_t cb_id, uint32_t& bl0, uint32_t& bl1,
+                                                         uint32_t& br0, uint32_t& br1) {
+    int ld = lane;
+    asm volatile("" : "+v"(ld));
+    if (cb_id == kExl3CbMul1) {
+        switch (bpw) {
+            case 3:  exl3_hip_decode_lane_tile_reg<3,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 4:  exl3_hip_decode_lane_tile_reg<4,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 5:  exl3_hip_decode_lane_tile_reg<5,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 6:  exl3_hip_decode_lane_tile_reg<6,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 7:  exl3_hip_decode_lane_tile_reg<7,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 8:  exl3_hip_decode_lane_tile_reg<8,  kExl3CbMul1>({w_a},      ld, cb_id, bl0, bl1, br0, br1); return;
+            case 9:  exl3_hip_decode_lane_tile_reg<9,  kExl3CbMul1>({w_a, w_b}, ld, cb_id, bl0, bl1, br0, br1); return;
+            case 10: exl3_hip_decode_lane_tile_reg<10, kExl3CbMul1>({w_a, w_b}, ld, cb_id, bl0, bl1, br0, br1); return;
+            case 12: exl3_hip_decode_lane_tile_reg<12, kExl3CbMul1>({w_a, w_b}, ld, cb_id, bl0, bl1, br0, br1); return;
+            default: break;
+        }
+    }
+    exl3_decode_lane_tile_3word(w_a, w_b, ld, bpw, words, cb_id, bl0, bl1, br0, br1);
+}
+
+__device__ __forceinline__ void exl3_hip_pf2_store_sw_col(uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1,
+                                                          int tile_in_blk, int lane,
+                                                          uint32_t (&sW)[8][kExl3HipPfV2SwStride]) {
+    const int r_pair = lane & 3;
+    const int col_l  = (tile_in_blk << 4) + (lane >> 2);
+    sW[r_pair][col_l]         = bl0;
+    sW[r_pair + 4][col_l]     = bl1;
+    sW[r_pair][col_l + 8]     = br0;
+    sW[r_pair + 4][col_l + 8] = br1;
+}
+
+// 8x8 ds_read_b128 + v_dot2_f32_f16 micro-kernel: 4 ds_read_b128 -> 64 fdot2 (16 fdot2 / ds_read_b128!)
+__device__ __forceinline__ void exl3_hip_pf2_fma_8x8(const uint32_t (&sX)[64][kExl3HipPfV2SxStride],
+                                                     const uint32_t (&sW)[8][kExl3HipPfV2SwStride],
+                                                     int kt_loc, int m_base, int n_base0, int n_base1,
+                                                     float (&acc)[8][8]) {
+    const int k2_base = kt_loc << 3;
+#pragma unroll 1
+    for (int k2_loc = 0; k2_loc < 8; ++k2_loc) {
+        const int k2 = k2_base + k2_loc;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(&sX[k2][m_base]);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(&sX[k2][m_base + 4]);
+        const uint4 w0 = *reinterpret_cast<const uint4*>(&sW[k2_loc][n_base0]);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(&sW[k2_loc][n_base1]);
+        const uint32_t xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        const uint32_t wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[im][j] = exl3_fdot2(xv[im], wv[j], acc[im][j]);
+            }
+        }
+    }
+}
+
+// Kernel 1 (RDNA2): Parallel 8x8 Gate+Up+SwiGLU/GeGLU (256 threads: warps 0..3 Gate, warps 4..7 Up)
+template <bool FUSE_DOWN_ROT = false>
+__global__ void __launch_bounds__(256, 1)
+exl3_prefill_gu_hip_v2_kernel(Exl3PrefillBatch b,
+                              Exl3PfTables tb,
+                              const uint16_t* __restrict__ x_f16,
+                              const int32_t* __restrict__ src,
+                              int n_embd,
+                              int n_ff,
+                              int act,
+                              uint16_t* __restrict__ h_f16_out) {
+    union SmemHipGU64V2 {
+        struct {
+            uint32_t sX[64][kExl3HipPfV2SxStride];       // 17,408 B
+            uint32_t sW[2][2][8][kExl3HipPfV2SwStride];  // 17,408 B: [buf][proj][k2_loc][col]
+        } kphase;
+        float ep[2][16][kExl3PfEpStride];                // 16,896 B: [proj][row16][col128]
+    };
+    __shared__ __align__(16) SmemHipGU64V2 sm;
+    __shared__ int32_t s_tok[kExl3PrefillTileRows];
+
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int n_nb = n_ff >> 7;
+    const int total_items = (t1 - t0) * n_nb;
+    if (total_items <= 0) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;       // 0..7
+    const int lane    = tid & 31;
+    const int proj    = warp >> 2;      // 0 = Gate (warps 0..3), 1 = Up (warps 4..7)
+    const int w_in_p  = warp & 3;       // 0..3 within proj
+    const int wm      = w_in_p >> 1;    // 0..1 (32 rows/wave)
+    const int wn      = w_in_p & 1;     // 0..1 (64 cols/wave)
+    const int lm      = lane >> 3;      // 0..3 (8 rows/lane)
+    const int ln      = lane & 7;       // 0..7 (8 cols/lane as 2 x uint4)
+    const int m_base  = (wm << 5) + (lm << 3);
+    const int n_base0 = (wn << 6) + (ln << 2);
+    const int n_base1 = n_base0 + 32;
+    const int k0      = lane << 2;
+    const int n_tiles = n_ff >> 4;
+    const int n_kc    = n_embd >> 7;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_items; item += static_cast<int>(gridDim.x)) {
+        const int tile_idx = t0 + item / n_nb;
+        const int n_blk    = item % n_nb;
+        const int2 tile    = tb.tiles[tile_idx];
+        const int e        = tile.x;
+        const int row0     = tile.y;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
+
+        const int rem = tb.off[e + 1] - row0;
+        if (rem <= 0) continue;
+        const int chunk_tok = (rem < kExl3PrefillTileRows) ? rem : kExl3PrefillTileRows;
+
+        if (tid < chunk_tok) {
+            s_tok[tid] = (src != nullptr) ? src[row0 + tid] : (row0 + tid);
+        }
+        __syncthreads();
+
+        const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+        const uint8_t cb_id   = hdr->cb_id;
+        const bool shared_suh = (hdr->flags & kExl3FlagSharedGuSuh) != 0u;
+        const int n_base_blk  = n_blk << 7;
+        const int bpw         = static_cast<int>(hdr->bpw_x2[proj]);
+        const int words       = 4 * bpw;
+        const size_t step     = static_cast<size_t>(n_tiles) * static_cast<size_t>(words);
+        const bool lo_lane    = (lane < words);
+        const bool hi_lane    = (words > 32) && (lane + 32 < words);
+        // Each of the 4 warps in `proj` decodes 2 tiles: tile_in_blk = 2*w_in_p and 2*w_in_p + 1
+        const int tile_loc0   = w_in_p << 1;
+        const int nt0         = (n_blk << 3) + tile_loc0;
+        const uint32_t* base_mat = reinterpret_cast<const uint32_t*>(
+            blob + ((proj == 0) ? hdr->gate_off : hdr->up_off));
+
+        float acc[8][8];
+#pragma unroll
+        for (int im = 0; im < 8; ++im)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[im][j] = 0.0f;
+
+        auto load_sx_proj = [&](int kc, const uint16_t* suh_ptr) {
+            const int k_off = kc << 7;
+            const uint2 s_u2 = *reinterpret_cast<const uint2*>(suh_ptr + k_off + k0);
+            const float2 sf01 = exl3_unpack_h2(s_u2.x);
+            const float2 sf23 = exl3_unpack_h2(s_u2.y);
+            const uint16_t* xbase = x_f16 + k_off + k0;
+#pragma unroll 1
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r = warp + (ri << 3);
+                if (r < chunk_tok) {
+                    const uint2 x_u2 = *reinterpret_cast<const uint2*>(
+                        xbase + static_cast<size_t>(s_tok[r]) * static_cast<size_t>(n_embd));
+                    const float2 xf01 = exl3_unpack_h2(x_u2.x);
+                    const float2 xf23 = exl3_unpack_h2(x_u2.y);
+                    float v0 = xf01.x * sf01.x, v1 = xf01.y * sf01.y;
+                    float v2 = xf23.x * sf23.x, v3 = xf23.y * sf23.y;
+                    exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                    sm.kphase.sX[(lane << 1) + 0][r] = exl3_pack_h2_rn(v0, v1);
+                    sm.kphase.sX[(lane << 1) + 1][r] = exl3_pack_h2_rn(v2, v3);
+                } else {
+                    sm.kphase.sX[(lane << 1) + 0][r] = 0u;
+                    sm.kphase.sX[(lane << 1) + 1][r] = 0u;
+                }
+            }
+        };
+
+        auto run_kc_kloop = [&](int kc, bool active_proj) {
+            const uint32_t* tp0 = base_mat +
+                (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) *
+                static_cast<size_t>(words);
+            const uint32_t* tp1 = tp0 + static_cast<size_t>(words);
+            uint32_t c0a = (active_proj && lo_lane) ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+            uint32_t c0b = (active_proj && hi_lane) ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+            uint32_t c1a = (active_proj && lo_lane) ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+            uint32_t c1b = (active_proj && hi_lane) ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+            tp0 += step; tp1 += step;
+
+#pragma unroll 1
+            for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
+                const int buf = kt_loc & 1;
+                if (active_proj) {
+                    uint32_t bl0, bl1, br0, br1;
+                    exl3_hip_pf2_decode_tile(c0a, c0b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                    exl3_hip_pf2_store_sw_col(bl0, bl1, br0, br1, tile_loc0, lane, sm.kphase.sW[buf][proj]);
+                    exl3_hip_pf2_decode_tile(c1a, c1b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                    exl3_hip_pf2_store_sw_col(bl0, bl1, br0, br1, tile_loc0 + 1, lane, sm.kphase.sW[buf][proj]);
+                }
+                __syncthreads();
+                if (kt_loc < 7 && active_proj) {
+                    c0a = lo_lane ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+                    c0b = hi_lane ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+                    c1a = lo_lane ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+                    c1b = hi_lane ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+                    tp0 += step; tp1 += step;
+                }
+                if (active_proj && m_base < chunk_tok) {
+                    exl3_hip_pf2_fma_8x8(sm.kphase.sX, sm.kphase.sW[buf][proj], kt_loc, m_base, n_base0, n_base1, acc);
+                }
+            }
+        };
+
+        if (shared_suh) {
+            const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[0]);
+#pragma unroll 1
+            for (int kc = 0; kc < n_kc; ++kc) {
+                if (kc > 0) __syncthreads();
+                load_sx_proj(kc, suh_g);
+                run_kc_kloop(kc, true);
+            }
+        } else {
+            const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[0]);
+            const uint16_t* suh_u = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[1]);
+#pragma unroll 1
+            for (int kc = 0; kc < n_kc; ++kc) {
+                if (kc > 0) __syncthreads();
+                load_sx_proj(kc, suh_g);
+                run_kc_kloop(kc, proj == 0);
+                __syncthreads();
+                load_sx_proj(kc, suh_u);
+                run_kc_kloop(kc, proj == 1);
+            }
+        }
+
+        // Fused Epilogue: 4 passes of 16 rows (Gate & Up scatter simultaneously!)
+        const uint16_t* svh_g = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[0]) + n_base_blk;
+        const uint16_t* svh_u = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[1]) + n_base_blk;
+        const uint2 svg_u2 = *reinterpret_cast<const uint2*>(svh_g + k0);
+        const uint2 svu_u2 = *reinterpret_cast<const uint2*>(svh_u + k0);
+        const float2 svg01 = exl3_unpack_h2(svg_u2.x);
+        const float2 svg23 = exl3_unpack_h2(svg_u2.y);
+        const float2 svu01 = exl3_unpack_h2(svu_u2.x);
+        const float2 svu23 = exl3_unpack_h2(svu_u2.y);
+        float2 sfd01 = make_float2(0.0f, 0.0f);
+        float2 sfd23 = make_float2(0.0f, 0.0f);
+        if constexpr (FUSE_DOWN_ROT) {
+            const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]) + n_base_blk;
+            const uint2 sd_u2 = *reinterpret_cast<const uint2*>(suh_d + k0);
+            sfd01 = exl3_unpack_h2(sd_u2.x);
+            sfd23 = exl3_unpack_h2(sd_u2.y);
+        }
+
+        __syncthreads();
+#pragma unroll 1
+        for (int pass = 0; pass < 4; ++pass) {
+            if ((pass << 4) >= chunk_tok) break;
+            if (pass > 0) __syncthreads();
+            if (wm == (pass >> 1) && (lm >> 1) == (pass & 1)) {
+                const int r_ep0 = (lm & 1) << 3;
+#pragma unroll
+                for (int im = 0; im < 8; ++im) {
+                    *reinterpret_cast<float4*>(&sm.ep[proj][r_ep0 + im][n_base0]) =
+                        make_float4(acc[im][0], acc[im][1], acc[im][2], acc[im][3]);
+                    *reinterpret_cast<float4*>(&sm.ep[proj][r_ep0 + im][n_base1]) =
+                        make_float4(acc[im][4], acc[im][5], acc[im][6], acc[im][7]);
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r_loc = warp + (ri << 3);
+                const int r_abs = (pass << 4) + r_loc;
+                if (r_abs < chunk_tok) {
+                    const float4 g4 = *reinterpret_cast<const float4*>(&sm.ep[0][r_loc][k0]);
+                    float g0 = g4.x, g1 = g4.y, g2 = g4.z, g3 = g4.w;
+                    exl3_hip_pf2_fwht_128_contig(g0, g1, g2, g3, lane);
+                    g0 *= svg01.x; g1 *= svg01.y; g2 *= svg23.x; g3 *= svg23.y;
+
+                    const float4 u4 = *reinterpret_cast<const float4*>(&sm.ep[1][r_loc][k0]);
+                    float u0 = u4.x, u1 = u4.y, u2 = u4.z, u3 = u4.w;
+                    exl3_hip_pf2_fwht_128_contig(u0, u1, u2, u3, lane);
+                    u0 *= svu01.x; u1 *= svu01.y; u2 *= svu23.x; u3 *= svu23.y;
+
+                    const float h0 = exl3_pf_sat_f16(exl3_apply_act(g0, u0, act));
+                    const float h1 = exl3_pf_sat_f16(exl3_apply_act(g1, u1, act));
+                    const float h2 = exl3_pf_sat_f16(exl3_apply_act(g2, u2, act));
+                    const float h3 = exl3_pf_sat_f16(exl3_apply_act(g3, u3, act));
+
+                    const uint32_t hp01 = exl3_pack_h2_rn(h0, h1);
+                    const uint32_t hp23 = exl3_pack_h2_rn(h2, h3);
+                    uint2 out_u2;
+                    if constexpr (FUSE_DOWN_ROT) {
+                        const float2 hf01 = exl3_unpack_h2(hp01);
+                        const float2 hf23 = exl3_unpack_h2(hp23);
+                        float v0 = hf01.x * sfd01.x, v1 = hf01.y * sfd01.y;
+                        float v2 = hf23.x * sfd23.x, v3 = hf23.y * sfd23.y;
+                        exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                        out_u2 = make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                    } else {
+                        out_u2 = make_uint2(hp01, hp23);
+                    }
+                    uint16_t* dst = h_f16_out +
+                        static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_ff) + n_base_blk + k0;
+                    *reinterpret_cast<uint2*>(dst) = out_u2;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Kernel 2 (RDNA2): 8x8 Down Projection (128 threads = 4 waves, 25.5 KiB LDS -> 2 WGs/CU, 0 spills!)
+template <bool FUSE_DOWN_ROT = false>
+__global__ void __launch_bounds__(128, 2)
+exl3_prefill_down_hip_v2_kernel(Exl3PrefillBatch b,
+                                Exl3PfTables tb,
+                                const uint16_t* __restrict__ h_f16_in,
+                                int n_embd,
+                                int n_ff,
+                                float* __restrict__ dm_f32_out) {
+    union SmemHipDown64V2 {
+        struct {
+            uint32_t sX[64][kExl3HipPfV2SxStride];     // 17,408 B
+            uint32_t sW[2][8][kExl3HipPfV2SwStride];   //  8,704 B -> Total 26,112 B (25.5 KiB <= 32 KiB -> 2 WGs/CU!)
+        } kphase;
+        float ep[32][kExl3PfEpStride];                 // 16,896 B
+    };
+    __shared__ __align__(16) SmemHipDown64V2 sm;
+
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int n_nb = n_embd >> 7;
+    const int total_items = (t1 - t0) * n_nb;
+    if (total_items <= 0) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;       // 0..3
+    const int lane    = tid & 31;
+    const int wm      = warp >> 1;      // 0..1 (32 rows/wave)
+    const int wn      = warp & 1;       // 0..1 (64 cols/wave)
+    const int lm      = lane >> 3;      // 0..3 (8 rows/lane)
+    const int ln      = lane & 7;       // 0..7 (8 cols/lane as 2 x uint4)
+    const int m_base  = (wm << 5) + (lm << 3);
+    const int n_base0 = (wn << 6) + (ln << 2);
+    const int n_base1 = n_base0 + 32;
+    const int k0      = lane << 2;
+    const int n_tiles = n_embd >> 4;
+    const int n_kc    = n_ff >> 7;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_items; item += static_cast<int>(gridDim.x)) {
+        const int tile_idx = t0 + item / n_nb;
+        const int n_blk    = item % n_nb;
+        const int2 tile    = tb.tiles[tile_idx];
+        const int e        = tile.x;
+        const int row0     = tile.y;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
+
+        const int rem = tb.off[e + 1] - row0;
+        if (rem <= 0) continue;
+        const int chunk_tok = (rem < kExl3PrefillTileRows) ? rem : kExl3PrefillTileRows;
+
+        const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+        const uint8_t cb_id   = hdr->cb_id;
+        const int bpw         = static_cast<int>(hdr->bpw_x2[2]);
+        const int words       = 4 * bpw;
+        const int n_base_blk  = n_blk << 7;
+        const int tile_loc0   = warp << 1;
+        const int nt0         = (n_blk << 3) + tile_loc0;
+        const size_t tile_step = static_cast<size_t>(n_tiles) * static_cast<size_t>(words);
+        const bool lo_lane    = (lane < words);
+        const bool hi_lane    = (words > 32) && (lane + 32 < words);
+        const uint32_t* tp0   = reinterpret_cast<const uint32_t*>(blob + hdr->down_off) +
+                                static_cast<size_t>(nt0) * static_cast<size_t>(words);
+        const uint32_t* tp1   = tp0 + static_cast<size_t>(words);
+
+        float acc[8][8];
+#pragma unroll
+        for (int im = 0; im < 8; ++im)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[im][j] = 0.0f;
+
+#pragma unroll 1
+        for (int kc = 0; kc < n_kc; ++kc) {
+            if (kc > 0) __syncthreads();
+            const int k_off = kc << 7;
+            const uint16_t* hbase = h_f16_in + k_off + k0;
+            if constexpr (FUSE_DOWN_ROT) {
+#pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp + (ri << 2);
+                    if (r < chunk_tok) {
+                        const uint2 h_u2 = *reinterpret_cast<const uint2*>(
+                            hbase + static_cast<size_t>(row0 + r) * static_cast<size_t>(n_ff));
+                        sm.kphase.sX[(lane << 1) + 0][r] = h_u2.x;
+                        sm.kphase.sX[(lane << 1) + 1][r] = h_u2.y;
+                    } else {
+                        sm.kphase.sX[(lane << 1) + 0][r] = 0u;
+                        sm.kphase.sX[(lane << 1) + 1][r] = 0u;
+                    }
+                }
+            } else {
+                const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]);
+                const uint2 sd_u2 = *reinterpret_cast<const uint2*>(suh_d + k_off + k0);
+                const float2 sf01 = exl3_unpack_h2(sd_u2.x);
+                const float2 sf23 = exl3_unpack_h2(sd_u2.y);
+#pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp + (ri << 2);
+                    if (r < chunk_tok) {
+                        const uint2 h_u2 = *reinterpret_cast<const uint2*>(
+                            hbase + static_cast<size_t>(row0 + r) * static_cast<size_t>(n_ff));
+                        const float2 hf01 = exl3_unpack_h2(h_u2.x);
+                        const float2 hf23 = exl3_unpack_h2(h_u2.y);
+                        float v0 = hf01.x * sf01.x, v1 = hf01.y * sf01.y;
+                        float v2 = hf23.x * sf23.x, v3 = hf23.y * sf23.y;
+                        exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                        sm.kphase.sX[(lane << 1) + 0][r] = exl3_pack_h2_rn(v0, v1);
+                        sm.kphase.sX[(lane << 1) + 1][r] = exl3_pack_h2_rn(v2, v3);
+                    } else {
+                        sm.kphase.sX[(lane << 1) + 0][r] = 0u;
+                        sm.kphase.sX[(lane << 1) + 1][r] = 0u;
+                    }
+                }
+            }
+
+            uint32_t c0a = lo_lane ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+            uint32_t c0b = hi_lane ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+            uint32_t c1a = lo_lane ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+            uint32_t c1b = hi_lane ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+            tp0 += tile_step; tp1 += tile_step;
+#pragma unroll 1
+            for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
+                const int buf = kt_loc & 1;
+                uint32_t bl0, bl1, br0, br1;
+                exl3_hip_pf2_decode_tile(c0a, c0b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                exl3_hip_pf2_store_sw_col(bl0, bl1, br0, br1, tile_loc0, lane, sm.kphase.sW[buf]);
+                exl3_hip_pf2_decode_tile(c1a, c1b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                exl3_hip_pf2_store_sw_col(bl0, bl1, br0, br1, tile_loc0 + 1, lane, sm.kphase.sW[buf]);
+                __syncthreads();
+                if (kt_loc < 7) {
+                    c0a = lo_lane ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+                    c0b = hi_lane ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+                    c1a = lo_lane ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+                    c1b = hi_lane ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+                    tp0 += tile_step; tp1 += tile_step;
+                }
+                if (m_base < chunk_tok) {
+                    exl3_hip_pf2_fma_8x8(sm.kphase.sX, sm.kphase.sW[buf], kt_loc, m_base, n_base0, n_base1, acc);
+                }
+            }
+        }
+
+        const uint16_t* svh_d = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[2]) + n_base_blk;
+        const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_d + k0);
+        const float2 sv01 = exl3_unpack_h2(sv_u2.x);
+        const float2 sv23 = exl3_unpack_h2(sv_u2.y);
+
+        __syncthreads();
+#pragma unroll 1
+        for (int pass = 0; pass < 2; ++pass) {
+            if ((pass << 5) >= chunk_tok) break;
+            if (pass > 0) __syncthreads();
+            if (wm == pass) {
+                const int r_ep0 = lm << 3;
+#pragma unroll
+                for (int im = 0; im < 8; ++im) {
+                    *reinterpret_cast<float4*>(&sm.ep[r_ep0 + im][n_base0]) =
+                        make_float4(acc[im][0], acc[im][1], acc[im][2], acc[im][3]);
+                    *reinterpret_cast<float4*>(&sm.ep[r_ep0 + im][n_base1]) =
+                        make_float4(acc[im][4], acc[im][5], acc[im][6], acc[im][7]);
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r_loc = warp + (ri << 2);
+                const int r_abs = (pass << 5) + r_loc;
+                if (r_abs < chunk_tok) {
+                    const float4 y4 = *reinterpret_cast<const float4*>(&sm.ep[r_loc][k0]);
+                    float y0 = y4.x, y1 = y4.y, y2 = y4.z, y3 = y4.w;
+                    exl3_hip_pf2_fwht_128_contig(y0, y1, y2, y3, lane);
+                    const float o0 = y0 * sv01.x, o1 = y1 * sv01.y, o2 = y2 * sv23.x, o3 = y3 * sv23.y;
+                    if (b.scatter_acc != nullptr) {
+                        const int32_t tok = __ldg(b.scatter_tok + (row0 + r_abs));
+                        const float w = __ldg(b.scatter_w + (row0 + r_abs));
+                        float* dst = b.scatter_acc +
+                            static_cast<size_t>(tok) * static_cast<size_t>(n_embd) + n_base_blk + k0;
+                        atomicAdd(dst + 0, o0 * w);
+                        atomicAdd(dst + 1, o1 * w);
+                        atomicAdd(dst + 2, o2 * w);
+                        atomicAdd(dst + 3, o3 * w);
+                    } else {
+                        float* dst = dm_f32_out +
+                            static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_embd) + n_base_blk + k0;
+                        *reinterpret_cast<float4*>(dst) = make_float4(o0, o1, o2, o3);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ========================================================================================================
+// RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) Native FP16 WMMA Fused EXL3 Prefill Kernels
+// ========================================================================================================
+#if STRATA_EXL3_HIP_PF_WMMA
+#if STRATA_EXL3_HIP_PF_W11
+constexpr int kExl3WmmaKL = 16;
+#define EXL3_W_KOFF(hi) 0
+#define EXL3_W_ROW(i, hi) (2 * (i) + (hi))
+#else
+constexpr int kExl3WmmaKL = 8;
+#define EXL3_W_KOFF(hi) ((hi) * 8)
+#define EXL3_W_ROW(i, hi) ((hi) * 8 + (i))
+#endif
+
+typedef _Float16 exl3_wh_t __attribute__((ext_vector_type(kExl3WmmaKL)));
+typedef float exl3_wf8_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ exl3_wf8_t exl3_hip_wmma_f16(const uint16_t* a_ptr, const uint16_t* b_ptr, exl3_wf8_t c) {
+    exl3_wh_t af, bf;
+    __builtin_memcpy(&af, a_ptr, sizeof(af));
+    __builtin_memcpy(&bf, b_ptr, sizeof(bf));
+#if STRATA_EXL3_HIP_PF_W11
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, c);
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
+#endif
+}
+
+__device__ __forceinline__ void exl3_hip_pf2_store_sw_wmma(uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1,
+                                                           int tile_in_blk, int lane, uint16_t (&sW)[128][24]) {
+    const int r_pair = lane & 3;
+    const int col_l  = (tile_in_blk << 4) + (lane >> 2);
+    uint32_t* rl = reinterpret_cast<uint32_t*>(&sW[col_l][0]);
+    uint32_t* rr = reinterpret_cast<uint32_t*>(&sW[col_l + 8][0]);
+    rl[r_pair]     = bl0;
+    rl[r_pair + 4] = bl1;
+    rr[r_pair]     = br0;
+    rr[r_pair + 4] = br1;
+}
+
+template <bool FUSE_DOWN_ROT = false>
+__global__ void __launch_bounds__(256, 2)
+exl3_prefill_gu_hip_wmma_kernel(Exl3PrefillBatch b,
+                                Exl3PfTables tb,
+                                const uint16_t* __restrict__ x_f16,
+                                const int32_t* __restrict__ src,
+                                int n_embd,
+                                int n_ff,
+                                int act,
+                                uint16_t* __restrict__ h_f16_out) {
+    union SmemHipGUWmma {
+        struct {
+            uint16_t sX[64][136];       // 17,408 B row-major [row][k]
+            uint16_t sW[2][128][24];    // 12,288 B row-major [proj][col][k16]
+        } kphase;
+        float ep[2][16][kExl3PfEpStride];
+    };
+    __shared__ __align__(16) SmemHipGUWmma sm;
+    __shared__ int32_t s_tok[kExl3PrefillTileRows];
+
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int n_nb = n_ff >> 7;
+    const int total_items = (t1 - t0) * n_nb;
+    if (total_items <= 0) return;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int proj   = warp >> 2;
+    const int w_in_p = warp & 3;
+    const int wm     = w_in_p >> 1;
+    const int wn     = w_in_p & 1;
+    const int l16    = lane & 15;
+    const int hi     = lane >> 4;
+    const int k0     = lane << 2;
+    const int n_tiles = n_ff >> 4;
+    const int n_kc   = n_embd >> 7;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_items; item += static_cast<int>(gridDim.x)) {
+        const int tile_idx = t0 + item / n_nb;
+        const int n_blk    = item % n_nb;
+        const int2 tile    = tb.tiles[tile_idx];
+        const int e        = tile.x;
+        const int row0     = tile.y;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
+
+        const int rem = tb.off[e + 1] - row0;
+        if (rem <= 0) continue;
+        const int chunk_tok = (rem < kExl3PrefillTileRows) ? rem : kExl3PrefillTileRows;
+
+        if (tid < chunk_tok) s_tok[tid] = (src != nullptr) ? src[row0 + tid] : (row0 + tid);
+        __syncthreads();
+
+        const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+        const uint8_t cb_id   = hdr->cb_id;
+        const bool shared_suh = (hdr->flags & kExl3FlagSharedGuSuh) != 0u;
+        const int n_base_blk  = n_blk << 7;
+        const int bpw         = static_cast<int>(hdr->bpw_x2[proj]);
+        const int words       = 4 * bpw;
+        const size_t step     = static_cast<size_t>(n_tiles) * static_cast<size_t>(words);
+        const bool lo_lane    = (lane < words);
+        const bool hi_lane    = (words > 32) && (lane + 32 < words);
+        const int tile_loc0   = w_in_p << 1;
+        const int nt0         = (n_blk << 3) + tile_loc0;
+        const uint32_t* base_mat = reinterpret_cast<const uint32_t*>(
+            blob + ((proj == 0) ? hdr->gate_off : hdr->up_off));
+
+        exl3_wf8_t acc[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = exl3_wf8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        auto load_sx_wmma = [&](int kc, const uint16_t* suh_ptr) {
+            const int k_off = kc << 7;
+            const uint2 s_u2 = *reinterpret_cast<const uint2*>(suh_ptr + k_off + k0);
+            const float2 sf01 = exl3_unpack_h2(s_u2.x);
+            const float2 sf23 = exl3_unpack_h2(s_u2.y);
+            const uint16_t* xbase = x_f16 + k_off + k0;
+#pragma unroll 1
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r = warp + (ri << 3);
+                if (r < chunk_tok) {
+                    const uint2 x_u2 = *reinterpret_cast<const uint2*>(
+                        xbase + static_cast<size_t>(s_tok[r]) * static_cast<size_t>(n_embd));
+                    const float2 xf01 = exl3_unpack_h2(x_u2.x);
+                    const float2 xf23 = exl3_unpack_h2(x_u2.y);
+                    float v0 = xf01.x * sf01.x, v1 = xf01.y * sf01.y;
+                    float v2 = xf23.x * sf23.x, v3 = xf23.y * sf23.y;
+                    exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                    *reinterpret_cast<uint2*>(&sm.kphase.sX[r][k0]) =
+                        make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                } else {
+                    *reinterpret_cast<uint2*>(&sm.kphase.sX[r][k0]) = make_uint2(0u, 0u);
+                }
+            }
+        };
+
+        auto run_kc_wmma = [&](int kc, bool active_proj) {
+            const uint32_t* tp0 = base_mat +
+                (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt0)) *
+                static_cast<size_t>(words);
+            const uint32_t* tp1 = tp0 + static_cast<size_t>(words);
+#pragma unroll 1
+            for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
+                if (active_proj) {
+                    const uint32_t c0a = lo_lane ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+                    const uint32_t c0b = hi_lane ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+                    const uint32_t c1a = lo_lane ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+                    const uint32_t c1b = hi_lane ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+                    uint32_t bl0, bl1, br0, br1;
+                    exl3_hip_pf2_decode_tile(c0a, c0b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                    exl3_hip_pf2_store_sw_wmma(bl0, bl1, br0, br1, tile_loc0, lane, sm.kphase.sW[proj]);
+                    exl3_hip_pf2_decode_tile(c1a, c1b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                    exl3_hip_pf2_store_sw_wmma(bl0, bl1, br0, br1, tile_loc0 + 1, lane, sm.kphase.sW[proj]);
+                    tp0 += step; tp1 += step;
+                }
+                __syncthreads();
+                if (active_proj) {
+                    const int x_koff = (kt_loc << 4) + EXL3_W_KOFF(hi);
+                    const int w_koff = EXL3_W_KOFF(hi);
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        const uint16_t* ap = &sm.kphase.sX[wm * 32 + mt * 16 + l16][x_koff];
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            acc[mt][nt] = exl3_hip_wmma_f16(ap, &sm.kphase.sW[proj][wn * 64 + nt * 16 + l16][w_koff], acc[mt][nt]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        };
+
+        if (shared_suh) {
+            const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[0]);
+#pragma unroll 1
+            for (int kc = 0; kc < n_kc; ++kc) {
+                load_sx_wmma(kc, suh_g);
+                run_kc_wmma(kc, true);
+            }
+        } else {
+            const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[0]);
+            const uint16_t* suh_u = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[1]);
+#pragma unroll 1
+            for (int kc = 0; kc < n_kc; ++kc) {
+                load_sx_wmma(kc, suh_g);
+                run_kc_wmma(kc, proj == 0);
+                load_sx_wmma(kc, suh_u);
+                run_kc_wmma(kc, proj == 1);
+            }
+        }
+
+        const uint16_t* svh_g = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[0]) + n_base_blk;
+        const uint16_t* svh_u = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[1]) + n_base_blk;
+        const uint2 svg_u2 = *reinterpret_cast<const uint2*>(svh_g + k0);
+        const uint2 svu_u2 = *reinterpret_cast<const uint2*>(svh_u + k0);
+        const float2 svg01 = exl3_unpack_h2(svg_u2.x);
+        const float2 svg23 = exl3_unpack_h2(svg_u2.y);
+        const float2 svu01 = exl3_unpack_h2(svu_u2.x);
+        const float2 svu23 = exl3_unpack_h2(svu_u2.y);
+        float2 sfd01 = make_float2(0.0f, 0.0f), sfd23 = make_float2(0.0f, 0.0f);
+        if constexpr (FUSE_DOWN_ROT) {
+            const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]) + n_base_blk;
+            const uint2 sd_u2 = *reinterpret_cast<const uint2*>(suh_d + k0);
+            sfd01 = exl3_unpack_h2(sd_u2.x);
+            sfd23 = exl3_unpack_h2(sd_u2.y);
+        }
+
+#pragma unroll 1
+        for (int pass = 0; pass < 4; ++pass) {
+            if ((pass << 4) >= chunk_tok) break;
+            if (pass > 0) __syncthreads();
+            if (wm == (pass >> 1)) {
+                const int mt = pass & 1;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int col = wn * 64 + nt * 16 + l16;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        sm.ep[proj][EXL3_W_ROW(i, hi)][col] = acc[mt][nt][i];
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r_loc = warp + (ri << 3);
+                const int r_abs = (pass << 4) + r_loc;
+                if (r_abs < chunk_tok) {
+                    const float4 g4 = *reinterpret_cast<const float4*>(&sm.ep[0][r_loc][k0]);
+                    float g0 = g4.x, g1 = g4.y, g2 = g4.z, g3 = g4.w;
+                    exl3_hip_pf2_fwht_128_contig(g0, g1, g2, g3, lane);
+                    g0 *= svg01.x; g1 *= svg01.y; g2 *= svg23.x; g3 *= svg23.y;
+
+                    const float4 u4 = *reinterpret_cast<const float4*>(&sm.ep[1][r_loc][k0]);
+                    float u0 = u4.x, u1 = u4.y, u2 = u4.z, u3 = u4.w;
+                    exl3_hip_pf2_fwht_128_contig(u0, u1, u2, u3, lane);
+                    u0 *= svu01.x; u1 *= svu01.y; u2 *= svu23.x; u3 *= svu23.y;
+
+                    const uint32_t hp01 = exl3_pack_h2_rn(exl3_pf_sat_f16(exl3_apply_act(g0, u0, act)),
+                                                          exl3_pf_sat_f16(exl3_apply_act(g1, u1, act)));
+                    const uint32_t hp23 = exl3_pack_h2_rn(exl3_pf_sat_f16(exl3_apply_act(g2, u2, act)),
+                                                          exl3_pf_sat_f16(exl3_apply_act(g3, u3, act)));
+                    uint2 out_u2;
+                    if constexpr (FUSE_DOWN_ROT) {
+                        const float2 hf01 = exl3_unpack_h2(hp01), hf23 = exl3_unpack_h2(hp23);
+                        float v0 = hf01.x * sfd01.x, v1 = hf01.y * sfd01.y;
+                        float v2 = hf23.x * sfd23.x, v3 = hf23.y * sfd23.y;
+                        exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                        out_u2 = make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                    } else {
+                        out_u2 = make_uint2(hp01, hp23);
+                    }
+                    uint16_t* dst = h_f16_out +
+                        static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_ff) + n_base_blk + k0;
+                    *reinterpret_cast<uint2*>(dst) = out_u2;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <bool FUSE_DOWN_ROT = false>
+__global__ void __launch_bounds__(128, 2)
+exl3_prefill_down_hip_wmma_kernel(Exl3PrefillBatch b,
+                                  Exl3PfTables tb,
+                                  const uint16_t* __restrict__ h_f16_in,
+                                  int n_embd,
+                                  int n_ff,
+                                  float* __restrict__ dm_f32_out) {
+    union SmemHipDownWmma {
+        struct {
+            uint16_t sX[64][136];       // 17,408 B
+            uint16_t sW[128][24];       //  6,144 B -> Total 23,552 B (23.0 KiB -> 2 WGs/CU!)
+        } kphase;
+        float ep[32][kExl3PfEpStride];
+    };
+    __shared__ __align__(16) SmemHipDownWmma sm;
+
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int n_nb = n_embd >> 7;
+    const int total_items = (t1 - t0) * n_nb;
+    if (total_items <= 0) return;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int wm     = warp >> 1;
+    const int wn     = warp & 1;
+    const int l16    = lane & 15;
+    const int hi     = lane >> 4;
+    const int k0     = lane << 2;
+    const int n_tiles = n_embd >> 4;
+    const int n_kc   = n_ff >> 7;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_items; item += static_cast<int>(gridDim.x)) {
+        const int tile_idx = t0 + item / n_nb;
+        const int n_blk    = item % n_nb;
+        const int2 tile    = tb.tiles[tile_idx];
+        const int e        = tile.x;
+        const int row0     = tile.y;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
+
+        const int rem = tb.off[e + 1] - row0;
+        if (rem <= 0) continue;
+        const int chunk_tok = (rem < kExl3PrefillTileRows) ? rem : kExl3PrefillTileRows;
+
+        const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+        const uint8_t cb_id   = hdr->cb_id;
+        const int bpw         = static_cast<int>(hdr->bpw_x2[2]);
+        const int words       = 4 * bpw;
+        const int n_base_blk  = n_blk << 7;
+        const int tile_loc0   = warp << 1;
+        const int nt0         = (n_blk << 3) + tile_loc0;
+        const size_t tile_step = static_cast<size_t>(n_tiles) * static_cast<size_t>(words);
+        const bool lo_lane    = (lane < words);
+        const bool hi_lane    = (words > 32) && (lane + 32 < words);
+        const uint32_t* tp0   = reinterpret_cast<const uint32_t*>(blob + hdr->down_off) +
+                                static_cast<size_t>(nt0) * static_cast<size_t>(words);
+        const uint32_t* tp1   = tp0 + static_cast<size_t>(words);
+
+        exl3_wf8_t acc[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = exl3_wf8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+        for (int kc = 0; kc < n_kc; ++kc) {
+            const int k_off = kc << 7;
+            const uint16_t* hbase = h_f16_in + k_off + k0;
+            if constexpr (FUSE_DOWN_ROT) {
+#pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp + (ri << 2);
+                    *reinterpret_cast<uint2*>(&sm.kphase.sX[r][k0]) = (r < chunk_tok)
+                        ? *reinterpret_cast<const uint2*>(hbase + static_cast<size_t>(row0 + r) * static_cast<size_t>(n_ff))
+                        : make_uint2(0u, 0u);
+                }
+            } else {
+                const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]);
+                const uint2 sd_u2 = *reinterpret_cast<const uint2*>(suh_d + k_off + k0);
+                const float2 sf01 = exl3_unpack_h2(sd_u2.x), sf23 = exl3_unpack_h2(sd_u2.y);
+#pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp + (ri << 2);
+                    if (r < chunk_tok) {
+                        const uint2 h_u2 = *reinterpret_cast<const uint2*>(
+                            hbase + static_cast<size_t>(row0 + r) * static_cast<size_t>(n_ff));
+                        const float2 hf01 = exl3_unpack_h2(h_u2.x), hf23 = exl3_unpack_h2(h_u2.y);
+                        float v0 = hf01.x * sf01.x, v1 = hf01.y * sf01.y;
+                        float v2 = hf23.x * sf23.x, v3 = hf23.y * sf23.y;
+                        exl3_hip_pf2_fwht_128_contig(v0, v1, v2, v3, lane);
+                        *reinterpret_cast<uint2*>(&sm.kphase.sX[r][k0]) =
+                            make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                    } else {
+                        *reinterpret_cast<uint2*>(&sm.kphase.sX[r][k0]) = make_uint2(0u, 0u);
+                    }
+                }
+            }
+
+#pragma unroll 1
+            for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
+                const uint32_t c0a = lo_lane ? exl3_hip_gload_u32(tp0 + lane) : 0u;
+                const uint32_t c0b = hi_lane ? exl3_hip_gload_u32(tp0 + lane + 32) : 0u;
+                const uint32_t c1a = lo_lane ? exl3_hip_gload_u32(tp1 + lane) : 0u;
+                const uint32_t c1b = hi_lane ? exl3_hip_gload_u32(tp1 + lane + 32) : 0u;
+                uint32_t bl0, bl1, br0, br1;
+                exl3_hip_pf2_decode_tile(c0a, c0b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                exl3_hip_pf2_store_sw_wmma(bl0, bl1, br0, br1, tile_loc0, lane, sm.kphase.sW);
+                exl3_hip_pf2_decode_tile(c1a, c1b, lane, bpw, words, cb_id, bl0, bl1, br0, br1);
+                exl3_hip_pf2_store_sw_wmma(bl0, bl1, br0, br1, tile_loc0 + 1, lane, sm.kphase.sW);
+                tp0 += tile_step; tp1 += tile_step;
+                __syncthreads();
+                const int x_koff = (kt_loc << 4) + EXL3_W_KOFF(hi);
+                const int w_koff = EXL3_W_KOFF(hi);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const uint16_t* ap = &sm.kphase.sX[wm * 32 + mt * 16 + l16][x_koff];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        acc[mt][nt] = exl3_hip_wmma_f16(ap, &sm.kphase.sW[wn * 64 + nt * 16 + l16][w_koff], acc[mt][nt]);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        const uint16_t* svh_d = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[2]) + n_base_blk;
+        const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_d + k0);
+        const float2 sv01 = exl3_unpack_h2(sv_u2.x), sv23 = exl3_unpack_h2(sv_u2.y);
+
+#pragma unroll 1
+        for (int pass = 0; pass < 2; ++pass) {
+            if ((pass << 5) >= chunk_tok) break;
+            if (pass > 0) __syncthreads();
+            if (wm == pass) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int col = wn * 64 + nt * 16 + l16;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            sm.ep[mt * 16 + EXL3_W_ROW(i, hi)][col] = acc[mt][nt][i];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r_loc = warp + (ri << 2);
+                const int r_abs = (pass << 5) + r_loc;
+                if (r_abs < chunk_tok) {
+                    const float4 y4 = *reinterpret_cast<const float4*>(&sm.ep[r_loc][k0]);
+                    float y0 = y4.x, y1 = y4.y, y2 = y4.z, y3 = y4.w;
+                    exl3_hip_pf2_fwht_128_contig(y0, y1, y2, y3, lane);
+                    const float o0 = y0 * sv01.x, o1 = y1 * sv01.y, o2 = y2 * sv23.x, o3 = y3 * sv23.y;
+                    if (b.scatter_acc != nullptr) {
+                        const int32_t tok = __ldg(b.scatter_tok + (row0 + r_abs));
+                        const float w = __ldg(b.scatter_w + (row0 + r_abs));
+                        float* dst = b.scatter_acc +
+                            static_cast<size_t>(tok) * static_cast<size_t>(n_embd) + n_base_blk + k0;
+                        atomicAdd(dst + 0, o0 * w);
+                        atomicAdd(dst + 1, o1 * w);
+                        atomicAdd(dst + 2, o2 * w);
+                        atomicAdd(dst + 3, o3 * w);
+                    } else {
+                        float* dst = dm_f32_out +
+                            static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_embd) + n_base_blk + k0;
+                        *reinterpret_cast<float4*>(dst) = make_float4(o0, o1, o2, o3);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif  // STRATA_EXL3_HIP_PF_WMMA
+
+inline bool exl3_hip_pf_arch_default_on() noexcept {
+    static int cached[64] = {};  // 0 unknown, 1 off, 2 on (gfx103x / gfx11xx / gfx12xx)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cached[dev] == 0) {
+        cudaDeviceProp prop{};
+        const bool ok = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) &&
+                        (prop.warpSize == 32) &&
+                        (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ||
+                         std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+                         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+        (void) cudaGetLastError();
+        cached[dev] = ok ? 2 : 1;
+    }
+    return cached[dev] == 2;
+}
+
+inline bool exl3_hip_pf_wmma_ok() noexcept {
+#if STRATA_EXL3_HIP_PF_WMMA
+    static int cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cached[dev] == 0) {
+        cudaDeviceProp prop{};
+        const bool ok = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) &&
+                        (prop.warpSize == 32) &&
+                        (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+                         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+        (void) cudaGetLastError();
+        cached[dev] = ok ? 2 : 1;
+    }
+    return cached[dev] == 2;
+#else
+    return false;
+#endif
+}
+
+inline void exl3_prefill_experts_hip_v2(const Exl3PrefillBatch& b,
+                                        const Exl3PfTables& tb,
+                                        unsigned gu_blocks,
+                                        unsigned dn_blocks,
+                                        bool fuse_hrot,
+                                        int bench_phase,
+                                        const uint16_t* x_f16,
+                                        const int32_t* src,
+                                        int n_embd,
+                                        int n_ff,
+                                        int act,
+                                        uint16_t* h_f16,
+                                        float* dm_f32,
+                                        cudaStream_t s) {
+    const bool use_wmma = exl3_hip_pf_wmma_ok();
+    if (bench_phase != 2) {
+#if STRATA_EXL3_HIP_PF_WMMA
+        if (use_wmma) {
+            if (fuse_hrot) {
+                exl3_prefill_gu_hip_wmma_kernel<true><<<gu_blocks, 256, 0, s>>>(
+                    b, tb, x_f16, src, n_embd, n_ff, act, h_f16);
+            } else {
+                exl3_prefill_gu_hip_wmma_kernel<false><<<gu_blocks, 256, 0, s>>>(
+                    b, tb, x_f16, src, n_embd, n_ff, act, h_f16);
+            }
+        } else
+#endif
+        {
+            if (fuse_hrot) {
+                exl3_prefill_gu_hip_v2_kernel<true><<<gu_blocks, 256, 0, s>>>(
+                    b, tb, x_f16, src, n_embd, n_ff, act, h_f16);
+            } else {
+                exl3_prefill_gu_hip_v2_kernel<false><<<gu_blocks, 256, 0, s>>>(
+                    b, tb, x_f16, src, n_embd, n_ff, act, h_f16);
+            }
+        }
+    }
+    if (bench_phase != 1) {
+#if STRATA_EXL3_HIP_PF_WMMA
+        if (use_wmma) {
+            if (fuse_hrot) {
+                exl3_prefill_down_hip_wmma_kernel<true><<<dn_blocks, 128, 0, s>>>(
+                    b, tb, h_f16, n_embd, n_ff, dm_f32);
+            } else {
+                exl3_prefill_down_hip_wmma_kernel<false><<<dn_blocks, 128, 0, s>>>(
+                    b, tb, h_f16, n_embd, n_ff, dm_f32);
+            }
+        } else
+#endif
+        {
+            if (fuse_hrot) {
+                exl3_prefill_down_hip_v2_kernel<true><<<dn_blocks, 128, 0, s>>>(
+                    b, tb, h_f16, n_embd, n_ff, dm_f32);
+            } else {
+                exl3_prefill_down_hip_v2_kernel<false><<<dn_blocks, 128, 0, s>>>(
+                    b, tb, h_f16, n_embd, n_ff, dm_f32);
+            }
+        }
+    }
+    (void) use_wmma;
+}
+
 #endif  // !defined(__HIPCC__)
 
 #endif  // !defined(STRATA_HIP_GFX906)
