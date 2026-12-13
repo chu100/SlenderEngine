@@ -1036,13 +1036,26 @@ bool fuse_rows_on() {
 #endif
 }
 
-// 143-amdk / Queue 11B D6-b: STRATA_FUSE_CONVAB - the GDN conv and the a/b projections in one launch (0-ULP exact).
-// Default ON on CUDA (when neither side-mixer nor df_branch runs a/b on a side stream), saving 30-36 launches/window
-// on sm_86/sm_89; STRATA_FUSE_CONVAB=0 disables. Opt-in on HIP (measured -0.3% on gfx1201).
+// 143-amdk / Queue 11B D6-b / Pillar A08: STRATA_FUSE_CONVAB - the GDN conv and the a/b projections in one launch (0-ULP exact).
+// Default ON on CUDA and HIP RDNA2/3/4 (gfx103x/gfx11xx/gfx120x), saving 30-36 launches/window; STRATA_FUSE_CONVAB=0 disables.
 bool fuse_convab_on() {
 #if defined(STRATA_USE_HIP)
-    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_CONVAB");
+        return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp p{};
+        per_dev[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
+                         strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
 #elif defined(STRATA_GPU_METAL)
     return false;
 #else
