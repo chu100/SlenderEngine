@@ -13,6 +13,8 @@
 // Opt-out: SLENDER_HIP_NATIVE_GEMV=0.
 #pragma once
 
+#include "strata/kernels/native_mmvq.hpp"
+
 #include <cstdint>
 
 namespace strata::kernels {
@@ -20,6 +22,17 @@ namespace strata::kernels {
 /// Returns true if native RDNA wave32 HIP decode dense GEMV is enabled on the current device
 /// (false off HIP, on gfx906, or when SLENDER_HIP_NATIVE_GEMV=0).
 bool hip_dense_gemv_enabled();
+
+/// Returns true if zero-extra-VRAM in-place SoA Q8S repack is enabled on the current HIP device
+/// (false off HIP, on gfx906, when STRATA_Q8S_INPLACE=0, STRATA_Q8_PACKED=1, or STRATA_DENSE_MMQ=1).
+bool hip_dense_gemv_q8s_enabled();
+
+/// Native RDNA wave32 multi-segment (1..3) SoA Q8S x Q8_1 decode GEMV for ncols in 1..16 sharing X_q8_1.
+/// Used for single Q8S matrices, fused GDN qkv+z, and fused QSA K+V / Q+K+V.
+/// On RDNA3/4 (gfx110x/gfx120x), dispatches to native INT8 WMMA for ncols >= 4.
+/// Returns false if any segment is not registered as 16B-aligned SoA Q8S or unsupported.
+bool hip_dense_gemv_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
+                             int n_in, int ncols, void* stream);
 
 /// Native RDNA wave32 Q8_0 x Q8_1 decode GEMV for ncols in 1..8:
 ///   y[c * n_out + o] = W_q8_0[o, :] . X_q8_1[c, :]

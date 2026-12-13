@@ -4,6 +4,7 @@
 
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/hip_hc_q8.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -245,24 +246,88 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     CHECK_HIP(hipEventElapsedTime(&base_ms, e0, e1));
 
     set_env_var("SLENDER_HIP_NATIVE_HC", "1");
+    set_env_var("SLENDER_HIP_HC_V2", "0");
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
         strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
-    float hip_ms = 0.0f;
-    CHECK_HIP(hipEventElapsedTime(&hip_ms, e0, e1));
+    float aos_ms = 0.0f;
+    CHECK_HIP(hipEventElapsedTime(&aos_ms, e0, e1));
+
+    // Pillar A04: Repack HC weights in-place to SoA Q8S and verify hc_q8_hip v2 (<1e-5 exact FP32 parity!)
+    const size_t tmp_bytes = (std::max)(hQ8Down.size(), hQ8Up.size());
+    void* dTmp = nullptr;
+    CHECK_HIP(hipMalloc(&dTmp, tmp_bytes));
+    if (!strata::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Down, D, LR, dTmp, tmp_bytes, stream) ||
+        !strata::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Up, LR, D, dTmp, tmp_bytes, stream)) {
+        std::fprintf(stderr, "FAIL: HC Q8S in-place repack failed!\n");
+        return 1;
+    }
+    CHECK_HIP(hipStreamSynchronize(stream));
+    CHECK_HIP(hipFree(dTmp));
+
+    set_env_var("SLENDER_HIP_NATIVE_HC", "1");
+    set_env_var("SLENDER_HIP_HC_V2", "1");
+    CHECK_HIP(hipMemset(dQ8Cnt, 0, static_cast<size_t>(N / 32) * sizeof(unsigned)));
+    const bool v2_q8 = strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+    CHECK_HIP(hipStreamSynchronize(stream));
+    if (!v2_q8) {
+        std::fprintf(stderr, "FAIL: hc_q8_hip v2 did not write fused q8_mixed!\n");
+        return 1;
+    }
+    const auto v2_rs = dl(hip.rs, static_cast<size_t>(T) * kHC);
+    const auto v2_inj = dl(hip.inj, static_cast<size_t>(T) * kHC);
+    const auto v2_mix = dl(hip.mixed, static_cast<size_t>(T) * N);
+    const auto v2_R = dl(hip.Rout, static_cast<size_t>(T) * D);
+    const double v2_err_rs = rel_l2(v2_rs, r_rs);
+    const double v2_err_inj = rel_l2(v2_inj, r_inj);
+    const double v2_err_mix = rel_l2(v2_mix, r_mix);
+    const double v2_err_R = apply ? rel_l2(v2_R, r_R) : 0.0;
+
+    CHECK_HIP(hipMemcpy(hq8.data(), hip.q8_mixed, q8_mixed_bytes, hipMemcpyDeviceToHost));
+    for (int k = 0; k < T; ++k) {
+        for (int b = 0; b < N / 32; ++b) {
+            const uint8_t* bp = hq8.data() + (static_cast<size_t>(k) * (N / 32) + b) * 36u;
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, bp, 2);
+            const __half dh = *reinterpret_cast<const __half*>(&d_bits);
+            const float d = __half2float(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 4);
+            for (int i = 0; i < 32; ++i) {
+                q8_deq[static_cast<size_t>(k) * N + b * 32 + i] = d * static_cast<float>(qs[i]);
+            }
+        }
+    }
+    const double v2_err_q8 = rel_l2(q8_deq, v2_mix);
+
+    for (int w = 0; w < 8; ++w) {
+        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+    }
+    CHECK_HIP(hipEventRecord(e0, stream));
+    for (int i = 0; i < kReads; ++i) {
+        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+    }
+    CHECK_HIP(hipEventRecord(e1, stream));
+    CHECK_HIP(hipEventSynchronize(e1));
+    float v2_ms = 0.0f;
+    CHECK_HIP(hipEventElapsedTime(&v2_ms, e0, e1));
+
+    strata::kernels::native_q8_0_packed_unregister(dQ8Down);
+    strata::kernels::native_q8_0_packed_unregister(dQ8Up);
 
     const double bytes_80 = static_cast<double>(kReads) * static_cast<double>(hQ8Down.size() + hQ8Up.size());
     const double base_gbps = bytes_80 / (base_ms * 1e6);
-    const double hip_gbps = bytes_80 / (hip_ms * 1e6);
+    const double aos_gbps = bytes_80 / (aos_ms * 1e6);
+    const double v2_gbps = bytes_80 / (v2_ms * 1e6);
 
     std::printf(
-        "HC Q8 %4d/%3d T=%d apply=%d: rs=%.1e inj=%.1e R=%.1e mix=%.2e q8=%.2e (ref_q8=%d) | "
-        "80x: base %.2f ms (%.0f GB/s) vs native %.2f ms (%.0f GB/s) -> %.2fx\n",
-        N, LR, T, apply ? 1 : 0, err_rs, err_inj, err_R, err_mix, err_q8, ref_q8 ? 1 : 0,
-        base_ms, base_gbps, hip_ms, hip_gbps, base_ms / (std::max)(hip_ms, 1e-4f));
+        "HC Q8  %4d/%3d T=%d apply=%d AoS: mix=%.2e | v2(Q8S): rs=%.1e inj=%.1e R=%.1e mix=%.2e q8=%.2e | "
+        "80x: base %.2f ms (%.0f) vs aos %.2f ms (%.0f) vs v2 %.2f ms (%.0f GB/s) -> %.2fx vs base / %.2fx vs aos\n",
+        N, LR, T, apply ? 1 : 0, err_mix, v2_err_rs, v2_err_inj, v2_err_R, v2_err_mix, v2_err_q8,
+        base_ms, base_gbps, aos_ms, aos_gbps, v2_ms, v2_gbps,
+        base_ms / (std::max)(v2_ms, 1e-4f), aos_ms / (std::max)(v2_ms, 1e-4f));
 
     auto free_out = [](OutBufs& o) {
         (void) hipFree(o.Rout); (void) hipFree(o.lo); (void) hipFree(o.rs);
@@ -282,8 +347,9 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     CHECK_HIP(hipFree(dScratch));
     CHECK_HIP(hipFree(dQ8Cnt));
 
-    if (err_rs > 1e-5 || err_inj > 1e-5 || err_R > 1e-6 || err_mix > 5e-3 || err_q8 > 1e-2) {
-        std::fprintf(stderr, "FAIL: HC Q8 error exceeded threshold!\n");
+    if (err_rs > 1e-5 || err_inj > 1e-5 || err_R > 1e-6 || err_mix > 5e-3 || err_q8 > 1e-2 ||
+        v2_err_rs > 1e-5 || v2_err_inj > 1e-5 || v2_err_R > 1e-6 || v2_err_mix > 1e-5 || v2_err_q8 > 1e-2) {
+        std::fprintf(stderr, "FAIL: HC Q8 / v2 error exceeded threshold! (v2_err_mix=%.3e)\n", v2_err_mix);
         return 1;
     }
     return 0;

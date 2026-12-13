@@ -4,6 +4,9 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_hc_q8.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/slender_env.hpp"
@@ -1466,16 +1469,32 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
         const bool want_soa_inplace = strata::kernels::native_q8s_inplace_enabled();
-        const bool want_hc_soa = want_soa_inplace && strata::kernels::fused_gr_hc_v4_enabled();
+        const bool want_hc_soa = want_soa_inplace &&
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                                 strata::kernels::hip_hc_q8_enabled();
+#else
+                                 strata::kernels::fused_gr_hc_v4_enabled();
+#endif
         auto hc_soa_eligible = [](const WeightRef& r) -> bool {
             if (r.hc_q8 == nullptr || ((uintptr_t) r.hc_q8 & 15u) != 0) return false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            return (r.ne0 == 8192 && r.ne1 == 256) || (r.ne0 == 256 && r.ne1 == 8192) ||
+                   (r.ne0 == 8192 && r.ne1 == 4) ||
+                   (r.ne0 == 10240 && r.ne1 == 320) || (r.ne0 == 320 && r.ne1 == 10240) ||
+                   (r.ne0 == 10240 && r.ne1 == 4);
+#else
             return (r.ne0 == 8192 && r.ne1 == 256) || (r.ne0 == 256 && r.ne1 == 8192) ||
                    (r.ne0 == 8192 && r.ne1 == 4);
+#endif
         };
         // S05: Allocate ONE temporary GPU scratch buffer (<= ~18 MiB) for fast in-place AOS->SoA repack, freed
         // immediately after the loop so persistent VRAM overhead is strictly 0 bytes.
+        // On HIP/ROCm, hipMalloc/hipFree of a 18 MiB temp buffer leaves ~4 MiB cached in the HSA memory pool,
+        // costing 3-4 expert cache slots when hipMemGetInfo sizes the cache right after; use host-staged repack
+        // on HIP so temporary GPU allocation is strictly 0 bytes and 0 expert cache slots are lost!
         void* soa_tmp = nullptr;
         uint64_t soa_tmp_bytes = 0;
+#if !defined(STRATA_USE_HIP)
         if (want_soa_inplace) {
             for (const auto& item : pending) {
                 if (!item.packed && item.allow_soa && item.type == 8 && item.ref->ne0 >= 256 &&
@@ -1499,6 +1518,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
         }
+#endif
         size_t soa_inplace_count = 0;
         size_t soa_hc_count = 0;
         for (auto& item : pending) {
