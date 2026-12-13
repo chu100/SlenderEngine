@@ -361,6 +361,12 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
     return ap < bp + bn && bp < ap + an;
 }
+constexpr int kCombineVec4Threads =
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    32;   // 1 wave32 per CTA -> 16 CTAs at N=2048 (saturates all 14 RX 6600M CUs instead of 4/14!)
+#else
+    128;
+#endif
 }
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
@@ -380,11 +386,11 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
         if (k == 8) {
-            launch_pdl(combine_k_vec4<8, false>, dim3(unsigned((n4 + 127) / 128)), dim3(128), 0, static_cast<cudaStream_t>(stream),
+            launch_pdl(combine_k_vec4<8, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads)), dim3(kCombineVec4Threads), 0, static_cast<cudaStream_t>(stream),
                        reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                        reinterpret_cast<float4*>(output), n4, (const float*) nullptr);
         } else {
-            launch_pdl(combine_k_vec4<10, false>, dim3(unsigned((n4 + 127) / 128)), dim3(128), 0, static_cast<cudaStream_t>(stream),
+            launch_pdl(combine_k_vec4<10, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads)), dim3(kCombineVec4Threads), 0, static_cast<cudaStream_t>(stream),
                        reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                        reinterpret_cast<float4*>(output), n4, (const float*) nullptr);
         }
@@ -406,13 +412,13 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
         throw std::invalid_argument("native MoE combine (hits added) requires k in {8, 10}, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
     if (k == 8) {
-        launch_pdl(combine_k_vec4_hits<8, false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+        launch_pdl(combine_k_vec4_hits<8, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                    static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                    reinterpret_cast<const float4*>(hits), dst, count, weights,
                    reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                    (const float*) nullptr);
     } else {
-        launch_pdl(combine_k_vec4_hits<10, false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+        launch_pdl(combine_k_vec4_hits<10, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                    static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                    reinterpret_cast<const float4*>(hits), dst, count, weights,
                    reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
@@ -430,12 +436,12 @@ void native_moe_combine_multi_hits_added_gated(const float* parts, const float* 
         throw std::invalid_argument("native MoE combine (hits added, gated) requires k in {8, 10}, aligned spans, shared_gate");
     const int64_t n4 = n_embd >> 2;
     if (k == 8) {
-        launch_pdl(combine_k_vec4_hits<8, true>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+        launch_pdl(combine_k_vec4_hits<8, true>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                    static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                    reinterpret_cast<const float4*>(hits), dst, count, weights,
                    reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate);
     } else {
-        launch_pdl(combine_k_vec4_hits<10, true>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+        launch_pdl(combine_k_vec4_hits<10, true>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                    static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                    reinterpret_cast<const float4*>(hits), dst, count, weights,
                    reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate);
@@ -459,30 +465,30 @@ void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits
         !native_moe_combine_hits_mapped_supported(mapped, hits, shared, output, n_embd, k, n_tok))
         throw std::invalid_argument("native MoE combine (hits mapped) requires k in {8, 10}, aligned spans, 1..kVerifyMaxT tokens");
     const int64_t n4 = n_embd >> 2;
-    const dim3 grid(unsigned((n4 + 127) / 128), (unsigned) n_tok);
+    const dim3 grid(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok);
     const auto s = static_cast<cudaStream_t>(stream);
     volatile unsigned long long* const vt_in = static_cast<volatile unsigned long long*>(t_in);
     const volatile uint32_t* const vskip = static_cast<const volatile uint32_t*>(skip);
     if (shared_gate != nullptr) {
         if (k == 8) {
-            launch_pdl(combine_k_vec4_hits_mapped<8, true>, grid, dim3(128), 0, s,
+            launch_pdl(combine_k_vec4_hits_mapped<8, true>, grid, dim3(kCombineVec4Threads), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        shared_gate, wait_flag, wait_val, vt_in, vskip);
         } else {
-            launch_pdl(combine_k_vec4_hits_mapped<10, true>, grid, dim3(128), 0, s,
+            launch_pdl(combine_k_vec4_hits_mapped<10, true>, grid, dim3(kCombineVec4Threads), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        shared_gate, wait_flag, wait_val, vt_in, vskip);
         }
     } else {
         if (k == 8) {
-            launch_pdl(combine_k_vec4_hits_mapped<8, false>, grid, dim3(128), 0, s,
+            launch_pdl(combine_k_vec4_hits_mapped<8, false>, grid, dim3(kCombineVec4Threads), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        (const float*) nullptr, wait_flag, wait_val, vt_in, vskip);
         } else {
-            launch_pdl(combine_k_vec4_hits_mapped<10, false>, grid, dim3(128), 0, s,
+            launch_pdl(combine_k_vec4_hits_mapped<10, false>, grid, dim3(kCombineVec4Threads), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        (const float*) nullptr, wait_flag, wait_val, vt_in, vskip);
@@ -499,12 +505,12 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
         if (k == 8) {
-            launch_pdl(combine_k_vec4<8, false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+            launch_pdl(combine_k_vec4<8, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                        static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts), weights,
                        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        (const float*) nullptr);
         } else {
-            launch_pdl(combine_k_vec4<10, false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+            launch_pdl(combine_k_vec4<10, false>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                        static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts), weights,
                        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
                        (const float*) nullptr);
@@ -526,11 +532,11 @@ void native_moe_combine_multi_gated(const float* parts, const float* weights, co
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
         if (k == 8) {
-            launch_pdl(combine_k_vec4<8, true>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+            launch_pdl(combine_k_vec4<8, true>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                        static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts), weights,
                        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate);
         } else {
-            launch_pdl(combine_k_vec4<10, true>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+            launch_pdl(combine_k_vec4<10, true>, dim3(unsigned((n4 + kCombineVec4Threads - 1) / kCombineVec4Threads), (unsigned) n_tok), dim3(kCombineVec4Threads), 0,
                        static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts), weights,
                        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate);
         }
