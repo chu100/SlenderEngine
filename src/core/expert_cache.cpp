@@ -1435,14 +1435,35 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         return false;
     }
 #if defined(STRATA_USE_HIP)
-    // Bound HIP's pageable-source staging to one expert instead of repeatedly
-    // registering regions of the mmap. The blocking copy completes before reuse.
-    if (!blocking_staging_ || n > blocking_staging_bytes_) {
-        err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
-        return false;
+    // Pillar A02: skip blocking_staging_ double-memcpy when the source blob is already pinned
+    // (registered/page-locked host memory). Check both endpoints to guard partial-pin boundaries.
+    bool already_pinned = false;
+    if (n > 0) {
+        hipPointerAttribute_t a0{}, a1{};
+        if (hipPointerGetAttributes(&a0, host_blob) == hipSuccess && a0.type == hipMemoryTypeHost) {
+            if (n == 1 ||
+                (hipPointerGetAttributes(&a1, host_blob + n - 1) == hipSuccess && a1.type == hipMemoryTypeHost)) {
+                already_pinned = true;
+            } else {
+                (void) hipGetLastError();
+            }
+        } else {
+            (void) hipGetLastError();
+        }
     }
-    std::memcpy(blocking_staging_, host_blob, n);
-    const cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
+    cudaError_t e = cudaSuccess;
+    if (already_pinned) {
+        e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
+    } else {
+        // Bound HIP's pageable-source staging to one expert instead of repeatedly
+        // registering regions of the mmap. The blocking copy completes before reuse.
+        if (!blocking_staging_ || n > blocking_staging_bytes_) {
+            err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
+            return false;
+        }
+        std::memcpy(blocking_staging_, host_blob, n);
+        e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
+    }
 #else
     const cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
 #endif

@@ -470,6 +470,8 @@ struct GpuPlanSink {
 /// ggml-cpu's dot is not (d ~ 0: most move). Until both fits have data, and while `on` is off, pcie_num's share.
 struct PcieModel {
     bool on = false;
+    double link_gbps = 0.0;                              ///< probed H2D link bandwidth (GB/s; 0 = unknown)
+    bool pcie_overlap = true;                            ///< true when STRATA_PCIE_OVERLAP is active (overlapped DMA lane)
     double a = 0, c = 0, d = 0, p0 = 0, g0 = 0, g = 0;   ///< the fits (read by `pick`)
     double g1 = 0;                                       ///< intercept of the n_p >= 1 GPU fit (overlap-aware)
     bool gpu_fit_pos = false;                            ///< true when (g1, g) was fitted strictly over n_p >= 1
@@ -589,9 +591,12 @@ struct PcieModel {
             if (ok) {
                 a = (std::max)(M[0][3] / M[0][0], 0.0);
                 c = (std::max)(M[1][3] / M[1][1], 0.0);
-                // Cap d <= 0.65*c: physically PCIe BW < 60% of host DDR BW, and allowing d == c flattens
-                // cpu(k) = a + c*(nmiss-k) + d*k across all interior k < nmiss (causing bang-bang 0/nmiss lockout).
-                d = std::clamp(M[2][3] / M[2][2], 0.0, 0.65 * c);
+                // Pillar A02: remove the artificial d <= 0.65*c clamp on shared-DDR / serial / slow-PCIe rigs
+                // (e.g. PCIe 3.0x8 ~6.5 GB/s + DDR4-2666 where PCIe DMA contends 1:1 with CPU reads so d >= c).
+                // Keep the 0.65*c anti-oscillation cap only on fast (>= 10 GB/s) overlapped PCIe lanes (CUDA PCIe 4/5 x16).
+                const double d_raw = (std::max)(M[2][3] / M[2][2], 0.0);
+                d = (pcie_overlap && link_gbps >= 10.0) ? (std::min)(d_raw, 0.65 * c)
+                                                        : (std::min)(d_raw, 2.0 * c);
             }
         }
         gpu_fit_pos = false;
@@ -670,7 +675,8 @@ struct PcieModel {
                                        ? g0
                                        : (gpu_fit_pos ? (std::max)(g0, g1 + g * k_exp) : g0 + g * k_exp);
                 const double t = (std::max)(gpu, cpu);
-                if (t < best - 1e-6) { best = t; m = k; }
+                const double margin = (!pcie_overlap && k > k0) ? (std::max)(0.005, 0.02 * best) : 1e-6;
+                if (t < best - margin) { best = t; m = k; }
             }
         } else if (m < k0) {
             m = k0;

@@ -86,9 +86,12 @@ inline int env_state(const char* v) {
     if (v == nullptr || v[0] == '\0') return -1;
     return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
 }
-/// Whether the rule runs: discrete CUDA cards with link probed on sm_120, sm_89 (Ada), and sm_86 (Ampere) by default, every CUDA card with =1, none with any other value.
+/// Whether the rule runs: discrete CUDA cards (sm_120, sm_89, sm_86 by default; every discrete CUDA card with =1)
+/// and discrete HIP RDNA2/3/4 cards (gfx10xx/11xx/12xx by default; every discrete HIP card with =1) with link probed;
+/// never on integrated GPUs or with =0.
 inline bool link_rule_enabled(bool cuda, bool discrete, bool link_probed, int cc_major, int cc_minor, int env) {
-    if (!cuda || env == 0 || !discrete || !link_probed) return false;
+    if (env == 0 || !discrete || !link_probed) return false;
+    if (!cuda) return env == 1 || cc_major == 0 || cc_major >= 10;
     return env == 1 || (cc_major == 12 && cc_minor == 0) ||
            (cc_major == 8 && (cc_minor == 6 || cc_minor == 9));
 }

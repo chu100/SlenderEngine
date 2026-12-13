@@ -4668,19 +4668,49 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         }
     }
 #elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // AMD-Q (owner decision 10-31): the same default on a single gfx12 card (arch_defaults.hpp: gfx12_prefill_share_default); every other AMD family stays off
+    // Pillar A02: unlock link_rule on discrete HIP GPUs (RDNA2/3/4: gfx10xx/11xx/12xx) so slow PCIe links
+    // (e.g. PCIe 3.0x8 ~6.5 GB/s) get link-probed CPU prefill sharing (NT=64, calibrated for 6C AVX2) with
+    // 100% lossless FP32 accumulation; keep AMD-Q gfx12 fallback when link wasn't probed or _AUTO=0.
     if (applies && by_default && cpu_share_explicit() == -2.0) {
         const int sdev = share_cur_dev();
-        cudaDeviceProp prop;
-        if (g_share_limit_arch[sdev].load(std::memory_order_acquire) == 0 &&
-            cudaGetDeviceProperties(&prop, sdev) == cudaSuccess &&
-            strata::core::gfx12_prefill_share_default(prop.gcnArchName)) {
-            g_share_default = true;
-            g_share_limit_arch[sdev].store(strata::prefill::share_rules::gfx12_share_limit(fused::gfx12_iq2s_default()), std::memory_order_release);
-            std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens on this gfx12 card (the idle CPU "
-                                 "takes some of the experts the GPU would stream; answers can differ slightly: first-token KL ~0.02 at 1K tokens, "
-                                 "prompts of 500-1,000 tokens +18..+31%%, 2K and up unchanged). STRATA_PREFILL_CPU_SHARE=0 or STRATA_GFX12_DEFAULTS=0 turns it off, "
-                                 "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps a 1,024 limit.\n", (long long) cpu_share_max());
+        if (g_share_limit_arch[sdev].load(std::memory_order_acquire) == 0) {
+            cudaDeviceProp prop{};
+            const bool have_prop = (cudaGetDeviceProperties(&prop, sdev) == cudaSuccess);
+            if (!have_prop) (void) cudaGetLastError();
+            const bool discrete = have_prop && (prop.integrated == 0);
+            const auto& cctx = strata::prefill::share_rules::card_share_context();
+            const int64_t res = cctx.resident.load(std::memory_order_acquire);
+            bool armed_by_link = false;
+            if (res >= 0 && cctx.link_gbps > 0.0 &&
+                strata::prefill::share_rules::link_rule_enabled(false, discrete, true, prop.major, prop.minor, link_rule_env())) {
+                strata::prefill::share_rules::LinkRuleIn in;
+                in.link_gbps = cctx.link_gbps;
+                in.pool_workers = cctx.pool_workers;
+                in.resident = res;
+                in.total = cctx.total.load(std::memory_order_relaxed);
+                in.blob_mb = cctx.blob_mb;
+                const auto r = strata::prefill::share_rules::link_rule(in);
+                if (r.arm) {
+                    g_share_default = true;
+                    g_share_limit_arch[sdev].store(r.limit, std::memory_order_release);
+                    g_share_nt_arch[sdev].store(r.nt, std::memory_order_release);
+                    armed_by_link = true;
+                    std::fprintf(stderr, "prefill: CPU share rule (HIP): link %.1f GB/s, %lld of %lld experts not on card (%.1f GB, stream floor %.0f ms), %d pool threads: "
+                                         "chunks up to %lld tokens take the share, experts of up to %d tokens go to CPU. "
+                                         "STRATA_PREFILL_CPU_SHARE_AUTO=0 / STRATA_PREFILL_CPU_SHARE=0 turn it off.\n",
+                                 in.link_gbps, (long long) (in.total - in.resident), (long long) in.total,
+                                 (double) (in.total - in.resident) * in.blob_mb / 1000.0, r.floor_ms, in.pool_workers,
+                                 (long long) r.limit, (std::max)(r.nt, (int) strata::kernels::cpu::MAXT));
+                }
+            }
+            if (!armed_by_link && have_prop && strata::core::gfx12_prefill_share_default(prop.gcnArchName)) {
+                g_share_default = true;
+                g_share_limit_arch[sdev].store(strata::prefill::share_rules::gfx12_share_limit(fused::gfx12_iq2s_default()), std::memory_order_release);
+                std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens on this gfx12 card (the idle CPU "
+                                     "takes some of the experts the GPU would stream; answers can differ slightly: first-token KL ~0.02 at 1K tokens, "
+                                     "prompts of 500-1,000 tokens +18..+31%%, 2K and up unchanged). STRATA_PREFILL_CPU_SHARE=0 or STRATA_GFX12_DEFAULTS=0 turns it off, "
+                                     "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps a 1,024 limit.\n", (long long) cpu_share_max());
+            }
         }
     }
 #else
@@ -7692,8 +7722,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill: the routed ids' download failed";   // #1996
                             return false;
                         }
+#if defined(STRATA_USE_HIP)
+                        // Pillar A02: EXL3 layers on HIP (all tiers use identical FP32 activations & Mode-9 AVX2)
+                        // are eligible for 100%-lossless FP32 CPU prefill sharing alongside UD/GGUF packs.
+                        const bool cpu_layer_ok = (!lay.mixed_experts && !lay.is_exl3_layer(l)) || layer_all_exl3(lay, l);
+#else
+                        const bool cpu_layer_ok = !lay.mixed_experts && !lay.is_exl3_layer(l);
+#endif
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead && m.Dm != nullptr &&
-                                         lay.native && !lay.mixed_experts && !lay.is_exl3_layer(l) && !m.pp && !p2p_pool_active && !lay.fmt.empty() && !moe_lora_l;
+                                         lay.native && cpu_layer_ok && !m.pp && !p2p_pool_active && !lay.fmt.empty() && !moe_lora_l;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -8083,12 +8120,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                 }
                                 m.cpu_jobs.clear();
+                                const auto& cpu_lay = strata::kernels::cpu::expert_layout();
                                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                     if (!on_cpu[(size_t) e]) continue;
                                     // Wide experts (cnt[e] > MAXT, STRATA_PREFILL_CPU_SHARE_NT): split into MAXT-token jobs sharing blob
                                     for (int r0j = 0; r0j < m.cnt[(size_t) e]; r0j += strata::kernels::cpu::MAXT) {
                                         strata::kernels::cpu::ExpertJobMulti j;
                                         j.blob = cpu_blob[(size_t) e];
+                                        j.fmt = &cpu_lay.expert_fmt(l, e);
                                         j.nt = (std::min)((int) strata::kernels::cpu::MAXT, (int) m.cnt[(size_t) e] - r0j);
                                         for (int r = 0; r < j.nt; ++r) {
                                             const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;

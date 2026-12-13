@@ -7675,14 +7675,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 };
                 const double t_cpu_all = t_cpu(0);
                 const double t_pcie_1 = t_pcie(1);
-                const bool cpu_beats_pcie1 = (t_cpu_all < t_pcie_1);
-                const bool min1_ok = pcie_min1 && !cpu_beats_pcie1 && (nmiss >= 2 && fetch_can_l);
+                const double mk0 = (std::max)(t_cpu_all, t_pcie(0));
+                const double mk1 = (std::max)(t_cpu(1), t_pcie_1);
+                const bool serial_slow = !pm.pcie_overlap && pm.link_gbps > 0.0 && pm.link_gbps < 10.0;
+                const bool cpu_beats_pcie1 = (t_cpu_all < t_pcie_1) || (!pm.pcie_overlap && mk1 > mk0 + 1e-3);
+                const bool min1_ok = pcie_min1 && !serial_slow && !cpu_beats_pcie1 && (nmiss >= 2 && fetch_can_l);
                 const int p_lo = min1_ok ? 1 : 0;
                 double best = 1e300;
                 int p_star = p_lo;
                 for (int p = p_lo; p <= nmiss; ++p) {
                     const double mk = (std::max)(t_cpu(p), t_pcie(p));
-                    if (mk < best - 1e-6) {
+                    const double margin = (!pm.pcie_overlap && p > p_lo) ? (std::max)(0.005, 0.02 * best) : 1e-6;
+                    if (mk < best - margin) {
                         best = mk;
                         p_star = p;
                     }

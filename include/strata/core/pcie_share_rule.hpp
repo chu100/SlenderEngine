@@ -48,4 +48,22 @@ inline double pcie_share_ceiling(bool discrete, bool v026, const char* env) {
     return discrete && !v026 ? kPcieCeilingFollow : kPcieCeilingShipped;
 }
 
+/// Pillar A02: serial slow-PCIe threshold (GB/s).  Below 10 GB/s (e.g. PCIe 3.0x8 ~6.5 GB/s on i5-10400 + RX 6600)
+/// when narrow-grid PCIe overlap is off (`PCIE_OVERLAP == 0`, HIP default), each missed expert stalls ~170-300 us
+/// serially over PCIe while DDR4-2666 CPU compute finishes in ~35-60 us on the same memory controller.  Starting
+/// `pcie_frac = 0.0` eliminates serial PCIe 3.0x8 stalls while keeping PCIe 4.0x16 (>= 14 GB/s) and overlapped
+/// CUDA/HIP links on the auto-tuned hybrid path.
+inline constexpr double kPcieSerialSlowLinkGbps = 10.0;
+
+inline bool pcie_overlap_default_on(bool hip_build, bool metal_or_gfx906, const char* env) {
+    if (metal_or_gfx906) return false;
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return !hip_build;
+}
+
+inline double pcie_initial_frac_for_link(double gbps, double base, bool pcie_overlap) {
+    if (gbps > 0.0 && gbps < kPcieSerialSlowLinkGbps && !pcie_overlap) return 0.0;
+    return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
+}
+
 }  // namespace strata

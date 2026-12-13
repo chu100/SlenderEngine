@@ -2935,6 +2935,21 @@ double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
+static bool pcie_overlap_enabled() {
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    constexpr bool kNoOverlap = true;
+#else
+    constexpr bool kNoOverlap = false;
+#endif
+#if defined(STRATA_USE_HIP)
+    constexpr bool kHip = true;
+#else
+    constexpr bool kHip = false;
+#endif
+    static const bool on = strata::pcie_overlap_default_on(kHip, kNoOverlap, std::getenv("STRATA_PCIE_OVERLAP"));
+    return on;
+}
+
 // --pool-affinity measure: `all` against `p-cores` on a hybrid CPU, timed on this pack's own experts.
 //
 // The pool's default layout puts a worker on every physical core, and a layer's experts are done when the slowest
@@ -3736,6 +3751,22 @@ static void apply_fork_defaults(int argc, char** argv) {
 #else
         (void) budget;
 #endif
+    }
+#elif defined(STRATA_USE_HIP)
+    // Pillar A02: enable 4-lane pinned post-prefill slot refill on HIP (Windows HIP + Linux HIP native packs).
+    {
+        std::string pack_dir = "pack/full";
+        bool pack_flag = false;
+        bool has_model = false;
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::strcmp(argv[i], "--pack") == 0) { pack_flag = true; pack_dir = argv[i + 1]; }
+            if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0)
+                has_model = true;
+        }
+        std::error_code pack_ec;
+        const bool pack = pack_flag ||
+                          (has_model && std::filesystem::is_regular_file(std::filesystem::path(pack_dir) / "native_experts.txt", pack_ec));
+        if (pack) def("STRATA_REFILL_PINNED", "4");
     }
 #else
     (void) argc;
@@ -7293,13 +7324,20 @@ int main(int argc, char** argv) {
             o.pcie_probe_gbps = bw;
 #endif
         } else if (bw > 0.0) {
-            o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            std::fprintf(stderr, "slenderengine: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
-                                 "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
+            const bool overlap = pcie_overlap_enabled();
+            o.pcie_frac = strata::pcie_initial_frac_for_link(bw, base, overlap);
+            if (o.pcie_frac == 0.0 && bw < strata::kPcieSerialSlowLinkGbps && !overlap) {
+                std::fprintf(stderr, "slenderengine: PCIe probe: %.1f GB/s host->device (best of %s) with PCIE_OVERLAP=0 -> "
+                                     "pcie_frac 0.00 (CPU DDR path avoids serial slow-PCIe stalls; --pcie-frac N overrides)\n",
+                             bw, bursts.c_str());
+            } else {
+                std::fprintf(stderr, "slenderengine: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+                                     "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
+            }
             // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  Other HIP parts: STRATA_PCIE_FRAC_DEFAULT=auto
             // turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts it reads are engine-generic.
             // STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule everywhere.
-            o.pcie_frac_auto = !o.deterministic && (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
+            o.pcie_frac_auto = !o.deterministic && o.pcie_frac > 0.0 && (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
                                (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
             o.pcie_probe_gbps = bw;
         } else {
@@ -17336,7 +17374,11 @@ int main(int argc, char** argv) {
                     if (drive.d.remote[r] != nullptr) drive.d.remote[r]->set_p2p_offloaded(true);
             }
         }
-        if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
+        if (pcie_balance() && n_stages == 1) {
+            drive.d.pcie_model.link_gbps = o.pcie_probe_gbps > 0.0 ? o.pcie_probe_gbps : g_last_h2d_gbps;
+            drive.d.pcie_model.pcie_overlap = pcie_overlap_enabled();
+            ver.set_pcie_balance(&drive.d.pcie_model);
+        }
         if (o.batch > 0 || batch_mtp) ver.set_batch_graph_limit(64);   // cap batch graph cache (LRU) to bound VRAM across active slot subsets
         const bool df2_block_in = [&]() {
             strata::core::tap_plan::Style ts = strata::core::tap_plan::Style::Output;
@@ -28114,28 +28156,40 @@ int main(int argc, char** argv) {
                              async_lent.items.size(), async_lent.submit_ms);
             } else {
                 async_lent.release_cuda();
-                for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                    if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
-                                                            : xcache.fill_slot_queued(slot, b, err, nb))) {
-                        std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-                    host_res[(size_t) i] = slot;
-                }
-                if (!xcache.sync_queued(err)) {
-                    std::fprintf(stderr, "slenderengine: refilling the lent slots failed: %s\n", err.c_str());
+                int rp_rc = (!multi_gpu && refill_pinned_threads() > 0 && !refill_blocking() && srcp == &src)
+                                ? refill_pinned(*srcp, xcache, primary_device, lent, g.n_layers, g.n_expert, err)
+                                : 0;
+                if (rp_rc < 0) {
+                    std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
+                if (rp_rc > 0) {
+                    for (const auto& [i, slot] : lent) host_res[(size_t) i] = slot;
+                } else {
+                    for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                        const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
+                        if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
+                                                                : xcache.fill_slot_queued(slot, b, err, nb))) {
+                            std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
+                        host_res[(size_t) i] = slot;
+                    }
+                    if (!xcache.sync_queued(err)) {
+                        std::fprintf(stderr, "slenderengine: refilling the lent slots failed: %s\n", err.c_str());
+                        return 1;
+                    }
 #if defined(_WIN32)
-                for (const auto& [i, slot] : lent)
-                    srcp->release(i / g.n_expert, i % g.n_expert);
+                    for (const auto& [i, slot] : lent)
+                        srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
+                }
                 res_put(d_res);
-                std::fprintf(stderr, "slenderengine: %zu lent slots refilled in %.1f ms\n", lent.size(),
-                             std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+                std::fprintf(stderr, "slenderengine: %zu lent slots refilled in %.1f ms%s\n", lent.size(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - tr).count(),
+                             rp_rc > 0 ? " (refill_pinned)" : "");
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -28515,7 +28569,11 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
-        if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
+        if (pcie_balance()) {
+            drive.d.pcie_model.link_gbps = o.pcie_probe_gbps > 0.0 ? o.pcie_probe_gbps : g_last_h2d_gbps;
+            drive.d.pcie_model.pcie_overlap = pcie_overlap_enabled();
+            ver.set_pcie_balance(&drive.d.pcie_model);
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {
             strata::core::tap_plan::Style ts = df2.is_causal() ? strata::core::tap_plan::Style::BlockInput
