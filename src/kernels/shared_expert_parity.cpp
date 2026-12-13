@@ -516,6 +516,141 @@ int main(int argc, char** argv) {
         cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
     }
 
+    // ================= Pillar A06: Inline Q8_0 shared expert parity & timing (2048x512, T=1/4/8) =================
+    {
+        using namespace strata::kernels;
+        constexpr int N = 2048, FF = 512, MAXT = 8;
+        const size_t wg_bytes = native_mmvq_weight_bytes(8, N, FF);
+        const size_t wd_bytes = native_mmvq_weight_bytes(8, FF, N);
+        const size_t xq_bytes = static_cast<size_t>(MAXT) * static_cast<size_t>(N / 32) * 36u;
+        const size_t hq_bytes = static_cast<size_t>(MAXT) * static_cast<size_t>(FF / 32) * 36u;
+        std::mt19937 rng3(202606);
+        auto make_q8_mat = [&](size_t bytes, int rows, int cols) {
+            std::vector<uint8_t> buf(bytes);
+            const int nb = cols / 32;
+            const size_t rb = static_cast<size_t>(nb) * 34u;
+            for (int r = 0; r < rows; ++r) {
+                uint8_t* rp = buf.data() + static_cast<size_t>(r) * rb;
+                for (int b = 0; b < nb; ++b) {
+                    const uint16_t d = f32_to_f16(0.01f + 0.002f * static_cast<float>(rng3() % 20));
+                    std::memcpy(rp + static_cast<size_t>(b) * 34u, &d, 2);
+                    for (int k = 0; k < 32; ++k) {
+                        rp[static_cast<size_t>(b) * 34u + 2u + static_cast<size_t>(k)] =
+                            static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng3() % 201) - 100));
+                    }
+                }
+            }
+            return buf;
+        };
+        std::vector<uint8_t> hwg = make_q8_mat(wg_bytes, FF, N);
+        std::vector<uint8_t> hwu = make_q8_mat(wg_bytes, FF, N);
+        std::vector<uint8_t> hwd = make_q8_mat(wd_bytes, N, FF);
+        std::vector<float> hx_f32(static_cast<size_t>(MAXT) * N);
+        for (float& v : hx_f32) v = (static_cast<float>(static_cast<int>(rng3() % 2001) - 1000)) * 0.002f;
+
+        uint8_t *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr, *d_xq = nullptr, *d_hq = nullptr;
+        float *d_xf = nullptr, *d_gate = nullptr, *d_up = nullptr, *d_ref = nullptr, *d_got = nullptr, *d_g = nullptr;
+        check(cudaMalloc(&d_wg, wg_bytes), "sh2k wg");
+        check(cudaMalloc(&d_wu, wg_bytes), "sh2k wu");
+        check(cudaMalloc(&d_wd, wd_bytes), "sh2k wd");
+        check(cudaMalloc(&d_xq, xq_bytes), "sh2k xq");
+        check(cudaMalloc(&d_hq, hq_bytes), "sh2k hq");
+        check(cudaMalloc(&d_xf, hx_f32.size() * sizeof(float)), "sh2k xf");
+        check(cudaMalloc(&d_gate, static_cast<size_t>(MAXT) * FF * sizeof(float)), "sh2k gate");
+        check(cudaMalloc(&d_up, static_cast<size_t>(MAXT) * FF * sizeof(float)), "sh2k up");
+        check(cudaMalloc(&d_ref, static_cast<size_t>(MAXT) * N * sizeof(float)), "sh2k ref");
+        check(cudaMalloc(&d_got, static_cast<size_t>(MAXT) * N * sizeof(float)), "sh2k got");
+        check(cudaMalloc(&d_g, MAXT * sizeof(float)), "sh2k g");
+        check(cudaMemcpy(d_wg, hwg.data(), wg_bytes, cudaMemcpyHostToDevice), "sh2k cp wg");
+        check(cudaMemcpy(d_wu, hwu.data(), wg_bytes, cudaMemcpyHostToDevice), "sh2k cp wu");
+        check(cudaMemcpy(d_wd, hwd.data(), wd_bytes, cudaMemcpyHostToDevice), "sh2k cp wd");
+        check(cudaMemcpy(d_xf, hx_f32.data(), hx_f32.size() * sizeof(float), cudaMemcpyHostToDevice), "sh2k cp xf");
+
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "sh2k stream");
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        check(cudaEventCreate(&ev0), "sh2k ev0");
+        check(cudaEventCreate(&ev1), "sh2k ev1");
+
+        NativeSharedWeights nsw{};
+        nsw.gate_type = nsw.up_type = nsw.down_type = 8;
+        nsw.gate_data = d_wg; nsw.up_data = d_wu; nsw.down_data = d_wd;
+        nsw.q8_1 = d_hq; nsw.x_q8_1 = nullptr;
+
+        const int ts[] = {1, 4, 8};
+        for (int T : ts) {
+            // Exact reference: native_quantize_q8_1 + native_mmvq(gate/up) + native_swiglu_quantize_q8_1 + native_mmvq(down)
+            native_quantize_q8_1(d_xf, d_xq, N, T, st);
+            native_mmvq(8, d_wg, d_xq, d_gate, N, FF, T, st);
+            native_mmvq(8, d_wu, d_xq, d_up, N, FF, T, st);
+            native_swiglu_quantize_q8_1(d_gate, d_up, d_hq, FF, T, st);
+            native_mmvq(8, d_wd, d_hq, d_ref, FF, N, T, st);
+            check(cudaStreamSynchronize(st), "sh2k ref sync");
+
+            std::vector<float> href(static_cast<size_t>(T) * N), hgot0(href.size()), hgot1(href.size());
+            check(cudaMemcpy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost), "sh2k cp ref");
+
+            // Case A: shared_expert_multi with x_q8_1_ready == nullptr (EXL3 path: fuses x_f32 -> q8_1!)
+            shared_expert_multi(T, d_xf, nullptr, nsw, nullptr, d_gate, d_up, d_g, d_got, N, FF, st, nullptr, 3);
+            check(cudaStreamSynchronize(st), "sh2k got0 sync");
+            check(cudaMemcpy(hgot0.data(), d_got, hgot0.size() * sizeof(float), cudaMemcpyDeviceToHost), "sh2k cp got0");
+
+            // Case B: shared_expert_multi with pre-quantized x_q8_1_ready != nullptr (UD-Q4_K_M path)
+            shared_expert_multi(T, d_xf, nullptr, nsw, nullptr, d_gate, d_up, d_g, d_got, N, FF, st, d_xq, 3);
+            check(cudaStreamSynchronize(st), "sh2k got1 sync");
+            check(cudaMemcpy(hgot1.data(), d_got, hgot1.size() * sizeof(float), cudaMemcpyDeviceToHost), "sh2k cp got1");
+
+            const double r0 = rel_l1(href, hgot0);
+            const double r1 = rel_l1(href, hgot1);
+            const bool byte_eq = (std::memcmp(hgot0.data(), hgot1.data(), hgot0.size() * sizeof(float)) == 0);
+            const bool ok_t = std::isfinite(r0) && std::isfinite(r1) && r0 < 1e-4 && r1 < 1e-4 && byte_eq;
+
+            // Quick timing: ref (4 launches) vs shared_expert_multi (fused 2 launches)
+            constexpr int kIters = 30;
+            for (int i = 0; i < 5; ++i) {
+                native_quantize_q8_1(d_xf, d_xq, N, T, st);
+                native_mmvq(8, d_wg, d_xq, d_gate, N, FF, T, st);
+                native_mmvq(8, d_wu, d_xq, d_up, N, FF, T, st);
+                native_swiglu_quantize_q8_1(d_gate, d_up, d_hq, FF, T, st);
+                native_mmvq(8, d_wd, d_hq, d_ref, FF, N, T, st);
+            }
+            check(cudaEventRecord(ev0, st), "sh2k ev0a");
+            for (int i = 0; i < kIters; ++i) {
+                native_quantize_q8_1(d_xf, d_xq, N, T, st);
+                native_mmvq(8, d_wg, d_xq, d_gate, N, FF, T, st);
+                native_mmvq(8, d_wu, d_xq, d_up, N, FF, T, st);
+                native_swiglu_quantize_q8_1(d_gate, d_up, d_hq, FF, T, st);
+                native_mmvq(8, d_wd, d_hq, d_ref, FF, N, T, st);
+            }
+            check(cudaEventRecord(ev1, st), "sh2k ev1a");
+            check(cudaEventSynchronize(ev1), "sh2k sync a");
+            float ms_ref = 0.0f, ms_fused = 0.0f;
+            check(cudaEventElapsedTime(&ms_ref, ev0, ev1), "sh2k dt a");
+            ms_ref /= kIters;
+
+            for (int i = 0; i < 5; ++i)
+                shared_expert_multi(T, d_xf, nullptr, nsw, nullptr, d_gate, d_up, d_g, d_got, N, FF, st, nullptr, 3);
+            check(cudaEventRecord(ev0, st), "sh2k ev0b");
+            for (int i = 0; i < kIters; ++i)
+                shared_expert_multi(T, d_xf, nullptr, nsw, nullptr, d_gate, d_up, d_g, d_got, N, FF, st, nullptr, 3);
+            check(cudaEventRecord(ev1, st), "sh2k ev1b");
+            check(cudaEventSynchronize(ev1), "sh2k sync b");
+            check(cudaEventElapsedTime(&ms_fused, ev0, ev1), "sh2k dt b");
+            ms_fused /= kIters;
+
+            std::printf("  shared_expert_multi Q8_0 2048x512 T=%d: rel(no_xq)=%.3e rel(xq)=%.3e xq_eq=%s | ref=%.3fms fused=%.3fms (%.2fx) [%s]\n",
+                        T, r0, r1, byte_eq ? "byte-eq" : "DIFF", ms_ref, ms_fused,
+                        (ms_fused > 0.0f ? ms_ref / ms_fused : 0.0f), ok_t ? "PASS" : "FAIL");
+            if (!ok_t) ++bad;
+        }
+        (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
+        (void) cudaStreamDestroy(st);
+        (void) cudaFree(d_wg); (void) cudaFree(d_wu); (void) cudaFree(d_wd);
+        (void) cudaFree(d_xq); (void) cudaFree(d_hq); (void) cudaFree(d_xf);
+        (void) cudaFree(d_gate); (void) cudaFree(d_up); (void) cudaFree(d_ref);
+        (void) cudaFree(d_got); (void) cudaFree(d_g);
+    }
+
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("shared_expert_parity OK\n");

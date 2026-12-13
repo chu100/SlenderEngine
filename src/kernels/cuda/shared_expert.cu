@@ -29,6 +29,9 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "exl3_sh9.cuh"
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#include "strata/kernels/q8_1_finite.hpp"
+#endif
 #if defined(STRATA_HAVE_LORA)
 #include "strata/kernels/lora.hpp"
 #endif
@@ -215,6 +218,536 @@ bool fused_swiglu_q81_enabled() {
     }();
     return on;
 }
+
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+namespace detail_hip_sh_inline {
+
+struct HipShQ80Block {
+    half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(HipShQ80Block) == 34, "HipShQ80Block must be 34 bytes");
+
+struct HipShQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(HipShQ81Block) == 36, "HipShQ81Block must be 36 bytes");
+
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_SH_DPP 1
+#else
+#define STRATA_HIP_SH_DPP 0
+#endif
+
+__device__ __forceinline__ int sh_hip_dp4a(int a, int b, int c) {
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__)) && \
+    __has_builtin(__builtin_amdgcn_sudot4)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+       defined(__gfx1035__) || defined(__gfx1036__)) && \
+    __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    return __dp4a(a, b, c);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float sh_dpp_xor_f32(float v) {
+#if STRATA_HIP_SH_DPP
+    const int bits = __float_as_int(v);
+    int out = 0;
+    if constexpr (O == 1) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
+    } else if constexpr (O == 2) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x04e, 0xf, 0xf, true);
+    } else if constexpr (O == 4) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x164, 0xf, 0xf, true);
+    } else if constexpr (O == 8) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x168, 0xf, 0xf, true);
+    } else if constexpr (O == 16) {
+        out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+    }
+    return __int_as_float(out);
+#else
+    return __shfl_xor(v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ uint32_t sh_dpp_quad0_u32(uint32_t bits) {
+#if STRATA_HIP_SH_DPP
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
+#else
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    return static_cast<uint32_t>(__shfl(static_cast<int>(bits), lane & ~3, 32));
+#endif
+}
+
+__device__ __forceinline__ uint32_t sh_dpp_row_shl1_u32(uint32_t bits) {
+#if STRATA_HIP_SH_DPP
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
+#else
+    return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
+#endif
+}
+
+__device__ __forceinline__ float sh_wave32_sum(float v) {
+    v += sh_dpp_xor_f32<16>(v);
+    v += sh_dpp_xor_f32<8>(v);
+    v += sh_dpp_xor_f32<4>(v);
+    v += sh_dpp_xor_f32<2>(v);
+    v += sh_dpp_xor_f32<1>(v);
+    return v;
+}
+
+__device__ __forceinline__ void sh_q8_1_quant_store(float xi, HipShQ81Block* __restrict__ dst, int lane) {
+    float amax = fabsf(xi);
+    float sum = xi;
+    amax = fmaxf(amax, sh_dpp_xor_f32<16>(amax));
+    sum += sh_dpp_xor_f32<16>(sum);
+    amax = fmaxf(amax, sh_dpp_xor_f32<8>(amax));
+    sum += sh_dpp_xor_f32<8>(sum);
+    amax = fmaxf(amax, sh_dpp_xor_f32<4>(amax));
+    sum += sh_dpp_xor_f32<4>(sum);
+    amax = fmaxf(amax, sh_dpp_xor_f32<2>(amax));
+    sum += sh_dpp_xor_f32<2>(sum);
+    amax = fmaxf(amax, sh_dpp_xor_f32<1>(amax));
+    sum += sh_dpp_xor_f32<1>(sum);
+    const float d = q8_1_finite(amax / 127.0f);
+    dst->qs[lane] = q8_1_quant(xi, d, amax);
+    if (lane == 0) dst->ds = q8_1_ds(d, sum);
+}
+
+struct ShQ8Raw8 {
+    uint32_t a, b, d_src;
+};
+
+__device__ __forceinline__ ShQ8Raw8 sh_fetch_q8_8blocks(const uint32_t* __restrict__ p32, int lane) {
+    const int pair = lane >> 3;
+    const int in_pair = lane & 7;
+    const int base = pair * 17;
+    const int off = base + (in_pair << 1) + (in_pair >> 2);
+    ShQ8Raw8 r;
+    r.a = __ldg(p32 + off);
+    r.b = __ldg(p32 + off + 1);
+    r.d_src = (in_pair == 4) ? __ldg(p32 + base + 8) : r.a;
+    return r;
+}
+
+__device__ __forceinline__ void sh_decode_q8_8blocks(ShQ8Raw8 r, int lane, int& w0, int& w1, float& wd) {
+    const int in_pair = lane & 7;
+    uint32_t next_u0 = sh_dpp_row_shl1_u32(r.d_src);
+    uint32_t d_word = sh_dpp_quad0_u32(r.d_src);
+    asm volatile("" : "+v"(next_u0), "+v"(d_word));
+    if (in_pair < 4) {
+        wd = __half2float(__ushort_as_half(static_cast<uint16_t>(d_word & 0xFFFFu)));
+        w0 = static_cast<int>((r.a >> 16) | (r.b << 16));
+        w1 = static_cast<int>((r.b >> 16) | (next_u0 << 16));
+    } else {
+        wd = __half2float(__ushort_as_half(static_cast<uint16_t>(d_word >> 16)));
+        w0 = static_cast<int>(r.a);
+        w1 = static_cast<int>(r.b);
+    }
+}
+
+__device__ __forceinline__ void sh_load_q8_tail(const uint8_t* __restrict__ row, int blk, int sub,
+                                                int& w0, int& w1, float& wd) {
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(row + static_cast<size_t>(blk) * 34u);
+    wd = __half2float(__ushort_as_half(__ldg(bp)));
+    const int qoff = 1 + (sub << 2);
+    const uint32_t a0 = static_cast<uint32_t>(__ldg(bp + qoff + 0));
+    const uint32_t a1 = static_cast<uint32_t>(__ldg(bp + qoff + 1));
+    const uint32_t a2 = static_cast<uint32_t>(__ldg(bp + qoff + 2));
+    const uint32_t a3 = static_cast<uint32_t>(__ldg(bp + qoff + 3));
+    w0 = static_cast<int>(a0 | (a1 << 16));
+    w1 = static_cast<int>(a2 | (a3 << 16));
+}
+
+// Launch 1: Fused (optional x_f32 -> q8_1) + Gate + Up + SwiGLU + h_q8_1 on HIP RDNA wave32 DPP.
+// 512 threads (16 wave32s) per 32-output-row tile: 2 passes x (1 gate + 1 up row per warp simultaneously),
+// sharing LDS activation reads across gate & up with 2-stage software pipelining (0 spills, 0 ds_bpermute!).
+template <int LNT>
+__global__ void __launch_bounds__(512, 2)
+hip_sh_q8_0_gu_swiglu_q8_1_kernel(const float* __restrict__ x_f32,
+                                  const HipShQ81Block* __restrict__ x_q8_1,
+                                  const uint8_t* __restrict__ w_gate,
+                                  const uint8_t* __restrict__ w_up,
+                                  HipShQ81Block* __restrict__ sh_hq,
+                                  int n_embd, int n_ff, int n_tok) {
+#pragma clang fp contract(off)
+    constexpr int NT = 512;
+    constexpr int kWarps = 16;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int bl = lane >> 2;          // 0..7
+    const int sub = lane & 3;          // 0..3
+    const int iqs = sub << 1;          // 0, 2, 4, 6
+    const int xb = n_embd >> 5;
+    const int hb = n_ff >> 5;
+    const int r0 = static_cast<int>(blockIdx.x) * 32;
+    const size_t row_bytes = static_cast<size_t>(xb) * 34u;
+    const bool aligned4 = (((reinterpret_cast<uintptr_t>(w_gate) | reinterpret_cast<uintptr_t>(w_up) | row_bytes) & 3u) == 0u);
+    const int main_end = aligned4 ? (xb & ~7) : 0;
+
+    __shared__ float res[LNT][64];
+    extern __shared__ uint32_t sx_u32[];
+    HipShQ81Block* sx = reinterpret_cast<HipShQ81Block*>(sx_u32);
+
+    for (int c0 = 0; c0 < n_tok; c0 += LNT) {
+        const int rem = n_tok - c0;
+        const int cn = rem < LNT ? rem : LNT;
+        if (c0 > 0) __syncthreads();
+
+        if (x_q8_1 != nullptr) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(x_q8_1 + static_cast<size_t>(c0) * xb);
+            const int total_u32 = cn * xb * 9;
+            for (int i = tid; i < total_u32; i += NT) sx_u32[i] = src[i];
+        } else {
+            const int total_blks = cn * xb;
+            for (int blk = warp; blk < total_blks; blk += kWarps) {
+                const float xi = x_f32[static_cast<size_t>(c0) * static_cast<size_t>(n_embd) +
+                                       static_cast<size_t>(blk) * 32u + lane];
+                sh_q8_1_quant_store(xi, sx + blk, lane);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int col = p * kWarps + warp;  // 0..31
+            const int r = r0 + col;
+            const uint8_t* rg = w_gate + static_cast<size_t>(r) * row_bytes;
+            const uint8_t* ru = w_up + static_cast<size_t>(r) * row_bytes;
+
+            auto run_pass = [&](auto ntc_tag) {
+                constexpr int NTC = decltype(ntc_tag)::value;
+                float sg[NTC], su[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+
+                if (main_end > 0) {
+                    for (int b0 = 0; b0 < main_end; b0 += 8) {
+                        const size_t off = static_cast<size_t>(b0) * 34u;
+                        const ShQ8Raw8 cur_g = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rg + off), lane);
+                        const ShQ8Raw8 cur_u = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(ru + off), lane);
+                        const int blk = b0 + bl;
+                        int wg0, wg1;
+                        float wdg;
+                        sh_decode_q8_8blocks(cur_g, lane, wg0, wg1, wdg);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const HipShQ81Block* bq8 = sx + j * xb + blk;
+                            const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                            const int ig = sh_hip_dp4a(wg1, q8[iqs + 1], sh_hip_dp4a(wg0, q8[iqs + 0], 0));
+                            sg[j] += wdg * __low2float(bq8->ds) * static_cast<float>(ig);
+                        }
+                        int wu0, wu1;
+                        float wdu;
+                        sh_decode_q8_8blocks(cur_u, lane, wu0, wu1, wdu);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const HipShQ81Block* bq8 = sx + j * xb + blk;
+                            const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                            const int iu = sh_hip_dp4a(wu1, q8[iqs + 1], sh_hip_dp4a(wu0, q8[iqs + 0], 0));
+                            su[j] += wdu * __low2float(bq8->ds) * static_cast<float>(iu);
+                        }
+                    }
+                }
+                if (main_end < xb && main_end + bl < xb) {
+                    const int blk = main_end + bl;
+                    int wg0, wg1, wu0, wu1;
+                    float wdg, wdu;
+                    sh_load_q8_tail(rg, blk, sub, wg0, wg1, wdg);
+                    sh_load_q8_tail(ru, blk, sub, wu0, wu1, wdu);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const HipShQ81Block* bq8 = sx + j * xb + blk;
+                        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                        const int x0 = q8[iqs + 0];
+                        const int x1 = q8[iqs + 1];
+                        const float d8 = __low2float(bq8->ds);
+                        const int ig = sh_hip_dp4a(wg1, x1, sh_hip_dp4a(wg0, x0, 0));
+                        const int iu = sh_hip_dp4a(wu1, x1, sh_hip_dp4a(wu0, x0, 0));
+                        sg[j] += wdg * d8 * static_cast<float>(ig);
+                        su[j] += wdu * d8 * static_cast<float>(iu);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float gv = sh_wave32_sum(sg[j]);
+                    const float uv = sh_wave32_sum(su[j]);
+                    if (lane == 0) {
+                        res[j][col] = gv;
+                        res[j][32 + col] = uv;
+                    }
+                }
+            };
+
+            if constexpr (LNT == 1) {
+                run_pass(std::integral_constant<int, 1>{});
+            } else {
+                switch (cn) {
+                    case 1: run_pass(std::integral_constant<int, 1>{}); break;
+                    case 2: run_pass(std::integral_constant<int, 2>{}); break;
+                    case 3: run_pass(std::integral_constant<int, 3>{}); break;
+                    default: run_pass(std::integral_constant<int, 4>{}); break;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp < cn) {
+            const float gg = res[warp][lane];
+            const float uu = res[warp][32 + lane];
+            const float xi = __fdividef(gg, 1.0f + __expf(-gg)) * uu;
+            sh_q8_1_quant_store(xi, sh_hq + static_cast<size_t>(c0 + warp) * hb + blockIdx.x, lane);
+        }
+    }
+}
+
+// Launch 2: High-MLP Wave32 DPP Q8_0 Down projection (2 rows/wave, 16 rows/CTA -> 128 CTAs at N=2048).
+// Saturates all 14 RX 6600M CUs (and 28-64 CUs on RDNA3/4) with 4x in-flight 32-bit Q8_0 bursts per wave!
+template <int LNT>
+__global__ void __launch_bounds__(256, 4)
+hip_sh_q8_0_down_kernel(const uint8_t* __restrict__ w_down,
+                        const HipShQ81Block* __restrict__ sh_hq,
+                        float* __restrict__ sh_out,
+                        int n_ff, int n_embd, int n_tok) {
+#pragma clang fp contract(off)
+    constexpr int NT = 256;
+    constexpr int kWarps = 8;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int bl = lane >> 2;        // 0..7
+    const int sub = lane & 3;        // 0..3
+    const int iqs = sub << 1;        // 0, 2, 4, 6
+    const int hb = n_ff >> 5;
+    const size_t row_bytes = static_cast<size_t>(hb) * 34u;
+    const bool aligned4 = (((reinterpret_cast<uintptr_t>(w_down) | row_bytes) & 3u) == 0u);
+    const int main_end = aligned4 ? (hb & ~7) : 0;
+
+    const int r0 = static_cast<int>(blockIdx.x) * (2 * kWarps) + warp;
+    const int r1 = r0 + kWarps;
+    const bool valid0 = (r0 < n_embd);
+    const bool valid1 = (r1 < n_embd);
+    const uint8_t* rw0 = w_down + static_cast<size_t>(valid0 ? r0 : 0) * row_bytes;
+    const uint8_t* rw1 = w_down + static_cast<size_t>(valid1 ? r1 : 0) * row_bytes;
+
+    extern __shared__ uint32_t sh_u32[];
+    const HipShQ81Block* s_hq = reinterpret_cast<const HipShQ81Block*>(sh_u32);
+
+    for (int c0 = 0; c0 < n_tok; c0 += LNT) {
+        const int rem = n_tok - c0;
+        const int cn = rem < LNT ? rem : LNT;
+        if (c0 > 0) __syncthreads();
+        {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(sh_hq + static_cast<size_t>(c0) * hb);
+            const int total_u32 = cn * hb * 9;
+            for (int i = tid; i < total_u32; i += NT) sh_u32[i] = src[i];
+        }
+        __syncthreads();
+
+        if (!valid0) continue;
+
+        auto run_down = [&](auto ntc_tag) {
+            constexpr int NTC = decltype(ntc_tag)::value;
+            float s0[NTC], s1[NTC];
+#pragma unroll
+            for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+
+            if (main_end == 16 && hb == 16) {
+                // Fast path for Qwen4 / Qwen3.6 (n_ff == 512, hb == 16): issue all 4 bursts up front,
+                // decode sequentially so peak VGPRs <= 64 (full 4 CTAs/CU occupancy)!
+                const ShQ8Raw8 c0a = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw0), lane);
+                const ShQ8Raw8 c0b = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw0 + 8u * 34u), lane);
+                ShQ8Raw8 c1a{}, c1b{};
+                if (valid1) {
+                    c1a = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw1), lane);
+                    c1b = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw1 + 8u * 34u), lane);
+                }
+                int w0, w1;
+                float wd;
+                sh_decode_q8_8blocks(c0a, lane, w0, w1, wd);
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const HipShQ81Block* bq8 = s_hq + j * 16 + bl;
+                    const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                    s0[j] = wd * __low2float(bq8->ds) * static_cast<float>(sh_hip_dp4a(w1, q8[iqs + 1], sh_hip_dp4a(w0, q8[iqs + 0], 0)));
+                }
+                sh_decode_q8_8blocks(c0b, lane, w0, w1, wd);
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const HipShQ81Block* bq8 = s_hq + j * 16 + bl + 8;
+                    const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                    s0[j] += wd * __low2float(bq8->ds) * static_cast<float>(sh_hip_dp4a(w1, q8[iqs + 1], sh_hip_dp4a(w0, q8[iqs + 0], 0)));
+                }
+                if (valid1) {
+                    sh_decode_q8_8blocks(c1a, lane, w0, w1, wd);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const HipShQ81Block* bq8 = s_hq + j * 16 + bl;
+                        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                        s1[j] = wd * __low2float(bq8->ds) * static_cast<float>(sh_hip_dp4a(w1, q8[iqs + 1], sh_hip_dp4a(w0, q8[iqs + 0], 0)));
+                    }
+                    sh_decode_q8_8blocks(c1b, lane, w0, w1, wd);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const HipShQ81Block* bq8 = s_hq + j * 16 + bl + 8;
+                        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                        s1[j] += wd * __low2float(bq8->ds) * static_cast<float>(sh_hip_dp4a(w1, q8[iqs + 1], sh_hip_dp4a(w0, q8[iqs + 0], 0)));
+                    }
+                }
+            } else {
+                for (int b0 = 0; b0 < main_end; b0 += 8) {
+                    const size_t off = static_cast<size_t>(b0) * 34u;
+                    const ShQ8Raw8 c0 = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw0 + off), lane);
+                    ShQ8Raw8 c1{};
+                    if (valid1) c1 = sh_fetch_q8_8blocks(reinterpret_cast<const uint32_t*>(rw1 + off), lane);
+                    int w0a, w1a;
+                    float da;
+                    sh_decode_q8_8blocks(c0, lane, w0a, w1a, da);
+                    const int blk = b0 + bl;
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const HipShQ81Block* bq8 = s_hq + j * hb + blk;
+                        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                        const int ia = sh_hip_dp4a(w1a, q8[iqs + 1], sh_hip_dp4a(w0a, q8[iqs + 0], 0));
+                        s0[j] += da * __low2float(bq8->ds) * static_cast<float>(ia);
+                    }
+                    if (valid1) {
+                        sh_decode_q8_8blocks(c1, lane, w0a, w1a, da);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const HipShQ81Block* bq8 = s_hq + j * hb + blk;
+                            const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                            const int ib = sh_hip_dp4a(w1a, q8[iqs + 1], sh_hip_dp4a(w0a, q8[iqs + 0], 0));
+                            s1[j] += da * __low2float(bq8->ds) * static_cast<float>(ib);
+                        }
+                    }
+                }
+                if (main_end < hb && main_end + bl < hb) {
+                    const int blk = main_end + bl;
+                    int w0a, w1a;
+                    float da;
+                    sh_load_q8_tail(rw0, blk, sub, w0a, w1a, da);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const HipShQ81Block* bq8 = s_hq + j * hb + blk;
+                        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                        const int ia = sh_hip_dp4a(w1a, q8[iqs + 1], sh_hip_dp4a(w0a, q8[iqs + 0], 0));
+                        s0[j] += da * __low2float(bq8->ds) * static_cast<float>(ia);
+                    }
+                    if (valid1) {
+                        sh_load_q8_tail(rw1, blk, sub, w0a, w1a, da);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const HipShQ81Block* bq8 = s_hq + j * hb + blk;
+                            const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+                            const int ib = sh_hip_dp4a(w1a, q8[iqs + 1], sh_hip_dp4a(w0a, q8[iqs + 0], 0));
+                            s1[j] += da * __low2float(bq8->ds) * static_cast<float>(ib);
+                        }
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int j = 0; j < NTC; ++j) {
+                const float v0 = sh_wave32_sum(s0[j]);
+                if (lane == 0) sh_out[static_cast<size_t>(c0 + j) * static_cast<size_t>(n_embd) + r0] = v0;
+                if (valid1) {
+                    const float v1 = sh_wave32_sum(s1[j]);
+                    if (lane == 0) sh_out[static_cast<size_t>(c0 + j) * static_cast<size_t>(n_embd) + r1] = v1;
+                }
+            }
+        };
+
+        if constexpr (LNT == 1) {
+            run_down(std::integral_constant<int, 1>{});
+        } else {
+            switch (cn) {
+                case 1: run_down(std::integral_constant<int, 1>{}); break;
+                case 2: run_down(std::integral_constant<int, 2>{}); break;
+                case 3: run_down(std::integral_constant<int, 3>{}); break;
+                default: run_down(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    }
+}
+
+inline bool hip_sh_inline_env_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_SH_INLINE");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+inline bool hip_sh_inline_device_ok() {
+    static int per_dev[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
+        per_dev[dev] = (prop.warpSize == 32) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
+inline bool launch_hip_shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1,
+                                                 const void* w_gate, const void* w_up, const void* w_down,
+                                                 void* sh_hq, float* sh_out, int n_embd, int n_ff, void* stream) {
+    if (!hip_sh_inline_env_on() || !hip_sh_inline_device_ok()) return false;
+    if (n_tok < 1 || n_tok > kVerifyMaxT || !w_gate || !w_up || !w_down || !sh_hq || !sh_out || !stream) return false;
+    if (x_q8_1 == nullptr && x_f32 == nullptr) return false;
+    if (n_embd <= 0 || n_ff <= 0 || (n_embd % 32) != 0 || (n_ff % 32) != 0 || n_embd > 4096 || n_ff > 4096) return false;
+    // Guard against in-place SoA Q8S repacking (shared experts stay AoS Q8_0, but check defensively).
+    Q8SoaView chk{};
+    if (native_q8_0_soa_lookup(w_gate, chk) || native_q8_0_soa_lookup(w_up, chk) ||
+        native_q8_0_soa_lookup(w_down, chk)) {
+        return false;
+    }
+
+    const int cn_cap = (n_tok == 1) ? 1 : ((n_tok < 4) ? n_tok : 4);
+    const size_t smem_gu = static_cast<size_t>(cn_cap) * static_cast<size_t>(n_embd >> 5) * sizeof(HipShQ81Block);
+    const size_t smem_dn = static_cast<size_t>(cn_cap) * static_cast<size_t>(n_ff >> 5) * sizeof(HipShQ81Block);
+    if (smem_gu + 1024u > 49152u || smem_dn > 49152u) return false;
+
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const auto* xq = static_cast<const HipShQ81Block*>(x_q8_1);
+    const auto* wg = static_cast<const uint8_t*>(w_gate);
+    const auto* wu = static_cast<const uint8_t*>(w_up);
+    const auto* wd = static_cast<const uint8_t*>(w_down);
+    auto* hq = static_cast<HipShQ81Block*>(sh_hq);
+    const dim3 grid_gu(static_cast<unsigned>(n_ff / 32));
+    const dim3 grid_dn(static_cast<unsigned>((n_embd + 15) / 16));
+
+    if (n_tok == 1) {
+        hip_sh_q8_0_gu_swiglu_q8_1_kernel<1><<<grid_gu, 512, smem_gu, cs>>>(
+            x_f32, xq, wg, wu, hq, n_embd, n_ff, 1);
+        hip_sh_q8_0_down_kernel<1><<<grid_dn, 256, smem_dn, cs>>>(
+            wd, hq, sh_out, n_ff, n_embd, 1);
+    } else {
+        hip_sh_q8_0_gu_swiglu_q8_1_kernel<4><<<grid_gu, 512, smem_gu, cs>>>(
+            x_f32, xq, wg, wu, hq, n_embd, n_ff, n_tok);
+        hip_sh_q8_0_down_kernel<4><<<grid_dn, 256, smem_dn, cs>>>(
+            wd, hq, sh_out, n_ff, n_embd, n_tok);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace detail_hip_sh_inline
+#endif  // defined(__HIPCC__) || defined(STRATA_USE_HIP)
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
@@ -230,6 +763,21 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     cudaStream_t cs = (cudaStream_t) stream;
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
+#if defined(STRATA_HAVE_LORA)
+    const bool has_any_lora = (lora != nullptr && (lora->gate != nullptr || lora->up != nullptr || lora->down != nullptr));
+#else
+    const bool has_any_lora = false;
+#endif
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    bool hip_sh_done = false;
+    if (!has_any_lora && nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && fused_swiglu_q81_enabled()) {
+        hip_sh_done = detail_hip_sh_inline::launch_hip_shared_expert_q8_0_inline(
+            n_tok, x, x_q8_1, nw.gate_data, nw.up_data, nw.down_data, nw.q8_1, out,
+            static_cast<int>(n_embd), static_cast<int>(n_ff), stream);
+    }
+    if (!hip_sh_done)
+#endif
+    {
     if (!x_q8_1) {
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
@@ -275,6 +823,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         lora_add_f32(gate, *lora->down, out, n_tok, lora_h, (int) n_ff, (int) n_embd, stream);
     }
 #endif
+    }
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -482,6 +1031,17 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         {
     // gate and up projections, then silu(gate) * up in place in `gate`
     const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    bool hip_sh_done = false;
+    if (!has_gu_lora && !has_down_lora && native_gate && native_up && native_down &&
+        native->gate_type == 8 && native->up_type == 8 && native->down_type == 8 && fused_swiglu_q81_enabled()) {
+        hip_sh_done = detail_hip_sh_inline::launch_hip_shared_expert_q8_0_inline(
+            1, x_f32, x_q8_1, native->gate_data, native->up_data, native->down_data, native->q8_1, out,
+            static_cast<int>(n_embd), static_cast<int>(n_ff), stream);
+    }
+    if (!hip_sh_done)
+#endif
+    {
     if ((native_gate || native_up) && !x_q8_1) {
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
         x_q8_1 = native->q8_1;
@@ -554,6 +1114,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             lora_add_f32(gate, *lora->down, out, 1, lora_h, (int) n_ff, (int) n_embd, stream);
         }
 #endif
+    }
     }
         }
 
@@ -885,7 +1446,7 @@ bool shared_expert_q8_0_inline_supported() {
     }
     return per_dev[dev] == 2;
 #else
-    return false;
+    return detail_hip_sh_inline::hip_sh_inline_env_on() && detail_hip_sh_inline::hip_sh_inline_device_ok();
 #endif
 }
 
@@ -897,9 +1458,8 @@ bool shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1
     return detail_sh_inline::launch_shared_expert_q8_0_inline(n_tok, x_f32, x_q8_1, w_gate, w_up, w_down,
                                                               sh_hq, sh_out, stream);
 #else
-    (void) n_tok; (void) x_f32; (void) x_q8_1; (void) w_gate; (void) w_up; (void) w_down;
-    (void) sh_hq; (void) sh_out; (void) stream;
-    return false;
+    return detail_hip_sh_inline::launch_hip_shared_expert_q8_0_inline(n_tok, x_f32, x_q8_1, w_gate, w_up, w_down,
+                                                                      sh_hq, sh_out, 2048, 512, stream);
 #endif
 }
 
