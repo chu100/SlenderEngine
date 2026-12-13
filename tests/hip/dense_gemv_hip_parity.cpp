@@ -3,6 +3,7 @@
 // Verifies Q8_0 (single, same-pair, split-dual), BF16 (single, aux-fused), and FP16 decode GEMVs across
 // T = 1..8 against exact baseline / CPU FP64 references on real Qwen4-35B-A3B & Flash-Next decode shapes.
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/hip_dense_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -244,6 +245,171 @@ bool test_q8_0(hipStream_t st) {
         ck(hipFree(d_g1), "free g1");
         ck(hipFree(d_g2), "free g2");
     }
+
+    // Pillar A04: In-place SoA Q8S single, dual (GDN qkv+z), tri-segment (QSA Q+K+V), wide T=12/16, and dequant parity
+    {
+        struct SoaCase {
+            const char* name;
+            int n_in;
+            int n_out;
+            int T;
+        };
+        const SoaCase scases[] = {
+            {"q8s_gdn_out_4096x2048_T1", 4096, 2048, 1},
+            {"q8s_gdn_out_4096x2048_T4", 4096, 2048, 4},
+            {"q8s_gdn_qkv_2048x8192_T1", 2048, 8192, 1},
+            {"q8s_gdn_qkv_2048x8192_T4", 2048, 8192, 4},
+            {"q8s_gdn_z_2048x4096_T6", 2048, 4096, 6},
+            {"q8s_qsa_kv_2048x512_T8", 2048, 512, 8},
+            {"q8s_tail_2048x257_T4", 2048, 257, 4},
+            {"q8s_odd_bpr6_192x128_T4", 192, 128, 4},
+            {"q8s_wide_2048x512_T12", 2048, 512, 12},
+            {"q8s_wide_2048x512_T16", 2048, 512, 16},
+        };
+        for (const auto& tc : scases) {
+            uint32_t seed = 7331u + static_cast<uint32_t>(tc.n_in * 5 + tc.n_out * 11 + tc.T * 19);
+            std::vector<uint8_t> h_w;
+            fill_q8_0(h_w, tc.n_in, tc.n_out, seed);
+            std::vector<float> h_x(static_cast<size_t>(tc.T) * tc.n_in);
+            for (float& v : h_x) v = rand_f(seed);
+
+            void *d_w = nullptr, *d_tmp = nullptr, *d_xq = nullptr;
+            float *d_x = nullptr, *d_ref = nullptr, *d_got = nullptr;
+            uint16_t *d_dq_ref = nullptr, *d_dq_got = nullptr;
+            const size_t y_elems = static_cast<size_t>(tc.T) * tc.n_out;
+            const size_t w_elems = static_cast<size_t>(tc.n_in) * tc.n_out;
+            ck(hipMalloc(&d_w, h_w.size()), "soa malloc w");
+            ck(hipMalloc(&d_tmp, h_w.size()), "soa malloc tmp");
+            ck(hipMalloc(&d_x, h_x.size() * sizeof(float)), "soa malloc x");
+            ck(hipMalloc(&d_xq, strata::kernels::native_q8_1_bytes(tc.n_in, tc.T)), "soa malloc xq");
+            ck(hipMalloc(&d_ref, y_elems * sizeof(float)), "soa malloc ref");
+            ck(hipMalloc(&d_got, y_elems * sizeof(float)), "soa malloc got");
+            ck(hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice), "soa cpy w");
+            ck(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice), "soa cpy x");
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, tc.n_in, tc.T, st);
+
+            // Reference on AoS before in-place repack
+            set_env_var("SLENDER_HIP_NATIVE_GEMV", "0");
+            strata::kernels::native_q8_0_mmvq(d_w, d_xq, d_ref, tc.n_in, tc.n_out, tc.T, st);
+            const bool check_dq = (tc.n_out <= 512);
+            if (check_dq) {
+                ck(hipMalloc(&d_dq_ref, w_elems * 2), "dq ref");
+                ck(hipMalloc(&d_dq_got, w_elems * 2), "dq got");
+                strata::kernels::dequant_f16(8, d_w, 0, tc.n_out, tc.n_in, d_dq_ref, st);
+            }
+            ck(hipStreamSynchronize(st), "soa ref sync");
+
+            // In-place GPU repack AOS -> SoA Q8S
+            set_env_var("SLENDER_HIP_NATIVE_GEMV", "1");
+            if (!strata::kernels::native_q8_0_soa_pack_in_place_gpu(d_w, tc.n_in, tc.n_out, d_tmp, h_w.size(), st)) {
+                std::fprintf(stderr, "FAIL %s: native_q8_0_soa_pack_in_place_gpu returned false\n", tc.name);
+                return false;
+            }
+            const bool ok = strata::kernels::hip_dense_gemv_q8_0(d_w, d_xq, d_got, tc.n_in, tc.n_out, tc.T, st);
+            if (check_dq) {
+                strata::kernels::dequant_f16(8, d_w, 0, tc.n_out, tc.n_in, d_dq_got, st);
+            }
+            ck(hipStreamSynchronize(st), "soa got sync");
+            strata::kernels::native_q8_0_packed_unregister(d_w);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL %s: hip_dense_gemv_q8_0 (SoA) returned false\n", tc.name);
+                return false;
+            }
+            std::vector<float> h_ref(y_elems), h_got(y_elems);
+            ck(hipMemcpy(h_ref.data(), d_ref, y_elems * sizeof(float), hipMemcpyDeviceToHost), "soa cpy ref");
+            ck(hipMemcpy(h_got.data(), d_got, y_elems * sizeof(float), hipMemcpyDeviceToHost), "soa cpy got");
+            const ErrStats e = compare_vecs(h_ref, h_got);
+            std::printf("  Q8S  %-26s max_abs=%.3e rel_l2=%.3e\n", tc.name, e.max_abs, e.rel_l2);
+            if (e.rel_l2 > 1e-5 || e.max_abs > 1e-3) {
+                std::fprintf(stderr, "FAIL %s: SoA Q8S tolerance exceeded\n", tc.name);
+                return false;
+            }
+            if (check_dq) {
+                std::vector<uint16_t> hdr(w_elems), hdg(w_elems);
+                ck(hipMemcpy(hdr.data(), d_dq_ref, w_elems * 2, hipMemcpyDeviceToHost), "dq cpy ref");
+                ck(hipMemcpy(hdg.data(), d_dq_got, w_elems * 2, hipMemcpyDeviceToHost), "dq cpy got");
+                if (std::memcmp(hdr.data(), hdg.data(), w_elems * 2) != 0) {
+                    std::fprintf(stderr, "FAIL %s: dequant_f16 Q8S != AoS bit-for-bit!\n", tc.name);
+                    return false;
+                }
+                ck(hipFree(d_dq_ref), "f dqr");
+                ck(hipFree(d_dq_got), "f dqg");
+            }
+            ck(hipFree(d_w), "f w"); ck(hipFree(d_tmp), "f tmp");
+            ck(hipFree(d_x), "f x"); ck(hipFree(d_xq), "f xq");
+            ck(hipFree(d_ref), "f ref"); ck(hipFree(d_got), "f got");
+        }
+
+        // Tri-segment fused QSA Q+K+V (8192 + 512 + 512) & dual GDN qkv+z (8192 + 4096) in SoA Q8S
+        for (int T : {1, 4, 8}) {
+            const int n_in = 2048;
+            const int outs[3] = {8192, 512, 512};
+            uint32_t seed = 8888u + static_cast<uint32_t>(T * 41);
+            std::vector<uint8_t> hw[3];
+            void* dw[3] = {};
+            float *dref[3] = {}, *dgot[3] = {};
+            size_t max_wb = 0;
+            for (int s = 0; s < 3; ++s) {
+                fill_q8_0(hw[s], n_in, outs[s], seed + static_cast<uint32_t>(s * 77));
+                max_wb = (std::max)(max_wb, hw[s].size());
+                ck(hipMalloc(&dw[s], hw[s].size()), "tri w");
+                ck(hipMemcpy(dw[s], hw[s].data(), hw[s].size(), hipMemcpyHostToDevice), "tri cpy w");
+                ck(hipMalloc(&dref[s], static_cast<size_t>(T) * outs[s] * 4), "tri ref");
+                ck(hipMalloc(&dgot[s], static_cast<size_t>(T) * outs[s] * 4), "tri got");
+            }
+            std::vector<float> hx(static_cast<size_t>(T) * n_in);
+            for (float& v : hx) v = rand_f(seed);
+            float* dx = nullptr;
+            void *dxq = nullptr, *dtmp = nullptr;
+            ck(hipMalloc(&dx, hx.size() * 4), "tri x");
+            ck(hipMalloc(&dxq, strata::kernels::native_q8_1_bytes(n_in, T)), "tri xq");
+            ck(hipMalloc(&dtmp, max_wb), "tri tmp");
+            ck(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice), "tri cpy x");
+            strata::kernels::native_quantize_q8_1(dx, dxq, n_in, T, st);
+
+            set_env_var("SLENDER_HIP_NATIVE_GEMV", "0");
+            for (int s = 0; s < 3; ++s) {
+                strata::kernels::native_q8_0_mmvq(dw[s], dxq, dref[s], n_in, outs[s], T, st);
+            }
+            ck(hipStreamSynchronize(st), "tri ref sync");
+
+            set_env_var("SLENDER_HIP_NATIVE_GEMV", "1");
+            for (int s = 0; s < 3; ++s) {
+                if (!strata::kernels::native_q8_0_soa_pack_in_place_gpu(dw[s], n_in, outs[s], dtmp, max_wb, st)) {
+                    std::fprintf(stderr, "FAIL qsa_qkv_T%d: repack seg %d failed\n", T, s);
+                    return false;
+                }
+            }
+            const strata::kernels::Q8SegDesc segs[3] = {
+                {dw[0], dgot[0], outs[0]},
+                {dw[1], dgot[1], outs[1]},
+                {dw[2], dgot[2], outs[2]},
+            };
+            const bool ok = strata::kernels::native_mmvq_q8s_segs(segs, 3, dxq, n_in, T, st);
+            ck(hipStreamSynchronize(st), "tri got sync");
+            for (int s = 0; s < 3; ++s) strata::kernels::native_q8_0_packed_unregister(dw[s]);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL qsa_qkv_T%d: native_mmvq_q8s_segs returned false\n", T);
+                return false;
+            }
+            double max_rel = 0.0;
+            for (int s = 0; s < 3; ++s) {
+                std::vector<float> hr(static_cast<size_t>(T) * outs[s]), hg(static_cast<size_t>(T) * outs[s]);
+                ck(hipMemcpy(hr.data(), dref[s], hr.size() * 4, hipMemcpyDeviceToHost), "tri cr");
+                ck(hipMemcpy(hg.data(), dgot[s], hg.size() * 4, hipMemcpyDeviceToHost), "tri cg");
+                max_rel = (std::max)(max_rel, compare_vecs(hr, hg).rel_l2);
+            }
+            std::printf("  Q8S  qsa_fused_QKV_T%-10d max_rel_l2=%.3e\n", T, max_rel);
+            if (max_rel > 1e-5) {
+                std::fprintf(stderr, "FAIL qsa_qkv_T%d: tolerance exceeded\n", T);
+                return false;
+            }
+            for (int s = 0; s < 3; ++s) {
+                ck(hipFree(dw[s]), "f"); ck(hipFree(dref[s]), "f"); ck(hipFree(dgot[s]), "f");
+            }
+            ck(hipFree(dx), "f"); ck(hipFree(dxq), "f"); ck(hipFree(dtmp), "f");
+        }
+    }
     return true;
 }
 
@@ -468,6 +634,74 @@ void bench_shapes(hipStream_t st) {
     bench_bf16("BF16 router 2048x256", 2048, 256, 4, 100);
     bench_bf16("BF16 ab 2048x32", 2048, 32, 4, 100);
     bench_bf16("BF16 q_idx 2048x512", 2048, 512, 4, 100);
+
+    // Cold-GDDR6 (>96 MiB rotating ring, clock-stabilized) AoS Q8_0 vs SoA Q8S bandwidth A/B!
+    std::printf("\n--- Cold-GDDR6 Microbenchmark (AoS Q8_0 vs In-Place SoA Q8S, >96 MiB ring) ---\n");
+    auto bench_q8s_cold = [&](const char* label, int n_in, int n_out, int T) {
+        const size_t mat_bytes = static_cast<size_t>(n_in / 32) * static_cast<size_t>(n_out) * 34u;
+        const int n_ring = (std::max)(6, static_cast<int>((96ull << 20) / mat_bytes + 1));
+        std::vector<uint8_t> h_w;
+        fill_q8_0(h_w, n_in, n_out, 555u);
+        std::vector<float> h_x(static_cast<size_t>(T) * n_in, 0.25f);
+        std::vector<void*> dw(n_ring, nullptr);
+        void *d_tmp = nullptr, *d_xq = nullptr;
+        float *d_x = nullptr, *d_y = nullptr;
+        ck(hipMalloc(&d_tmp, mat_bytes), "cold tmp");
+        ck(hipMalloc(&d_x, h_x.size() * 4), "cold x");
+        ck(hipMalloc(&d_xq, strata::kernels::native_q8_1_bytes(n_in, T)), "cold xq");
+        ck(hipMalloc(&d_y, static_cast<size_t>(T) * n_out * 4), "cold y");
+        ck(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice), "cold cx");
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, T, st);
+        for (int i = 0; i < n_ring; ++i) {
+            ck(hipMalloc(&dw[i], mat_bytes), "cold w");
+            ck(hipMemcpy(dw[i], h_w.data(), mat_bytes, hipMemcpyHostToDevice), "cold cw");
+        }
+        ck(hipStreamSynchronize(st), "cold sync");
+
+        const int warm = n_ring * 8;
+        const int iters = n_ring * 12;
+        set_env_var("SLENDER_HIP_NATIVE_GEMV", "1");
+        for (int i = 0; i < warm; ++i) strata::kernels::hip_dense_gemv_q8_0(dw[i % n_ring], d_xq, d_y, n_in, n_out, T, st);
+        ck(hipEventRecord(e0, st), "c e0");
+        for (int i = 0; i < iters; ++i) strata::kernels::hip_dense_gemv_q8_0(dw[i % n_ring], d_xq, d_y, n_in, n_out, T, st);
+        ck(hipEventRecord(e1, st), "c e1");
+        ck(hipEventSynchronize(e1), "c es1");
+        float aos_ms = 0.0f;
+        ck(hipEventElapsedTime(&aos_ms, e0, e1), "c el1");
+        aos_ms /= static_cast<float>(iters);
+
+        for (int i = 0; i < n_ring; ++i) {
+            strata::kernels::native_q8_0_soa_pack_in_place_gpu(dw[i], n_in, n_out, d_tmp, mat_bytes, st);
+        }
+        ck(hipStreamSynchronize(st), "cold pack sync");
+
+        for (int i = 0; i < warm; ++i) strata::kernels::hip_dense_gemv_q8_0(dw[i % n_ring], d_xq, d_y, n_in, n_out, T, st);
+        ck(hipEventRecord(e0, st), "c e0b");
+        for (int i = 0; i < iters; ++i) strata::kernels::hip_dense_gemv_q8_0(dw[i % n_ring], d_xq, d_y, n_in, n_out, T, st);
+        ck(hipEventRecord(e1, st), "c e1b");
+        ck(hipEventSynchronize(e1), "c es2");
+        float soa_ms = 0.0f;
+        ck(hipEventElapsedTime(&soa_ms, e0, e1), "c el2");
+        soa_ms /= static_cast<float>(iters);
+
+        const double bytes = static_cast<double>(mat_bytes);
+        std::printf("  %-26s AoS=%.3f ms (%5.1f GB/s) | Q8S=%.3f ms (%5.1f GB/s) | %.2fx\n",
+                    label, aos_ms, bytes / (aos_ms * 1e6), soa_ms, bytes / (soa_ms * 1e6),
+                    aos_ms / (std::max)(soa_ms, 1e-4f));
+
+        for (int i = 0; i < n_ring; ++i) {
+            strata::kernels::native_q8_0_packed_unregister(dw[i]);
+            ck(hipFree(dw[i]), "cold fw");
+        }
+        ck(hipFree(d_tmp), "f"); ck(hipFree(d_x), "f"); ck(hipFree(d_xq), "f"); ck(hipFree(d_y), "f");
+    };
+    bench_q8s_cold("gdn_qkv 2048x8192 T=1", 2048, 8192, 1);
+    bench_q8s_cold("gdn_qkv 2048x8192 T=4", 2048, 8192, 4);
+    bench_q8s_cold("gdn_qkvz 2048x12288 T=1", 2048, 12288, 1);
+    bench_q8s_cold("gdn_out 4096x2048 T=1", 4096, 2048, 1);
+    bench_q8s_cold("gdn_out 4096x2048 T=4", 4096, 2048, 4);
+    bench_q8s_cold("gdn_z   2048x4096 T=1", 2048, 4096, 1);
+    bench_q8s_cold("qsa_kv  2048x512  T=1", 2048, 512, 1);
 
     ck(hipEventDestroy(e0), "d0");
     ck(hipEventDestroy(e1), "d1");

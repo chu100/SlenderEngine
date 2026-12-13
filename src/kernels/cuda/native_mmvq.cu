@@ -3453,20 +3453,6 @@ __global__ void k_q8s_wide_kernel(const Q8Segs g, int rows, int cols, const Q81B
     if (int(blockIdx.x) * 4 + warp >= rows) pdl_trigger();
 }
 
-// Fast GPU AOS->SoA repack kernel (32 Q8_0 blocks/CTA, 8 threads/block -> coalesced 128B writes, 0-ULP exact).
-__global__ void __launch_bounds__(256)
-q8_0_aos_to_soa_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ dst_qs,
-                       uint16_t* __restrict__ dst_d, std::size_t n_blocks) {
-    const std::size_t b = (std::size_t(blockIdx.x) << 5) + (std::size_t(threadIdx.x) >> 3);
-    if (b >= n_blocks) return;
-    const int w = int(threadIdx.x) & 7;
-    const uint8_t* bp = src + b * 34u;
-    const uint16_t lo = *reinterpret_cast<const uint16_t*>(bp + 2 + 4 * w);
-    const uint16_t hi = *reinterpret_cast<const uint16_t*>(bp + 4 + 4 * w);
-    *reinterpret_cast<uint32_t*>(dst_qs + b * 32u + 4 * w) = uint32_t(lo) | (uint32_t(hi) << 16);
-    if (w == 0) dst_d[b] = *reinterpret_cast<const uint16_t*>(bp);
-}
-
 // P07: Legacy SoA Q8_0 warp kernel retained as fallback for non-16B-aligned or HIP paths.
 template <int NC, int R>
 __launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 4 : ((NC <= 2 || R == 1) ? 3 : 2))
@@ -4532,6 +4518,20 @@ __global__ void native_quantize_q8_1_il_kernel(const float* x_, Q81Block* y_,
 
 #endif  // !__HIPCC__
 
+// Fast GPU AOS->SoA repack kernel (32 Q8_0 blocks/CTA, 8 threads/block -> coalesced 128B writes, 0-ULP exact).
+__global__ void __launch_bounds__(256)
+q8_0_aos_to_soa_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ dst_qs,
+                       uint16_t* __restrict__ dst_d, std::size_t n_blocks) {
+    const std::size_t b = (std::size_t(blockIdx.x) << 5) + (std::size_t(threadIdx.x) >> 3);
+    if (b >= n_blocks) return;
+    const int w = int(threadIdx.x) & 7;
+    const uint8_t* bp = src + b * 34u;
+    const uint16_t lo = *reinterpret_cast<const uint16_t*>(bp + 2 + 4 * w);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(bp + 4 + 4 * w);
+    *reinterpret_cast<uint32_t*>(dst_qs + b * 32u + 4 * w) = uint32_t(lo) | (uint32_t(hi) << 16);
+    if (w == 0) dst_d[b] = *reinterpret_cast<const uint16_t*>(bp);
+}
+
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
@@ -5157,7 +5157,11 @@ void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registr
 
 bool native_q8s_inplace_enabled() {
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     return false;
+#else
+    return hip_dense_gemv_q8s_enabled();
+#endif
 #else
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q8S_INPLACE");
@@ -5194,7 +5198,7 @@ bool native_q8_0_soa_lookup(const void* weights, Q8SoaView& out) {
 
 bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
                                        void* scratch, std::size_t scratch_bytes, void* stream) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
     (void) weights; (void) n_in; (void) n_out; (void) scratch; (void) scratch_bytes; (void) stream;
     return false;
 #else
@@ -5223,7 +5227,7 @@ bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
 }
 
 bool native_q8_0_soa_pack_in_place(void* weights, int n_in, int n_out) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
     (void) weights; (void) n_in; (void) n_out;
     return false;
 #else
@@ -5887,8 +5891,13 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
                           int n_in, int ncols, void* stream) {
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     (void) segs; (void) n_segs; (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
     return false;
+#else
+    if (!g_multi_exact) return false;
+    return hip_dense_gemv_q8s_segs(segs, n_segs, x_q8_1, n_in, ncols, stream);
+#endif
 #else
     if (!segs || n_segs < 1 || n_segs > Q8S_MAX_SEGS || !x_q8_1 || !stream ||
         n_in <= 0 || (n_in % 32) != 0 || ncols < 1 || ncols > 16 || !g_multi_exact || !q80_coalesced_on()) {
@@ -6005,14 +6014,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return true;
     }
 #elif !defined(STRATA_HIP_GFX906)
+    if (ggml_type == 8 && ncols <= 16 &&
+        hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
+        return true;
+    }
     if (ncols <= 8) {
-        if (ggml_type == 8) {
-            const auto& reg = q8_packed_registry();
-            if (!reg.count(w1) && !reg.count(w2) &&
-                hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
-                return true;
-            }
-        } else if (ggml_type == 12 && (n_in % 256) == 0 &&
+        if (ggml_type == 12 && (n_in % 256) == 0 &&
                    hip_dense_gemv_q4k_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, n_out, n_out, stream)) {
             return true;
         } else if (ggml_type == 13 && (n_in % 256) == 0 &&
@@ -6052,13 +6059,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
-    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (ncols >= 1 && ncols <= 8 &&
+    if (ncols >= 1 && ncols <= 16 &&
         hip_dense_gemv_q8_0(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
     }
 #endif
+    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
 #if !defined(__HIPCC__)
     if (g_multi_exact && q80_coalesced_on()) {
         validate_shape(n_in, ncols, 32);
