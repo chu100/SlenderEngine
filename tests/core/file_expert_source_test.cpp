@@ -1135,10 +1135,73 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+void test_complement_first_le_36gib_planner() {
+    using namespace strata::core;
+    constexpr uint64_t GiB = 1ull << 30;
+    const uint64_t rx6600_vram_experts = (uint64_t) (4.8 * (double) GiB);
+
+    // 1. 32 GiB Windows/Linux host + 8 GB RX 6600: ALL EXL3 and Unsloth UD quants default to Complement-First
+    //    even when full arena + 4 GiB would fit in avail_ram (avoids duplicating 2.8-4.5 GiB of VRAM experts in RAM).
+    for (const double pack_gib : {10.5, 13.0, 14.5, 16.5, 18.8}) {
+        const uint64_t exp_b = (uint64_t) (pack_gib * (double) GiB);
+        const uint64_t arena_b = exp_b + (64ull << 20);
+        const uint64_t avail_ram = 24 * GiB;   // plentiful free RAM on 32 GB host
+        const auto win_p = plan_auto_complement_first(32 * GiB, 0, avail_ram, 0, exp_b, arena_b, rx6600_vram_experts, true);
+        const auto lin_p = plan_auto_complement_first(32 * GiB, 0, avail_ram, 0, exp_b, arena_b, rx6600_vram_experts, false);
+        require(win_p.enable && win_p.host_ram_le_36gib, "32 GiB Windows host must default to Complement-First");
+        require(lin_p.enable && lin_p.host_ram_le_36gib, "32 GiB Linux host must default to Complement-First");
+        require(win_p.safe_keep_bytes == 4 * GiB, "32 GiB host default safe_keep should be 4 GiB");
+    }
+
+    // 2. Boundary: 36 GiB enables; 37 GiB with plentiful RAM does not
+    {
+        const auto p36 = plan_auto_complement_first(36 * GiB, 0, 28 * GiB, 0, 13 * GiB, 13 * GiB, rx6600_vram_experts, false);
+        const auto p37 = plan_auto_complement_first(37 * GiB, 0, 28 * GiB, 0, 13 * GiB, 13 * GiB, rx6600_vram_experts, false);
+        require(p36.enable && p36.host_ram_le_36gib, "36 GiB host boundary must enable Complement-First");
+        require(!p37.enable && !p37.host_ram_le_36gib, "37 GiB host with plentiful RAM should stay FULL_ARENA");
+    }
+
+    // 3. When all experts fit in VRAM (e.g. 24 GB GPU + EXL3-10.5G), Complement-First stays off even on 32 GiB host
+    {
+        const auto fit = plan_auto_complement_first(32 * GiB, 0, 20 * GiB, 0, 10 * GiB, 10 * GiB, 18 * GiB, true);
+        require(!fit.enable, "all-in-VRAM model must not trigger Complement-First");
+    }
+
+    // 4. 128 GiB host with --memory-limit-mib 32768 (simulated 32 GiB host) triggers Complement-First
+    {
+        const auto sim = plan_auto_complement_first(128 * GiB, 32 * GiB, 28 * GiB, 0, 13 * GiB, 13 * GiB, rx6600_vram_experts, false);
+        require(sim.enable && sim.host_ram_le_36gib && sim.effective_total_ram == 32 * GiB,
+                "simulated 32 GiB memory limit must trigger Complement-First");
+    }
+
+    // 5. 64 GiB host keeps existing ram_tight-only behavior (no regression)
+    {
+        const auto roomy = plan_auto_complement_first(64 * GiB, 0, 50 * GiB, 0, 13 * GiB, 13 * GiB, rx6600_vram_experts, false);
+        const auto tight = plan_auto_complement_first(64 * GiB, 0, 14 * GiB, 0, 13 * GiB, 13 * GiB, rx6600_vram_experts, false);
+        require(!roomy.enable && !roomy.host_ram_le_36gib, "64 GiB roomy host should not force Complement-First");
+        require(tight.enable && tight.ram_tight && !tight.host_ram_le_36gib, "64 GiB tight host should still trigger Complement-First");
+    }
+}
+
+void test_adapt_fetch2_res_comp_gating() {
+    using namespace strata::core;
+    // Outside RES_COMP (require_ram_victim == false): any PCIe fetch marks layer available for ADAPT_FETCH=2
+    require(should_mark_fetch_avail(false, 0, false), "FULL_ARENA mode must always mark fetch_avail");
+    // Inside RES_COMP (require_ram_victim == true): mark only when layer actually has RAM-backed VRAM victims
+    require(!should_mark_fetch_avail(true, 0, false),
+            "RES_COMP layer with zero RAM-backed victims must NOT suppress regular D2H-exchange tier");
+    require(should_mark_fetch_avail(true, 1, false),
+            "RES_COMP layer with eligible RAM-backed victims must enable ADAPT_FETCH=2");
+    require(should_mark_fetch_avail(true, 0, true),
+            "RES_COMP layer with RAM-backed resident slots (nc==0) must enable ADAPT_FETCH=2");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
+        test_complement_first_le_36gib_planner();
+        test_adapt_fetch2_res_comp_gating();
         test_complement_plan();
         test_resident_lend_region();
         test_split_lend_regions();

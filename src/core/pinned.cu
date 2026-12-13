@@ -643,92 +643,172 @@ bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string
     GetSystemInfo(&si);
     const uint64_t gran = si.dwAllocationGranularity;                 // where VirtualAlloc can start a reservation
     const uint64_t top = (uint64_t) si.lpMaximumApplicationAddress;  // nothing of the process lies above
-    const uint64_t a = (uint64_t) d, end = std::min<uint64_t>(a + n, top);
+    ULONG_PTR own_lo = 0, own_hi = 0;
+    GetCurrentThreadStackLimits(&own_lo, &own_hi);
+    auto query_fn = [](uint64_t addr, WinHipAliasRegion& out) -> bool {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery((void*) addr, &mbi, sizeof mbi) != sizeof mbi) return false;
+        out.base = (uint64_t) mbi.BaseAddress;
+        out.size = (uint64_t) mbi.RegionSize;
+        out.alloc_base = (uint64_t) mbi.AllocationBase;
+        out.state = mbi.State == MEM_FREE ? WinHipAliasState::Free
+                  : mbi.State == MEM_RESERVE ? WinHipAliasState::Reserved
+                  : WinHipAliasState::InUse;
+        out.type = mbi.Type == MEM_IMAGE ? WinHipAliasMemType::Image
+                 : mbi.Type == MEM_MAPPED ? WinHipAliasMemType::Mapped
+                 : mbi.Type == MEM_PRIVATE ? WinHipAliasMemType::Private
+                 : WinHipAliasMemType::Other;
+        return true;
+    };
+    auto reserve_fn = [](uint64_t base, uint64_t len, void*& out_ptr, unsigned long& err_code) -> bool {
+        out_ptr = VirtualAlloc((void*) base, (SIZE_T) len, MEM_RESERVE, PAGE_NOACCESS);
+        if (out_ptr == nullptr) {
+            err_code = GetLastError();
+            return false;
+        }
+        return true;
+    };
+    auto release_fn = [](void* ptr) { VirtualFree(ptr, 0, MEM_RELEASE); };
+    return win_hip_alias_check_regions(
+        host, (uint64_t) d, n, gran, top,
+        g_idle_stack_lo.load(), g_idle_stack_hi.load(),
+        (uint64_t) own_lo, (uint64_t) own_hi,
+        g_held, query_fn, reserve_fn, release_fn, claims, why);
+}
+#endif
+
+// pin_register for the arena's ranges via the unified #3431-safe helper.
+cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
+    std::string why;
+    const cudaError_t e = win_hip_register_safe(
+        p, n, cudaHostRegisterPortable | cudaHostRegisterMapped, arena.alias_claims, &why, nullptr);
+    if (e != cudaSuccess && !why.empty()) {
+        arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
+    }
+    return e;
+}
+}  // namespace
+
+bool win_hip_alias_check_regions(
+    const void* host, uint64_t alias_start, uint64_t n, uint64_t gran, uint64_t top,
+    uint64_t idle_lo, uint64_t idle_hi, uint64_t own_stack_lo, uint64_t own_stack_hi,
+    const std::vector<uint64_t>& held,
+    const std::function<bool(uint64_t, WinHipAliasRegion&)>& query_fn,
+    const std::function<bool(uint64_t, uint64_t, void*&, unsigned long&)>& reserve_fn,
+    const std::function<void(void*)>& release_fn,
+    std::vector<void*>& claims, std::string& why) {
+    why.clear();
+    if (n == 0 || gran == 0 || alias_start >= top) return true;
+    const uint64_t a = alias_start;
+    const uint64_t end = (n > top - a) ? top : (a + n);
     std::vector<void*> got;
-    MEMORY_BASIC_INFORMATION mbi;
+    WinHipAliasRegion mbi{};
     char msg[256] = "";
     // the granule the alias starts in: when it is free in front of the alias too, the reservation starts at its boundary, or a
     // small allocation could still be placed there and reach into the alias
     uint64_t at = a;
     const uint64_t a0 = a & ~(gran - 1);
-    if (a0 < a && a0 < end && VirtualQuery((void*) a0, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE &&
-        (uint64_t) mbi.BaseAddress + mbi.RegionSize > a)
+    if (a0 < a && a0 < end && query_fn(a0, mbi) && mbi.state == WinHipAliasState::Free &&
+        mbi.base + mbi.size > a)
         at = a0;
     while (at < end) {
-        if (VirtualQuery((void*) at, &mbi, sizeof mbi) != sizeof mbi) {
+        if (!query_fn(at, mbi) || mbi.size == 0 || mbi.base + mbi.size <= at) {
             std::snprintf(msg, sizeof msg, "VirtualQuery failed at %#llx", (unsigned long long) at);
             break;
         }
-        const uint64_t re = std::min<uint64_t>((uint64_t) mbi.BaseAddress + mbi.RegionSize, end);
-        const uint64_t idle_lo = g_idle_stack_lo.load(), idle_hi = g_idle_stack_hi.load();
-        const bool held = mbi.State == MEM_RESERVE && std::binary_search(g_held.begin(), g_held.end(), (uint64_t) mbi.AllocationBase);
-        const bool idle = mbi.State != MEM_FREE && idle_lo < idle_hi && (uint64_t) mbi.AllocationBase == idle_lo && re <= idle_hi;
-        if (held || idle) {
+        const uint64_t region_end = mbi.base + mbi.size;
+        const uint64_t re = std::min<uint64_t>(region_end, end);
+        const bool is_held = mbi.state == WinHipAliasState::Reserved &&
+                             std::binary_search(held.begin(), held.end(), mbi.alloc_base);
+        const bool is_idle = mbi.state != WinHipAliasState::Free &&
+                             idle_lo < idle_hi && mbi.alloc_base == idle_lo && re <= idle_hi;
+        if (is_held || is_idle) {
             // held: main()'s reservation, kept for the life of the process.  idle: the first thread's stack, which only waits
-            at = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
+            at = region_end;
             continue;
         }
-        if (mbi.State != MEM_FREE) {
-            ULONG_PTR lo = 0, hi = 0;
-            GetCurrentThreadStackLimits(&lo, &hi);
-            const bool own_stack = at < (uint64_t) hi && (uint64_t) lo < re;
-            const char* kind = own_stack ? "this thread's stack" : mbi.Type == MEM_IMAGE ? "a module" :
-                               mbi.Type == MEM_MAPPED ? "a mapped view" : "private memory";
+        if (mbi.state != WinHipAliasState::Free) {
+            const bool own_stack = at < own_stack_hi && own_stack_lo < re;
+            const char* kind = own_stack ? "this thread's stack"
+                             : mbi.type == WinHipAliasMemType::Image ? "a module"
+                             : mbi.type == WinHipAliasMemType::Mapped ? "a mapped view"
+                             : "private memory";
             std::snprintf(msg, sizeof msg, "the GPU alias [%#llx, +%llu MiB) of the range at %p covers memory in use at %#llx (%s, from %p)",
                           (unsigned long long) a, (unsigned long long) (n >> 20), host, (unsigned long long) at, kind,
-                          mbi.AllocationBase);
+                          (const void*) (uintptr_t) mbi.alloc_base);
             break;
         }
         // a free piece that starts inside a granule shares it with an allocation: nothing new can start there
         const uint64_t b = (at + gran - 1) & ~(gran - 1);
         if (b < re) {
-            void* r = VirtualAlloc((void*) b, (SIZE_T) (re - b), MEM_RESERVE, PAGE_NOACCESS);
-            if (r == nullptr) {
+            void* r = nullptr;
+            unsigned long err_code = 0;
+            if (!reserve_fn(b, re - b, r, err_code) || r == nullptr) {
                 std::snprintf(msg, sizeof msg, "could not reserve the GPU alias [%#llx, +%llu MiB) of the range at %p (error %lu)",
-                              (unsigned long long) a, (unsigned long long) (n >> 20), host, GetLastError());
+                              (unsigned long long) a, (unsigned long long) (n >> 20), host, err_code);
                 break;
             }
             got.push_back(r);
         }
-        at = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
+        at = region_end;
     }
     if (msg[0] != '\0') {
-        for (void* g : got) VirtualFree(g, 0, MEM_RELEASE);
+        for (void* g : got) release_fn(g);
         why = msg;
         return false;
     }
     claims.insert(claims.end(), got.begin(), got.end());
     return true;
 }
-#endif
 
-// after the ranges are unregistered
-void release_alias_claims(std::vector<void*>& claims) {
+void win_hip_release_alias_claims(std::vector<void*>& alias_claims) {
 #ifdef _WIN32
-    for (void* c : claims) VirtualFree(c, 0, MEM_RELEASE);
+    for (void* c : alias_claims) VirtualFree(c, 0, MEM_RELEASE);
 #endif
-    claims.clear();
+    alias_claims.clear();
 }
 
-// pin_register for the arena's ranges.  Windows HIP: a range whose GPU alias covers memory in use is unregistered again and
-// reported as refused, so the caller's "the driver refused it" path applies to it (#3431).
-cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
-    const cudaError_t e = pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
+int win_hip_register_safe_raw(void* host, uint64_t bytes, unsigned flags,
+                              std::vector<void*>& alias_claims,
+                              std::string* why_out, void** device_alias_out) {
+    if (why_out != nullptr) why_out->clear();
+    if (device_alias_out != nullptr) *device_alias_out = nullptr;
+    if (host == nullptr || bytes == 0) return (int) cudaErrorInvalidValue;
+    const cudaError_t e = pin_register(host, (size_t) bytes, flags);
+    if (e != cudaSuccess) return (int) e;
+
+    const size_t claims_before = alias_claims.size();
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
-    std::string why;
-    if (e == cudaSuccess && !claim_alias(p, n, arena.alias_claims, why)) {
-        (void) pin_unregister(p);
-        (void) cudaGetLastError();
-        std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
-        arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
-        return cudaErrorMemoryAllocation;
+    {
+        std::string why;
+        if (!claim_alias(host, bytes, alias_claims, why)) {
+            (void) pin_unregister(host);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
+            if (why_out != nullptr) *why_out = std::move(why);
+            return (int) cudaErrorMemoryAllocation;
+        }
     }
-#else
-    (void) arena;
 #endif
-    return e;
+    if (device_alias_out != nullptr) {
+        void* alias = nullptr;
+        const cudaError_t ge = cudaHostGetDevicePointer(&alias, host, 0);
+        if (ge != cudaSuccess || alias == nullptr) {
+            (void) cudaGetLastError();
+            (void) pin_unregister(host);
+            if (alias_claims.size() > claims_before) {
+                std::vector<void*> added(alias_claims.begin() + (ptrdiff_t) claims_before, alias_claims.end());
+                alias_claims.resize(claims_before);
+                win_hip_release_alias_claims(added);
+            }
+            if (why_out != nullptr) *why_out = "no device alias";
+            return (int) (ge != cudaSuccess ? ge : cudaErrorMemoryAllocation);
+        }
+        *device_alias_out = alias;
+    }
+    (void) claims_before;
+    return (int) cudaSuccess;
 }
-}  // namespace
 
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, uniform_bounds(bytes, slice)) {
     if (slice_bytes) slice_bytes = slice;   // sliced registration: record the uniform size
@@ -991,7 +1071,7 @@ PinnedArena::~PinnedArena() {
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);
-        release_alias_claims(alias_claims);
+        win_hip_release_alias_claims(alias_claims);
         release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
         base = nullptr;
         mapping_base = nullptr;
@@ -1005,7 +1085,7 @@ PinnedArena::~PinnedArena() {
         } else {
             pin_unregister(base);
         }
-        release_alias_claims(alias_claims);
+        win_hip_release_alias_claims(alias_claims);
         release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
         base = nullptr;
         mapping_base = nullptr;

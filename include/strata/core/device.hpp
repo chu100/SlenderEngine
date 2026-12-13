@@ -61,6 +61,22 @@ int primary_device();
 // this is the matching check at run time (a binary can be carried to a different machine).
 DeviceInfo device_info(int ordinal = 0);
 
+/// Pure helper for Windows HIP WDDM DXGI free-VRAM clamping:
+///   free_b = min(hip_free - max(0, total - dxgi_budget), max(0, dxgi_budget - dxgi_usage))
+/// Keeps `hip_free` unchanged when `dxgi_budget == 0`.
+inline uint64_t clamp_wddm_dxgi_free_bytes(uint64_t hip_free, uint64_t total_bytes,
+                                           uint64_t dxgi_budget, uint64_t dxgi_usage) noexcept {
+    if (dxgi_budget == 0) return hip_free;
+    const uint64_t withheld = total_bytes > dxgi_budget ? (total_bytes - dxgi_budget) : 0;
+    const uint64_t hip_adjusted = hip_free > withheld ? (hip_free - withheld) : 0;
+    const uint64_t dxgi_headroom = dxgi_budget > dxgi_usage ? (dxgi_budget - dxgi_usage) : 0;
+    return hip_adjusted < dxgi_headroom ? hip_adjusted : dxgi_headroom;
+}
+
+/// True when Windows HIP DXGI local VRAM budget + CurrentUsage clamping succeeded on the most recent
+/// `mem_get_info` call (always false outside Windows HIP, when `STRATA_WDDM_BUDGET=0`, or if DXGI failed).
+bool win_hip_dxgi_budget_active() noexcept;
+
 /// "" when this build has device code for the current device, else CUDA's error: a build for other GPUs would
 /// otherwise fail at its first kernel launch, with nothing that names the cause.
 std::string device_code_error();

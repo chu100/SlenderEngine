@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +49,44 @@ void set_idle_thread_stack(uint64_t lo, uint64_t hi);
 /// #3431 (Windows, HIP): the start addresses of the address-space reservations main() keeps for the life of the process; a GPU
 /// alias inside one is clear, nothing can be placed there.
 void set_held_address_space(std::vector<uint64_t> bases);
+
+/// #3431 (Windows, HIP): OS-independent description of a virtual-memory region returned by VirtualQuery (or a test mock).
+enum class WinHipAliasState { Free, Reserved, InUse };
+enum class WinHipAliasMemType { Other, Image, Mapped, Private };
+
+struct WinHipAliasRegion {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint64_t alloc_base = 0;
+    WinHipAliasState state = WinHipAliasState::Free;
+    WinHipAliasMemType type = WinHipAliasMemType::Other;
+};
+
+/// #3431 (Windows, HIP): pure alias-interval checker and reservation planner shared between live VirtualQuery/VirtualAlloc
+/// on Windows HIP and cross-platform unit tests. Returns true iff the alias range [alias_start, min(alias_start+n, top))
+/// covers no in-use memory (other than `held` reservations or `[idle_lo, idle_hi)`), appending any new reservations to
+/// `claims`. On failure, rolls back all reservations made during this call via `release_fn` and populates `why`.
+bool win_hip_alias_check_regions(
+    const void* host, uint64_t alias_start, uint64_t n, uint64_t gran, uint64_t top,
+    uint64_t idle_lo, uint64_t idle_hi, uint64_t own_stack_lo, uint64_t own_stack_hi,
+    const std::vector<uint64_t>& held,
+    const std::function<bool(uint64_t, WinHipAliasRegion&)>& query_fn,
+    const std::function<bool(uint64_t, uint64_t, void*&, unsigned long&)>& reserve_fn,
+    const std::function<void(void*)>& release_fn,
+    std::vector<void*>& claims, std::string& why);
+
+/// Unified `#3431`-safe host registration helper (returns `(int) cudaError_t`, `0 == cudaSuccess`) shared by BOTH
+/// `PinnedArena` and `FileExpertSource`. Routes through `pin_register()` and, on Windows HIP, guards against GPU VA
+/// alias collisions via `claim_alias()` (unregistering and returning `cudaErrorMemoryAllocation` on collision).
+/// When `device_alias_out != nullptr`, also resolves `cudaHostGetDevicePointer` and rolls back both registration and
+/// newly added alias claims if no device alias is returned.
+int win_hip_register_safe_raw(void* host, uint64_t bytes, unsigned flags,
+                              std::vector<void*>& alias_claims,
+                              std::string* why_out = nullptr,
+                              void** device_alias_out = nullptr);
+
+/// Releases Windows HIP `#3431` address-space alias reservations AFTER the corresponding host ranges are unregistered.
+void win_hip_release_alias_claims(std::vector<void*>& alias_claims);
 
 struct PinnedArena {
     void* base = nullptr;

@@ -13,14 +13,16 @@
 //     the engine is up; the allocation then releases it and retries once (host_alloc_guarded).
 // A reserve that cannot be had is shrunk, then skipped: this never fails a start.
 //
-// Defaults: Windows CUDA 640 + 160 MiB (not the HIP build); Linux off (the NVIDIA driver there pins past RLIMIT_MEMLOCK and has no such
-// ceiling; checked with a 4 GiB cudaHostRegister under `ulimit -l 1 GiB`).  STRATA_PIN_RESERVE_MIB=N sets the soft
-// reserve (0 = off) on any OS; the hard one is a quarter of it, at least 64 MiB.
+// Defaults: Windows CUDA 640 + 160 MiB; Windows HIP 512 + 128 MiB (WDDM shared-memory budget); Linux off (the driver there
+// pins past RLIMIT_MEMLOCK and has no such ceiling; checked with a 4 GiB cudaHostRegister under `ulimit -l 1 GiB`).
+// STRATA_PIN_RESERVE_MIB=N sets the soft reserve (0 = off) on any OS; the hard one is a quarter of it, at least 64 MiB.
 //
 // STRATA_TEST_PIN_BUDGET_MIB=N is a TEST knob: it makes the engine's own pinned allocations and registrations that go
 // through these wrappers (the arena's, the verify window's, the session's, the KV copy's) fail once N MiB are
 // outstanding, which is what the WDDM ceiling does on Windows.  It lets Linux reproduce the exhaustion.
 #pragma once
+
+#include "strata/core/pinned.hpp"
 
 #include <cuda_runtime.h>
 
@@ -86,16 +88,59 @@ inline void free_locked(State& s, void* p) {
     sim_uncharge(s, p);
 }
 
-inline uint64_t soft_reserve_default_mib() {
-    if (const char* e = std::getenv("STRATA_PIN_RESERVE_MIB"); e != nullptr && *e != '\0')
-        return (uint64_t) std::strtoull(e, nullptr, 10);
-#if defined(_WIN32) && !defined(STRATA_USE_HIP)   // CUDA on Windows (WDDM); the AMD build keeps its pinning as it was
-    return 640;
+struct PinReservePlan {
+    uint64_t soft_mib = 0;
+    uint64_t hard_mib = 0;
+};
+
+/// Pure helper resolving soft + hard pinned-memory reserve (MiB) for a platform/backend:
+///   - Windows CUDA (WDDM): 640 + 160 MiB
+///   - Windows HIP  (WDDM): 512 + 128 MiB (prevents WDDM pinned exhaustion on 32 GB hosts before verifier/KV staging)
+///   - Linux/macOS: 0 unless `STRATA_PIN_RESERVE_MIB` or `STRATA_TEST_PIN_BUDGET_MIB` is set.
+inline PinReservePlan resolve_pin_reserve_mib(bool is_windows, bool is_hip,
+                                              bool has_env_override, uint64_t env_override_mib,
+                                              bool sim_budget_active) noexcept {
+    uint64_t soft = 0;
+    if (has_env_override) {
+        soft = env_override_mib;
+    } else if (is_windows || sim_budget_active) {
+        soft = is_hip ? 512u : 640u;
+    }
+    if (soft == 0) return {0, 0};
+    const uint64_t hard = (soft / 4u) > 64u ? (soft / 4u) : 64u;
+    return {soft, hard};
+}
+
+inline PinReservePlan default_pin_reserve_plan() {
+    const char* e = std::getenv("STRATA_PIN_RESERVE_MIB");
+    const bool has_env = (e != nullptr && *e != '\0');
+    const uint64_t env_mib = has_env ? (uint64_t) std::strtoull(e, nullptr, 10) : 0;
+#if defined(_WIN32)
+    constexpr bool kWin = true;
 #else
-    return st().sim_budget != 0 ? 640 : 0;   // Linux: only when the test ceiling is on
+    constexpr bool kWin = false;
 #endif
+#if defined(STRATA_USE_HIP)
+    constexpr bool kHip = true;
+#else
+    constexpr bool kHip = false;
+#endif
+    return resolve_pin_reserve_mib(kWin, kHip, has_env, env_mib, st().sim_budget != 0);
+}
+
+inline uint64_t soft_reserve_default_mib() {
+    return default_pin_reserve_plan().soft_mib;
 }
 }  // namespace pin_detail
+
+/// Typed `#3431`-safe host registration wrapper shared by `PinnedArena` and `FileExpertSource`.
+inline cudaError_t win_hip_register_safe(void* host, uint64_t bytes, unsigned flags,
+                                         std::vector<void*>& alias_claims,
+                                         std::string* why_out = nullptr,
+                                         void** device_alias_out = nullptr) {
+    return static_cast<cudaError_t>(
+        win_hip_register_safe_raw(host, bytes, flags, alias_claims, why_out, device_alias_out));
+}
 
 /// cudaHostRegister through the (test) budget.
 inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
@@ -122,9 +167,10 @@ inline void pin_reserve_take() {
     std::lock_guard<std::mutex> g(s.mu);
     if (s.taken) return;
     s.taken = true;
-    const uint64_t soft_mib = pin_detail::soft_reserve_default_mib();
+    const pin_detail::PinReservePlan plan = pin_detail::default_pin_reserve_plan();
+    const uint64_t soft_mib = plan.soft_mib;
     if (soft_mib == 0) return;
-    const uint64_t hard_mib = soft_mib / 4 > 64 ? soft_mib / 4 : 64;
+    const uint64_t hard_mib = plan.hard_mib;
     // the hard one first: it is the one whose absence ends a load.  Shrink by halves down to 16 MiB.
     auto take = [&](void*& p, uint64_t& got, uint64_t mib) {
         for (; mib >= 16; mib /= 2) {
