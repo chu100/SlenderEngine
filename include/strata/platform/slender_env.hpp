@@ -18,6 +18,8 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+// NOMINMAX: windows.h otherwise defines min/max as macros, breaking
+// std::numeric_limits<T>::max() here and in every TU that includes this header.
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
