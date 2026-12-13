@@ -1605,38 +1605,67 @@ struct PeerPrefill {
 // step records that way.  The event holds the next upload back until the last one has left the buffer.  No pinned RAM:
 // the copy is made from the caller's memory, as before.
 struct PinnedUpload {
+    static constexpr int kSlots = 16;
     int32_t* p = nullptr;
     size_t n = 0;
-    cudaEvent_t ev = nullptr;
+    int slots = 0;
+    int next = 0;
+    cudaEvent_t ev[kSlots] = {};
+    bool pending[kSlots] = {};
     void init(size_t count) {
-        if (p || force_pageable()) return;
-        if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        if (p || count == 0 || force_pageable()) return;
+        int want_slots = kSlots;
+        if (cudaHostAlloc((void**) &p, (size_t) want_slots * count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
-            p = nullptr;
-            return;
+            want_slots = 1;
+            if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                p = nullptr;
+                return;
+            }
         }
         n = count;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            cudaFreeHost(p);
-            p = nullptr;
-            n = 0;
-            ev = nullptr;
+        slots = want_slots;
+        next = 0;
+        for (int i = 0; i < slots; ++i) {
+            pending[i] = false;
+            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                release();
+                return;
+            }
         }
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
         const size_t bytes = count * sizeof(int32_t);
-        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
-        std::memcpy(p, src, bytes);
-        return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
+        if (!p || slots <= 0 || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        const int idx = next;
+        next = (next + 1) % slots;
+        if (pending[idx]) {
+            pending[idx] = false;
+            if (cudaEventSynchronize(ev[idx]) != cudaSuccess) return false;   // the previous upload in this slot is out
+        }
+        int32_t* slot_p = p + (size_t) idx * n;
+        std::memcpy(slot_p, src, bytes);
+        if (cudaMemcpyAsync(dst, slot_p, bytes, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaEventRecord(ev[idx], s) != cudaSuccess) {
+            return false;
+        }
+        pending[idx] = true;
+        return true;
     }
     void release() {
-        if (ev) cudaEventDestroy(ev);
+        for (int i = 0; i < kSlots; ++i) {
+            if (pending[i] && ev[i]) (void) cudaEventSynchronize(ev[i]);
+            if (ev[i]) cudaEventDestroy(ev[i]);
+            ev[i] = nullptr;
+            pending[i] = false;
+        }
         if (p) cudaFreeHost(p);
         p = nullptr;
-        ev = nullptr;
         n = 0;
+        slots = 0;
+        next = 0;
     }
 };
 
@@ -3368,6 +3397,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);
     m.steps_up.init(T * strata::kernels::kStepCount);
+    // Pre-reserve all PinnedRing slots in one contiguous slab at init so lm_run/run_impl never call
+    // cudaHostAlloc() under the global driver lock while lm_issuer is actively streaming experts on m.copy.
+    (void) m.up_ring.reserve((size_t) (std::max)(T * strata::kernels::kStepCount, T * K) * sizeof(int32_t));
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
         // the routing tables, the MMQ group bounds (bounds_ints: with STRATA_PF_GROUP_SCRATCH, the sub-ranges' tables too);
@@ -3433,20 +3465,20 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
     }
-    // A10: Pre-allocate and pre-register ple_super_host[0] at init for compact PLE so first 4K-16K prompts
-    // never stall on lazy hipHostRegister/page-faults inside run_impl or lm_run.
+    // A10 / W32: Pre-allocate and pre-register ple_super_host[0] at init for compact PLE (up to 64K tokens / 128 MiB,
+    // RAM-clamped) so first 4K-64K prompts never stall on lazy cudaHostAlloc/hipHostRegister inside timed lm_run.
     if (ple_can_compact && m.ple_has_raw_dev() && ss.ple.ready() && !force_pageable()) {
         const size_t ple_stride = (size_t) strata::kernels::PLE_N_HEADS * ple_rb;
-        const size_t pre_super_T = (std::max<size_t>)((size_t) T, 16384u);
-        const size_t pre_super_bytes = pre_super_T * ple_stride;
-        uint64_t pre_cap = 64ull << 20;
+        uint64_t pre_cap = 128ull << 20;
         if (const auto avail_host = strata::core::available_host_bytes(); avail_host && *avail_host > 0) {
             pre_cap = (std::min<uint64_t>)(pre_cap, *avail_host / 16ull);
         } else if (const uint64_t total_ram = strata::platform::total_physical_memory(); total_ram > 0) {
             pre_cap = (std::min<uint64_t>)(pre_cap, total_ram / 16ull);
         }
-        if (pre_super_bytes > 0 && (uint64_t) pre_super_bytes <= pre_cap &&
-            m.ple_super_host_bytes[0] < pre_super_bytes) {
+        const size_t max_pre_T = ple_stride > 0 ? (size_t) (pre_cap / (uint64_t) ple_stride) : 0u;
+        const size_t pre_super_T = (std::min)(max_pre_T, (std::max<size_t>)((size_t) T, 65536u));
+        const size_t pre_super_bytes = pre_super_T * ple_stride;
+        if (pre_super_bytes > 0 && m.ple_super_host_bytes[0] < pre_super_bytes) {
             (void) m.ensure_ple_super_host_bytes(0, pre_super_bytes);
         }
     }
@@ -10419,10 +10451,11 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
     }();
     return v;
 }
-// VRAM left free while a prompt runs (the verify windows, the driver): 128/96 MiB on Linux, 128 MiB on Windows WDDM
-// when DXGI budget clamping is active (else 320 MiB); zero cudaMalloc paths do not need any free-VRAM margin.
+// VRAM left free while a prompt runs (the verify windows, the driver): 128/96 MiB on Linux, 384 MiB on Windows WDDM
+// CUDA (512 MiB when Pool-3 is available so Pool-4 cudaMalloc never pushes a 12 GB Win11 card over DXGI budget into
+// PCIe shared GPU memory); zero cudaMalloc paths do not need any free-VRAM margin.
 // (Prefill::lm_release frees the super-chunk buffer before verify graph capture or head repacking).
-int64_t lm_margin_bytes(bool by_default) {
+int64_t lm_margin_bytes(bool by_default, bool has_pool3 = false) {
     static const int64_t explicit_v = [] {
         const char* e = std::getenv("STRATA_LM_MARGIN_MIB");
         if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
@@ -10432,11 +10465,13 @@ int64_t lm_margin_bytes(bool by_default) {
     (void) by_default;
     if (explicit_v >= 0) return explicit_v;
 #if defined(STRATA_USE_HIP)
+    (void) has_pool3;
     return strata::core::dxgi_budget_active() ? ((int64_t) 128 << 20) : ((int64_t) 192 << 20);
 #else
-    return strata::core::dxgi_budget_active() ? ((int64_t) 128 << 20) : ((int64_t) 320 << 20);
+    return has_pool3 ? ((int64_t) 512 << 20) : ((int64_t) 384 << 20);
 #endif
 #else
+    (void) has_pool3;
 #if defined(STRATA_USE_HIP)
     // A10: NativeDense::hc_bf16_view (2x8 = 16 MiB) is pre-allocated in Prefill::init on HIP, so 112 MiB preserves
     // the exact same post-init headroom as 128 MiB before pre-warming (avoiding unnecessary Pool-3 spill on 8 GB 50K).
@@ -10507,7 +10542,7 @@ void Prefill::lm_release() {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         const int batch_mode = pf_dma_batch_mode();
         cudaStream_t rstream = m.copy != nullptr ? m.copy : m.cs;
-        constexpr size_t kRefillChunk = 64;
+        constexpr size_t kRefillChunk = 128;
         void* b_dst[kRefillChunk];
         const void* b_src[kRefillChunk];
         size_t b_sz[kRefillChunk];
@@ -10515,55 +10550,109 @@ void Prefill::lm_release() {
         auto flush_pinned = [&]() {
             if (bn == 0) return;
             (void) core::copy_blobs(b_dst, b_src, b_sz, bn, rstream, batch_mode);
+            wddm_flush_stream(rstream);
             (void) cudaGetLastError();
             bn = 0;
         };
-        uint8_t* tmp_host = nullptr;
-        size_t tmp_cap = 0;
-        bool tmp_pinned = false;
-        auto free_tmp = [&]() {
-            if (tmp_host != nullptr) {
-                if (tmp_pinned) (void) cudaFreeHost(tmp_host);
-                else std::free(tmp_host);
-                tmp_host = nullptr;
-                tmp_cap = 0;
-                tmp_pinned = false;
+        // Double-buffered pinned staging ring for non-pinned RAM and file-tier Pool-3 blobs: eliminates per-blob
+        // cudaStreamSynchronize stalls and overlaps host staging with PCIe H2D DMA, followed by one final sync
+        // before lm_release() returns (100% race-free with decode/verify).
+        constexpr size_t kStageBatch = 16;
+        constexpr size_t kStageBytes = 16u << 20;
+        uint8_t* stage_buf[2] = {nullptr, nullptr};
+        size_t stage_cap[2] = {0, 0};
+        bool stage_pinned[2] = {false, false};
+        cudaEvent_t stage_ev[2] = {nullptr, nullptr};
+        bool stage_pending[2] = {false, false};
+        int stage_cur = 0;
+        auto free_stages = [&]() {
+            for (int si = 0; si < 2; ++si) {
+                if (stage_ev[si] != nullptr) {
+                    (void) cudaEventDestroy(stage_ev[si]);
+                    stage_ev[si] = nullptr;
+                }
+                stage_pending[si] = false;
+                if (stage_buf[si] != nullptr) {
+                    if (stage_pinned[si]) (void) cudaFreeHost(stage_buf[si]);
+                    else std::free(stage_buf[si]);
+                    stage_buf[si] = nullptr;
+                    stage_cap[si] = 0;
+                    stage_pinned[si] = false;
+                }
             }
         };
-        constexpr size_t kFileBatch = 16;
-        int32_t f_l[kFileBatch], f_e[kFileBatch];
-        uint8_t* f_dst_dev[kFileBatch];
-        size_t f_sz[kFileBatch];
+        int32_t f_l[kStageBatch], f_e[kStageBatch];
+        const uint8_t* f_sb[kStageBatch];
+        uint8_t* f_dst_dev[kStageBatch];
+        size_t f_sz[kStageBatch];
         size_t fn = 0;
         size_t f_total = 0;
-        auto flush_file = [&]() {
+        auto flush_stage = [&]() {
             if (fn == 0) return;
-            if (tmp_cap < f_total) {
-                free_tmp();
-                if (cudaHostAlloc((void**) &tmp_host, f_total, cudaHostAllocDefault) == cudaSuccess) {
-                    tmp_pinned = true;
-                    tmp_cap = f_total;
+            const int si = stage_cur;
+            if (stage_pending[si] && stage_ev[si] != nullptr) {
+                (void) cudaEventSynchronize(stage_ev[si]);
+                stage_pending[si] = false;
+            }
+            if (stage_cap[si] < f_total) {
+                if (stage_buf[si] != nullptr) {
+                    if (stage_pinned[si]) (void) cudaFreeHost(stage_buf[si]);
+                    else std::free(stage_buf[si]);
+                    stage_buf[si] = nullptr;
+                    stage_cap[si] = 0;
+                    stage_pinned[si] = false;
+                }
+                const size_t alloc_b = (std::max)(f_total, kStageBytes);
+                if (!force_pageable() &&
+                    cudaHostAlloc((void**) &stage_buf[si], alloc_b, cudaHostAllocDefault) == cudaSuccess) {
+                    stage_pinned[si] = true;
+                    stage_cap[si] = alloc_b;
                 } else {
                     (void) cudaGetLastError();
-                    tmp_host = static_cast<uint8_t*>(std::malloc(f_total));
-                    tmp_pinned = false;
-                    tmp_cap = tmp_host ? f_total : 0;
+                    stage_buf[si] = static_cast<uint8_t*>(std::malloc(f_total));
+                    stage_pinned[si] = false;
+                    stage_cap[si] = stage_buf[si] ? f_total : 0;
                 }
             }
-            if (tmp_host != nullptr) {
-                uint8_t* f_host[kFileBatch];
-                const void* h2d_src[kFileBatch];
-                void* h2d_dst[kFileBatch];
+            if (stage_pinned[si] && stage_ev[si] == nullptr) {
+                if (cudaEventCreateWithFlags(&stage_ev[si], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    stage_ev[si] = nullptr;
+                }
+            }
+            if (stage_buf[si] != nullptr) {
+                const void* h2d_src[kStageBatch];
+                void* h2d_dst[kStageBatch];
+                int32_t file_l[kStageBatch], file_e[kStageBatch];
+                uint8_t* file_host[kStageBatch];
+                size_t file_n = 0;
                 size_t off = 0;
                 for (size_t i = 0; i < fn; ++i) {
-                    f_host[i] = tmp_host + off;
-                    h2d_src[i] = f_host[i];
+                    uint8_t* dst_h = stage_buf[si] + off;
+                    h2d_src[i] = dst_h;
                     h2d_dst[i] = f_dst_dev[i];
+                    if (f_sb[i] != nullptr) {
+                        std::memcpy(dst_h, f_sb[i], f_sz[i]);
+                    } else {
+                        file_l[file_n] = f_l[i];
+                        file_e[file_n] = f_e[i];
+                        file_host[file_n] = dst_h;
+                        ++file_n;
+                    }
                     off += f_sz[i];
                 }
-                if (m.src->copy_blobs(f_l, f_e, f_host, fn)) {
-                    (void) core::copy_blobs(h2d_dst, h2d_src, f_sz, fn, rstream, tmp_pinned ? batch_mode : 0);
-                    if (rstream) (void) cudaStreamSynchronize(rstream);
+                const bool file_ok = (file_n == 0) || m.src->copy_blobs(file_l, file_e, file_host, file_n);
+                if (file_ok) {
+                    (void) core::copy_blobs(h2d_dst, h2d_src, f_sz, fn, rstream, stage_pinned[si] ? batch_mode : 0);
+                    if (stage_pinned[si] && stage_ev[si] != nullptr &&
+                        cudaEventRecord(stage_ev[si], rstream) == cudaSuccess) {
+                        stage_pending[si] = true;
+                        wddm_flush_stream(rstream);
+                        stage_cur ^= 1;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (rstream) (void) cudaStreamSynchronize(rstream);
+                    }
                 }
             }
             fn = 0;
@@ -10573,36 +10662,30 @@ void Prefill::lm_release() {
             uint8_t* dst = const_cast<uint8_t*>(m.cache->device_slot(ev.slot));
             const size_t nb = (size_t) lay.blob_bytes(ev.layer, ev.expert);
             if (dst == nullptr || nb == 0) continue;
-            const uint8_t* sb = (m.src->pinned(ev.layer, ev.expert) || !m.src->transient(ev.layer, ev.expert))
+            const bool is_pin = m.src->pinned(ev.layer, ev.expert);
+            const uint8_t* sb = (is_pin || !m.src->transient(ev.layer, ev.expert))
                                     ? m.src->blob_stable(ev.layer, ev.expert)
                                     : nullptr;
-            if (sb != nullptr && m.src->pinned(ev.layer, ev.expert)) {
-                flush_file();
+            if (sb != nullptr && is_pin) {
                 b_dst[bn] = dst;
                 b_src[bn] = sb;
                 b_sz[bn] = nb;
                 if (++bn == kRefillChunk) flush_pinned();
-            } else if (sb != nullptr) {
-                flush_pinned();
-                flush_file();
-                void* d1 = dst; const void* s1 = sb; size_t sz1 = nb;
-                (void) core::copy_blobs(&d1, &s1, &sz1, 1, rstream, 0);
-                if (rstream) (void) cudaStreamSynchronize(rstream);
             } else {
-                flush_pinned();
-                if (fn > 0 && (fn == kFileBatch || f_total + nb > (32u << 20))) flush_file();
+                if (fn > 0 && (fn == kStageBatch || f_total + nb > kStageBytes)) flush_stage();
                 f_l[fn] = ev.layer;
                 f_e[fn] = ev.expert;
+                f_sb[fn] = sb;
                 f_dst_dev[fn] = dst;
                 f_sz[fn] = nb;
                 f_total += nb;
-                if (++fn == kFileBatch) flush_file();
+                if (++fn == kStageBatch) flush_stage();
             }
         }
         flush_pinned();
-        flush_file();
+        flush_stage();
         if (rstream) (void) cudaStreamSynchronize(rstream);
-        free_tmp();
+        free_stages();
         (void) cudaGetLastError();
         std::fprintf(stderr, "slenderengine prefill: layer-major Pool-3 refilled %zu cache slots (%.1f MiB) in %.1f ms\n",
                      m.lm.p3_evicted.size(), (double) m.lm.p3_bytes / (1024.0 * 1024.0), ms_since(t_refill));
@@ -10811,7 +10894,6 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     free_b = (std::min)(free_b, (size_t) strata::core::device_free_bytes());
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
     m.lm.free_mib = (int64_t) (free_b >> 20);
 
     const strata::kernels::QsaShapes s_qsa = core::qsa_shapes(g);
@@ -10945,6 +11027,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
             p3_max_bytes = m.cache->slot_offset(p3_borrow_first) - m.cache->slot_offset(p3_min_slot);
         }
     }
+    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_, p3_max_bytes > 0);
 
     // 6-pool placement for r_dev == true (0 B FP32 R_host PCIe traffic):
     //   Pool 0: m.region tail above sub_reg (when tsub < m.T, single-stage only)
@@ -10999,14 +11082,25 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
             p3_max_bytes,
         };
         uint64_t used_p[6] = {0, 0, 0, 0, 0, 0};
-        // Largest-first greedy placement into zero-refill pools first [reg_tail, R_chunk, stage_tail, ring_tail, cudaMalloc],
-        // spilling only what doesn't fit into Elastic Expert-Cache Pool 3.
+        // Largest-first greedy placement:
+        //   Linux / HIP / no-Pool-3: zero-refill pools [reg_tail, R_chunk, stage_tail, ring_tail, cudaMalloc] first,
+        //   spilling only overflow into Elastic Expert-Cache Pool 3.
+        //   Win32 CUDA with Pool-3: prefer already-resident physical VRAM pools [reg_tail, R_chunk, stage_tail,
+        //   ring_tail, Pool-3] BEFORE growing a new Pool-4 cudaMalloc near DXGI budget (preventing WDDM shared-VRAM paging).
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        static constexpr int pool_order_win[6] = {0, 1, 2, 3, 5, 4};
+        static constexpr int pool_order_std[6] = {0, 1, 2, 3, 4, 5};
+        const int* const pool_order = (p3_max_bytes > 0) ? pool_order_win : pool_order_std;
+#else
+        static constexpr int pool_order[6] = {0, 1, 2, 3, 4, 5};
+#endif
         constexpr int order[7] = {0, 1, 2, 3, 4, 6, 5};
         for (int oi = 0; oi < 7; ++oi) {
             const int idx = order[oi];
             if (out.sz[idx] == 0) continue;
             bool placed = false;
-            for (int p = 0; p < 6; ++p) {
+            for (int pi = 0; pi < 6; ++pi) {
+                const int p = pool_order[pi];
                 if (used_p[p] + out.sz[idx] <= cap_p[p]) {
                     out.pool[idx] = p;
                     out.off[idx] = (size_t) used_p[p];
@@ -11035,8 +11129,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
     if (mode != 2) {
         // Candidate sub-chunk sizes: try full m.T first (zero region re-carve), then smaller sub-chunks on
         // single-stage runs to reclaim m.region tail for r_dev=true.
+#if defined(STRATA_USE_HIP)
         const int64_t min_auto_tsub = (std::min)(m.T, (int64_t) 2048);
         const int64_t min_carve_t = 2048;
+#else
+        // On CUDA auto mode, keep tsub >= min(m.T, 4096) so 55K is never fragmented into 27 tiny 2048-token
+        // sub-chunks/expert-groups when 4096/8192 fits (explicit mode still allows 2048).
+        const int64_t min_auto_tsub = (std::min)(m.T, (int64_t) 4096);
+        const int64_t min_carve_t = 2048;
+#endif
         int64_t cands[5] = {m.T, 0, 0, 0, 0};
         int ncands = 1;
         if (!split && m.region != nullptr && m.T > min_carve_t) {
@@ -11732,47 +11833,144 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             lm_ple_super_pinned = false;
         }
     }
-    auto ple_gather_super = [&m, &segs, &prev0s, &supers, &lm_ple_raw, &lm_ple_rows, lm_ple_super_pinned, ple_dev](
-                                size_t sci_idx, int buf, std::string& e) -> bool {
-        const std::vector<LmSub>& ssubs = supers[sci_idx];
-        int64_t Sn_s = 0;
-        for (const LmSub& sb : ssubs) Sn_s = (std::max)(Sn_s, sb.t0 + sb.T);
-        if (Sn_s <= 0) return true;
-        for (const LmSub& sb : ssubs) {
-            const int64_t* tokens = segs[(size_t) sb.seg].tokens;
-            const int64_t c0 = sb.c0, T = sb.T, t0 = sb.t0;
-            const std::array<int32_t, 2>& prev0 = prev0s[(size_t) sb.seg];
-            auto at = [&](int64_t i) { return i < 2 ? prev0[(size_t) i] : (int32_t) tokens[i - 2]; };
-            int32_t pv[2] = {at(c0), at(c0 + 1)};
-            for (int64_t t = 0; t < T; ++t) {
-                const int32_t tok = (int32_t) tokens[c0 + t];
-                strata::kernels::ngram_rows(&tok, pv, 1, m.ss->ple.consts,
-                                            lm_ple_rows[buf].data() + (size_t) (t0 + t) * strata::kernels::PLE_N_HEADS);
-                pv[0] = pv[1];
-                pv[1] = tok;
+    struct LmPleSuperState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<int64_t> ready_subs{0};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> stop{false};
+        std::string err;
+        std::future<void> fut;
+        void reset() {
+            if (fut.valid()) {
+                stop.store(true, std::memory_order_release);
+                fut.wait();
             }
+            ready_subs.store(0, std::memory_order_relaxed);
+            failed.store(false, std::memory_order_relaxed);
+            stop.store(false, std::memory_order_relaxed);
+            err.clear();
+        }
+        ~LmPleSuperState() { reset(); }
+    } lm_ple_state[2];
+    // Sub-chunk-streaming producer-consumer PLE gather: gathers subs[0] first and signals immediately so Layer 1
+    // sub-chunk 0 starts in ~150-300 ms instead of blocking on all 55K NVMe tokens, then streams remaining sub-chunks
+    // in LBA-sorted <= 16K-token batches overlapped behind Layer 0/1 compute.
+    auto ple_gather_super_run = [&m, &segs, &prev0s, &supers, &lm_ple_raw, &lm_ple_rows,
+                                 lm_ple_super_pinned, lm_ple_row_stride, ple_dev, &lm_ple_state](
+                                    size_t sci_idx, int buf, bool notify_streaming) {
+        LmPleSuperState& st = lm_ple_state[buf];
+        auto fail = [&](const std::string& msg) {
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.err = msg.empty() ? "prefill (layer-major): PLE gather failed" : msg;
+                st.failed.store(true, std::memory_order_release);
+            }
+            st.cv.notify_all();
+        };
+        const std::vector<LmSub>& ssubs = supers[sci_idx];
+        const int64_t nc_s = (int64_t) ssubs.size();
+        if (nc_s <= 0) {
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.ready_subs.store(0, std::memory_order_release);
+            }
+            st.cv.notify_all();
+            return;
         }
         // Multi-super-chunk reuse of m.ple_super_host[buf] (sci_idx >= 2): ensure ple_copy finished reading it.
         if (lm_ple_super_pinned && sci_idx >= 2 && m.ple_super_done[buf] != nullptr) {
             if (cudaSetDevice(ple_dev) != cudaSuccess ||
                 cudaEventSynchronize(m.ple_super_done[buf]) != cudaSuccess) {
-                e = std::string("prefill (layer-major): waiting for super-chunk PLE buffer failed: ") +
-                    cudaGetErrorString(cudaGetLastError());
-                return false;
+                fail(std::string("prefill (layer-major): waiting for super-chunk PLE buffer failed: ") +
+                     cudaGetErrorString(cudaGetLastError()));
+                return;
             }
         }
-        uint8_t* const dst = lm_ple_super_pinned ? m.ple_super_host[buf] : lm_ple_raw[buf].data();
-        return m.ss->ple.table->gather_raw_batch(lm_ple_rows[buf].data(), (size_t) Sn_s, dst, e);
+        uint8_t* const dst_base = lm_ple_super_pinned ? m.ple_super_host[buf] : lm_ple_raw[buf].data();
+        constexpr int64_t kPleStreamBatchTok = 16384;
+        int64_t c_lo = 0;
+        while (c_lo < nc_s) {
+            if (st.stop.load(std::memory_order_acquire)) return;
+            int64_t c_hi = c_lo + 1;
+            const int64_t t0_lo = ssubs[(size_t) c_lo].t0;
+            int64_t batch_T = ssubs[(size_t) c_lo].T;
+            if (!notify_streaming || c_lo > 0) {
+                const int64_t tok_limit = notify_streaming ? kPleStreamBatchTok : INT64_MAX;
+                while (c_hi < nc_s &&
+                       ssubs[(size_t) c_hi].t0 == t0_lo + batch_T &&
+                       batch_T + ssubs[(size_t) c_hi].T <= tok_limit) {
+                    batch_T += ssubs[(size_t) c_hi].T;
+                    ++c_hi;
+                }
+            }
+            for (int64_t ci = c_lo; ci < c_hi; ++ci) {
+                const LmSub& sb = ssubs[(size_t) ci];
+                const int64_t* tokens = segs[(size_t) sb.seg].tokens;
+                const int64_t c0 = sb.c0, T = sb.T, t0 = sb.t0;
+                const std::array<int32_t, 2>& prev0 = prev0s[(size_t) sb.seg];
+                auto at = [&](int64_t i) { return i < 2 ? prev0[(size_t) i] : (int32_t) tokens[i - 2]; };
+                int32_t pv[2] = {at(c0), at(c0 + 1)};
+                for (int64_t t = 0; t < T; ++t) {
+                    const int32_t tok = (int32_t) tokens[c0 + t];
+                    strata::kernels::ngram_rows(&tok, pv, 1, m.ss->ple.consts,
+                                                lm_ple_rows[buf].data() + (size_t) (t0 + t) * strata::kernels::PLE_N_HEADS);
+                    pv[0] = pv[1];
+                    pv[1] = tok;
+                }
+            }
+            std::string local_err;
+            if (!m.ss->ple.table->gather_raw_batch(lm_ple_rows[buf].data() + (size_t) t0_lo * strata::kernels::PLE_N_HEADS,
+                                                   (size_t) batch_T,
+                                                   dst_base + (size_t) t0_lo * lm_ple_row_stride, local_err)) {
+                fail(local_err);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.ready_subs.store(c_hi, std::memory_order_release);
+            }
+            st.cv.notify_all();
+            c_lo = c_hi;
+        }
     };
-    std::string ple_super_err;
-    std::future<bool> ple_super_next;
-    // Early PLE launch: start super-chunk 0's raw PLE gather immediately before KV/tap/issuer setup.
-    if (lm_ple_super_on && ple_async) {
-        ple_super_err.clear();
-        ple_super_next = std::async(std::launch::async, [&ple_gather_super, &ple_super_err] {
+    const bool ple_is_direct = (m.ss != nullptr && m.ss->ple.table != nullptr &&
+                                m.ss->ple.table->mode() == strata::kernels::PleIo::Direct);
+    static const bool ple_direct_stream_env = [] {
+        const char* v = std::getenv("STRATA_PLE_DIRECT_STREAM");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    // Direct-IO (O_DIRECT / FILE_FLAG_NO_BUFFERING) relies on 1 global LBA-sorted sweep with 4 KiB page dedup
+    // and 16 KiB adjacent-page coalescing across the whole super-chunk; splitting into multiple Direct-IO calls
+    // causes ~22% extra disk IOPS from cross-batch same-page misses. For RAM/Mmap (OS-cached), stream subs[0]
+    // first + <= 16K batches so Layer 1 sub-chunk 0 starts immediately with zero I/O penalty.
+    const bool ple_stream_subs = !ple_is_direct || ple_direct_stream_env;
+    auto launch_ple_super = [&](size_t sci_idx, int buf) {
+        LmPleSuperState& st = lm_ple_state[buf];
+        st.reset();
+        st.fut = std::async(std::launch::async, [&ple_gather_super_run, sci_idx, buf, ple_stream_subs] {
             prepare_ple_thread();
-            return ple_gather_super(0, 0, ple_super_err);
+            ple_gather_super_run(sci_idx, buf, /*notify_streaming=*/ple_stream_subs);
         });
+    };
+    auto wait_ple_sub = [&](int buf, int64_t need_c, std::string& e) -> bool {
+        if (!ple_async) return true;
+        LmPleSuperState& st = lm_ple_state[buf];
+        if (st.ready_subs.load(std::memory_order_acquire) > need_c) return true;
+        std::unique_lock<std::mutex> lk(st.mu);
+        st.cv.wait(lk, [&] {
+            return st.ready_subs.load(std::memory_order_acquire) > need_c ||
+                   st.failed.load(std::memory_order_acquire);
+        });
+        if (st.failed.load(std::memory_order_acquire)) {
+            e = st.err.empty() ? "prefill (layer-major): PLE gather failed" : st.err;
+            return false;
+        }
+        return true;
+    };
+    // Early PLE launch: start super-chunk 0's sub-chunk-streaming raw PLE gather immediately before KV/tap/issuer setup.
+    if (lm_ple_super_on && ple_async) {
+        launch_ple_super(0, 0);
     }
     bool ple_host_inflight[2] = {false, false};
     auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at, ple_dev](int64_t gi, int buf, std::string& e,
@@ -13323,12 +13521,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
 #endif
-    if (lm_ple_super_on && ple_async && !ple_super_next.valid()) {
-        ple_super_err.clear();
-        ple_super_next = std::async(std::launch::async, [&ple_gather_super, &ple_super_err] {
-            prepare_ple_thread();
-            return ple_gather_super(0, 0, ple_super_err);
-        });
+    if (lm_ple_super_on && ple_async && !lm_ple_state[0].fut.valid()) {
+        launch_ple_super(0, 0);
     }
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
@@ -13673,28 +13867,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 ple_host_inflight[b] = true;
                 return true;
             };
+            int64_t ple_issued_up_to = 0;
             if (l == 1 && lm_ple_super_on && nc > 0) {
                 const auto tp = Clock::now();
                 if (ple_async) {
-                    if (!ple_super_next.get()) {
-                        err = ple_super_err;
+                    if (!wait_ple_sub(ple_super_buf, 0, err)) return false;
+                } else {
+                    lm_ple_state[ple_super_buf].reset();
+                    ple_gather_super_run(sci, ple_super_buf, /*notify_streaming=*/false);
+                    if (lm_ple_state[ple_super_buf].failed.load(std::memory_order_acquire)) {
+                        err = lm_ple_state[ple_super_buf].err;
                         return false;
                     }
-                    if (sci + 1 < supers.size()) {
-                        ple_super_err.clear();
-                        ple_super_next = std::async(
-                            std::launch::async,
-                            [&ple_gather_super, &ple_super_err, sci1 = sci + 1, b1 = ple_super_buf ^ 1] {
-                                prepare_ple_thread();
-                                return ple_gather_super(sci1, b1, ple_super_err);
-                            });
-                    }
-                } else {
-                    if (!ple_gather_super(sci, ple_super_buf, err)) return false;
                 }
                 if (ple_super_side) {
                     if (!issue_ple_sub(0)) return false;
-                    if (ple_2buf_direct && nc > 1 && !issue_ple_sub(1)) return false;
+                    ple_issued_up_to = 1;
+                    if (ple_2buf_direct && nc > 1 &&
+                        (!ple_async || lm_ple_state[ple_super_buf].ready_subs.load(std::memory_order_acquire) > 1)) {
+                        if (!issue_ple_sub(1)) return false;
+                        ple_issued_up_to = 2;
+                    }
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -13953,11 +14146,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const int dev_b = m.ple_dev_slot((int) c);
                         const int ev_b = lm_ple_super_pinned ? dev_b : (int) (c & 1);
                         if (!ple_super_side) {
+                            if (!wait_ple_sub(ple_super_buf, c, err)) return false;
                             if (!issue_ple_sub(c)) return false;
-                        } else if (cudaStreamWaitEvent(cs, m.ple_copied[ev_b], 0) != cudaSuccess) {
-                            err = std::string("prefill (layer-major): the PLE rows' upload wait failed: ") +
-                                  cudaGetErrorString(cudaGetLastError());
-                            return false;
+                        } else {
+                            if (c >= ple_issued_up_to) {
+                                if (!wait_ple_sub(ple_super_buf, c, err)) return false;
+                                if (!issue_ple_sub(c)) return false;
+                                ple_issued_up_to = c + 1;
+                            }
+                            if (cudaStreamWaitEvent(cs, m.ple_copied[ev_b], 0) != cudaSuccess) {
+                                err = std::string("prefill (layer-major): the PLE rows' upload wait failed: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
                         }
                         if (lm_ple_kind == 3) {
                             strata::kernels::ple_q5_0_dequant(m.ple_raw_dev[dev_b], T * strata::kernels::PLE_N_HEADS, m.ple_emb,
@@ -13975,8 +14176,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                       cudaGetErrorString(cudaGetLastError());
                                 return false;
                             }
-                            const int64_t next_c = c + (ple_2buf_direct ? 2 : 1);
-                            if (next_c < nc && !issue_ple_sub(next_c)) return false;
+                            const int64_t max_issue = (std::min)(nc, c + (ple_2buf_direct ? 3 : 2));
+                            while (ple_issued_up_to < max_issue &&
+                                   (!ple_async ||
+                                    lm_ple_state[ple_super_buf].ready_subs.load(std::memory_order_acquire) > ple_issued_up_to)) {
+                                if (!issue_ple_sub(ple_issued_up_to)) return false;
+                                ++ple_issued_up_to;
+                            }
                         }
                         stats_.ms_ple += ms_since(tp);
                     } else if (!ple_land(gi, T, ple_record_free_after_l1)) {
@@ -14740,6 +14946,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cudaEventRecord(lb.ev_out[c & 1], m.copy);
                 }
             }
+            if (l == 1 && lm_ple_super_on && ple_async && nc > 0 && sci + 1 < supers.size()) {
+                if (lm_ple_state[ple_super_buf].fut.valid()) lm_ple_state[ple_super_buf].fut.wait();
+                launch_ple_super(sci + 1, ple_super_buf ^ 1);
+            }
             ms_attn += ms_since(ta);
             if (l == LE) break;
             if (core::is_qsa_layer(g, l) && !lm_kv_prefetch_after(l + 1, qsa_index0 + 1, first_ss, first_seg_pos0, first_p0, first_T)) return false;
@@ -14801,7 +15011,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ss_of(i)->ple_prev[0] = prevs[i][0];
         ss_of(i)->ple_prev[1] = prevs[i][1];
     }
-    if (ple_super_next.valid()) ple_super_next.wait();
+    for (int b = 0; b < 2; ++b) lm_ple_state[b].reset();
     if (ple_next.valid()) ple_next.wait();
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());

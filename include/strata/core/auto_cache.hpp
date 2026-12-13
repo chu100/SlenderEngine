@@ -94,9 +94,10 @@ struct PostCacheVramLedger {
 /// Windows WDDM CUDA:
 ///   - When DXGI local VRAM budget is active (`dxgi_budget_active == true`), `device_free_bytes()` has
 ///     ALREADY clamped free VRAM to `DXGI local budget - usage` (which excludes OS/DWM compositor VRAM).
-///     Using a 288 MiB safety floor on >= 10 GiB GPUs (256 MiB on < 10 GiB, 192 MiB on low-VRAM <= 4.5 GiB)
-///     instead of stacking 1024 + 256 = 1280 MiB reclaims ~700-960 MiB (~400-550 expert slots on 4070 Ti 12 GB)
-///     while keeping safe anti-paging headroom inside the DXGI budget.
+///     Using a 384 MiB safety floor on >= 10 GiB GPUs (256 MiB on < 10 GiB, 192 MiB on low-VRAM <= 4.5 GiB)
+///     instead of stacking 1024 + 256 = 1280 MiB reclaims ~700-880 MiB (~400-500 expert slots on 4070 Ti 12 GB)
+///     while keeping safe anti-paging headroom inside the DXGI budget (accounting for F06's extra
+///     `ple_raw_dev[1]` + runtime LoRA/cuBLAS workspaces).
 ///   - When DXGI budget is unavailable (`dxgi_budget_active == false`), retains the conservative 1024 MiB
 ///     (>= 10 GiB) / 800 MiB (< 10 GiB) / 220 MiB (low-VRAM) WDDM fallback reserve.
 ///
@@ -112,7 +113,7 @@ inline int64_t platform_safety_floor_mib(bool is_windows, bool is_hip, bool is_m
     if (is_windows) {
         if (low_vram_profile) return dxgi_budget_active ? 192 : 220;
         if (dxgi_budget_active) {
-            return gpu_ge_10gib ? 288 : 256;
+            return gpu_ge_10gib ? 384 : 256;
         }
         return gpu_ge_10gib ? 1024 : 800;
     }
