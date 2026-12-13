@@ -186,6 +186,10 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream);
+/// Direct weighted atomic scatter-add of `n_rows` flat rows `[n_rows, N]` into `acc[tok[r], :]` using `row_w[r]`.
+/// Used when direct scatter-add (`ds_staged`, omitted `m.Dm`) composes with CPU hybrid expert sharing (`rows_cpu > 0`).
+void moe_rows_scatter_add(float* acc, const float* rows, const int32_t* tok, const float* row_w, int64_t n_rows,
+                          void* stream);
 /// Layer-major prefill (SLENDER_LM_GPU_ROUTE=1): GPU-side deterministic routing phase 1 — per-tile histograms into
 /// `block_hist` ([B * n_expert]) + block-wide exclusive scan into `cnt_out` ([n_expert + 1], where `cnt_out[n_expert]`
 /// is non-zero iff any id is out of [0, n_expert)). `block_hist` is updated in-place to each tile's global starting

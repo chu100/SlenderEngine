@@ -2928,8 +2928,8 @@ const MmqPlan& mmq_plan(int device = -1) {
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
 bool fp16_bufs(const MmqPlan& mp, int device = -1) { return mp.fallback || pf_wmma_on(device); }
 // Fused EXL3 prefill reads m.mixed_h directly and computes weights on the fly (never touches m.Xs or m.dq_gu/m.dq_d).
-bool need_fp16_xs(const MmqPlan& mp, int device = -1) { return fp16_bufs(mp, device) && !all_exl3_fused(device); }
-bool need_fp16_dq(const MmqPlan& mp, int device = -1) { return fp16_bufs(mp, device) && !all_exl3_fused(device); }
+bool need_fp16_xs(const MmqPlan& mp, int device = -1) { return fp16_bufs(mp, device) && !(all_exl3_fused(device) && share_keeps_own_kernels(1)); }
+bool need_fp16_dq(const MmqPlan& mp, int device = -1) { return fp16_bufs(mp, device) && !(all_exl3_fused(device) && share_keeps_own_kernels(1)); }
 // Sequential single-expert FP16 staging (e.g. EXL3 on HIP when fused EXL3 is unavailable): every layer runs the
 // one-expert-at-a-time FP16 GEMM path, so m.GU and m.Hh only hold at most T rows at once instead of T * K (10x smaller).
 bool fp16_single_bufs(const MmqPlan& mp, int device = -1) {
@@ -3091,7 +3091,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1, int 
 // (moe_fused_iq or exl3_prefill_fused) and m.Dm (T * K * N * 4 = 512 MiB at T=8192) is completely unused.
 bool can_omit_dm(size_t T, bool fz, int device = -1) {
     (void) T;
-    if (!fz || !pf_direct_scatter_enabled()) return false;
+    if (!fz || !pf_direct_scatter_enabled() || !share_keeps_own_kernels(1)) return false;
     if (core::peer_portable() || g_p2p_peer_hint.load(std::memory_order_relaxed)) return false;
     if (ws::mode() != 0) return false;
     if (std::getenv("STRATA_DBG_NAN") != nullptr) return false;
@@ -8253,7 +8253,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             rows_local, (int) (std::max)((size_t) 1, order.size())) + 255u) & ~size_t(255u);
                         const size_t exl3_bnd_b = ((order.size() + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
                         const bool exl3_staged = !moe_lora_gu && !stream_all && lay.native && !fused_l && !fz_staged &&
-                                                 !had_gu && !had_d && (on_peer.empty() || p2p_staged_l) && !m.pp && rows_cpu == 0 &&
+                                                 !had_gu && !had_d && (on_peer.empty() || p2p_staged_l) && !m.pp &&
+                                                 share_keeps_own_kernels(rows_cpu) &&
                                                  layer_all_exl3(lay, l) &&
                                                  strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                                  order.size() <= 1024u &&
@@ -8275,7 +8276,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!m.p2p_pool->launch_layer(l, p2p_mode_l, T, p2p_act, m.ids, m.w, m.cs, err)) return false;
                             p2p_layer_active = true;
                         }
-                        const bool ds_staged = can_ds_run && (fz_staged || exl3_staged) && !p2p_layer_active && rows_cpu == 0 && on_peer.empty();
+                        const bool ds_staged = can_ds_run && (fz_staged || exl3_staged) && !p2p_layer_active && on_peer.empty();
                         if (ds_staged) {
                             moe_shared_init(m.shared, m.sg, m.bo, T, m.cs);
                             fused::scatter_row_weights(m.slot_dev, m.w, m.row_w, T * K, m.cs);
@@ -9565,11 +9566,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
                         const int64_t r0c = T * K - rows_cpu;
-                        cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                        cudaMemcpyHostToDevice, m.cs);
-                        if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
-                            cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
+                        if (direct_scattered) {
+                            // F01 × A02: m.shared was already consumed by moe_shared_init; reuse it as a T-row H2D
+                            // staging slice to direct-scatter CPU expert rows into m.bo without needing m.Dm.
+                            for (int64_t off = 0; off < rows_cpu; off += T) {
+                                const int64_t batch = (std::min)(T, rows_cpu - off);
+                                cudaMemcpyAsync(m.shared, m.cpu_rows + (size_t) off * N,
+                                                (size_t) batch * N * sizeof(float), cudaMemcpyHostToDevice, m.cs);
+                                moe_rows_scatter_add(m.bo, m.shared, m.src_dev + r0c + off, m.row_w + r0c + off, batch, m.cs);
+                            }
+                        } else {
+                            cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                                             cudaMemcpyHostToDevice, m.cs);
+                            if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
+                                cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
+                                                cudaMemcpyHostToDevice, m.cs);
+                        }
                         stats_.experts_cpu += n_cpu;
                     }
                     // no reading from a layer the share could not change (nothing taken) or with one-time costs

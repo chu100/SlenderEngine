@@ -4784,6 +4784,23 @@ __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32
     for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N_T + d], s);
     acc[(int64_t) u_tok[u] * N_T + d] += s;
 }
+template <int N_T>
+__global__ void moe_rows_scatter_add_kernel(float* __restrict__ acc, const float* __restrict__ rows,
+                                            const int32_t* __restrict__ tok, const float* __restrict__ row_w,
+                                            int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * N_T) return;
+    const int64_t r = i / N_T, d = i % N_T;
+    atomicAdd(acc + (int64_t) tok[r] * N_T + d, row_w[r] * rows[i]);
+}
+__global__ void moe_rows_scatter_add_dyn_kernel(float* __restrict__ acc, const float* __restrict__ rows,
+                                                const int32_t* __restrict__ tok, const float* __restrict__ row_w,
+                                                int64_t n_rows, int n_embd) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * n_embd) return;
+    const int64_t r = i / n_embd, d = i % n_embd;
+    atomicAdd(acc + (int64_t) tok[r] * n_embd + d, row_w[r] * rows[i]);
+}
 
 // ---- Layer-major GPU-side deterministic routing + float4 direct scatter-add (SLENDER_LM_GPU_ROUTE=1)
 inline int lm_route_tile_count(int64_t rows) {
@@ -9266,6 +9283,18 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
         moe_scatter_add_kernel<2560><<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     }
     check("moe_scatter_add");
+}
+void moe_rows_scatter_add(float* acc, const float* rows, const int32_t* tok, const float* row_w, int64_t n_rows,
+                          void* stream) {
+    if (n_rows <= 0) return;
+    const int n = g_geom.n_embd;
+    if (n == 2048)
+        moe_rows_scatter_add_kernel<2048><<<blocks_for(n_rows * 2048), 256, 0, (cudaStream_t) stream>>>(acc, rows, tok, row_w, n_rows);
+    else if (n == 2560)
+        moe_rows_scatter_add_kernel<2560><<<blocks_for(n_rows * 2560), 256, 0, (cudaStream_t) stream>>>(acc, rows, tok, row_w, n_rows);
+    else
+        moe_rows_scatter_add_dyn_kernel<<<blocks_for(n_rows * n), 256, 0, (cudaStream_t) stream>>>(acc, rows, tok, row_w, n_rows, n);
+    check("moe_rows_scatter_add");
 }
 void lm_route_hist_scan(const int32_t* ids, int64_t rows, int32_t n_expert,
                         int32_t* block_hist, int32_t* cnt_out, void* stream) {
