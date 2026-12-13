@@ -4,6 +4,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
@@ -44,7 +47,164 @@ static void unset_env(const char* k) {
 #endif
 }
 
+static double percentile_us(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min(v.size() - 1, (size_t) (q * (double) (v.size() - 1) + 0.5));
+    return v[idx];
+}
+
+// 6-worker desktop contention microbenchmark: simulates a 6-core desktop (5 workers + 1 host = 6 threads)
+// running MoE CPU expert batches while background desktop apps (browser / Discord / VS Code) periodically
+// burst on the same 6 cores + inter-layer GPU gaps occur. Measures quiet baseline (zero regression) and
+// contended p50 / p95 / p99 tail latency for legacy (20 ms spin, task_mult=3) vs A03 desktop-resilient
+// (500 us spin -> futex/WaitOnAddress, task_mult=6, 64 KiB min task), verifying 100% bitwise parity.
+static int run_contention_bench() {
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, cpu::H, cpu::FF, f, err)) {
+        std::fprintf(stderr, "contention-bench: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> blob(f.bytes);
+    {
+        std::vector<float> weights((size_t) cpu::H * cpu::FF);
+        for (size_t i = 0; i < weights.size(); ++i) weights[i] = 0.02f * std::sin((float) i * 0.17f);
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, weights.data(), blob.data(), 0, cpu::FF, cpu::H, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, weights.data(), blob.data() + f.up_off, 0, cpu::FF, cpu::H, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, weights.data(), blob.data() + f.down_off, 0, cpu::FF, cpu::H, nullptr);
+    }
+    std::vector<uint8_t> act(cpu::kNativeActBytes);
+    std::vector<float> x(cpu::H);
+    for (int i = 0; i < cpu::H; ++i) x[i] = std::sin((float) i * 0.031f);
+    cpu::native_quant_act(f, x.data(), act.data());
+
+    const int n_exp = 6;   // typical 6-miss CPU MoE layer
+    std::vector<cpu::ExpertJobMulti> jobs((size_t) n_exp);
+    std::vector<float> out((size_t) n_exp * cpu::H);
+    for (int e = 0; e < n_exp; ++e) {
+        jobs[(size_t) e].blob = blob.data();
+        jobs[(size_t) e].nt = 1;
+        jobs[(size_t) e].nact[0] = act.data();
+        jobs[(size_t) e].out[0] = out.data() + (size_t) e * cpu::H;
+    }
+    // Reference output
+    {
+        put_env("STRATA_POOL_DESKTOP", "0");
+        cpu::ExpertPool ref_pool(5, false, true);
+        ref_pool.run_split_multi_native(f, jobs.data(), n_exp);
+        unset_env("STRATA_POOL_DESKTOP");
+    }
+    const std::vector<float> ref = out;
+
+    const auto topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+    std::vector<int> sim6;
+    if (topo.host_core >= 0) sim6.push_back(topo.host_core);
+    for (int c : topo.worker_cores) {
+        if ((int) sim6.size() >= 6) break;
+        sim6.push_back(c);
+    }
+    const bool pin_host = topo.host_core >= 0;
+
+    auto bench_arm = [&](const char* label, bool desktop, bool noisy, double& p50, double& p95, double& p99) -> bool {
+        put_env("STRATA_POOL_DESKTOP", desktop ? "1" : "0");
+        unset_env("STRATA_POOL_SPIN_US");
+        unset_env("STRATA_POOL_TASK_MULT");
+        unset_env("STRATA_POOL_MIN_TASK_KB");
+
+        // Build the pool BEFORE pinning the host thread (just like generate.cpp), so detect_cpu_topology()
+        // sees all allowed CPUs and pins the 5 workers to 5 distinct physical cores.
+        cpu::ExpertPool pool(5, true, true);
+        if (pool.desktop_resilient() != desktop) {
+            std::fprintf(stderr, "%s: desktop_resilient mismatch\n", label);
+            return false;
+        }
+        const auto saved_aff = pin_host ? cpu::pin_current_thread(topo.host_core) : cpu::ThreadAffinity{};
+
+        // Start noisy background desktop-app threads competing on the 5 worker cores when `noisy` is true.
+        std::atomic<bool> stop_noise{false};
+        std::vector<std::thread> noise_threads;
+        if (noisy && sim6.size() >= 6) {
+            // 3 bursty desktop apps (Chrome/Discord/VS Code) rotating across the worker cores with 2-3 ms bursts.
+            for (int nt = 0; nt < 3; ++nt) {
+                noise_threads.emplace_back([&, nt] {
+                    std::mt19937 rng(1000u + (unsigned) nt * 37u);
+                    volatile uint64_t sink = 1;
+                    while (!stop_noise.load(std::memory_order_relaxed)) {
+                        // Pick one of the 5 worker cores to preempt (simulating OS scheduler burst on a worker core)
+                        const int target_cpu = sim6[(size_t) (1 + (rng() % 5))];
+                        (void) cpu::pin_current_thread(target_cpu);
+                        const auto burst_end = std::chrono::steady_clock::now() +
+                                               std::chrono::microseconds(1500 + (int) (rng() % 2000));
+                        while (std::chrono::steady_clock::now() < burst_end &&
+                               !stop_noise.load(std::memory_order_relaxed)) {
+                            for (int k = 0; k < 4096; ++k) sink = sink * 6364136223846793005ull + 1442695040888963407ull;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(1000 + (int) (rng() % 2000)));
+                    }
+                    (void) sink;
+                });
+            }
+        }
+
+        // Warmup
+        for (int w = 0; w < 20; ++w) pool.run_split_multi_native(f, jobs.data(), n_exp);
+
+        const int iters = noisy ? 400 : 200;
+        std::vector<double> times_us;
+        times_us.reserve((size_t) iters);
+        bool ok = true;
+        for (int it = 0; it < iters; ++it) {
+            // In noisy desktop mode, periodically include a 1.2 ms GPU-only / inter-token gap so 20 ms busy-spin
+            // vs 500 us spin -> futex is directly exercised while background apps are runnable.
+            if (noisy && (it % 4 == 0)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(1200));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            pool.run_split_multi_native(f, jobs.data(), n_exp);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            times_us.push_back(us);
+            if ((it % 32 == 0) && std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "%s: bitwise mismatch at iter %d\n", label, it);
+                ok = false;
+                break;
+            }
+        }
+
+        stop_noise.store(true, std::memory_order_relaxed);
+        for (auto& th : noise_threads) th.join();
+        cpu::restore_thread_affinity(saved_aff);
+        unset_env("STRATA_POOL_DESKTOP");
+
+        p50 = percentile_us(times_us, 0.50);
+        p95 = percentile_us(times_us, 0.95);
+        p99 = percentile_us(times_us, 0.99);
+        std::printf("  %-34s p50 %7.1f us | p95 %7.1f us | p99 %7.1f us (spin=%lldus, task_mult=%d)\n",
+                    label, p50, p95, p99, (long long) pool.spin_before_sleep().count(), pool.task_mult());
+        return ok;
+    };
+
+    std::printf("pool_tasks_test --contention-bench (6 threads = 5 workers + host, %d Q4_0 experts/layer):\n", n_exp);
+    double q0_50 = 0, q0_95 = 0, q0_99 = 0, q1_50 = 0, q1_95 = 0, q1_99 = 0;
+    double c0_50 = 0, c0_95 = 0, c0_99 = 0, c1_50 = 0, c1_95 = 0, c1_99 = 0;
+    if (!bench_arm("quiet   baseline (20ms, tm=3)", false, false, q0_50, q0_95, q0_99)) return 1;
+    if (!bench_arm("quiet   A03-desk (500us, tm=6)", true,  false, q1_50, q1_95, q1_99)) return 1;
+    if (!bench_arm("noisy6c baseline (20ms, tm=3)", false, true,  c0_50, c0_95, c0_99)) return 1;
+    if (!bench_arm("noisy6c A03-desk (500us, tm=6)", true,  true,  c1_50, c1_95, c1_99)) return 1;
+
+    const double p95_delta = 100.0 * (c1_95 - c0_95) / c0_95;
+    const double p99_delta = 100.0 * (c1_99 - c0_99) / c0_99;
+    std::printf("  => quiet p50 delta: %+.1f%% | noisy6c p95 delta: %+.1f%% | noisy6c p99 delta: %+.1f%%\n",
+                100.0 * (q1_50 - q0_50) / q0_50, p95_delta, p99_delta);
+    std::printf("pool contention-bench: OK\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--contention-bench") == 0) {
+        if (!cpu::cpu_avx1_ok()) { std::printf("pool_tasks_test: no AVX on this CPU, skipped\n"); return 0; }
+        return run_contention_bench();
+    }
     if (argc != 1 && argc != 4) return 2;
     // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
     if (!cpu::cpu_avx1_ok()) { std::printf("pool_tasks_test: no AVX on this CPU, skipped\n"); return 0; }
@@ -389,6 +549,74 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // Desktop-resilient mode & aux sibling invariants (A03)
+    {
+        put_env("STRATA_POOL_DESKTOP", "1");
+        unset_env("STRATA_POOL_SPIN_US");
+        unset_env("STRATA_POOL_TASK_MULT");
+        {
+            cpu::ExpertPool dpool(5, false, true);
+            if (!dpool.desktop_resilient() || dpool.task_mult() != cpu::ExpertPool::kDesktopTaskMult ||
+                dpool.spin_before_sleep() != cpu::ExpertPool::kDesktopSpinBeforeSleep) {
+                std::fprintf(stderr, "STRATA_POOL_DESKTOP=1 config mismatch (desk=%d tm=%d spin=%lldus)\n",
+                             (int) dpool.desktop_resilient(), dpool.task_mult(),
+                             (long long) dpool.spin_before_sleep().count());
+                return 1;
+            }
+            // Exercise rapid sleep/wake futex/WaitOnAddress parity under desktop-resilient mode
+            std::vector<cpu::ExpertJobMulti> djobs(4);
+            std::vector<float> dout((size_t) 4 * cpu::H);
+            for (int e = 0; e < 4; ++e) {
+                djobs[(size_t) e].blob = blob.data();
+                djobs[(size_t) e].nt = 1;
+                djobs[(size_t) e].nact[0] = act[0].data();
+                djobs[(size_t) e].out[0] = dout.data() + (size_t) e * cpu::H;
+            }
+            dpool.run_split_multi_native(f, djobs.data(), 4);
+            const std::vector<float> dref = dout;
+            for (int r = 0; r < 6; ++r) {
+                std::this_thread::sleep_for(std::chrono::microseconds(800));  // > 500 us so workers enter OS futex/WaitOnAddress
+                for (int e = 0; e < 4; ++e) nan_h(djobs[(size_t) e].out[0]);
+                dpool.run_split_multi_native(f, djobs.data(), 4);
+                if (std::memcmp(dref.data(), dout.data(), dout.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "desktop-resilient futex wakeup mismatch at iter %d\n", r);
+                    return 1;
+                }
+            }
+        }
+        put_env("STRATA_POOL_DESKTOP", "0");
+        {
+            cpu::ExpertPool spool(5, false, true);
+            if (spool.desktop_resilient() || spool.task_mult() != 3 ||
+                spool.spin_before_sleep() != cpu::ExpertPool::kSpinBeforeSleep) {
+                std::fprintf(stderr, "STRATA_POOL_DESKTOP=0 config mismatch (desk=%d tm=%d spin=%lldus)\n",
+                             (int) spool.desktop_resilient(), spool.task_mult(),
+                             (long long) spool.spin_before_sleep().count());
+                return 1;
+            }
+        }
+        unset_env("STRATA_POOL_DESKTOP");
+        // Verify aux_sibling_cores() never overlaps host_core, worker_cores, or the host's physical core.
+        const auto layout = cpu::logical_cpu_layout();
+        const auto topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+        const auto aux = cpu::aux_sibling_cores(cpu::PoolAffinity::All);
+        long host_phys = -1;
+        for (const auto& lc : layout) if (lc.cpu == topo.host_core) host_phys = lc.core;
+        for (int c : aux) {
+            if (c == topo.host_core ||
+                std::find(topo.worker_cores.begin(), topo.worker_cores.end(), c) != topo.worker_cores.end()) {
+                std::fprintf(stderr, "aux_sibling_cores returned host or worker CPU %d\n", c);
+                return 1;
+            }
+            for (const auto& lc : layout) {
+                if (lc.cpu == c && host_phys >= 0 && lc.core == host_phys) {
+                    std::fprintf(stderr, "aux_sibling_cores returned host physical core sibling %d\n", c);
+                    return 1;
+                }
+            }
+        }
+        std::printf("pool tasks: desktop-resilient (500us/futex/tm=6) + aux_sibling_cores (%zu sibs): OK\n", aux.size());
+    }
     std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d with modes 0-4 "
                 "interleaved), %d fused (STRATA_POOL_FUSED)\n", checks + split_checks + mixed_checks + fused_checks,
                 split_checks + mixed_checks, mixed_checks, fused_checks);

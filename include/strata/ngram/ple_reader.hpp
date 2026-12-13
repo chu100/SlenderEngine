@@ -30,6 +30,7 @@ inline constexpr uint32_t PAGE = 4096;
 struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
     uint64_t cache_hits = 0;      ///< rows served from the row cache
+    uint64_t tinylfu_rejects = 0; ///< cold candidates rejected by TinyLFU admission filter
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
     uint64_t reads = 0;           ///< SSD read requests issued
     uint64_t bytes = 0;           ///< bytes read from the SSD
