@@ -6674,9 +6674,10 @@ bool exl3_prefill_fused_enabled(int64_t n_embd, int64_t n_ff) noexcept {
     static const bool on = [] {
         const char* v = slender::env_get("EXL3_FUSED_PF");
 #if defined(__HIPCC__)
-        // Opt-in on HIP (SLENDER_EXL3_FUSED_PF=1): on 28-CU RDNA2 (gfx1030), dequant + rocBLAS Tensile FP16
-        // measured faster than fused wave32 fdot2 on 32K Layer-Major prefill; keep fused path available via =1.
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        // Pillar A12: Default ON on RDNA2/3/3.5/4 (gfx103x/11xx/120x) with upgraded 8x8 ds_read_b128 +
+        // v_dot2_f32_f16 / FP16 WMMA fused prefill (opt-out via SLENDER_EXL3_FUSED_PF=0).
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return exl3_hip_pf_arch_default_on();
 #else
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
 #endif
@@ -6777,6 +6778,17 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
         (std::min<int64_t>)(max_tiles * (n_ff / 128), 131072));
     const unsigned dn_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * (n_embd / 128), 131072));
+
+    static const bool use_v1 = [] {
+        const char* v = slender::env_get("EXL3_HIP_PF_V1");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (!use_v1) {
+        exl3_prefill_experts_hip_v2(
+            b, tb, gu_blocks, dn_blocks, fuse_hrot, g_exl3_bench_phase,
+            x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16, dm_f32, s);
+        return;
+    }
 
     if (g_exl3_bench_phase != 2) {
         if (fuse_hrot) {
