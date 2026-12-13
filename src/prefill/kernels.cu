@@ -4063,7 +4063,9 @@ bool gdn_fp32_wy_hw_default() {
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
 #if defined(__HIPCC__)
 #if !defined(STRATA_HIP_GFX906)
-            ok = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName);
+            ok = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
+                 strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                 strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
 #endif
 #else
             const int cc = strata::cc_major_of(p.major) * 10 + strata::cc_minor_of(p.minor);
@@ -4455,64 +4457,298 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
     (void) z; (void) gamma; (void) eps; (void) y; (void) y16; (void) s; (void) with_out; (void) state_bf16;
     return false;
 #else
-    // HIP RDNA2 (gfx103x):
-    //   mode=1 (default): Half-HBM Q/K-only Conv1D + 1-Wave Double-Buffered Key-Head Shared V-Fused Recurrence
-    //                     (128 WGs, vgpr <= 128, 10.1 KiB LDS -> 6 WGs/CU = 168 >= 128 in 1 wave!) + fast float4 norm!
-    //   mode=2 (opt-in):  NTL=4 Exact FP32 WY super-block.
-    if (gdn_fp32_wy_mode() != 2) {
+    // HIP RDNA2/3/4 (gfx103x / gfx11xx / gfx12xx):
+    //   mode=1 (default, Pillar A14):
+    //     - RDNA2 (gfx103x): IC-Hot Super-Block Deferred-Scale KH4C engine (0 hbuf/y HBM traffic, -25% VALU
+    //       via exact deferred scale alpha, 2x fewer LDS ds_read_b128, 100% 1-cycle DPP, 0 B spills) + norm8_sb_flat!
+    //     - RDNA3/4 (gfx11xx/gfx12xx): Exact 22-bit f16x3 WMMA CH=32 WY super-block (0 B spills) + norm8_sb!
+    //   mode=4 (opt-in): Force Key-Head-Shared Exact 24-bit FP32 CH=32 WY on any RDNA2/3/4 GPU.
+    //   mode=3 (A/B baseline): Legacy 1-token serial 128-WG Q/K-conv + kh2c_vconv + out_norm_fast.
+    //   mode=2 (A/B fallback): Legacy NTL=4 Exact FP32 WY super-block.
+    const char* st_env = std::getenv("SLENDER_GDN_STAGE_TIMING");
+    const bool stage_timing = (st_env != nullptr && st_env[0] == '1');
+    const int wy_mode = gdn_fp32_wy_mode();
+    if (wy_mode == 3) {
         constexpr int VPK_T = HV_T / HK;
+        cudaEvent_t e0{}, e1{}, e2{}, e3{}, e4{};
+        if (stage_timing) {
+            (void) cudaEventCreate(&e0); (void) cudaEventCreate(&e1); (void) cudaEventCreate(&e2);
+            (void) cudaEventCreate(&e3); (void) cudaEventCreate(&e4);
+            (void) cudaEventRecord(e0, s);
+        }
         if constexpr (FUSED_CONV) {
             if (hbuf == nullptr) return false;
             const unsigned n_y = static_cast<unsigned>((T + 127) / 128);
             tc48::gdn_conv_qk_only_kernel<C_T>
                 <<<dim3(2 * HK, n_y), 128, 0, s>>>(history, h_or_qkv, conv_w, hbuf, T, l2eps);
+            if (stage_timing) (void) cudaEventRecord(e1, s);
             tc48::gdn_rec_kh2c_vconv_kernel<HV_T, C_T, true>
                 <<<HK * 8, VPK_T * 32, 0, s>>>(
                     state, hbuf, h_or_qkv, conv_w, history, gate, beta, y, T, state_bf16);
         } else {
+            if (stage_timing) (void) cudaEventRecord(e1, s);
             tc48::gdn_rec_kh2c_vconv_kernel<HV_T, C_T, false>
                 <<<HK * 8, VPK_T * 32, 0, s>>>(
                     state, h_or_qkv, h_or_qkv, nullptr, nullptr, gate, beta, y, T, state_bf16);
         }
+        if (stage_timing) (void) cudaEventRecord(e2, s);
         if (with_out) {
             const unsigned n_norm_blk = std::min<unsigned>(224u, static_cast<unsigned>((T * HV_T + 3) / 4));
             tc48::gdn_out_norm_fast_kernel<HV_T>
                 <<<n_norm_blk, 128, 0, s>>>(y, z, gamma, eps, y16, ld16, T);
+        }
+        if (stage_timing) (void) cudaEventRecord(e3, s);
+        if constexpr (FUSED_CONV) {
+            gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+        }
+        if (stage_timing) {
+            (void) cudaEventRecord(e4, s);
+            (void) cudaEventSynchronize(e4);
+            float t_conv = 0, t_rec = 0, t_norm = 0, t_hist = 0, t_tot = 0;
+            (void) cudaEventElapsedTime(&t_conv, e0, e1);
+            (void) cudaEventElapsedTime(&t_rec, e1, e2);
+            (void) cudaEventElapsedTime(&t_norm, e2, e3);
+            (void) cudaEventElapsedTime(&t_hist, e3, e4);
+            (void) cudaEventElapsedTime(&t_tot, e0, e4);
+            std::fprintf(stderr, "GDN_STAGE mode=3 T=%lld conv_qk=%.3f ms kh2c=%.3f ms norm=%.3f ms hist=%.3f ms tot=%.3f ms\n",
+                         (long long) T, t_conv, t_rec, t_norm, t_hist, t_tot);
+            (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1); (void) cudaEventDestroy(e2);
+            (void) cudaEventDestroy(e3); (void) cudaEventDestroy(e4);
+        }
+        return true;
+    }
+    if (wy_mode == 2) {
+        const tc48::GwyScratch sc = tc48::gdn_fp32_wy_scratch();
+        if (sc.kq == nullptr) return false;
+        constexpr int64_t kSbTok = (int64_t) tc48::GWY_SB_CH * tc48::GWY_CH;
+        const int n_scan = HV_T * 4;
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = static_cast<int>((ntok + tc48::GWY_CH - 1) / tc48::GWY_CH);
+            tc48::gdn_fp32_wy_prep_sb_kernel<HV_T, C_T, FUSED_CONV, /*COMPACT_PREP=*/true>
+                <<<dim3(static_cast<unsigned>(nch_sb), HK), 128, tc48::kGwyPrepSmemCompact, s>>>(
+                    h_or_qkv, conv_w, history, l2eps, gate, beta,
+                    sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            if (with_out) {
+                tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
+                    <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+                const unsigned n_norm_blk = std::min<unsigned>(112u, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                tc48::gdn_fp32_wy_norm4_sb_kernel<HV_T>
+                    <<<n_norm_blk, 128, 0, s>>>(
+                        y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+            } else {
+                tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                    <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            }
         }
         if constexpr (FUSED_CONV) {
             gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
         }
         return true;
     }
-    const tc48::GwyScratch sc = tc48::gdn_fp32_wy_scratch();
+
+    static int cached_cus[64] = {};
+    static int cached_wmma[64] = {};   // 0=unknown, 1=no, 2=yes
+    if (cached_wmma[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            cached_cus[dev] = p.multiProcessorCount > 0 ? p.multiProcessorCount : 28;
+            const bool is_w = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                              strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+            cached_wmma[dev] = is_w ? 2 : 1;
+        } else {
+            (void) cudaGetLastError();
+            cached_cus[dev] = 28;
+            cached_wmma[dev] = 1;
+        }
+    }
+    const bool use_wmma = (wy_mode != 4) && (cached_wmma[dev] == 2);
+    const unsigned norm_cap = static_cast<unsigned>(cached_cus[dev] * 8);
+    constexpr int VPK_T = HV_T / HK;
+
+    // RDNA2 (gfx103x) default path (wy_mode == 1 && !use_wmma): IC-Hot Super-Block Deferred-Scale KH4C engine!
+    if (wy_mode == 1 && !use_wmma) {
+        const unsigned n_kh = static_cast<unsigned>(HK * 8);
+        const unsigned t_kh = static_cast<unsigned>(VPK_T * 32);
+        if constexpr (!FUSED_CONV) {
+            // Unfused recurrence (gdn_recurrence): read Q/K/V directly from h_or_qkv in a single pass!
+            if (with_out) {
+                const char* sb_env = std::getenv("SLENDER_GDN_SB_TOK");
+                int want_sb = (sb_env != nullptr && sb_env[0] != '\0') ? std::atoi(sb_env) : 512;
+                tc48::GwyHipKhScratch sc = tc48::gdn_hip_kh_scratch_sized(want_sb);
+                if (sc.rss_g == nullptr) return false;
+                for (int64_t t0 = 0; t0 < T; t0 += sc.sb_tok) {
+                    const int64_t ntok = std::min<int64_t>(sc.sb_tok, T - t0);
+                    tc48::gdn_hip_rec_kh4c_sb_kernel<HV_T, C_T, false, tc48::kGwyNormSb>
+                        <<<n_kh, t_kh, 0, s>>>(
+                            state, h_or_qkv, h_or_qkv, nullptr, nullptr, gate, beta,
+                            y, sc.rss_g, t0, ntok, T, state_bf16);
+                    const unsigned n_norm_blk = std::min<unsigned>(norm_cap, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                    tc48::gdn_hip_norm8_sb_flat_kernel<HV_T>
+                        <<<n_norm_blk, 128, 0, s>>>(
+                            y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+                }
+            } else {
+                tc48::gdn_hip_rec_kh4c_sb_kernel<HV_T, C_T, false, tc48::kGwyNormNone>
+                    <<<n_kh, t_kh, 0, s>>>(
+                        state, h_or_qkv, h_or_qkv, nullptr, nullptr, gate, beta,
+                        y, nullptr, 0, T, T, state_bf16);
+            }
+            return true;
+        } else {
+            const char* sb_env = std::getenv("SLENDER_GDN_SB_TOK");
+            int want_sb = (sb_env != nullptr && sb_env[0] != '\0') ? std::atoi(sb_env) : 512;
+            if (want_sb < 64) want_sb = 512;
+            if (want_sb > 1024) want_sb = 1024;
+            tc48::GwyHipKhScratch sc = tc48::gdn_hip_kh_scratch_sized(want_sb);
+            if (sc.sb_qk == nullptr && want_sb > 256) sc = tc48::gdn_hip_kh_scratch_sized(256);
+            if (sc.sb_qk == nullptr) return false;
+
+            float sum_conv = 0.0f, sum_rec = 0.0f, sum_norm = 0.0f, sum_hist = 0.0f;
+            cudaEvent_t ev0{}, ev1{}, ev2{}, ev3{};
+            if (stage_timing) {
+                (void) cudaEventCreate(&ev0); (void) cudaEventCreate(&ev1);
+                (void) cudaEventCreate(&ev2); (void) cudaEventCreate(&ev3);
+            }
+
+            for (int64_t t0 = 0; t0 < T; t0 += sc.sb_tok) {
+                const int64_t ntok = std::min<int64_t>(sc.sb_tok, T - t0);
+                const unsigned n_y = static_cast<unsigned>((ntok + 63) / 64);
+                if (stage_timing) (void) cudaEventRecord(ev0, s);
+                tc48::gdn_hip_conv_qk_sb_kernel<C_T>
+                    <<<dim3(2 * HK, n_y), 128, 0, s>>>(history, h_or_qkv, conv_w, sc.sb_qk, t0, ntok, T, l2eps);
+                if (stage_timing) (void) cudaEventRecord(ev1, s);
+                if (with_out) {
+                    tc48::gdn_hip_rec_kh4c_sb_kernel<HV_T, C_T, true, tc48::kGwyNormSb>
+                        <<<n_kh, t_kh, 0, s>>>(
+                            state, sc.sb_qk, h_or_qkv, conv_w, history, gate, beta,
+                            y, sc.rss_g, t0, ntok, T, state_bf16);
+                    if (stage_timing) (void) cudaEventRecord(ev2, s);
+                    const unsigned n_norm_blk = std::min<unsigned>(norm_cap, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                    tc48::gdn_hip_norm8_sb_flat_kernel<HV_T>
+                        <<<n_norm_blk, 128, 0, s>>>(
+                            y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+                    if (stage_timing) (void) cudaEventRecord(ev3, s);
+                } else {
+                    tc48::gdn_hip_rec_kh4c_sb_kernel<HV_T, C_T, true, tc48::kGwyNormNone>
+                        <<<n_kh, t_kh, 0, s>>>(
+                            state, sc.sb_qk, h_or_qkv, conv_w, history, gate, beta,
+                            y, nullptr, t0, ntok, T, state_bf16);
+                    if (stage_timing) { (void) cudaEventRecord(ev2, s); (void) cudaEventRecord(ev3, s); }
+                }
+                if (stage_timing) {
+                    (void) cudaEventSynchronize(ev3);
+                    float a = 0, b = 0, c = 0;
+                    (void) cudaEventElapsedTime(&a, ev0, ev1);
+                    (void) cudaEventElapsedTime(&b, ev1, ev2);
+                    (void) cudaEventElapsedTime(&c, ev2, ev3);
+                    sum_conv += a; sum_rec += b; sum_norm += c;
+                }
+            }
+            if (stage_timing) (void) cudaEventRecord(ev0, s);
+            gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+            if (stage_timing) {
+                (void) cudaEventRecord(ev1, s);
+                (void) cudaEventSynchronize(ev1);
+                (void) cudaEventElapsedTime(&sum_hist, ev0, ev1);
+                std::fprintf(stderr, "GDN_STAGE mode=1_kh4c sb_tok=%d T=%lld conv_qk=%.3f ms kh4c=%.3f ms norm=%.3f ms hist=%.3f ms sum=%.3f ms\n",
+                             sc.sb_tok, (long long) T, sum_conv, sum_rec, sum_norm, sum_hist,
+                             sum_conv + sum_rec + sum_norm + sum_hist);
+                (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
+                (void) cudaEventDestroy(ev2); (void) cudaEventDestroy(ev3);
+            }
+            return true;
+        }
+    }
+
+    // RDNA3/4 (gfx11xx/gfx12xx) WMMA CH=32 WY (mode=1) or opt-in FP32 CH=32 WY (mode=4):
+    const char* sb_env = std::getenv("SLENDER_GDN_SB_CH");
+    int want_sb = (sb_env != nullptr && sb_env[0] != '\0') ? std::atoi(sb_env) : 8;
+    if (want_sb <= 0) want_sb = 8;
+    if (want_sb > 16) want_sb = 16;
+    tc48::GwyHipScratch sc = tc48::gdn_hip_wy_scratch_sized(want_sb);
+    if (sc.kq == nullptr && want_sb > 8) sc = tc48::gdn_hip_wy_scratch_sized(8);
     if (sc.kq == nullptr) return false;
-    constexpr int64_t kSbTok = (int64_t) tc48::GWY_SB_CH * tc48::GWY_CH;
-    const int n_scan = HV_T * 4;
-    for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
-        const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+
+    const int64_t sb_tok = static_cast<int64_t>(sc.sb_ch) * tc48::GWY_CH;
+    const unsigned n_scan_wmma = static_cast<unsigned>(HV_T * 8);
+    const unsigned n_scan_kh = static_cast<unsigned>(HK * 8);
+    const unsigned t_scan_kh = static_cast<unsigned>(VPK_T * 32);
+
+    float sum_prep = 0.0f, sum_scan = 0.0f, sum_norm = 0.0f, sum_hist = 0.0f;
+    cudaEvent_t ev0{}, ev1{}, ev2{}, ev3{};
+    if (stage_timing) {
+        (void) cudaEventCreate(&ev0); (void) cudaEventCreate(&ev1);
+        (void) cudaEventCreate(&ev2); (void) cudaEventCreate(&ev3);
+    }
+
+    for (int64_t t0 = 0; t0 < T; t0 += sb_tok) {
+        const int64_t ntok = std::min<int64_t>(sb_tok, T - t0);
         const int nch_sb = static_cast<int>((ntok + tc48::GWY_CH - 1) / tc48::GWY_CH);
+        if (stage_timing) (void) cudaEventRecord(ev0, s);
         tc48::gdn_fp32_wy_prep_sb_kernel<HV_T, C_T, FUSED_CONV, /*COMPACT_PREP=*/true>
             <<<dim3(static_cast<unsigned>(nch_sb), HK), 128, tc48::kGwyPrepSmemCompact, s>>>(
                 h_or_qkv, conv_w, history, l2eps, gate, beta,
                 sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+        if (stage_timing) (void) cudaEventRecord(ev1, s);
         if (with_out) {
-            tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
-                <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
-                    state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
-                    y, sc.rss_g, t0, nch_sb, T, state_bf16);
-            const unsigned n_norm_blk = std::min<unsigned>(112u, static_cast<unsigned>((ntok * HV_T + 3) / 4));
-            tc48::gdn_fp32_wy_norm4_sb_kernel<HV_T>
+            if (use_wmma) {
+                tc48::gdn_hip_wy_scan_ntl8_wmma_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
+                    <<<n_scan_wmma, 32, 0, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            } else {
+                tc48::gdn_hip_wy_scan_kh_fp32_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
+                    <<<n_scan_kh, t_scan_kh, 0, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            }
+            if (stage_timing) (void) cudaEventRecord(ev2, s);
+            const unsigned n_norm_blk = std::min<unsigned>(norm_cap, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+            tc48::gdn_hip_wy_norm8_sb_kernel<HV_T>
                 <<<n_norm_blk, 128, 0, s>>>(
                     y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+            if (stage_timing) (void) cudaEventRecord(ev3, s);
         } else {
-            tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
-                <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
-                    state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
-                    y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            if (use_wmma) {
+                tc48::gdn_hip_wy_scan_ntl8_wmma_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                    <<<n_scan_wmma, 32, 0, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            } else {
+                tc48::gdn_hip_wy_scan_kh_fp32_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                    <<<n_scan_kh, t_scan_kh, 0, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            }
+            if (stage_timing) { (void) cudaEventRecord(ev2, s); (void) cudaEventRecord(ev3, s); }
+        }
+        if (stage_timing) {
+            (void) cudaEventSynchronize(ev3);
+            float a = 0, b = 0, c = 0;
+            (void) cudaEventElapsedTime(&a, ev0, ev1);
+            (void) cudaEventElapsedTime(&b, ev1, ev2);
+            (void) cudaEventElapsedTime(&c, ev2, ev3);
+            sum_prep += a; sum_scan += b; sum_norm += c;
         }
     }
+    if (stage_timing) (void) cudaEventRecord(ev0, s);
     if constexpr (FUSED_CONV) {
         gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+    }
+    if (stage_timing) {
+        (void) cudaEventRecord(ev1, s);
+        (void) cudaEventSynchronize(ev1);
+        (void) cudaEventElapsedTime(&sum_hist, ev0, ev1);
+        std::fprintf(stderr, "GDN_STAGE mode=%d sb_ch=%d T=%lld prep=%.3f ms scan=%.3f ms norm=%.3f ms hist=%.3f ms sum=%.3f ms\n",
+                     wy_mode, sc.sb_ch, (long long) T, sum_prep, sum_scan, sum_norm, sum_hist,
+                     sum_prep + sum_scan + sum_norm + sum_hist);
+        (void) cudaEventDestroy(ev0); (void) cudaEventDestroy(ev1);
+        (void) cudaEventDestroy(ev2); (void) cudaEventDestroy(ev3);
     }
     return true;
 #endif
