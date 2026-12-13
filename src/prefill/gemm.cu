@@ -3068,18 +3068,7 @@ int pf_imma_2pass_mode() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    static const int env_mode = [] {
-        const char* v = std::getenv("STRATA_PF_IMMA_2PASS");
-        if (v != nullptr && v[0] != '\0') {
-            if (std::strcmp(v, "0") == 0) return 0;
-            if (std::strcmp(v, "auto") != 0 && std::atoi(v) != 0) return 2;
-        }
-        // Auto-promote to full 100%-lossless 2-pass IMMA whenever user disables silent-lossy 1-pass Q8_1!
-        const char* q8_off = std::getenv("STRATA_PF_Q8_TC");
-        const char* kq_off = std::getenv("STRATA_MMQ_KQ");
-        if ((q8_off != nullptr && q8_off[0] == '0') || (kq_off != nullptr && kq_off[0] == '0')) return 2;
-        return 1;   // Hybrid auto default
-    }();
+    const int env_mode = pf_imma_2pass_env_mode();
     return (env_mode > 0 && imma_dense::device_supports_imma()) ? env_mode : 0;
 #endif
 }

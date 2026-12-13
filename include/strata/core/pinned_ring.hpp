@@ -26,7 +26,7 @@ namespace strata::core {
 
 class PinnedRing {
 public:
-    static constexpr int kSlots = 4;
+    static constexpr int kSlots = 32;
 
     PinnedRing() = default;
     PinnedRing(const PinnedRing&) = delete;
@@ -58,10 +58,13 @@ public:
             if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         }
         if (sl.cap < bytes) {
-            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
+            if (sl.p && !sl.in_slab) (void) cudaFreeHost(sl.p);   // idle: its last copy was waited for above
+            sl.p = nullptr;
+            sl.cap = 0;
+            sl.in_slab = false;
             const size_t cap = bytes < kMinCap ? kMinCap : bytes;
             if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
+                (void) cudaGetLastError();
                 sl.p = nullptr;
                 return nullptr;
             }
@@ -120,27 +123,64 @@ public:
     bool reserve(size_t bytes) {
         if (bytes == 0 || pageable_forced()) return true;
         int cur = -1;
-        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return false; }
+        if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return false;
+        const size_t cap = ((bytes < kMinCap ? kMinCap : bytes) + 255u) & ~size_t(255u);
+        bool all_fit = true;
+        for (const Slot& sl : slots_) {
+            if (sl.cap < cap || sl.ev == nullptr) { all_fit = false; break; }
+        }
+        if (all_fit) return true;
+        // Allocate one contiguous pinned slab for all kSlots (1 cudaHostAlloc instead of 32) so active
+        // prefill never takes the global driver lock for lazy per-slot pinned allocations.
+        if (slab_ == nullptr || cap > slab_slot_cap_) {
+            for (Slot& sl : slots_) {
+                if (sl.pending && sl.ev) {
+                    sl.pending = false;
+                    if (cudaEventSynchronize(sl.ev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+                }
+            }
+            void* new_slab = nullptr;
+            if (cudaHostAlloc(&new_slab, (size_t) kSlots * cap, cudaHostAllocPortable) == cudaSuccess) {
+                for (Slot& sl : slots_) {
+                    if (sl.p && !sl.in_slab) (void) cudaFreeHost(sl.p);
+                    sl.p = nullptr;
+                    sl.cap = 0;
+                    sl.in_slab = false;
+                }
+                if (slab_) (void) cudaFreeHost(slab_);
+                slab_ = new_slab;
+                slab_slot_cap_ = cap;
+                for (int i = 0; i < kSlots; ++i) {
+                    slots_[i].p = static_cast<unsigned char*>(slab_) + (size_t) i * cap;
+                    slots_[i].cap = cap;
+                    slots_[i].in_slab = true;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         for (Slot& sl : slots_) {
-            if (sl.cap >= bytes && sl.ev != nullptr) continue;
+            if (sl.cap >= cap && sl.ev != nullptr) continue;
             if (sl.pending) {
                 sl.pending = false;
-                if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return false; }
+                if (cudaEventSynchronize(sl.ev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
             }
-            if (sl.cap < bytes) {
-                if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }
-                const size_t cap = bytes < kMinCap ? kMinCap : bytes;
+            if (sl.cap < cap) {
+                if (sl.p && !sl.in_slab) (void) cudaFreeHost(sl.p);
+                sl.p = nullptr;
+                sl.cap = 0;
+                sl.in_slab = false;
                 if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                    cudaGetLastError();
+                    (void) cudaGetLastError();
                     sl.p = nullptr;
                     return false;
                 }
                 sl.cap = cap;
             }
             if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-                cudaGetLastError();
+                (void) cudaGetLastError();
                 sl.ev = nullptr;
                 return false;
             }
@@ -150,12 +190,17 @@ public:
 
     void release() {
         for (Slot& sl : slots_) {
-            if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);
-            if (sl.ev) cudaEventDestroy(sl.ev);
-            if (sl.p) cudaFreeHost(sl.p);
+            if (sl.pending && sl.ev) (void) cudaEventSynchronize(sl.ev);
+            if (sl.ev) (void) cudaEventDestroy(sl.ev);
+            if (sl.p && !sl.in_slab) (void) cudaFreeHost(sl.p);
             sl = Slot{};
         }
-        cudaGetLastError();
+        if (slab_) {
+            (void) cudaFreeHost(slab_);
+            slab_ = nullptr;
+        }
+        slab_slot_cap_ = 0;
+        (void) cudaGetLastError();
         acquired_ = nullptr;
         dev_ = -1;
         next_ = 0;
@@ -168,12 +213,15 @@ private:
         size_t cap = 0;
         cudaEvent_t ev = nullptr;
         bool pending = false;
+        bool in_slab = false;
     };
     static bool pageable_forced() {
         static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
         return v;
     }
     Slot slots_[kSlots];
+    void* slab_ = nullptr;
+    size_t slab_slot_cap_ = 0;
     Slot* acquired_ = nullptr;
     int next_ = 0;
     int dev_ = -1;

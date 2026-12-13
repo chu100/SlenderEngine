@@ -6696,7 +6696,7 @@ void launch_down_imma2(dim3 grid, const fused::Batch& b, const fused::NativeGeom
 }  // namespace
 
 bool moe_enabled() {
-    if (!strata::prefill::pf_imma_2pass_enabled()) return false;
+    if (strata::prefill::pf_imma_2pass_env_mode() <= 0) return false;
     static const bool fused_off = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
         return v != nullptr && v[0] == '0';
@@ -6711,7 +6711,7 @@ bool moe_enabled() {
 }
 
 bool moe_force_all() {
-    return moe_enabled() && strata::prefill::pf_imma_2pass_force_all();
+    return moe_enabled() && strata::prefill::pf_imma_2pass_env_mode() >= 2;
 }
 
 bool moe_supported(int gu_type, int d_type, int n_embd, int n_ff) {

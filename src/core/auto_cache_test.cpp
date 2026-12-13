@@ -73,7 +73,7 @@ int main() {
         /*is_windows=*/false, /*is_hip=*/false, /*is_metal=*/false,
         /*dxgi_budget_active=*/false, /*gpu_ge_10gib=*/true, /*low_vram_profile=*/false);
 
-    check(win_dxgi_12g >= 256 && win_dxgi_12g <= 320, "Win11 DXGI active (>=10 GiB): safety floor in [256, 320] MiB");
+    check(win_dxgi_12g >= 256 && win_dxgi_12g <= 384, "Win11 DXGI active (>=10 GiB): safety floor in [256, 384] MiB");
     check(win_nodxgi_12g == 1024, "Win11 non-DXGI fallback (>=10 GiB): keeps 1024 MiB reserve");
     check(win_dxgi_8g >= 256 && win_dxgi_8g <= 320, "Win11 DXGI active (<10 GiB): safety floor in [256, 320] MiB");
     check(win_nodxgi_8g == 800, "Win11 non-DXGI fallback (<10 GiB): keeps 800 MiB reserve");

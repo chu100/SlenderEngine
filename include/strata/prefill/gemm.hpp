@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -247,6 +249,28 @@ bool gemm_dequant_side();
 ///     non-256-aligned K (e.g. hc_up K=320), IQ4_XS dense, and automatically whenever `STRATA_PF_Q8_TC=0` or `STRATA_MMQ_KQ=0`.
 ///   - `1`: full lossless mode (`2`) — 16-bit-exact 2-pass IMMA everywhere (`max_rel <= 2e-5` vs FP64, 0-KL).
 ///   - `0`: disabled (`0`).
+/// Environment-only 2-pass IMMA mode (`0` off, `1` hybrid auto, `2` full lossless).
+/// Pure header-only helper so `strata_mmq` (`moe_fused_iq.cu`) never depends on `strata_prefill` (`gemm.cu`).
+inline int pf_imma_2pass_env_mode() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    return 0;
+#else
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_PF_IMMA_2PASS");
+        if (v != nullptr && v[0] != '\0') {
+            if (std::strcmp(v, "0") == 0) return 0;
+            if (std::strcmp(v, "auto") != 0 && std::atoi(v) != 0) return 2;
+        }
+        // Auto-promote to full 100%-lossless 2-pass IMMA whenever user disables silent-lossy 1-pass Q8_1!
+        const char* q8_off = std::getenv("STRATA_PF_Q8_TC");
+        const char* kq_off = std::getenv("STRATA_MMQ_KQ");
+        if ((q8_off != nullptr && q8_off[0] == '0') || (kq_off != nullptr && kq_off[0] == '0')) return 2;
+        return 1;   // Hybrid auto default
+    }();
+    return env_mode;
+#endif
+}
+
 int pf_imma_2pass_mode();
 bool pf_imma_2pass_enabled();
 bool pf_imma_2pass_force_all();
