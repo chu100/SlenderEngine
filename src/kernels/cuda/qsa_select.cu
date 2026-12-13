@@ -5695,11 +5695,1188 @@ bool qsa_block_topk_2launch_impl(const float* scores, const int32_t* steps, int6
                scores, steps, d_hist, max_blocks, cap, ids);
     return true;
 }
+#elif !defined(STRATA_HIP_GFX906)
+// ========================================================================================================
+// Pillar A07: HIP Wave32 Multi-CU 2-Launch Streaming Histogram-Filter + L2-Survivor Exact Top-K
+// & Multi-CTA STRATA_SELECT_LONG Decode Engine (0-ULP bit-identical, zero hipMemsetAsync, graph-safe)
+// ========================================================================================================
+constexpr int HIP_RPART_KMAX = 513;
+constexpr int HIP_L02_MAXQ = 16;
+constexpr int HIP_L02_HIST_BINS = 1024;
+constexpr int HIP_L02_HIST_STRIDE = 2056;
+constexpr int HIP_L02_BORDER_CAP = 2048;
+constexpr int HIP_L02_WIN_WORDS = 4096;
+constexpr int HIP_L02_WIN_BLOCKS = HIP_L02_WIN_WORDS * 32;
+constexpr uint32_t HIP_L02_HIST_BASE = 0xB7000000u;
+constexpr uint32_t HIP_L02_HIST_SHIFT = 19u;
+
+__device__ __forceinline__ int hip_l02_hist_bin(uint32_t k) {
+    if (k < HIP_L02_HIST_BASE) return 0;
+    const uint32_t d = (k - HIP_L02_HIST_BASE) >> HIP_L02_HIST_SHIFT;
+    return d < 1022u ? (int) (d + 1u) : 1023;
+}
+__device__ __forceinline__ uint32_t hip_l02_hist_bin_lo(int bin) {
+    return bin <= 0 ? 0u : (HIP_L02_HIST_BASE + ((uint32_t) (bin - 1) << HIP_L02_HIST_SHIFT));
+}
+__device__ __forceinline__ uint32_t hip_l02_hist_bin_hi(int bin) {
+    return bin >= 1023 ? 0xffffffffu : (HIP_L02_HIST_BASE + ((uint32_t) bin << HIP_L02_HIST_SHIFT) - 1u);
+}
+__device__ __forceinline__ uint64_t hip_rpart_key(float s, int b) {
+    return ((uint64_t) order_key(s) << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+}
+__device__ __forceinline__ int hip_rpart_id(uint64_t k) {
+    return (int) (0xffffffffu - (uint32_t) k);
+}
+
+// 1-cycle ballot-based exact Wave32 match_any for bin values in [-1, (1 << BITS) - 1].
+template <int BITS>
+__device__ __forceinline__ unsigned hip_match_any_bin(int val) {
+    unsigned eq = 0xffffffffu;
+#pragma unroll
+    for (int bit = 0; bit < BITS; ++bit) {
+        const int b = (val >> bit) & 1;
+        const unsigned m = __ballot_sync(0xffffffffu, b);
+        eq &= b ? m : ~m;
+    }
+    const int neg = (val < 0) ? 1 : 0;
+    const unsigned mn = __ballot_sync(0xffffffffu, neg);
+    eq &= neg ? mn : ~mn;
+    return eq;
+}
+
+template <int O>
+__device__ __forceinline__ uint64_t hip_dpp_xor_u64(uint64_t v) {
+    const uint32_t lo = (uint32_t) qsa_dpp_xor_i32<O>((int) (uint32_t) v);
+    const uint32_t hi = (uint32_t) qsa_dpp_xor_i32<O>((int) (uint32_t) (v >> 32));
+    return ((uint64_t) hi << 32) | (uint64_t) lo;
+}
+
+__device__ __forceinline__ uint32_t hip_warp_or_u32(uint32_t v) {
+    v |= (uint32_t) qsa_dpp_xor_i32<16>((int) v);
+    v |= (uint32_t) qsa_dpp_xor_i32<8>((int) v);
+    v |= (uint32_t) qsa_dpp_xor_i32<4>((int) v);
+    v |= (uint32_t) qsa_dpp_xor_i32<2>((int) v);
+    v |= (uint32_t) qsa_dpp_xor_i32<1>((int) v);
+    return v;
+}
+
+__device__ __forceinline__ uint32_t hip_warp_max_u32(uint32_t v) {
+    uint32_t y;
+    y = (uint32_t) qsa_dpp_xor_i32<16>((int) v); if (y > v) v = y;
+    y = (uint32_t) qsa_dpp_xor_i32<8>((int) v);  if (y > v) v = y;
+    y = (uint32_t) qsa_dpp_xor_i32<4>((int) v);  if (y > v) v = y;
+    y = (uint32_t) qsa_dpp_xor_i32<2>((int) v);  if (y > v) v = y;
+    y = (uint32_t) qsa_dpp_xor_i32<1>((int) v);  if (y > v) v = y;
+    return v;
+}
+
+__device__ __forceinline__ int hip_l02_excl_scan1024(int v, int* wsum, int& total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) wsum[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = wsum[lane];
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        wsum[lane] = z - w;
+        if (lane == 31) wsum[32] = z;
+    }
+    __syncthreads();
+    const int r = wsum[warp] + x - v;
+    total = wsum[32];
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ uint64_t hip_l02_min_u64_1024(uint64_t v, uint64_t* wmin) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint64_t y;
+    y = hip_dpp_xor_u64<16>(v); if (y < v) v = y;
+    y = hip_dpp_xor_u64<8>(v);  if (y < v) v = y;
+    y = hip_dpp_xor_u64<4>(v);  if (y < v) v = y;
+    y = hip_dpp_xor_u64<2>(v);  if (y < v) v = y;
+    y = hip_dpp_xor_u64<1>(v);  if (y < v) v = y;
+    if (lane == 0) wmin[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        uint64_t g = wmin[lane];
+        y = hip_dpp_xor_u64<16>(g); if (y < g) g = y;
+        y = hip_dpp_xor_u64<8>(g);  if (y < g) g = y;
+        y = hip_dpp_xor_u64<4>(g);  if (y < g) g = y;
+        y = hip_dpp_xor_u64<2>(g);  if (y < g) g = y;
+        y = hip_dpp_xor_u64<1>(g);  if (y < g) g = y;
+        if (lane == 0) wmin[0] = g;
+    }
+    __syncthreads();
+    const uint64_t out = wmin[0];
+    __syncthreads();
+    return out;
+}
+
+__device__ __forceinline__ uint32_t hip_l02_max_u32_1024(uint32_t v, uint64_t* wmin) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    v = hip_warp_max_u32(v);
+    if (lane == 0) wmin[warp] = (uint64_t) v;
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t g = hip_warp_max_u32((uint32_t) wmin[lane]);
+        if (lane == 0) wmin[0] = (uint64_t) g;
+    }
+    __syncthreads();
+    const uint32_t out = (uint32_t) wmin[0];
+    __syncthreads();
+    return out;
+}
+
+struct HipSmemDecode2L {
+    uint64_t sel[HIP_RPART_KMAX];      // 4,104 B
+    int wsum[33];                      //   132 B
+    uint64_t wmin[32];                 //   256 B
+    int meta[8];                       //    32 B
+    uint64_t r64[3];                   //    24 B
+    union {
+        int hist[HIP_L02_HIST_BINS];   // 4,096 B
+        struct {
+            uint64_t border[HIP_L02_BORDER_CAP];  // 16,384 B
+            int rhist[256];                       //  1,024 B
+            uint64_t ties[256];                   //  2,048 B
+            uint32_t diff[64];                    //    256 B
+        } bd;
+        struct {
+            int rhist[256];
+            uint32_t prefix;
+            int above;
+            int digit;
+        } ov;
+        uint32_t bits[HIP_L02_WIN_WORDS];         // 16,384 B
+    } u;
+};
+
+__device__ void hip_l02_rpart1024_select_exact(const uint64_t (&keys)[2], int count, int K,
+                                               int* rhist, uint32_t* diff_smem, int* wsum, uint64_t* r64, int* meta,
+                                               uint64_t* dst) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (count <= K) {
+        int kept = (keys[0] != 0ull ? 1 : 0) + (keys[1] != 0ull ? 1 : 0);
+        int tot = 0;
+        int rank = hip_l02_excl_scan1024(kept, wsum, tot);
+        if (keys[0] != 0ull) dst[rank++] = keys[0];
+        if (keys[1] != 0ull) dst[rank++] = keys[1];
+        __syncthreads();
+        return;
+    }
+    if (tid == 0) r64[0] = keys[0] != 0ull ? keys[0] : keys[1];
+    __syncthreads();
+    if (r64[0] == 0ull) {
+        __syncthreads();
+        const uint64_t mine = keys[0] != 0ull ? keys[0] : keys[1];
+        if (mine != 0ull) atomicMax(reinterpret_cast<unsigned long long*>(&r64[0]), (unsigned long long) mine);
+        __syncthreads();
+    }
+    const uint64_t anchor = r64[0];
+    uint64_t diff = 0ull;
+    if (keys[0] != 0ull) diff |= (keys[0] ^ anchor);
+    if (keys[1] != 0ull) diff |= (keys[1] ^ anchor);
+    const uint32_t low = hip_warp_or_u32((uint32_t) diff);
+    const uint32_t high = hip_warp_or_u32((uint32_t) (diff >> 32));
+    if (lane == 0) {
+        diff_smem[warp] = low;
+        diff_smem[32 + warp] = high;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t lo = hip_warp_or_u32(diff_smem[lane]);
+        const uint32_t hi = hip_warp_or_u32(diff_smem[32 + lane]);
+        if (lane == 0) {
+            const int bit = hi ? (63 - __clz(hi)) : (lo ? (31 - __clz(lo)) : 0);
+            const int sh = (bit / 8) * 8;
+            meta[5] = sh;
+            r64[2] = sh >= 56 ? 0ull : (~uint64_t(0) << (sh + 8));
+            r64[1] = anchor & r64[2];
+            meta[7] = K;
+            meta[6] = -1;
+        }
+    }
+    __syncthreads();
+    for (int shift = meta[5]; shift >= 0; shift -= 8) {
+        if (tid < 256) rhist[tid] = 0;
+        __syncthreads();
+        const uint64_t mask = r64[2], prefix = r64[1];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint64_t key = keys[j];
+            const int bin = (key != 0ull && (key & mask) == prefix) ? (int) ((key >> shift) & 255u) : -1;
+            const unsigned same = hip_match_any_bin<8>(bin);
+            if (bin >= 0 && lane == __ffs((int) same) - 1) atomicAdd(&rhist[bin], __popc(same));
+        }
+        __syncthreads();
+        const int h = tid < 256 ? rhist[tid] : 0;
+        int total = 0;
+        const int below = hip_l02_excl_scan1024(h, wsum, total);
+        const int above = total - below - h;
+        const int rem = meta[7];
+        if (tid < 256 && above < rem && above + h >= rem) {
+            r64[1] = prefix | ((uint64_t) tid << shift);
+            r64[2] = mask | (uint64_t(255u) << shift);
+            meta[7] = rem - above;
+            meta[6] = h;
+        }
+        __syncthreads();
+        if (meta[6] == meta[7]) break;
+    }
+    const uint64_t thr = r64[1];
+    const int kept = (keys[0] != 0ull && keys[0] >= thr ? 1 : 0) + (keys[1] != 0ull && keys[1] >= thr ? 1 : 0);
+    int total_k = 0;
+    int rank = hip_l02_excl_scan1024(kept, wsum, total_k);
+    if (keys[0] != 0ull && keys[0] >= thr) dst[rank++] = keys[0];
+    if (keys[1] != 0ull && keys[1] >= thr) dst[rank++] = keys[1];
+    __syncthreads();
+}
+
+template <bool SINGLE_BIN>
+__device__ void hip_l02_rpart1024_select_fast(const uint64_t (&keys)[2], int count, int K,
+                                              int* rhist, uint64_t* ties, uint32_t* diff_smem,
+                                              int* wsum, uint64_t* wmin, uint64_t* r64, int* meta, uint64_t* dst) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (count <= K) {
+        hip_l02_rpart1024_select_exact(keys, count, K, rhist, diff_smem, wsum, r64, meta, dst);
+        return;
+    }
+    uint32_t base = 0u;
+    if constexpr (!SINGLE_BIN) {
+        uint32_t hi = 0u;
+        if (keys[0] != 0ull) { const uint32_t s0 = (uint32_t) (keys[0] >> 32); if (s0 > hi) hi = s0; }
+        if (keys[1] != 0ull) { const uint32_t s1 = (uint32_t) (keys[1] >> 32); if (s1 > hi) hi = s1; }
+        const uint32_t highest = hip_l02_max_u32_1024(hi, wmin);
+        base = highest > (4u << 23) ? (highest - (4u << 23)) : 0u;
+    }
+    auto bin_for = [&](uint64_t key) -> uint32_t {
+        const uint32_t sc = (uint32_t) (key >> 32);
+        if constexpr (SINGLE_BIN) {
+            return (sc >> 11) & 255u;
+        } else {
+            const uint32_t d = (sc > base ? sc - base : 0u) >> 17;
+            return d < 255u ? d : 255u;
+        }
+    };
+    if (tid < 256) rhist[tid] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int bin = keys[j] != 0ull ? (int) bin_for(keys[j]) : -1;
+        const unsigned same = hip_match_any_bin<8>(bin);
+        if (bin >= 0 && lane == __ffs((int) same) - 1) atomicAdd(&rhist[bin], __popc(same));
+    }
+    __syncthreads();
+    const int n = tid < 256 ? rhist[tid] : 0;
+    int total = 0;
+    const int below = hip_l02_excl_scan1024(n, wsum, total);
+    const int above = count - below - n;
+    if (tid < 256 && above < K && above + n >= K) {
+        meta[5] = tid;
+        meta[6] = n;
+        meta[7] = K - above;
+    }
+    __syncthreads();
+    const uint32_t cutoff = (uint32_t) meta[5];
+    const int boundary = meta[6], keep = meta[7];
+    if (boundary > 256 && keep != boundary) {
+        hip_l02_rpart1024_select_exact(keys, count, K, rhist, diff_smem, wsum, r64, meta, dst);
+        return;
+    }
+    uint32_t in_mask = 0u, eq_mask = 0u;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (keys[j] == 0ull) continue;
+        const uint32_t b = bin_for(keys[j]);
+        if (b > cutoff || (keep == boundary && b == cutoff)) in_mask |= (1u << j);
+        else if (b == cutoff) eq_mask |= (1u << j);
+    }
+    int tot_packed = 0;
+    const int rank = hip_l02_excl_scan1024((__popc(in_mask) << 16) + __popc(eq_mask), wsum, tot_packed);
+    int pos_i = rank >> 16, pos_t = rank & 65535;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (in_mask & (1u << j)) dst[pos_i++] = keys[j];
+        if (eq_mask & (1u << j)) ties[pos_t++] = keys[j];
+    }
+    if (keep == boundary) {
+        __syncthreads();
+        return;
+    }
+    __syncthreads();
+    if (tid < boundary) {
+        const uint64_t key = ties[tid];
+        int better = 0;
+        for (int p = 0; p < boundary; ++p) better += (int) (ties[p] > key);
+        if (better < keep) dst[K - keep + better] = key;
+    }
+    __syncthreads();
+}
+
+__device__ void hip_l02_combine_and_emit1024(uint64_t* sel, int K_have,
+                                             int rem_width, int n_bid, int w_tail, float tail_score, int width,
+                                             int* wsum, uint64_t* wmin, uint32_t* bits, int32_t* __restrict__ out) {
+    const int tid = threadIdx.x;
+    auto min_sel = [&](int K_n, uint64_t skip_key) -> uint64_t {
+        uint64_t mn = ~0ull;
+        if (tid < K_n) {
+            const uint64_t v = sel[tid];
+            if (v != skip_key) mn = v;
+        }
+        return hip_l02_min_u64_1024(mn, wmin);
+    };
+    const int K_rem = (rem_width + R - 1) / R;
+    const uint64_t min0 = K_have > 0 ? min_sel(K_have, 0ull) : 0ull;
+    int cutoff_blk = K_have > 0 ? hip_rpart_id(min0) : -1;
+    int cutoff_cells = K_have > 0 ? (rem_width - (K_rem - 1) * R) : 0;
+    int tail_emit = 0;
+    uint64_t drop_key = 0ull;
+    bool filter_gt_tail = false;
+    uint64_t tail_key = 0ull;
+
+    if (w_tail > 0) {
+        tail_key = hip_rpart_key(tail_score, n_bid);
+        const int my_gt = (tid < K_have && sel[tid] > tail_key) ? 1 : 0;
+        int tail_better = 0;
+        (void) hip_l02_excl_scan1024(my_gt, wsum, tail_better);
+        if (tail_better * R < rem_width) {
+            const int rem = rem_width - tail_better * R;
+            if (rem <= w_tail) {
+                filter_gt_tail = true;
+                cutoff_blk = -1;
+                cutoff_cells = R;
+                tail_emit = rem;
+            } else {
+                tail_emit = w_tail;
+                const int from_c = rem_width - w_tail;
+                const int K_c = (from_c + R - 1) / R;
+                if (K_c == K_have) {
+                    cutoff_blk = K_have > 0 ? hip_rpart_id(min0) : -1;
+                    cutoff_cells = from_c - (K_c - 1) * R;
+                } else {
+                    drop_key = min0;
+                    const uint64_t min1 = min_sel(K_have, min0);
+                    cutoff_blk = hip_rpart_id(min1);
+                    cutoff_cells = from_c - (K_c - 1) * R;
+                }
+            }
+        }
+    }
+
+    int run_base = 0;
+    for (int wb0 = 0; wb0 < n_bid; wb0 += HIP_L02_WIN_BLOCKS) {
+        const int wlim = (n_bid - wb0) < HIP_L02_WIN_BLOCKS ? (n_bid - wb0) : HIP_L02_WIN_BLOCKS;
+        const int words = (wlim + 31) / 32;
+        for (int i = tid; i < words; i += 1024) bits[i] = 0u;
+        __syncthreads();
+        if (tid < K_have) {
+            const uint64_t k = sel[tid];
+            if (k != drop_key && (!filter_gt_tail || (k > tail_key))) {
+                const int b = hip_rpart_id(k) - wb0;
+                if (b >= 0 && b < wlim) atomicOr(&bits[b >> 5], 1u << (b & 31));
+            }
+        }
+        __syncthreads();
+        const int per = (words + 1023) / 1024;
+        const int w0 = tid * per;
+        const int w1 = (w0 + per < words) ? (w0 + per) : words;
+        int c = 0;
+        for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
+        int win_total = 0;
+        int run = run_base + hip_l02_excl_scan1024(c, wsum, win_total);
+        for (int w = w0; w < w1; ++w) {
+            uint32_t bm = bits[w];
+            while (bm != 0u) {
+                const int bit = __ffs((int) bm) - 1;
+                bm &= bm - 1u;
+                const int b = wb0 + w * 32 + bit;
+                int at = run * R;
+                if (cutoff_blk >= 0 && b > cutoff_blk) at -= (R - cutoff_cells);
+                const int nc = (b == cutoff_blk) ? cutoff_cells : R;
+#pragma unroll
+                for (int k = 0; k < R; ++k) {
+                    if (k < nc) out[at + k] = b * R + k;
+                }
+                ++run;
+            }
+        }
+        run_base += win_total;
+        if (wb0 + HIP_L02_WIN_BLOCKS < n_bid) __syncthreads();
+    }
+    if (tail_emit > 0 && tid < tail_emit) {
+        out[width - tail_emit + tid] = n_bid * R + tid;
+    }
+}
+
+// Launch 1A (Fused Score + 10-bit Histogram, NQ = 1..4): 100% 1-cycle DPP (zero ds_bpermute), 0-ULP exact, 0 B scratch!
+// For NQ == 1, qr[4] stays in registers (16 VGPRs, 0 LDS reads/block, 4 KB LDS -> 4 CTAs/CU = 32 waves/CU!).
+// For NQ = 2..4, s_q stages queries in 0-bank-conflict LDS (0 B scratch, <= 48 VGPRs!).
+template <int NQ, bool FP16>
+__global__ void __launch_bounds__(SCORE_WARPS * 32)
+hip_qsa_decode_score_hist_rows_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                      const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                      int64_t max_blocks,
+                                      float* __restrict__ scores_out, int32_t* __restrict__ d_hist) {
+    __shared__ int64_t s_nkv[NQ], s_nbid[NQ], s_width[NQ];
+    __shared__ int s_hist[NQ][HIP_L02_HIST_BINS];
+    __shared__ __align__(16) float4 s_q[NQ > 1 ? NQ : 1][IDX_HEADS][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (tid < NQ) {
+        s_nkv[tid] = steps[tid * kStepCount + kStepNKv];
+        s_nbid[tid] = steps[tid * kStepCount + kStepNBid];
+        s_width[tid] = steps[tid * kStepCount + kStepWidth];
+    }
+    __syncthreads();
+
+    int64_t top = -1;
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        if (s_nkv[qi] > s_width[qi]) {
+            if (s_nbid[qi] > top) top = s_nbid[qi];
+        }
+    }
+    if (top < 0 || (int64_t) blockIdx.x * SCORE_WARPS > top) return;
+
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        if (s_nkv[qi] > s_width[qi]) {
+            for (int i = tid; i < HIP_L02_HIST_BINS; i += SCORE_WARPS * 32) s_hist[qi][i] = 0;
+            if constexpr (NQ > 1) {
+                const float4* q4_src = reinterpret_cast<const float4*>(q_idx + qi * IDX_HEADS * IDX_DIM);
+                for (int i = tid; i < IDX_HEADS * 32; i += SCORE_WARPS * 32) s_q[qi][i >> 5][i & 31] = q4_src[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    float4 qr0[IDX_HEADS];
+    if constexpr (NQ == 1) {
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+            qr0[h] = *reinterpret_cast<const float4*>(q_idx + h * IDX_DIM + lane * 4);
+    }
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + warp; b <= top && b < max_blocks; b += wstride) {
+        const float4 kp = load_pooled_f4<FP16>(pooled, b, lane);
+#pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            if (s_nkv[qi] <= s_width[qi]) continue;
+            const int64_t n_bid = s_nbid[qi];
+            if (b > n_bid) continue;
+            const float4 k4 = (b == n_bid) ? kd : kp;
+            float d[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = (NQ == 1) ? qr0[h] : s_q[qi][h][lane];
+                d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+            float r2[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                r2[i] = (hi16 ? d[i + 2] : d[i]) + qsa_dpp_xor_f32<16>(hi16 ? d[i] : d[i + 2]);
+            float r = (hi8 ? r2[1] : r2[0]) + qsa_dpp_xor_f32<8>(hi8 ? r2[0] : r2[1]);
+            r += qsa_dpp_xor_f32<4>(r);
+            r += qsa_dpp_xor_f32<2>(r);
+            r += qsa_dpp_xor_f32<1>(r);
+            // Zero ds_bpermute head gather to lane 0 via 1-cycle DPP/permlanex16 (exact head 0..3 order).
+            const float s1 = qsa_dpp_xor_f32<8>(r);
+            const float r_hi = qsa_dpp_xor_f32<16>(r);
+            const float s2 = r_hi;
+            const float s3 = qsa_dpp_xor_f32<8>(r_hi);
+            if (lane == 0) {
+                float score = 0.0f;
+                score += r > 0.0f ? r : 0.0f;
+                score += s1 > 0.0f ? s1 : 0.0f;
+                score += s2 > 0.0f ? s2 : 0.0f;
+                score += s3 > 0.0f ? s3 : 0.0f;
+                if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
+                scores_out[qi * max_blocks + b] = score;
+                if (b < n_bid) atomicAdd(&s_hist[qi][hip_l02_hist_bin(order_key(score))], 1);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        if (s_nkv[qi] > s_width[qi]) {
+            int32_t* gh = d_hist + qi * HIP_L02_HIST_STRIDE;
+            for (int i = tid; i < HIP_L02_HIST_BINS; i += SCORE_WARPS * 32) {
+                const int v = s_hist[qi][i];
+                if (v != 0) atomicAdd(&gh[i], v);
+            }
+        }
+    }
+}
+
+// Launch 1B (Fused Score + 10-bit Histogram, nq = 5..16): grid = (grid_x, nq).
+template <bool FP16>
+__global__ void __launch_bounds__(SCORE_WARPS * 32)
+hip_qsa_decode_score_hist_multi_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                       const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                       int64_t max_blocks, float* __restrict__ scores_out,
+                                       int32_t* __restrict__ d_hist) {
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width || (int64_t) blockIdx.x * SCORE_WARPS > n_bid) return;
+    __shared__ int s_hist[HIP_L02_HIST_BINS];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < HIP_L02_HIST_BINS; i += SCORE_WARPS * 32) s_hist[i] = 0;
+    __syncthreads();
+
+    float4 qr[IDX_HEADS];
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h)
+        qr[h] = *reinterpret_cast<const float4*>(q_idx + qi * IDX_HEADS * IDX_DIM + h * IDX_DIM + lane * 4);
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    float* out_q = scores_out + qi * max_blocks;
+
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + warp; b <= n_bid && b < max_blocks; b += wstride) {
+        const float4 k4 = (b == n_bid) ? kd : load_pooled_f4<FP16>(pooled, b, lane);
+        float d[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float4 q4 = qr[h];
+            d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        }
+        float r2[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            r2[i] = (hi16 ? d[i + 2] : d[i]) + qsa_dpp_xor_f32<16>(hi16 ? d[i] : d[i + 2]);
+        float r = (hi8 ? r2[1] : r2[0]) + qsa_dpp_xor_f32<8>(hi8 ? r2[0] : r2[1]);
+        r += qsa_dpp_xor_f32<4>(r);
+        r += qsa_dpp_xor_f32<2>(r);
+        r += qsa_dpp_xor_f32<1>(r);
+        const float s1 = qsa_dpp_xor_f32<8>(r);
+        const float r_hi = qsa_dpp_xor_f32<16>(r);
+        const float s2 = r_hi;
+        const float s3 = qsa_dpp_xor_f32<8>(r_hi);
+        if (lane == 0) {
+            float score = 0.0f;
+            score += r > 0.0f ? r : 0.0f;
+            score += s1 > 0.0f ? s1 : 0.0f;
+            score += s2 > 0.0f ? s2 : 0.0f;
+            score += s3 > 0.0f ? s3 : 0.0f;
+            if (b == n_bid && n_kv % R != 0) score += 1e9f;
+            out_q[b] = score;
+            if (b < n_bid) atomicAdd(&s_hist[hip_l02_hist_bin(order_key(score))], 1);
+        }
+    }
+    __syncthreads();
+    int32_t* gh = d_hist + qi * HIP_L02_HIST_STRIDE;
+    for (int i = tid; i < HIP_L02_HIST_BINS; i += SCORE_WARPS * 32) {
+        const int v = s_hist[i];
+        if (v != 0) atomicAdd(&gh[i], v);
+    }
+}
+
+// Launch 1C (Standalone Top-K Histogram-Only, grid = (grid_x, nq)): coalesced float4 + ballot warp agg.
+__global__ void __launch_bounds__(256)
+hip_qsa_topk_hist_only_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                              int64_t max_blocks, int32_t* __restrict__ d_hist) {
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width || n_bid <= 0) return;
+    __shared__ int s_hist[HIP_L02_HIST_BINS];
+    const int tid = threadIdx.x, lane = tid & 31;
+    for (int i = tid; i < HIP_L02_HIST_BINS; i += 256) s_hist[i] = 0;
+    __syncthreads();
+
+    const float* sc = scores + qi * max_blocks;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(sc);
+    const int head_req = (int) (((16u - (addr & 15u)) & 15u) >> 2);
+    const int head = head_req < n_bid ? head_req : (int) n_bid;
+    const int64_t rem = n_bid - head;
+    const int64_t n_vec = rem >> 2;
+    const int tail_rem = (int) (rem & 3);
+    const float4* sc4 = reinterpret_cast<const float4*>(sc + head);
+
+    if (blockIdx.x == 0) {
+        if (tid < head) atomicAdd(&s_hist[hip_l02_hist_bin(order_key(sc[tid]))], 1);
+        if (tid < tail_rem) atomicAdd(&s_hist[hip_l02_hist_bin(order_key(sc[head + (n_vec << 2) + tid]))], 1);
+    }
+
+    const int64_t step_v = (int64_t) gridDim.x * 256;
+    for (int64_t base = (int64_t) blockIdx.x * 256; base < n_vec; base += step_v) {
+        const int64_t vi = base + tid;
+        const bool valid = vi < n_vec;
+        const float4 v = valid ? __ldg(sc4 + vi) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int bin = valid ? hip_l02_hist_bin(order_key(vals[e])) : -1;
+            const unsigned same = hip_match_any_bin<10>(bin);
+            if (bin >= 0 && lane == __ffs((int) same) - 1) atomicAdd(&s_hist[bin], __popc(same));
+        }
+    }
+    __syncthreads();
+    int32_t* gh = d_hist + qi * HIP_L02_HIST_STRIDE;
+    for (int i = tid; i < HIP_L02_HIST_BINS; i += 256) {
+        const int v = s_hist[i];
+        if (v != 0) atomicAdd(&gh[i], v);
+    }
+}
+
+// Launch 2 (L2-Survivor Exact Resolve/Emit, <<<nq, 1024>>>): self-clears d_hist, 0-ULP bit-exact!
+__global__ void __launch_bounds__(1024)
+hip_qsa_decode_l2_resolve_emit_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                                      int32_t* __restrict__ d_hist, int64_t max_blocks, int64_t cap,
+                                      int32_t* __restrict__ ids) {
+    __shared__ HipSmemDecode2L m;
+    const int64_t qi = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31;
+    int32_t* gh = d_hist + qi * HIP_L02_HIST_STRIDE;
+    const int my_h = gh[tid];
+    if (my_h != 0) gh[tid] = 0;
+
+    const int32_t* st = steps + qi * kStepCount;
+    const int n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    if (n_kv <= width) {
+        for (int j = tid; j < n_kv; j += 1024) out[j] = j;
+        return;
+    }
+
+    const int w_tail = n_kv - n_bid * R;
+    const int K_full = (width + R - 1) / R;
+    const int K_have = n_bid < K_full ? n_bid : K_full;
+    const float* sc = scores + qi * max_blocks;
+    const float tail_score = w_tail > 0 ? __ldg(sc + n_bid) : 0.0f;
+
+    m.u.hist[1023 - tid] = my_h;
+    if (tid < 8) m.meta[tid] = 0;
+    __syncthreads();
+    const int rev_cnt = m.u.hist[tid];
+    int h_total = 0;
+    const int excl = hip_l02_excl_scan1024(rev_cnt, m.wsum, h_total);
+    if (excl < K_have && excl + rev_cnt >= K_have) {
+        m.meta[0] = 1023 - tid;
+        m.meta[1] = excl;
+        m.meta[2] = rev_cnt;
+    }
+    __syncthreads();
+
+    const int cutoff_bin = m.meta[0];
+    const int above_blocks = m.meta[1];
+    const int border_blocks = m.meta[2];
+    const int K_rem = K_have - above_blocks;
+    const uint32_t bin_lo_key = hip_l02_hist_bin_lo(cutoff_bin);
+    const uint32_t bin_hi_key = hip_l02_hist_bin_hi(cutoff_bin);
+
+    if (border_blocks <= HIP_L02_BORDER_CAP) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(sc);
+        const int head_req = (int) (((16u - (addr & 15u)) & 15u) >> 2);
+        const int head = head_req < n_bid ? head_req : n_bid;
+        const int rem_el = n_bid - head;
+        const int n_vec = rem_el >> 2;
+        const int tail_rem = rem_el & 3;
+        const float4* sc4 = reinterpret_cast<const float4*>(sc + head);
+
+        auto push_item = [&](bool valid, float s, int b) {
+            uint32_t k = 0u;
+            bool is_in = false, is_bd = false;
+            if (valid) {
+                k = order_key(s);
+                if (k >= bin_lo_key) {
+                    if (k > bin_hi_key) is_in = true;
+                    else is_bd = true;
+                }
+            }
+            const unsigned m_in = __ballot_sync(0xffffffffu, is_in);
+            if (m_in != 0u) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&m.meta[3], __popc(m_in));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (is_in) {
+                    const int pos = base + __popc(m_in & ((1u << lane) - 1u));
+                    m.sel[pos] = ((uint64_t) k << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+                }
+            }
+            const unsigned m_bd = __ballot_sync(0xffffffffu, is_bd);
+            if (m_bd != 0u) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&m.meta[4], __popc(m_bd));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (is_bd) {
+                    const int pos = base + __popc(m_bd & ((1u << lane) - 1u));
+                    m.u.bd.border[pos] = ((uint64_t) k << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+                }
+            }
+        };
+
+        if (head > 0) push_item(tid < head, tid < head ? __ldg(sc + tid) : 0.f, tid);
+        for (int base_v = 0; base_v < n_vec; base_v += 1024) {
+            const int vi = base_v + tid;
+            const bool valid = vi < n_vec;
+            const float4 v = valid ? __ldg(sc4 + vi) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int b0 = head + (vi << 2);
+            push_item(valid, v.x, b0 + 0);
+            push_item(valid, v.y, b0 + 1);
+            push_item(valid, v.z, b0 + 2);
+            push_item(valid, v.w, b0 + 3);
+        }
+        if (tail_rem > 0) {
+            const int b = head + (n_vec << 2) + tid;
+            push_item(tid < tail_rem, tid < tail_rem ? __ldg(sc + b) : 0.f, b);
+        }
+        __syncthreads();
+
+        if (K_rem > 0) {
+            const int n_bd = m.meta[4];
+            if (n_bd <= K_rem) {
+                if (tid < n_bd) m.sel[above_blocks + tid] = m.u.bd.border[tid];
+                if (tid + 1024 < n_bd) m.sel[above_blocks + tid + 1024] = m.u.bd.border[tid + 1024];
+                __syncthreads();
+            } else {
+                uint64_t keys[2];
+                keys[0] = tid < n_bd ? m.u.bd.border[tid] : 0ull;
+                keys[1] = (tid + 1024) < n_bd ? m.u.bd.border[tid + 1024] : 0ull;
+                __syncthreads();
+                if (cutoff_bin >= 1 && cutoff_bin <= 1022) {
+                    hip_l02_rpart1024_select_fast<true>(keys, n_bd, K_rem, m.u.bd.rhist, m.u.bd.ties, m.u.bd.diff,
+                                                        m.wsum, m.wmin, m.r64, m.meta, m.sel + above_blocks);
+                } else {
+                    hip_l02_rpart1024_select_fast<false>(keys, n_bd, K_rem, m.u.bd.rhist, m.u.bd.ties, m.u.bd.diff,
+                                                         m.wsum, m.wmin, m.r64, m.meta, m.sel + above_blocks);
+                }
+            }
+        }
+    } else {
+        uint32_t prefix = 0u, hmask = 0u;
+        int rad_above = 0;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            if (tid < 256) m.u.ov.rhist[tid] = 0;
+            __syncthreads();
+            for (int b0 = 0; b0 < n_bid; b0 += 1024) {
+                const int b = b0 + tid;
+                int digit = -1;
+                if (b < n_bid) {
+                    const uint32_t k = order_key(__ldg(sc + b));
+                    if (k >= bin_lo_key && k <= bin_hi_key && (k & hmask) == prefix)
+                        digit = (int) ((k >> shift) & 255u);
+                }
+                const unsigned same = hip_match_any_bin<8>(digit);
+                if (digit >= 0 && lane == __ffs((int) same) - 1) atomicAdd(&m.u.ov.rhist[digit], __popc(same));
+            }
+            __syncthreads();
+            const int h = tid < 256 ? m.u.ov.rhist[255 - tid] : 0;
+            int tot = 0;
+            const int excl_r = hip_l02_excl_scan1024(h, m.wsum, tot);
+            const int need = K_rem - rad_above;
+            if (tid < 256 && excl_r < need && excl_r + h >= need) {
+                m.u.ov.digit = 255 - tid;
+                m.u.ov.above = rad_above + excl_r;
+            }
+            __syncthreads();
+            prefix |= ((uint32_t) m.u.ov.digit << shift);
+            rad_above = m.u.ov.above;
+            hmask |= (255u << shift);
+        }
+        const uint32_t thr = prefix;
+        const int eq_budget = K_rem - rad_above;
+        const int seg = (n_bid + 1023) / 1024;
+        const int s0 = tid * seg < n_bid ? tid * seg : n_bid;
+        const int s1 = (s0 + seg) < n_bid ? (s0 + seg) : n_bid;
+        int my_gt = 0, my_eq = 0;
+        for (int b = s0; b < s1; ++b) {
+            const uint32_t k = order_key(__ldg(sc + b));
+            if (k > thr) ++my_gt;
+            else if (k == thr) ++my_eq;
+        }
+        int tot_eq = 0;
+        const int eq_before = hip_l02_excl_scan1024(my_eq, m.wsum, tot_eq);
+        int eq_left = eq_budget - eq_before;
+        if (eq_left < 0) eq_left = 0;
+        if (eq_left > my_eq) eq_left = my_eq;
+        int tot_sel = 0;
+        int dst_p = hip_l02_excl_scan1024(my_gt + eq_left, m.wsum, tot_sel);
+        for (int b = s0; b < s1; ++b) {
+            const uint32_t k = order_key(__ldg(sc + b));
+            if (k > thr) {
+                m.sel[dst_p++] = ((uint64_t) k << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+            } else if (k == thr && eq_left > 0) {
+                m.sel[dst_p++] = ((uint64_t) k << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+                --eq_left;
+            }
+        }
+        __syncthreads();
+    }
+
+    hip_l02_combine_and_emit1024(m.sel, K_have, width, n_bid, w_tail, tail_score, width,
+                                 m.wsum, m.wmin, m.u.bits, out);
+}
+
+int hip_l02_cu_grid_x(int mult = 4) {
+    static int cached_cus[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 112; }
+    if (cached_cus[dev] == 0) {
+        int cus = 0;
+        if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cus <= 0) {
+            cudaGetLastError();
+            cus = 28;
+        }
+        cached_cus[dev] = cus;
+    }
+    int g = cached_cus[dev] * mult;
+    if (g < 56) g = 56;
+    if (g > 256) g = 256;
+    return g;
+}
+
+int32_t* hip_l02_hist_workspace(cudaStream_t stream) {
+    struct HistSlot {
+        int device;
+        cudaStream_t stream;
+        int32_t* ptr;
+    };
+    static std::mutex mu;
+    static std::vector<HistSlot> slots;
+    static cudaStream_t init_streams[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> lock(mu);
+    for (const HistSlot& s : slots) {
+        if (s.device == dev && s.stream == stream) return s.ptr;
+    }
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+    const bool swapped = (hipThreadExchangeStreamCaptureMode(&mode) == hipSuccess);
+    int32_t* ptr = nullptr;
+    const size_t bytes = (size_t) HIP_L02_MAXQ * HIP_L02_HIST_STRIDE * sizeof(int32_t);
+    if (init_streams[dev] == nullptr) {
+        (void) cudaStreamCreateWithFlags(&init_streams[dev], cudaStreamNonBlocking);
+    }
+    if (cudaMalloc(&ptr, bytes) == cudaSuccess && ptr != nullptr) {
+        if (init_streams[dev] != nullptr) {
+            (void) cudaMemsetAsync(ptr, 0, bytes, init_streams[dev]);
+            (void) cudaStreamSynchronize(init_streams[dev]);
+        } else {
+            (void) cudaMemset(ptr, 0, bytes);
+        }
+        slots.push_back({dev, stream, ptr});
+    } else {
+        cudaGetLastError();
+        ptr = nullptr;
+    }
+    if (swapped) (void) hipThreadExchangeStreamCaptureMode(&mode);
+    return ptr;
+}
+
+bool hip_qsa_block_topk_2launch_impl(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                     int64_t cap, const QsaShapes& s, int32_t* ids, cudaStream_t st) {
+    if (nq <= 0) return true;
+    if (nq > HIP_L02_MAXQ || s.idx_block != R || qsa_selection_width(kTopkMaxCells, s) > HIP_RPART_KMAX * R ||
+        cap < qsa_selection_width(kTopkMaxCells, s) || max_blocks <= 0)
+        return false;
+    int32_t* d_hist = hip_l02_hist_workspace(st);
+    if (d_hist == nullptr) return false;
+    const unsigned gx = (unsigned) hip_l02_cu_grid_x(nq <= 2 ? 4 : 2);
+    hip_qsa_topk_hist_only_kernel<<<dim3(gx, (unsigned) nq), 256, 0, st>>>(scores, steps, max_blocks, d_hist);
+    hip_qsa_decode_l2_resolve_emit_kernel<<<dim3((unsigned) nq), 1024, 0, st>>>(
+        scores, steps, d_hist, max_blocks, cap, ids);
+    return true;
+}
+
+// ---- Multi-CTA STRATA_SELECT_LONG kernels for HIP wave32 (0-ULP bit-exact with block_topk_kernel) ----
+constexpr int HIP_MT_T = 256;
+constexpr int HIP_MT_W = HIP_MT_T / 32;
+constexpr int HIP_MT_U = 4;
+constexpr int HIP_MT_NMAX = 32;
+constexpr int HIP_MT_MAXQ = 16;
+constexpr int HIP_MT_ACC = HIP_MT_NMAX * 256;
+constexpr int HIP_MT_STATE = HIP_MT_ACC + 3 * 256;
+constexpr int HIP_MT_CNT = HIP_MT_STATE + 16;
+constexpr int HIP_MT_Q_INTS = HIP_MT_CNT + 2 * HIP_MT_NMAX * HIP_MT_W + 64;
+
+struct HipMtQuery {
+    int64_t n_kv, n_bid, width, lo, hi, row0;
+    int rpw, wtail;
+    bool all;
+};
+
+__device__ __forceinline__ HipMtQuery hip_mt_query(const int32_t* __restrict__ steps) {
+    const int32_t* st = steps + (int64_t) blockIdx.y * kStepCount;
+    HipMtQuery m;
+    m.n_kv = st[kStepNKv];
+    m.n_bid = st[kStepNBid];
+    m.width = st[kStepWidth];
+    m.all = m.n_kv <= m.width;
+    m.wtail = (int) (m.n_kv - m.n_bid * R);
+    const int64_t nbe = m.n_bid + (m.wtail > 0 ? 1 : 0);
+    const int64_t per = (nbe + gridDim.x - 1) / gridDim.x;
+    m.lo = (int64_t) blockIdx.x * per < nbe ? (int64_t) blockIdx.x * per : nbe;
+    m.hi = m.lo + per < nbe ? m.lo + per : nbe;
+    m.rpw = (int) (((m.hi - m.lo + 31) / 32 + HIP_MT_W - 1) / HIP_MT_W);
+    m.row0 = m.lo + (int64_t) (threadIdx.x >> 5) * m.rpw * 32;
+    return m;
+}
+
+__device__ __forceinline__ void hip_mt_load(const HipMtQuery& m, const float* __restrict__ sc, int j0,
+                                            uint32_t (&key)[HIP_MT_U]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int u = 0; u < HIP_MT_U; ++u) {
+        const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+        key[u] = (j0 + u < m.rpw && b < m.hi) ? order_key(__ldg(sc + b)) : 0u;
+    }
+}
+
+__device__ __forceinline__ int hip_mt_incl_scan(int v, int* s_w) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) s_w[warp] = x;
+    __syncthreads();
+    int off = 0;
+    for (int w = 0; w < warp; ++w) off += s_w[w];
+    __syncthreads();
+    return x + off;
+}
+
+__device__ __forceinline__ void hip_mt_choose(int v, int64_t width, int shift, uint32_t& prefix, int& above, int* s_w,
+                                              int* s_ex, int* s_i) {
+    const int t = threadIdx.x;
+    if (t == 0) *s_i = 255;
+    const int incl = hip_mt_incl_scan(v, s_w);
+    s_ex[t] = incl - v;
+    const int64_t need = width - above;
+    if (t < 255 && incl >= need && incl - v < need) *s_i = t;
+    __syncthreads();
+    const int i = *s_i;
+    prefix |= (uint32_t) (255 - i) << shift;
+    above += s_ex[i];
+    __syncthreads();
+}
+
+template <int PASS>
+__global__ void __launch_bounds__(HIP_MT_T) hip_block_topk_multi_hist_kernel(const float* __restrict__ scores,
+                                                                             const int32_t* __restrict__ steps,
+                                                                             int64_t max_blocks,
+                                                                             int32_t* __restrict__ scratch) {
+    __shared__ int h[HIP_MT_W][256];
+    __shared__ int s_w[HIP_MT_W], s_ex[256], s_i;
+    const HipMtQuery m = hip_mt_query(steps);
+    if (m.all) return;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float* sc = scores + (int64_t) blockIdx.y * max_blocks;
+    uint32_t key[HIP_MT_U];
+    hip_mt_load(m, sc, 0, key);
+    for (int i = t; i < HIP_MT_W * 256; i += HIP_MT_T) (&h[0][0])[i] = 0;
+    int32_t* qs = scratch + (int64_t) blockIdx.y * HIP_MT_Q_INTS;
+    uint32_t prefix = 0;
+    int above = 0;
+    if (PASS == 0) {
+        if (blockIdx.x == 0)
+            for (int i = t; i < 3 * 256; i += HIP_MT_T) qs[HIP_MT_ACC + i] = 0;
+    } else {
+        int v = 0;
+        if (PASS == 1) {
+#pragma unroll 8
+            for (unsigned r = 0; r < gridDim.x; ++r) v += qs[r * 256 + 255 - t];
+        } else {
+            prefix = (uint32_t) qs[HIP_MT_STATE + 2 * (PASS - 1)];
+            above = qs[HIP_MT_STATE + 2 * (PASS - 1) + 1];
+            v = qs[HIP_MT_ACC + (PASS - 2) * 256 + 255 - t];
+        }
+        hip_mt_choose(v, m.width, 32 - 8 * PASS, prefix, above, s_w, s_ex, &s_i);
+        if (blockIdx.x == 0 && t == 0) {
+            qs[HIP_MT_STATE + 2 * PASS] = (int) prefix;
+            qs[HIP_MT_STATE + 2 * PASS + 1] = above;
+        }
+    }
+    __syncthreads();
+    const int shift = 24 - 8 * PASS;
+    const uint32_t hmask = PASS == 0 ? 0u : (0xffffffffu << (shift + 8));
+#pragma unroll 1
+    for (int j0 = 0; j0 < m.rpw; j0 += HIP_MT_U) {
+        if (j0 > 0) hip_mt_load(m, sc, j0, key);
+#pragma unroll
+        for (int u = 0; u < HIP_MT_U; ++u) {
+            if (j0 + u >= m.rpw) break;
+            const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+            const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
+            const unsigned same = hip_match_any_bin<8>(bin);
+            if (bin >= 0 && lane == __ffs((int) same) - 1) atomicAdd(&h[warp][bin], __popc(same) * R);
+            if (bin >= 0 && b == m.n_bid) atomicAdd(&h[warp][bin], m.wtail - R);
+        }
+    }
+    __syncthreads();
+    int sum = 0;
+#pragma unroll
+    for (int w = 0; w < HIP_MT_W; ++w) sum += h[w][t];
+    if (PASS == 0) qs[blockIdx.x * 256 + t] = sum;
+    else if (sum != 0) atomicAdd(&qs[HIP_MT_ACC + (PASS - 1) * 256 + t], sum);
+}
+
+__global__ void __launch_bounds__(HIP_MT_T) hip_block_topk_multi_count_kernel(const float* __restrict__ scores,
+                                                                              const int32_t* __restrict__ steps,
+                                                                              int64_t max_blocks,
+                                                                              int32_t* __restrict__ scratch) {
+    __shared__ int s_w[HIP_MT_W], s_ex[256], s_i;
+    const HipMtQuery m = hip_mt_query(steps);
+    if (m.all) return;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float* sc = scores + (int64_t) blockIdx.y * max_blocks;
+    uint32_t key[HIP_MT_U];
+    hip_mt_load(m, sc, 0, key);
+    int32_t* qs = scratch + (int64_t) blockIdx.y * HIP_MT_Q_INTS;
+    uint32_t prefix = (uint32_t) qs[HIP_MT_STATE + 6];
+    int above = qs[HIP_MT_STATE + 7];
+    hip_mt_choose(qs[HIP_MT_ACC + 2 * 256 + 255 - t], m.width, 0, prefix, above, s_w, s_ex, &s_i);
+    if (blockIdx.x == 0 && t == 0) {
+        qs[HIP_MT_STATE + 8] = (int) prefix;
+        qs[HIP_MT_STATE + 9] = above;
+    }
+    const uint32_t thr = prefix;
+    int gt = 0, eq = 0;
+#pragma unroll 1
+    for (int j0 = 0; j0 < m.rpw; j0 += HIP_MT_U) {
+        if (j0 > 0) hip_mt_load(m, sc, j0, key);
+#pragma unroll
+        for (int u = 0; u < HIP_MT_U; ++u) {
+            const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+            if (j0 + u >= m.rpw || b >= m.hi) continue;
+            const int w = b == m.n_bid ? m.wtail : R;
+            if (key[u] > thr) gt += w;
+            else if (key[u] == thr) eq += w;
+        }
+    }
+    gt += qsa_dpp_xor_i32<16>(gt); gt += qsa_dpp_xor_i32<8>(gt); gt += qsa_dpp_xor_i32<4>(gt);
+    gt += qsa_dpp_xor_i32<2>(gt);  gt += qsa_dpp_xor_i32<1>(gt);
+    eq += qsa_dpp_xor_i32<16>(eq); eq += qsa_dpp_xor_i32<8>(eq); eq += qsa_dpp_xor_i32<4>(eq);
+    eq += qsa_dpp_xor_i32<2>(eq);  eq += qsa_dpp_xor_i32<1>(eq);
+    if (lane == 0) {
+        qs[HIP_MT_CNT + 2 * (blockIdx.x * HIP_MT_W + warp)] = gt;
+        qs[HIP_MT_CNT + 2 * (blockIdx.x * HIP_MT_W + warp) + 1] = eq;
+    }
+}
+
+__global__ void __launch_bounds__(HIP_MT_T) hip_block_topk_multi_emit_kernel(const float* __restrict__ scores,
+                                                                             const int32_t* __restrict__ steps,
+                                                                             int64_t max_blocks, int64_t cap,
+                                                                             int32_t* __restrict__ ids,
+                                                                             const int32_t* __restrict__ scratch) {
+    __shared__ int s_gt[HIP_MT_W], s_eq[HIP_MT_W];
+    const HipMtQuery m = hip_mt_query(steps);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    int32_t* out = ids + (int64_t) blockIdx.y * cap;
+    if (m.all) {
+        for (int64_t j = (int64_t) blockIdx.x * HIP_MT_T + t; j < m.n_kv; j += (int64_t) gridDim.x * HIP_MT_T)
+            out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + (int64_t) blockIdx.y * max_blocks;
+    uint32_t key[HIP_MT_U];
+    hip_mt_load(m, sc, 0, key);
+    const int32_t* qs = scratch + (int64_t) blockIdx.y * HIP_MT_Q_INTS;
+    const uint32_t thr = (uint32_t) qs[HIP_MT_STATE + 8];
+    const int eq_budget = (int) (m.width - qs[HIP_MT_STATE + 9]);
+    int cg = 0, ce = 0;
+    if (t < (int) blockIdx.x * HIP_MT_W) {
+        cg = qs[HIP_MT_CNT + 2 * t];
+        ce = qs[HIP_MT_CNT + 2 * t + 1];
+    }
+    cg += qsa_dpp_xor_i32<16>(cg); cg += qsa_dpp_xor_i32<8>(cg); cg += qsa_dpp_xor_i32<4>(cg);
+    cg += qsa_dpp_xor_i32<2>(cg);  cg += qsa_dpp_xor_i32<1>(cg);
+    ce += qsa_dpp_xor_i32<16>(ce); ce += qsa_dpp_xor_i32<8>(ce); ce += qsa_dpp_xor_i32<4>(ce);
+    ce += qsa_dpp_xor_i32<2>(ce);  ce += qsa_dpp_xor_i32<1>(ce);
+    if (lane == 0) { s_gt[warp] = cg; s_eq[warp] = ce; }
+    __syncthreads();
+    int gt_before = 0, eq_before = 0;
+    for (int w = 0; w < HIP_MT_W; ++w) { gt_before += s_gt[w]; eq_before += s_eq[w]; }
+    for (int w = 0; w < warp; ++w) {
+        const int i = (int) blockIdx.x * HIP_MT_W + w;
+        gt_before += qs[HIP_MT_CNT + 2 * i];
+        eq_before += qs[HIP_MT_CNT + 2 * i + 1];
+    }
+    int run_sel = gt_before + (eq_before < eq_budget ? eq_before : eq_budget), run_eq = eq_before;
+#pragma unroll 1
+    for (int j0 = 0; j0 < m.rpw; j0 += HIP_MT_U) {
+        if (j0 > 0) hip_mt_load(m, sc, j0, key);
+#pragma unroll
+        for (int u = 0; u < HIP_MT_U; ++u) {
+            if (j0 + u >= m.rpw) break;
+            const int64_t b = m.row0 + 32 * (j0 + u) + lane;
+            const int w = b < m.hi ? (b == m.n_bid ? m.wtail : R) : 0;
+            const uint32_t k = key[u];
+            const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+            if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+            int pe = my_eq;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, pe, o);
+                if (lane >= o) pe += y;
+            }
+            const int left = eq_budget - (run_eq + pe - my_eq);
+            const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+            const int my_sel = my_gt + take;
+            int ps = my_sel;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, ps, o);
+                if (lane >= o) ps += y;
+            }
+            int32_t* dst = out + run_sel + ps - my_sel;
+            for (int cc = 0; cc < my_sel; ++cc) dst[cc] = (int32_t) (b * R + cc);
+            run_eq += __shfl_sync(0xffffffffu, pe, 31);
+            run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        }
+    }
+}
+
+bool hip_qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                              int32_t* ids, void* stream, int32_t* scratch) {
+    static const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
+    int64_t n = n_env > 0 ? n_env : (max_blocks + 2047) / 2048;
+    n = n < 1 ? 1 : n > HIP_MT_NMAX ? HIP_MT_NMAX : n;
+    const dim3 grid((unsigned) n, (unsigned) nq);
+    const cudaStream_t st = (cudaStream_t) stream;
+    hip_block_topk_multi_hist_kernel<0><<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
+    hip_block_topk_multi_hist_kernel<1><<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
+    hip_block_topk_multi_hist_kernel<2><<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
+    hip_block_topk_multi_hist_kernel<3><<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
+    hip_block_topk_multi_count_kernel<<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
+    hip_block_topk_multi_emit_kernel<<<grid, HIP_MT_T, 0, st>>>(scores, steps, max_blocks, cap, ids, scratch);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk multi (hip): %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 #endif
 
 bool qsa_topk_2launch_on() {
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_TOPK_2LAUNCH");
+        if (v == nullptr || v[0] == '\0') return true;
+        return std::atoi(v) != 0;
+    }();
+    return on;
+#endif
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_QSA_TOPK_2LAUNCH");
@@ -5725,9 +6902,46 @@ bool qsa_select_decode_2launch(const float* pooled, const float* dead, const flo
                                int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores_scratch,
                                int32_t* ids, void* stream, bool pooled_fp16) {
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     (void) pooled; (void) dead; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) cap; (void) s;
     (void) scores_scratch; (void) ids; (void) stream; (void) pooled_fp16;
     return false;
+#else
+    if (nq <= 0) return true;
+    if (nq > HIP_L02_MAXQ || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        qsa_selection_width(kTopkMaxCells, s) > HIP_RPART_KMAX * R || cap < qsa_selection_width(kTopkMaxCells, s) ||
+        scores_scratch == nullptr || ids == nullptr || max_blocks <= 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    int32_t* d_hist = hip_l02_hist_workspace(st);
+    if (d_hist == nullptr) return false;
+    const unsigned gx = (unsigned) hip_l02_cu_grid_x(nq <= 2 ? 4 : 2);
+    auto launch_s1 = [&](auto fp16_tag) {
+        constexpr bool F = decltype(fp16_tag)::value;
+        if (nq == 1)
+            hip_qsa_decode_score_hist_rows_kernel<1, F><<<dim3(gx), dim3(SCORE_WARPS * 32), 0, st>>>(
+                pooled, dead, q_idx, steps, max_blocks, scores_scratch, d_hist);
+        else if (nq == 2)
+            hip_qsa_decode_score_hist_rows_kernel<2, F><<<dim3(gx), dim3(SCORE_WARPS * 32), 0, st>>>(
+                pooled, dead, q_idx, steps, max_blocks, scores_scratch, d_hist);
+        else if (nq == 3)
+            hip_qsa_decode_score_hist_rows_kernel<3, F><<<dim3(gx), dim3(SCORE_WARPS * 32), 0, st>>>(
+                pooled, dead, q_idx, steps, max_blocks, scores_scratch, d_hist);
+        else if (nq == 4)
+            hip_qsa_decode_score_hist_rows_kernel<4, F><<<dim3(gx), dim3(SCORE_WARPS * 32), 0, st>>>(
+                pooled, dead, q_idx, steps, max_blocks, scores_scratch, d_hist);
+        else
+            hip_qsa_decode_score_hist_multi_kernel<F><<<dim3(gx, (unsigned) nq), dim3(SCORE_WARPS * 32), 0, st>>>(
+                pooled, dead, q_idx, steps, max_blocks, scores_scratch, d_hist);
+    };
+    if (pooled_fp16) launch_s1(std::true_type{});
+    else launch_s1(std::false_type{});
+    hip_qsa_decode_l2_resolve_emit_kernel<<<dim3((unsigned) nq), dim3(1024), 0, st>>>(
+        scores_scratch, steps, d_hist, max_blocks, cap, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_select_decode_2launch (hip): %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#endif
 #else
     if (nq <= 0) return true;
     if (nq > L02_MAXQ || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
@@ -5883,6 +7097,15 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }();
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
+#elif !defined(STRATA_HIP_GFX906)
+    // Pillar A07: Multi-CU 2-launch streaming histogram + L2-survivor exact top-k for HIP wave32 decode windows
+    // (0-ULP bit-identical with block_topk_kernel, uses all 28-96 CUs instead of 1 CU; active_blocks <= 0 is decode only).
+    if (!old && active_blocks <= 0 && nq <= HIP_L02_MAXQ && qsa_topk_2launch_on() &&
+        hip_qsa_block_topk_2launch_impl(scores, steps, nq, max_blocks, cap, s, ids, (cudaStream_t) stream)) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (hip 2launch): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
 #endif
 #if !defined(__HIPCC__)
     // Multi-CTA split radix top-k for decode windows on Turing / Ampere / Ada (where sm_90+ cluster top-k is
@@ -6125,6 +7348,8 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return (nq < HIP_MT_MAXQ ? nq : HIP_MT_MAXQ) * (int64_t) HIP_MT_Q_INTS;
 #else
     (void) nq;
     return 0;
@@ -6141,6 +7366,17 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
         const int mode = topk_multi_mode();
         if ((mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER)) &&
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
+            return;
+    }
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    static const int mt_env = [] {
+        const char* v = std::getenv("STRATA_TOPK_MULTI");
+        return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
+    }();
+    if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= HIP_MT_MAXQ && s.idx_block == R &&
+        cap >= qsa_selection_width(kTopkMaxCells, s) && (mt_env == 1 || (mt_env < 0 && !qsa_topk_2launch_on()))) {
+        if (hip_qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }
 #else
