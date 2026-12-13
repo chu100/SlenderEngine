@@ -1867,11 +1867,12 @@ struct Prefill::Impl {
         bool ok = false;
         if (!force_pageable()) {
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-            // On ROCm/HIP, allocate WB-cached page-aligned RAM and register it for async SDMA DMA so
-            // 72-byte strided PLE gathers hit CPU caches instead of thrashing uncached/WC host mappings.
+            // On ROCm/HIP, allocate WB-cached page-aligned RAM, pre-fault pages, and register for async SDMA DMA
+            // so 72-byte strided PLE gathers hit CPU caches without first-touch page-fault/pinning stalls.
             const size_t aligned_bytes = (need_bytes + 4095u) & ~size_t(4095u);
             void* p = nullptr;
             if (posix_memalign(&p, 4096, aligned_bytes) == 0 && p != nullptr) {
+                std::memset(p, 0, aligned_bytes);
                 if (cudaHostRegister(p, aligned_bytes, cudaHostRegisterDefault) == cudaSuccess) {
                     ple_emb_host[b] = static_cast<float*>(p);
                     ple_emb_host_registered[b] = true;
@@ -1941,6 +1942,7 @@ struct Prefill::Impl {
             const size_t aligned_bytes = (need_bytes + 4095u) & ~size_t(4095u);
             void* p_hip = nullptr;
             if (posix_memalign(&p_hip, 4096, aligned_bytes) == 0 && p_hip != nullptr) {
+                std::memset(p_hip, 0, aligned_bytes);
                 if (cudaHostRegister(p_hip, aligned_bytes, cudaHostRegisterDefault) == cudaSuccess) {
                     ple_super_host[b] = static_cast<uint8_t*>(p_hip);
                     ple_super_host_registered[b] = true;
@@ -3408,7 +3410,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             (void) cudaGetLastError();
         }
     }
-    const size_t init_ple_T = ss.ple.ready() ? (std::min<size_t>)((size_t) T, 4096u) : 0u;
+    const size_t init_ple_T = ss.ple.ready()
+                                  ? (ple_can_compact ? (size_t) T : (std::min<size_t>)((size_t) T, 4096u))
+                                  : 0u;
     const size_t init_ple_bytes = init_ple_T > 0 ? m.ple_host_need_bytes(init_ple_T, N, ss.ple.table) : 0u;
     for (int b = 0; b < 2; ++b) {
         if (init_ple_bytes > 0 && m.ple_emb_host_bytes[b] < init_ple_bytes) {
@@ -3419,6 +3423,23 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_super_done[b] && cudaEventCreateWithFlags(&m.ple_super_done[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
+    }
+    // A10: Pre-allocate and pre-register ple_super_host[0] at init for compact PLE so first 4K-16K prompts
+    // never stall on lazy hipHostRegister/page-faults inside run_impl or lm_run.
+    if (ple_can_compact && m.ple_has_raw_dev() && ss.ple.ready() && !force_pageable()) {
+        const size_t ple_stride = (size_t) strata::kernels::PLE_N_HEADS * ple_rb;
+        const size_t pre_super_T = (std::max<size_t>)((size_t) T, 16384u);
+        const size_t pre_super_bytes = pre_super_T * ple_stride;
+        uint64_t pre_cap = 64ull << 20;
+        if (const auto avail_host = strata::core::available_host_bytes(); avail_host && *avail_host > 0) {
+            pre_cap = (std::min<uint64_t>)(pre_cap, *avail_host / 16ull);
+        } else if (const uint64_t total_ram = strata::platform::total_physical_memory(); total_ram > 0) {
+            pre_cap = (std::min<uint64_t>)(pre_cap, total_ram / 16ull);
+        }
+        if (pre_super_bytes > 0 && (uint64_t) pre_super_bytes <= pre_cap &&
+            m.ple_super_host_bytes[0] < pre_super_bytes) {
+            (void) m.ensure_ple_super_host_bytes(0, pre_super_bytes);
+        }
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
     // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
@@ -3516,6 +3537,34 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }
+#if defined(STRATA_USE_HIP)
+    // A10: Pre-allocate NativeDense::hc_bf16_view scratch slots (0 and 1, cls=0) and warm fused_gr_dequant_q8_0
+    // during Prefill::init so Layer 0 of the first prompt never pays a lazy hipMalloc driver stall (+704 ms on RDNA2).
+    {
+        const core::WeightRef* max_hc_q8 = nullptr;
+        static constexpr const char* kHcNames[4] = {
+            "hc_attn_down.weight", "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight"
+        };
+        for (int64_t l_i = 0; l_i < g.n_layers; ++l_i) {
+            const core::LayerView lv(wt, l_i);
+            for (const char* nm : kHcNames) {
+                const core::WeightRef* wr = lv.get(nm);
+                if (wr != nullptr && wr->data == nullptr && wr->hc_q8 != nullptr && wr->elements > 0) {
+                    if (max_hc_q8 == nullptr || wr->elements > max_hc_q8->elements) max_hc_q8 = wr;
+                }
+            }
+        }
+        if (max_hc_q8 != nullptr) {
+            const core::OnDevice on_hc_warm(m.device);
+            (void) core::NativeDense::hc_bf16_view(*max_hc_q8, m.cs, 0, 0);
+            core::NativeDense::hc_bf16_release(m.cs, 0, 0);
+            (void) core::NativeDense::hc_bf16_view(*max_hc_q8, m.cs, 1, 0);
+            core::NativeDense::hc_bf16_release(m.cs, 1, 0);
+            (void) cudaStreamSynchronize(m.cs);
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     return true;
 }
 
@@ -10348,9 +10397,19 @@ int64_t lm_margin_bytes(bool by_default) {
 #if defined(_WIN32)
     (void) by_default;
     if (explicit_v >= 0) return explicit_v;
+#if defined(STRATA_USE_HIP)
+    return strata::core::dxgi_budget_active() ? ((int64_t) 128 << 20) : ((int64_t) 192 << 20);
+#else
     return strata::core::dxgi_budget_active() ? ((int64_t) 128 << 20) : ((int64_t) 320 << 20);
+#endif
+#else
+#if defined(STRATA_USE_HIP)
+    // A10: NativeDense::hc_bf16_view (2x8 = 16 MiB) is pre-allocated in Prefill::init on HIP, so 112 MiB preserves
+    // the exact same post-init headroom as 128 MiB before pre-warming (avoiding unnecessary Pool-3 spill on 8 GB 50K).
+    return explicit_v >= 0 ? explicit_v : ((int64_t) (by_default ? 112 : 96) << 20);
 #else
     return explicit_v >= 0 ? explicit_v : ((int64_t) (by_default ? 128 : 96) << 20);
+#endif
 #endif
 }
 // F01: Default super-chunk targets: up to 262,144 when R fits in VRAM (r_dev=true + Elastic Pool 3) so 32K/50K/150K+
@@ -10437,6 +10496,45 @@ void Prefill::lm_release() {
                 tmp_pinned = false;
             }
         };
+        constexpr size_t kFileBatch = 16;
+        int32_t f_l[kFileBatch], f_e[kFileBatch];
+        uint8_t* f_dst_dev[kFileBatch];
+        size_t f_sz[kFileBatch];
+        size_t fn = 0;
+        size_t f_total = 0;
+        auto flush_file = [&]() {
+            if (fn == 0) return;
+            if (tmp_cap < f_total) {
+                free_tmp();
+                if (cudaHostAlloc((void**) &tmp_host, f_total, cudaHostAllocDefault) == cudaSuccess) {
+                    tmp_pinned = true;
+                    tmp_cap = f_total;
+                } else {
+                    (void) cudaGetLastError();
+                    tmp_host = static_cast<uint8_t*>(std::malloc(f_total));
+                    tmp_pinned = false;
+                    tmp_cap = tmp_host ? f_total : 0;
+                }
+            }
+            if (tmp_host != nullptr) {
+                uint8_t* f_host[kFileBatch];
+                const void* h2d_src[kFileBatch];
+                void* h2d_dst[kFileBatch];
+                size_t off = 0;
+                for (size_t i = 0; i < fn; ++i) {
+                    f_host[i] = tmp_host + off;
+                    h2d_src[i] = f_host[i];
+                    h2d_dst[i] = f_dst_dev[i];
+                    off += f_sz[i];
+                }
+                if (m.src->copy_blobs(f_l, f_e, f_host, fn)) {
+                    (void) core::copy_blobs(h2d_dst, h2d_src, f_sz, fn, rstream, tmp_pinned ? batch_mode : 0);
+                    if (rstream) (void) cudaStreamSynchronize(rstream);
+                }
+            }
+            fn = 0;
+            f_total = 0;
+        };
         for (const auto& ev : m.lm.p3_evicted) {
             uint8_t* dst = const_cast<uint8_t*>(m.cache->device_slot(ev.slot));
             const size_t nb = (size_t) lay.blob_bytes(ev.layer, ev.expert);
@@ -10445,42 +10543,30 @@ void Prefill::lm_release() {
                                     ? m.src->blob_stable(ev.layer, ev.expert)
                                     : nullptr;
             if (sb != nullptr && m.src->pinned(ev.layer, ev.expert)) {
+                flush_file();
                 b_dst[bn] = dst;
                 b_src[bn] = sb;
                 b_sz[bn] = nb;
                 if (++bn == kRefillChunk) flush_pinned();
+            } else if (sb != nullptr) {
+                flush_pinned();
+                flush_file();
+                void* d1 = dst; const void* s1 = sb; size_t sz1 = nb;
+                (void) core::copy_blobs(&d1, &s1, &sz1, 1, rstream, 0);
+                if (rstream) (void) cudaStreamSynchronize(rstream);
             } else {
                 flush_pinned();
-                if (sb != nullptr) {
-                    void* d1 = dst; const void* s1 = sb; size_t sz1 = nb;
-                    (void) core::copy_blobs(&d1, &s1, &sz1, 1, rstream, 0);
-                    if (rstream) (void) cudaStreamSynchronize(rstream);
-                } else {
-                    if (tmp_cap < nb) {
-                        free_tmp();
-                        if (cudaHostAlloc((void**) &tmp_host, nb, cudaHostAllocDefault) == cudaSuccess) {
-                            tmp_pinned = true;
-                            tmp_cap = nb;
-                        } else {
-                            (void) cudaGetLastError();
-                            tmp_host = static_cast<uint8_t*>(std::malloc(nb));
-                            tmp_pinned = false;
-                            tmp_cap = tmp_host ? nb : 0;
-                        }
-                    }
-                    if (tmp_host != nullptr) {
-                        int32_t ll = ev.layer, ee = ev.expert;
-                        uint8_t* td = tmp_host;
-                        if (m.src->copy_blobs(&ll, &ee, &td, 1)) {
-                            void* d1 = dst; const void* s1 = tmp_host; size_t sz1 = nb;
-                            (void) core::copy_blobs(&d1, &s1, &sz1, 1, rstream, 0);
-                            if (rstream) (void) cudaStreamSynchronize(rstream);
-                        }
-                    }
-                }
+                if (fn > 0 && (fn == kFileBatch || f_total + nb > (32u << 20))) flush_file();
+                f_l[fn] = ev.layer;
+                f_e[fn] = ev.expert;
+                f_dst_dev[fn] = dst;
+                f_sz[fn] = nb;
+                f_total += nb;
+                if (++fn == kFileBatch) flush_file();
             }
         }
         flush_pinned();
+        flush_file();
         if (rstream) (void) cudaStreamSynchronize(rstream);
         free_tmp();
         (void) cudaGetLastError();
@@ -10704,7 +10790,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
         const char* v = std::getenv("STRATA_LM_CPU_ROWS");
         return v == nullptr || v[0] == '\0' || std::atoi(v) <= 0;
     }();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool want_gpu_route = lm_gpu_route_env() && !on_routes && lm_cpu_rows_off &&
                                 NE > 0 && NE <= 1024 &&
                                 (N == 2048 || N == 2560) &&
@@ -10712,6 +10798,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
 #else
     const bool want_gpu_route = false;
 #endif
+    const bool all_lm_fp16 = any_fp16 && n_mmq == 0 && !any_fused && !any_wmma && !any_exl3_fused;
     const auto fused_bufs_ok_for = [&](int64_t tsub_c) -> bool {
         const int64_t G_c = tsub_c * K;
         const size_t gu_b = (tsub_c < m.T)
@@ -10729,7 +10816,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
                h_b >= fused_nat_act_bytes(G_c, FF);
     };
     const auto can_omit_mixed = [&](int64_t tsub_c) -> bool {
-        if (!lm_omit_mixed_env || !lm_cpu_rows_off || !all_lm_fused) return false;
+        if (!lm_omit_mixed_env || !lm_cpu_rows_off) return false;
+        // FP16 expert path (e.g. EXL3 on HIP) reads only lb.mixed_h, never lb.mixed (saves 8 KiB/tok = 390-586 MiB).
+        if (all_lm_fp16) return true;
+        if (!all_lm_fused) return false;
         if (all_lm_iq) return !need_mixed_h && fused_bufs_ok_for(tsub_c) && fused_bufs_ok_for(m.T);
         if (all_lm_exl3) return fused_bufs_ok_for(tsub_c) && fused_bufs_ok_for(m.T);
         return false;
@@ -10780,8 +10870,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
     int32_t p3_borrow_first = 0;
     int32_t p3_min_slot = 0;
     uint64_t p3_max_bytes = 0;
+#if defined(STRATA_USE_HIP)
+    const int64_t p3_min_cache_slots = (n >= 12288) ? 0 : 128;
+#else
+    const int64_t p3_min_cache_slots = 128;
+#endif
     if (pool3_env_on && !split && m.cache != nullptr && m.cache->valid() && !m.cache->sealed() &&
-        m.src != nullptr && m.host_res != nullptr && m.cache->slots() > 128) {
+        m.src != nullptr && m.host_res != nullptr && m.cache->slots() > p3_min_cache_slots) {
         p3_borrow_first = (int32_t) m.cache->slots();
         if (m.borrow_base != nullptr) {
             const uint8_t* cbase = m.cache->device_slot(0);
@@ -10808,7 +10903,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
         }
         p3_borrow_first = (std::min)(p3_borrow_first, max_res_slot + 1);
         if (p3_borrow_first > (int32_t) m.cache->slots()) p3_borrow_first = (int32_t) m.cache->slots();
-        p3_min_slot = (std::min<int32_t>)(128, p3_borrow_first);
+        // A10: On HIP long prefills (n >= 12K), allow borrowing up to 100% of xcache [0, p3_borrow_first)
+        // when needed (p3_first still steps down from p3_borrow_first by only exact pool3_bytes required),
+        // enabling 1 super-chunk up to 65K and 2 super-chunks at 150K on 8 GB RX 6600 / RX 6600M.
+        p3_min_slot = (std::min<int32_t>)((int32_t) p3_min_cache_slots, p3_borrow_first);
         if (p3_borrow_first > p3_min_slot) {
             p3_max_bytes = m.cache->slot_offset(p3_borrow_first) - m.cache->slot_offset(p3_min_slot);
         }
@@ -12400,7 +12498,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         auto lm_scatter_group = [&](const Grp& gp) {
             pt.mark(kPfCombine, cs);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (gpu_route) {
                 moe_scatter_add_direct(m.Dm, d_slot_sorted, d_w_sorted, Sn, (int32_t) K,
                                        gp.r0, gp.r0 + gp.nr, lb.acc, cs);
@@ -14484,7 +14582,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
                         route_dump_tap(l, p0, T, N, m.g->n_expert, K, m.mixed, m.logits, lb.ids + t0 * K, lb.w + t0 * K, cs);   // test build only
                         if (c == nc - 1) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                             if (gpu_route) {
                                 const int64_t rows_all = Sn * K;
                                 const LmGpuTabPtrs gt = lm_gpu_tab_ptrs(rows_all);
