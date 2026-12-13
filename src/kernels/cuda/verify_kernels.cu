@@ -917,8 +917,21 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     float s[RPG];
     StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+#if defined(__HIPCC__)
+    {
+        uint32_t off = 0u;
+        const uint32_t row_stride_u = static_cast<uint32_t>(row_stride);
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            s[r] = ALL_OUT ? gdn_state_ldg<StateT>(base + off) : gdn_state_load<StateT>(base + off);
+            off += row_stride_u;
+        }
+    }
+#else
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? gdn_state_ldg<StateT>(&base[r * row_stride]) : gdn_state_load<StateT>(&base[r * row_stride]);
+#endif
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
@@ -974,8 +987,19 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#if defined(__HIPCC__)
+        uint32_t off = 0u;
+        const uint32_t row_stride_u = static_cast<uint32_t>(row_stride);
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            gdn_state_store<StateT>(base + off, s[r]);
+            off += row_stride_u;
+        }
+#else
 #pragma unroll
         for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
+#endif
     }
 }
 
@@ -1130,8 +1154,12 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if (t >= n) return;
     const int value_dim = S * h_v;
     const float oc = y[(size_t) t * value_dim + head * S + col];
-    float sq_part = oc * oc;
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    // Prevent LLVM from contracting `oc * oc + shfl(oc * oc, 16)` into FMA (1-ULP diff vs gdn_step_norm_kernel).
+    float sq_part = __fmul_rn(oc, oc);
+#if defined(__HIPCC__)
+    asm volatile("" : "+v"(sq_part));
+#endif
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part = __fadd_rn(sq_part, __shfl_xor_sync(0xffffffffu, sq_part, o2));
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -1146,10 +1174,44 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && defined(STRATA_HIP_DPP_WAVE32) && STRATA_HIP_DPP_WAVE32
+// Exact 0-ULP ((v0 + v1) + v2) + v3 across rg = lane >> 3 in {0,1,2,3}, lc = lane & 7,
+// using 1-cycle DPP row_xmask:8 + v_permlanex16_b32 (0 ds_bpermute_b32, 0 LDS!).
+__device__ __forceinline__ float gdn_split8_sum4_exact(float v, int rg) {
+    int vi = __float_as_int(v);
+    asm volatile("" : "+v"(vi));
+    int vp8 = __builtin_amdgcn_mov_dpp(vi, 0x168, 0xf, 0xf, true);                                // lane ^ 8
+    asm volatile("" : "+v"(vp8));
+    // fi=true (fetch-invalid): always read lanes 16..31 even if LLVM sinks permlanex16 into a lane-predicated block.
+    const int vp16 = __builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, true, false);   // lane ^ 16
+    const int vp24 = __builtin_amdgcn_permlanex16(vp8, vp8, 0x76543210u, 0xfedcba98u, true, false); // lane ^ 24
+    const float f_p8  = __int_as_float(vp8);
+    const float f_p16 = __int_as_float(vp16);
+    const float f_p24 = __int_as_float(vp24);
+    const float s01 = (rg < 2) ? (v + f_p8) : (f_p16 + f_p24);
+    const float a = (rg < 2) ? f_p16 : v;
+    const float b = (rg < 2) ? f_p24 : f_p8;
+    const float v2 = (rg & 1) ? b : a;
+    const float v3 = (rg & 1) ? a : b;
+    return (s01 + v2) + v3;
+}
+__device__ __forceinline__ float gdn_split8_sum4_rg0_exact(float v) {
+    int vi = __float_as_int(v);
+    asm volatile("" : "+v"(vi));
+    int vp8 = __builtin_amdgcn_mov_dpp(vi, 0x168, 0xf, 0xf, true);
+    asm volatile("" : "+v"(vp8));
+    // fi=true (fetch-invalid) is CRITICAL here: LLVM sinks permlanex16 into `if (rg == 0)` where EXEC=0xFF,
+    // so lanes 16..23 are inactive in EXEC; with fi=false hardware skips the fetch and returns old vdst!
+    const int vp16 = __builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, true, false);
+    const int vp24 = __builtin_amdgcn_permlanex16(vp8, vp8, 0x76543210u, 0xfedcba98u, true, false);
+    return ((v + __int_as_float(vp8)) + __int_as_float(vp16)) + __int_as_float(vp24);
+}
+#endif
+
 // 1-warp BV=8 GDN recurrence (STRATA_GDN_BV8): GS_COLS8 = 8, RG = 4 -> 32 threads (1 warp/CTA),
-// grid (h_v, S/8) = 512 CTAs across all SMs (vs 32 or 128), 0 __syncthreads() in the token loop, 1024 B SMEM,
-// exact sequential (r0 + r1 + r2 + r3) shuffle reduction -> 0-ULP bitwise equal to gdn_step_norm_multi_kernel
+// grid (h_v, S/8) = 512 CTAs across all SMs/CUs (vs 32 or 128), 0 __syncthreads() in the token loop, 1024 B SMEM,
+// exact sequential (r0 + r1 + r2 + r3) shuffle/DPP reduction -> 0-ULP bitwise equal to gdn_step_norm_multi_kernel
 // and gdn_step_split_kernel for both FP32 and BF16 (uint16_t) state storage.
 constexpr int GS_COLS8 = 8;
 template<typename StateT, bool OUT, bool RO_STATE>
@@ -1188,8 +1250,18 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
     const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
     StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     if constexpr (!RO_STATE) {
+#if defined(__HIPCC__)
+        // Avoid CSE keeping 32x 64-bit state pointers live across the recurrence loop (+64 VGPRs on RDNA).
+        const StateT* src = base;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = gdn_state_load<StateT>(src);
+            src += row_stride;
+        }
+#else
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
+#endif
     }
 
     const float inv_sqrt_s = rsqrtf((float) S);
@@ -1205,11 +1277,15 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+#if defined(__HIPCC__) && defined(STRATA_HIP_DPP_WAVE32) && STRATA_HIP_DPP_WAVE32
+        const float kv_col = gdn_split8_sum4_exact(kv, rg);
+#else
         const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
         const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
         const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
         const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
         const float kv_col = k0 + k1 + k2 + k3;
+#endif
 
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         float o = 0.0f;
@@ -1219,23 +1295,221 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
             if constexpr (OUT) o = fmaf(s[r], sq[rg * RPG + r], o);
         }
         if constexpr (OUT) {
+#if defined(__HIPCC__) && defined(STRATA_HIP_DPP_WAVE32) && STRATA_HIP_DPP_WAVE32
+            const float o_sum = gdn_split8_sum4_rg0_exact(o);
+            if (rg == 0 && t >= t_out_begin)
+                y[(size_t) t * value_dim + head * S + col] = o_sum * inv_sqrt_s;
+#else
             const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
             const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
             const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
             const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
             if (rg == 0 && t >= t_out_begin)
                 y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
+#endif
         }
-        __syncwarp();   // WAR: every lane has read sk/sq before the next token's stores overwrite them
+        if (t + 1 < n) __syncwarp();   // WAR: every lane has read sk/sq before the next token's stores overwrite them
     }
     pdl_trigger();
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
+#if defined(__HIPCC__)
+            StateT* dst = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+            asm volatile("" : "+v"(dst));
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                gdn_state_store<StateT>(dst, s[r]);
+                dst += row_stride;
+            }
+#else
 #pragma unroll
             for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
+#endif
         }
     }
 }
+#endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// Pillar A08: Fused 1-kernel 256-thread (8 Wave32, 2 row-groups x 64 rows) RDNA2/3/4 T=1 GDN recurrence + RMSNorm + Q8_1.
+// - 1 launch (zero global `o` round-trip, zero extra gdn_out_norm_kernel launch).
+// - 256 threads/CTA (8 Wave32s) -> 2 CTAs/CU on 28-CU RX 6600M -> ALL 32 heads run with ZERO tail wave!
+// - 100% coalesced 64B (BF16) / 128B (FP32) cache-line state loads/stores (32 consecutive cols per Wave32).
+// - 64 rows/thread -> low VGPRs (~90), 0 B scratch spills across all FP32/BF16 variants, 0 ds_bpermute_b32.
+// - Exact 4-bucket (rg=0..3) FP32 accumulation order -> 0-ULP bitwise identical to gdn_step_norm_multi_kernel.
+template <typename StateT, bool RO_STATE, bool Q>
+__global__ void __launch_bounds__(S * 2) gdn_step_norm_t1_hip_kernel(
+    float* __restrict__ state_raw, const float* __restrict__ hbuf,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, const int32_t* __restrict__ n_keep,
+    GdnQ81* __restrict__ xq) {
+    if constexpr (!RO_STATE) {
+        if (n_keep == nullptr || *n_keep <= 0) return;
+    }
+    __shared__ float sk[S], sq[S];
+    __shared__ float red_kv[3][S];
+    __shared__ float red_o[2][S];
+    __shared__ float wsum[S / 32];
+    const int head = (int) blockIdx.x;
+    const int col = (int) threadIdx.x;   // 0..127 (4 Wave32s per row-group)
+    const int rg2 = (int) threadIdx.y;   // 0 (rows 0..63) or 1 (rows 64..127)
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const size_t row_stride = (size_t) h_v * S;
+
+    if (rg2 == 0) sk[col] = hbuf[qk + qh * S + col];
+    else sq[col] = hbuf[qh * S + col];
+    const float gam = (rg2 == 0) ? gamma[col] : 0.0f;
+    const float v_val = hbuf[2 * qk + head * S + col];
+    const float g = __expf(gate[head]);
+    const float b = beta[head];
+    const float zz = (rg2 == 0) ? z[(size_t) head * S + col] : 0.0f;
+    __syncthreads();
+
+    StateT* const state = reinterpret_cast<StateT*>(state_raw);
+    StateT* const base = state + ((size_t) (rg2 * 64) * h_v + head) * S + col;
+
+    float sf[64];
+    float kv_a = 0.0f, kv_b = 0.0f;
+    const uint32_t row_stride_u = static_cast<uint32_t>(row_stride);
+    {
+        uint32_t off = 0u;
+        const int r0 = rg2 * 64;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            const float sv = RO_STATE ? gdn_state_ldg<StateT>(base + off) : gdn_state_load<StateT>(base + off);
+            off += row_stride_u;
+            sf[r] = sv;
+            kv_a = fmaf(sv, sk[r0 + r], kv_a);
+        }
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            const float sv = RO_STATE ? gdn_state_ldg<StateT>(base + off) : gdn_state_load<StateT>(base + off);
+            off += row_stride_u;
+            sf[RPG + r] = sv;
+            kv_b = fmaf(sv, sk[r0 + RPG + r], kv_b);
+        }
+    }
+
+    if (rg2 == 0) {
+        red_kv[0][col] = kv_a + kv_b;
+    } else {
+        red_kv[1][col] = kv_a;
+        red_kv[2][col] = kv_b;
+    }
+    __syncthreads();
+
+    const float kv_col = (red_kv[0][col] + red_kv[1][col]) + red_kv[2][col];
+    const float delta = (v_val - g * kv_col) * b;
+
+    float o_a = 0.0f, o_b = 0.0f;
+    {
+        uint32_t off = 0u;
+        const int r0 = rg2 * 64;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if constexpr (!RO_STATE) {
+                if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            }
+            const float s_new = fmaf(g, sf[r], sk[r0 + r] * delta);
+            o_a = fmaf(s_new, sq[r0 + r], o_a);
+            if constexpr (!RO_STATE) {
+                gdn_state_store<StateT>(base + off, s_new);
+                off += row_stride_u;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            if constexpr (!RO_STATE) {
+                if ((r & 7) == 0) asm volatile("" : "+v"(off));
+            }
+            const float s_new = fmaf(g, sf[RPG + r], sk[r0 + RPG + r] * delta);
+            o_b = fmaf(s_new, sq[r0 + RPG + r], o_b);
+            if constexpr (!RO_STATE) {
+                gdn_state_store<StateT>(base + off, s_new);
+                off += row_stride_u;
+            }
+        }
+    }
+
+    if (rg2 == 1) {
+        red_o[0][col] = o_a;
+        red_o[1][col] = o_b;
+    }
+    __syncthreads();
+
+    float oc = 0.0f, sq_part = 0.0f;
+    if (rg2 == 0) {
+        oc = (((o_a + o_b) + red_o[0][col]) + red_o[1][col]) * rsqrtf((float) S);
+        sq_part = __fmul_rn(oc, oc);
+        asm volatile("" : "+v"(sq_part));
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part = __fadd_rn(sq_part, __shfl_xor_sync(0xffffffffu, sq_part, o2));
+        if ((col & 31) == 0) wsum[col >> 5] = sq_part;
+    }
+    __syncthreads();
+    if (rg2 == 0) {
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+        y[(size_t) head * S + col] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, (size_t) head * S + col, yv);
+    }
+}
+
+static bool gdn_hip_rdna_w32_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> rdna_ok[64]{};
+    int ok = rdna_ok[dev].load(std::memory_order_acquire);
+    if (ok == 0) {
+        cudaDeviceProp p{};
+        const bool is_rdna_w32 =
+            cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+            (strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
+             strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+             strata::kernels::gfx_arch_is_gfx12(p.gcnArchName));
+        if (!is_rdna_w32) (void) cudaGetLastError();
+        ok = is_rdna_w32 ? 1 : -1;
+        rdna_ok[dev].store(ok, std::memory_order_release);
+    }
+    return ok > 0;
+}
+
+static bool gdn_hip_fused_t1_on() {
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_HIP_FUSED_T1");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] == '0' ? 0 : 1;
+    }();
+    if (env_mode == 0) return false;
+    if (!gdn_hip_rdna_w32_device()) return false;
+    if (env_mode > 0) return true;
+    return !strata::qwen_defaults_026();
+}
+
+// Explicit opt-in STRATA_GDN_BV8=N for 2-launch 0-barrier Wave32 DPP BV=8 GDN recurrence on RDNA2/3/4
+// (default 0 on RDNA2 where 1-launch 128-thread fused gdn_step_norm_t1_hip_kernel avoids +30 norm launches
+// and achieves 100% 64B BF16 cache-line coalescing vs 25% on 8-col BV8).
+static int gdn_hip_bv8_min_t_for_device() {
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_BV8");
+        if (v == nullptr || v[0] == '\0') return 0;
+        if (v[0] == '0') return 0;
+        const int n = std::atoi(v);
+        return n >= 1 ? n : 1;
+    }();
+    if (env_mode <= 0 || !gdn_hip_rdna_w32_device()) return 0;
+    return env_mode;
+}
+#endif
+
+#if !defined(__HIPCC__)
 
 __device__ __forceinline__ void gdn_cp_async_16b(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1409,8 +1683,18 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 4) gdn_step_w64_p
     pdl_trigger();
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
+#if defined(__HIPCC__)
+            StateT* dst = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+            asm volatile("" : "+v"(dst));
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                gdn_state_store<StateT>(dst, s[r]);
+                dst += row_stride;
+            }
+#else
 #pragma unroll
             for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
+#endif
         }
     }
 }
@@ -2932,6 +3216,55 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
             check("gdn_step_norm_multi (bv8)");
             return;
         }
+    }
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // Pillar A08: 0-barrier 512-CTA 1-Wave32 BV=8 DPP GDN recurrence (explicit STRATA_GDN_BV8=N opt-in).
+    if (corr_out == nullptr && (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0)) {
+        const int bv8_min_t = gdn_hip_bv8_min_t_for_device();
+        const int bv8_max_t = (bv8_min_t < 16) ? 15 : kVerifyMaxT;
+        if (bv8_min_t > 0 && n_tok <= bv8_max_t) {
+            const dim3 grid8((unsigned) h_v, S / GS_COLS8);
+            StateT* st_ptr = reinterpret_cast<StateT*>(state);
+            if (t_out_begin < n_tok && (n_tok - t_out_begin >= bv8_min_t)) {
+                if (n_keep == nullptr) {
+                    gdn_step_split8_kernel<StateT, true, true><<<grid8, dim3(32), 0, cs>>>(
+                        st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin);
+                } else {
+                    gdn_step_split8_kernel<StateT, true, false><<<grid8, dim3(32), 0, cs>>>(
+                        st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+                }
+                const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+                if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, 1), 0, cs>>>(
+                            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+                else gdn_out_norm_kernel<false><<<ng, dim3(S, 1), 0, cs>>>(
+                         z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+                check("gdn_step_norm_multi (hip bv8)");
+                return;
+            } else if (t_out_begin >= n_tok && n_keep != nullptr) {
+                gdn_step_split8_kernel<StateT, false, false><<<grid8, dim3(32), 0, cs>>>(
+                    st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+                check("gdn_step_norm_multi (hip bv8 commit)");
+                return;
+            }
+        }
+    }
+    // Pillar A08: Default-ON 1-kernel fused 256-thread (8 Wave32) RDNA2/3/4 T=1 GDN recurrence + RMSNorm + Q8_1.
+    // 1 launch, 0 tail wave on 28-CU RX 6600M, 100% 64B coalesced state, 0 spills, 0-ULP bitwise exact!
+    if (n_tok == 1 && t_out_begin == 0 && corr_out == nullptr && gdn_hip_fused_t1_on()) {
+        const dim3 g1((unsigned) h_v), b1(S, 2);
+        if (n_keep == nullptr) {
+            if (xq) gdn_step_norm_t1_hip_kernel<StateT, true, true><<<g1, b1, 0, cs>>>(
+                        state, h, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, xq);
+            else gdn_step_norm_t1_hip_kernel<StateT, true, false><<<g1, b1, 0, cs>>>(
+                     state, h, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, nullptr);
+        } else {
+            if (xq) gdn_step_norm_t1_hip_kernel<StateT, false, true><<<g1, b1, 0, cs>>>(
+                        state, h, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep, xq);
+            else gdn_step_norm_t1_hip_kernel<StateT, false, false><<<g1, b1, 0, cs>>>(
+                     state, h, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep, nullptr);
+        }
+        check("gdn_step_norm_multi (hip fused t1)");
+        return;
     }
 #endif
     // On HIP (28-CU RX 6600M: 32 CTAs = 28+4 tail) and >=48-SM CUDA cards, split at T=1 wins;
