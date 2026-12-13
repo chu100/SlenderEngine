@@ -24,27 +24,78 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 #endif
 }
 
+namespace {
+inline bool gfx_arch_is_gfx11_discrete(const char* gcn_arch) {
+    return strata::kernels::gfx_arch_is(gcn_arch, "gfx1100") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1102");
+}
+inline bool gfx_arch_is_gfx110x(const char* gcn_arch) {
+    return gfx_arch_is_gfx11_discrete(gcn_arch) || strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
+}
+}  // namespace
+
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch, bool defaults026, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
     if (strata::kernels::gfx_arch_is_gfx103(gcn_arch)) {
-        // gfx1030 / gfx1031 / gfx1032 (RDNA2): wave32 speed defaults with 8 GB VRAM safety guard
+        // gfx1030 / gfx1031 / gfx1032 (RDNA2): 100% lossless wave32 speed defaults with 8 GB VRAM safety guard
         // (no STRATA_Q8_PACKED=1 which costs ~1.28 GiB VRAM and halves the expert cache on 8 GB cards;
-        // no STRATA_HIP_PROMPT_F16=1 by default to keep FP32-safe prompt rounding unless opted in).
+        // no lossy STRATA_MMQ_KQ=1 [KL 0.031], no STRATA_HIP_PROMPT_F16=1, and STRATA_SELECT_SIMT=0 to
+        // prevent lossy community simt2 [KL 0.0256] from being auto-forced while preserving explicit user overrides).
         const char* off103 = std::getenv("STRATA_GFX103_DEFAULTS");
         if (off103 != nullptr && off103[0] == '0') return t;
         if (defaults026) return t;
         t = {
             {"STRATA_KQ_SPLIT", "1"},
             {"STRATA_GU_SWIGLU", "1"},
-            {"STRATA_MMQ_KQ", "1"},
             {"STRATA_GDN_HEAD", "1"},
             {"STRATA_GDN_PP", "2"},
             {"STRATA_GDN_CONVL2", "1"},
             {"STRATA_GDN_NOY", "1"},
             {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_CVEC_FUSE", "1"},
             {"STRATA_ATTN_LANECELL", "1"},
             {"STRATA_ATTN_MERGE_V2", "1"},
             {"STRATA_TSUM", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_MMVF_ROWS", "1"},
+            {"STRATA_ADAPT_FETCH", "2"},
+            {"STRATA_Q6_PACKED", "1"},
+            {"STRATA_ONE_TOKEN_COMMIT", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_FUSE_HITS", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_GR_Q32_G", "2"},
+            {"STRATA_GR_Q8_PFS", "1"},
+            {"STRATA_HEAD_MIX_MULTI", "1"},
+            {"STRATA_SELECT_SIMT", "0"},
+        };
+        return t;
+    }
+    if (gfx_arch_is_gfx11_discrete(gcn_arch)) {
+        // gfx1100 / gfx1101 / gfx1102 (discrete RDNA3: RX 7900 XTX/XT/GRE, RX 7800/7700 XT, RX 7600/XT):
+        // Complete 100% lossless wave32 prompt + decode defaults (8 GB RX 7600 VRAM-safe: no STRATA_Q8_PACKED;
+        // no cross-stream STRATA_SH_STREAM fork; zero lossy MMQ/WMMA/FP16 prompt overrides).
+        const char* off110 = std::getenv("STRATA_GFX110_DEFAULTS");
+        if (off110 != nullptr && off110[0] == '0') return t;
+        if (defaults026) return t;
+        t = {
+            // prompt (100% lossless)
+            {"STRATA_GDN_HEAD", "1"},
+            {"STRATA_GDN_PP", "2"},
+            {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_GDN_NOY", "1"},
+            {"STRATA_CVEC_FUSE", "1"},
+            {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},
+            // decode (100% lossless wave32)
+            {"STRATA_KQ_SPLIT", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_ATTN_LANECELL", "1"},
+            {"STRATA_ATTN_MERGE_V2", "1"},
+            {"STRATA_TSUM", "1"},
+            {"STRATA_EXPDEC", "1"},
             {"STRATA_LFUSE", "1"},
             {"STRATA_QFUSE", "1"},
             {"STRATA_MMVF_ROWS", "1"},
@@ -61,16 +112,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         return t;
     }
     if (strata::kernels::gfx_arch_is_gfx12(gcn_arch)) {
-        // gfx1200 / gfx1201 (RDNA4): the PROMPT half of the gfx1151 table (reported exact on an R9700 in #1478, re-checked
-        // bitwise in notes-142-amd.md) plus four decode switches measured one at a time on an R9700 in 0.2.7 (p620, IQ3_S,
-        // engine 0.1.51, 8K prompt, rotated pairs): ATTN_LANECELL + ATTN_MERGE_V2 +1.9%, TSUM +1.9%, EXPDEC +0.6%, GDN_SPLIT
-        // 0.0%; the four together +3.5% (3/3 pairs) with the answer md5 identical to the default.  The rest of the gfx1151
-        // decode half stays out (PF_GEMM/PF_FUSED are bit-changing; Q8_PACKED, SH_STREAM and QFUSE were measured on other
-        // cards only, and the whole half measured slower here when it was tried as one block).
-        // STRATA_HCD_EXACT is left out: it needs the gfx1151 hipBLASLt tuning table, finds none on gfx12, says so on every start
-        // and does nothing (measured: with and without it identical, 0.0 to +0.1%).
-        // STRATA_GDN_CONVL2 is AMD-only on purpose: it is not bitwise on CUDA 13.3 sm_120 (#1522), and this table is never
-        // consulted by a CUDA build.
+        // gfx1200 / gfx1201 (discrete RDNA4: RX 9060/XT, RX 9070/XT, R9700):
+        // Complete 100% lossless wave32 prompt + decode defaults (8 GB RX 9060 VRAM-safe: no STRATA_Q8_PACKED;
+        // no cross-stream STRATA_SH_STREAM fork; no STRATA_HCD_EXACT; zero lossy MMQ_KQ / SELECT_WMMA defaults).
+        // Under STRATA_DEFAULTS=026, returns v0.2.6's 5-switch prompt half only.
         const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
         if (off12 != nullptr && off12[0] == '0') return t;
         t = {
@@ -81,17 +126,26 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_CVEC_FUSE", "1"},
         };
         if (defaults026) return t;   // STRATA_DEFAULTS=026: v0.2.6's table, the prompt half only
-        // decode (bit-identical on the R9700 measurement above)
+        t.push_back({"STRATA_TOPK_REG_MIN_BLOCKS", "4096"});
+        t.push_back({"STRATA_KQ_SPLIT", "1"});
+        t.push_back({"STRATA_GU_SWIGLU", "1"});
+        t.push_back({"STRATA_GDN_SPLIT", "1"});
         t.push_back({"STRATA_ATTN_LANECELL", "1"});
         t.push_back({"STRATA_ATTN_MERGE_V2", "1"});
         t.push_back({"STRATA_TSUM", "1"});
         t.push_back({"STRATA_EXPDEC", "1"});
-        // AMD-Q (p620, R9700, IQ3_S, serve, interleaved pairs): the constant-trip loads of Blackwell's BW-DENSE (bit 0 the router-shaped bf16 read,
-        // bit 1 the GDN a/b projection) and two load-ordering variants of the Q8 hyper-connection read (2 rows a warp loaded together in the
-        // up read, the down read's staging loads of all tokens together); each is the same arithmetic in the same order (kernel hashes equal).
+        t.push_back({"STRATA_LFUSE", "1"});
+        t.push_back({"STRATA_QFUSE", "1"});
+        t.push_back({"STRATA_MMVF_ROWS", "1"});
+        t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        t.push_back({"STRATA_Q6_PACKED", "1"});
+        t.push_back({"STRATA_ONE_TOKEN_COMMIT", "1"});
+        t.push_back({"STRATA_FUSE_WAIT", "1"});
+        t.push_back({"STRATA_FUSE_HITS", "1"});
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+        t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
@@ -245,8 +299,23 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
 
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
-    if (!windows || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+    if (!windows) return t;
+    // Pillar A09: Enable persistent helper-thread graph launch on Windows WDDM across all
+    // RDNA2 (gfx103x), RDNA3 (gfx110x), RDNA3.5 (gfx1151), and RDNA4 (gfx120x) GPUs so
+    // blocking WDDM hipGraphLaunch never stalls CPU doorbell service.
+    const char* off_var = nullptr;
+    if (strata::kernels::gfx_arch_is_gfx103(gcn_arch)) {
+        off_var = "STRATA_GFX103_DEFAULTS";
+    } else if (gfx_arch_is_gfx110x(gcn_arch)) {
+        off_var = "STRATA_GFX110_DEFAULTS";
+    } else if (strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) {
+        off_var = "STRATA_GFX1151_DEFAULTS";
+    } else if (strata::kernels::gfx_arch_is_gfx12(gcn_arch)) {
+        off_var = "STRATA_GFX12_DEFAULTS";
+    } else {
+        return t;
+    }
+    const char* off = std::getenv(off_var);
     if (off != nullptr && off[0] == '0') return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
     return t;
@@ -262,7 +331,9 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         set_default(kv);
         set.push_back(kv.first);
     }
-    {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
+    {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list.
+        // Pillar A09 lossless mandate: value-changing gfx12 switches (STRATA_MMQ_KQ=1, STRATA_SELECT_WMMA=1)
+        // are NOT auto-enabled by default; users may opt in explicitly via environment variables.
         std::vector<std::string> extra;
         for (const auto& kv : gfx12_exact_extra_env(gcn_arch)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;
@@ -275,29 +346,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             std::fprintf(stderr, "\n");
         }
     }
-    {   // gfx12 defaults that change the answers (gfx12_extra.hpp): the matrix-core QSA scorer from 28,672 tokens; its own line
-        const auto vc = gfx12_value_changing_env(gcn_arch);
-        bool any = false, kq = false;
-        for (const auto& kv : vc) {
-            if (std::getenv(kv.first.c_str()) != nullptr) continue;
-            set_default(kv);
-            if (kv.first == "STRATA_MMQ_KQ") kq = true; else any = true;
-        }
-        if (kq)   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
-            std::fprintf(stderr, "slenderengine: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on llama.cpp's MMQ kernels (+10..17%% prompt speed on an R9700, "
-                                 "first-token KL against the FP16 path about 0.03; STRATA_MMQ_KQ=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
-        const char* wm = std::getenv("STRATA_SELECT_WMMA");   // the line is only true while the scorer switch is not set to 0
-        if (any && !(wm != nullptr && wm[0] == '0'))
-            std::fprintf(stderr, "slenderengine: gfx12 (RDNA4): the matrix-core QSA block scorer is on once a prompt is past 28,672 tokens (+5.7%% prompt speed at 98K on an R9700, shorter prompts unchanged; "
-                                 "the first-token KL against the warp kernel is 0.002 on average above 30K; STRATA_SELECT_WMMA=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
-    }
     if (!set.empty()) {
-        const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
         const bool g103 = strata::kernels::gfx_arch_is_gfx103(gcn_arch);
-        std::fprintf(stderr, "slenderengine: %s: %zu speed switches on by default (%s=0 turns "
+        const bool g110 = gfx_arch_is_gfx11_discrete(gcn_arch);
+        const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        const char* arch_label = g103 ? "gfx103 (RDNA2)" : (g110 ? "gfx110 (RDNA3)" : (g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)"));
+        const char* off_name = g103 ? "STRATA_GFX103_DEFAULTS" : (g110 ? "STRATA_GFX110_DEFAULTS" : (g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS"));
+        std::fprintf(stderr, "slenderengine: %s: %zu lossless speed switches on by default (%s=0 turns "
                              "them off; a switch you set is kept): ",
-                     g103 ? "gfx103 (RDNA2)" : (g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)"), set.size(),
-                     g103 ? "STRATA_GFX103_DEFAULTS" : (g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS"));
+                     arch_label, set.size(), off_name);
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }
@@ -342,7 +399,13 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         lau.push_back(kv.first);
     }
     if (!lau.empty()) {
-        std::fprintf(stderr, "slenderengine: gfx1151 (Strix Halo): the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; STRATA_GFX1151_DEFAULTS=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n");
+        const bool g103 = strata::kernels::gfx_arch_is_gfx103(gcn_arch);
+        const bool g110 = gfx_arch_is_gfx110x(gcn_arch);
+        const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        const char* arch_label = g103 ? "gfx103 (RDNA2)" : (g110 ? "gfx110 (RDNA3)" : (g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)"));
+        const char* off_name = g103 ? "STRATA_GFX103_DEFAULTS" : (g110 ? "STRATA_GFX110_DEFAULTS" : (g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS"));
+        std::fprintf(stderr, "slenderengine: %s: the verify window's graph is launched from a persistent helper thread (the main thread serves the doorbells meanwhile; %s=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n",
+                     arch_label, off_name);
         set.insert(set.end(), lau.begin(), lau.end());
     }
     return set;

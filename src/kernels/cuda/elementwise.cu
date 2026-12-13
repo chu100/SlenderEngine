@@ -7,9 +7,12 @@
 
 #include <cuda_runtime.h>
 
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace strata::kernels {
 namespace {
@@ -545,5 +548,337 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     check_launch("rms_norm_weighted");
     sync_if_needed(stream, "rms_norm_weighted");
 }
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+__device__ __forceinline__ float hip_router_warp_sum(float value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
+    return value;
+}
+
+__device__ __forceinline__ float hip_router_warp_max(float value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
+    return value;
+}
+
+// Pillar A09: Wave32 fused 1-CTA top-K router + conditional float4 PCIe doorbell publish (posted store,
+// zero PCIe RMW roundtrip) + resident_hits_plan for HIP partial-VRAM verify graphs (0-ULP bit-exact
+// with native_router_topk + doorbell_publish_res_value + resident_hits_plan).
+template <int NE, int K, int MAX_WARPS>
+__launch_bounds__(MAX_WARPS * 32, 1)
+__global__ void hip_route_topk_doorbell_hitplan_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
+    const float* __restrict__ x, int n_x, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring,
+    const int32_t* __restrict__ res, const uint8_t* cache_base, const unsigned long long* slot_off,
+    long long blob, int32_t* __restrict__ hit_pl, long long capx) {
+    static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole wave32s up to 512");
+    static_assert(K >= 1 && K <= 16, "top-k in 1..16");
+    static_assert(MAX_WARPS == 4 || MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 4, 8, or 16");
+    constexpr int V = NE / 32;
+    constexpr int kThreads = MAX_WARPS * 32;
+    constexpr int PLAN_MAX = (MAX_WARPS == 4) ? 32 : (MAX_WARPS == 8) ? 80 : 160;
+    constexpr int PLAN_WARPS = (PLAN_MAX + 31) / 32;
+
+    __shared__ int32_t s_ids[PLAN_MAX];
+    __shared__ int32_t s_hit_eid[PLAN_MAX];
+    __shared__ int32_t s_hit_slot[PLAN_MAX];
+    __shared__ int32_t s_excl[PLAN_MAX];
+    __shared__ int32_t s_wsum[PLAN_WARPS];
+    __shared__ int s_any_miss;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) s_any_miss = 0;
+
+    // Phase 1: Exact 0-ULP softmax-before-top-K + normalized top-K weights (identical to route_topk<NE, K>).
+    if (warp < n_tok) {
+        const float* row_logits = logits + (size_t) warp * NE;
+        int32_t* row_ids = ids + (size_t) warp * K;
+        float* row_weights = weights + (size_t) warp * K;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) values[i] = row_logits[lane + i * 32];
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+        maximum = hip_router_warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / hip_router_warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                row_ids[rank] = expert;
+                s_ids[warp * K + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(hip_router_warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < K) row_weights[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    // Phase 2: Publish ids_out, check residency, stage hit metadata into LDS, conditionally copy x_out,
+    // and ring the host doorbell via a single posted store (zero PCIe RMW roundtrip).
+    const int n = n_tok * K;
+    if (tid < PLAN_MAX) {
+        int32_t eid = -2 - tid;
+        int32_t slot = -1;
+        if (tid < n) {
+            const int32_t raw_e = s_ids[tid];
+            ids_out[tid] = raw_e;
+            if (raw_e >= 0 && raw_e < NE) {
+                slot = res[raw_e];
+                if (slot >= 0) eid = raw_e;
+                else s_any_miss = 1;
+            } else {
+                s_any_miss = 1;
+            }
+        }
+        s_hit_eid[tid] = eid;
+        s_hit_slot[tid] = slot;
+    }
+    __syncthreads();
+
+    if (s_any_miss) {
+        if ((n_x & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* x_out4 = reinterpret_cast<float4*>(x_out);
+            const int n4 = n_x >> 2;
+            for (int i = tid; i < n4; i += kThreads) x_out4[i] = x4[i];
+        } else {
+            for (int i = tid; i < n_x; i += kThreads) x_out[i] = x[i];
+        }
+        __threadfence_system();
+    } else if (tid < n) {
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    // Ring host doorbell immediately before Phase 3 so CPU planning overlaps with hit_pl construction.
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = ring;
+        __threadfence_system();  // #697: required on HIP so volatile store flushes out of L2 immediately
+    }
+
+    int32_t* counts = hit_pl;
+    int32_t* start = hit_pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (hit_pl + ptr_off);
+
+    if constexpr (MAX_WARPS == 4) {
+        if (warp != 0) return;
+        const int32_t eid = s_hit_eid[lane];
+        const int32_t slot = s_hit_slot[lane];
+        const bool is_hit = (lane < n && slot >= 0);
+        int first_j = lane;
+        int rank_in_group = 0;
+        int count_same = 0;
+        if (is_hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_hit_eid[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < lane) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        const bool is_first = is_hit && (first_j == lane);
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        const int excl = pref - my_pack;
+        const int fj_tot = __shfl_sync(0xffffffffu, excl, first_j);
+
+        if (is_first) {
+            const int grp_idx = excl & 0xffff;
+            const int ent_start = excl >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (is_hit) {
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = lane;
+            tok[out_idx] = lane / K;
+        }
+        if (lane == 31) {
+            const int groups = pref & 0xffff;
+            const int entries = pref >> 16;
+            start[groups] = entries;
+            counts[0] = groups;
+            counts[1] = entries;
+            counts[2] = 0;
+        }
+    } else {
+        const int32_t eid = (tid < PLAN_MAX) ? s_hit_eid[tid] : (-2 - tid);
+        const int32_t slot = (tid < PLAN_MAX) ? s_hit_slot[tid] : -1;
+        const bool is_hit = (tid < n && slot >= 0);
+        int first_j = tid;
+        int rank_in_group = 0;
+        int count_same = 0;
+        if (is_hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_hit_eid[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        const bool is_first = is_hit && (first_j == tid);
+        if (warp < PLAN_WARPS) {
+            const int my_cnt = is_first ? count_same : 0;
+            const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+            int pref = my_pack;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int up = __shfl_up_sync(0xffffffffu, pref, d);
+                if (lane >= d) pref += up;
+            }
+            if (tid < PLAN_MAX) s_excl[tid] = pref - my_pack;
+            if (lane == 31) s_wsum[warp] = pref;
+        }
+        __syncthreads();
+        if (warp >= PLAN_WARPS) return;
+
+        if (is_first) {
+            int w_off = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) {
+                if (w < warp) w_off += s_wsum[w];
+            }
+            const int tot = s_excl[tid] + w_off;
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (is_hit) {
+            const int fj_warp = first_j >> 5;
+            int fj_off = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) {
+                if (w < fj_warp) fj_off += s_wsum[w];
+            }
+            const int fj_tot = s_excl[first_j] + fj_off;
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / K;
+        }
+        if (tid == 0) {
+            int total_pack = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) total_pack += s_wsum[w];
+            const int groups = total_pack & 0xffff;
+            const int entries = total_pack >> 16;
+            start[groups] = entries;
+            counts[0] = groups;
+            counts[1] = entries;
+            counts[2] = 0;
+        }
+    }
+}
+
+}  // namespace
+
+bool hip_router_topk_doorbell_hitplan_supported(int n_expert, int k, int n_tok) {
+    if (n_tok < 1 || n_tok > 16 || n_tok * k > 160) return false;
+    return (n_expert == 256 && k == 8) || (n_expert == 128 && k == 8) || (n_expert == 512 && k == 10);
+}
+
+void hip_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
+                                      int n_expert, int k, int n_tok,
+                                      const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
+                                      uint32_t* d_seq, uint32_t ring,
+                                      const int32_t* res_layer, const uint8_t* cache_base,
+                                      const unsigned long long* slot_off, long long blob,
+                                      int32_t* hit_pl, long long capx, void* stream) {
+    if (!stream || !hip_router_topk_doorbell_hitplan_supported(n_expert, k, n_tok) ||
+        !x || n_x < 0 || n_x > INT32_MAX || !x_out || !ids_out || !d_seq ||
+        !res_layer || !cache_base || !hit_pl || capx < (long long) n_tok * k ||
+        !logits || !ids || !weights)
+        throw std::invalid_argument("hip_router_topk_doorbell_hitplan: invalid arguments or unsupported shape");
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (n_tok <= 4 && n_tok * k <= 32) {
+        if (n_expert == 256 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<256, 8, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else if (n_expert == 128 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<128, 8, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else {
+            hip_route_topk_doorbell_hitplan_kernel<512, 10, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        }
+    } else if (n_tok <= 8 && n_tok * k <= 80) {
+        if (n_expert == 256 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<256, 8, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else if (n_expert == 128 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<128, 8, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else {
+            hip_route_topk_doorbell_hitplan_kernel<512, 10, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        }
+    } else {
+        if (n_expert == 256 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<256, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else if (n_expert == 128 && k == 8) {
+            hip_route_topk_doorbell_hitplan_kernel<128, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else {
+            hip_route_topk_doorbell_hitplan_kernel<512, 10, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        }
+    }
+    check_launch("hip_router_topk_doorbell_hitplan");
+}
+#endif
 
 }  // namespace strata::kernels
