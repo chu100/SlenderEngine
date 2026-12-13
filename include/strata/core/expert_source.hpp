@@ -686,6 +686,57 @@ struct PcieModel {
     }
 };
 
+/// Pure planner for auto `--resident-experts` (Complement-First mode):
+/// - Never enables when experts fit in VRAM (`est_gpu_expert_bytes >= expert_total_bytes`).
+/// - On `<= 36 GiB` effective RAM hosts (physical RAM, cgroup limit, or `--memory-limit-mib` /
+///   `STRATA_MEMORY_LIMIT_MIB`), ALWAYS defaults to Complement-First whenever experts exceed VRAM,
+///   avoiding `FULL_ARENA` duplicating ~2.8-4.5 GiB of VRAM-resident experts in host RAM across
+///   EXL3-10.5G, EXL3-13.0G, EXL3-16.5G, and ALL Unsloth Dynamic UD quants (UD-Q4_K_M, UD-Q3_K_XL, etc.).
+/// - On `> 36 GiB` hosts, enables when the full arena + safe_keep would exceed available RAM, or
+///   (on Windows WDDM) when the full arena exceeds half of total RAM.
+struct ComplementFirstPlan {
+    bool enable = false;
+    bool host_ram_le_36gib = false;
+    bool ram_tight = false;
+    uint64_t effective_total_ram = 0;
+    uint64_t safe_keep_bytes = 0;
+};
+
+inline ComplementFirstPlan plan_auto_complement_first(
+    uint64_t total_phys_ram, uint64_t host_limit_ram, uint64_t avail_ram,
+    uint64_t ram_keep_override, uint64_t expert_total_bytes,
+    uint64_t arena_bytes, uint64_t est_gpu_expert_bytes,
+    bool is_windows_host) noexcept {
+    ComplementFirstPlan out{};
+    uint64_t eff_total = total_phys_ram;
+    if (host_limit_ram > 0 && (eff_total == 0 || host_limit_ram < eff_total))
+        eff_total = host_limit_ram;
+    out.effective_total_ram = eff_total;
+    out.safe_keep_bytes = (ram_keep_override > 0)
+                              ? ram_keep_override
+                              : (eff_total >= (24ull << 30)
+                                     ? (4ull << 30)
+                                     : (eff_total > 0 ? (std::min<uint64_t>)(4ull << 30, eff_total / 5) : (4ull << 30)));
+    const bool exceeds_vram = expert_total_bytes > 0 && est_gpu_expert_bytes < expert_total_bytes;
+    constexpr uint64_t kComplementFirstHostCap = 36ull << 30;
+    out.host_ram_le_36gib = (eff_total > 0 && eff_total <= kComplementFirstHostCap);
+    out.ram_tight = (avail_ram > 0 && arena_bytes + out.safe_keep_bytes > avail_ram) ||
+                    (is_windows_host && eff_total > 0 && arena_bytes > eff_total / 2);
+    out.enable = exceeds_vram && (out.host_ram_le_36gib || out.ram_tight);
+    return out;
+}
+
+/// Pure helper for `STRATA_ADAPT_FETCH=2` inside `RES_COMP` (resident complement mode):
+/// determines whether layer `l` should suppress regular D2H-exchange swaps for pinned misses
+/// (`fetch_avail[l] = 1`). Outside `RES_COMP`, any PCIe fetch marks the layer; inside `RES_COMP`
+/// (`require_ram_victim == true`), only mark the layer when RAM-backed VRAM victims exist there
+/// so layers with zero RAM-backed victims remain adapted by the regular D2H-exchange tier.
+inline bool should_mark_fetch_avail(bool require_ram_victim, int eligible_victims,
+                                    bool any_ram_resident_in_layer) noexcept {
+    if (!require_ram_victim) return true;
+    return eligible_victims > 0 || any_ram_resident_in_layer;
+}
+
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ForesightSwap;
 
@@ -1762,6 +1813,7 @@ private:
     bool complement_registered_ = false;      ///< the arena is ordinary memory registered with cudaHostRegister (not cudaHostAlloc)
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
+    std::vector<void*> complement_alias_claims_; ///< #3431 (Windows HIP): GPU VA alias reservations released after unregister
     uint64_t tier_end_ = 0;                   ///< STRATA_TIER_LOW_MIB: the copy holds blobs below this offset (0: not started)
     std::vector<std::pair<size_t, uint64_t>> tier_released_;   ///< ...and the (index, offset) it released, to bring back
     std::chrono::steady_clock::time_point tier_last_release_{};

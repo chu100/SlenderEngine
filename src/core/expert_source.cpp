@@ -17,6 +17,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/pin_budget.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/slender_env.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1770,7 +1771,8 @@ void FileExpertSource::close() {
         if (complement_host_ != nullptr) strata::core::dma_unregister_host_range(complement_host_);
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
-            if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
+            if (complement_registered_) (void) strata::core::pin_unregister(complement_arena_);
+            strata::core::win_hip_release_alias_claims(complement_alias_claims_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
 #if defined(_WIN32)
@@ -1780,6 +1782,7 @@ void FileExpertSource::close() {
 #endif
         }
     }
+    strata::core::win_hip_release_alias_claims(complement_alias_claims_);
     if (xstage_ != nullptr) {
         strata::core::dma_unregister_host_range(xstage_);
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
@@ -4762,6 +4765,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
     uint64_t locked = 0;
     uint64_t lock_off = 0;
     std::string note;
+    std::vector<void*> alias_claims;
 
     if (p.bytes > 0 && p.want_pin && p.arena != nullptr) {
         constexpr uint64_t kPostComplementPinReserve = 2ull << 30;
@@ -4852,26 +4856,29 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
                 }
             }
             if (w == 0) break;
-            if (cudaHostRegister(p.arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
-                void* alias = nullptr;
-                if (cudaHostGetDevicePointer(&alias, p.arena, 0) == cudaSuccess && alias != nullptr) {
-                    device = (const uint8_t*) alias;
-                    partial_pin = w;
-                } else {
-                    (void) cudaGetLastError();
-                    (void) cudaHostUnregister(p.arena);
-                }
+            void* alias = nullptr;
+            std::string alias_why;
+            if (strata::core::win_hip_register_safe(
+                    p.arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
+                    alias_claims, &alias_why, &alias) == cudaSuccess) {
+                device = (const uint8_t*) alias;
+                partial_pin = w;
                 break;
             }
             (void) cudaGetLastError();
+            if (!alias_why.empty()) {
+                note = "left unregistered: " + alias_why + " (#3431)";
+            }
             if (!partial_on || want <= step) break;
         }
         if (partial_pin > 0) {
             char msg[160];
             std::snprintf(msg, sizeof msg, "%.2f GiB registered for GPU", (double) partial_pin / 1073741824.0);
             note = msg;
-        } else {
+        } else if (note.empty()) {
             note = "kept as fast pageable RAM complement";
+        } else {
+            note += "; kept as fast pageable RAM complement";
         }
         lock_off = partial_pin > 0 ? (std::min<uint64_t>)(p.bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
         if (lock_off < p.bytes) {
@@ -4912,6 +4919,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         complement_partial_ = complement_registered_ && (partial_pin < p.bytes);
         complement_locked_ = locked;
         complement_lock_off_ = lock_off;
+        complement_alias_claims_ = std::move(alias_claims);
         complement_lent_slots_ = p.lent_slots;
         complement_full_ = p.full_complement;
         through_padded_ = p.through_padded;
@@ -5286,14 +5294,19 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
     std::string note;
+    std::vector<void*> alias_claims;
 #if defined(__linux__)
     NumaComplementPlacement numa;   ///< STRATA_NUMA_SPLIT step B; inert unless the live pool split on real nodes
 #endif
     auto release = [&]() {
-        if (arena == nullptr) return;
+        if (arena == nullptr) {
+            strata::core::win_hip_release_alias_claims(alias_claims);
+            return;
+        }
         if (pinned_ok) (void) cudaFreeHost(arena);
         else {
-            if (partial_pin > 0) (void) cudaHostUnregister(arena);
+            if (partial_pin > 0) (void) strata::core::pin_unregister(arena);
+            strata::core::win_hip_release_alias_claims(alias_claims);
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
 #if defined(_WIN32)
             _aligned_free(arena);
@@ -5364,6 +5377,19 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         host = (const uint8_t*) arena;
     } else if (bytes > 0) {
         if (is_cancelled()) { err = "cancelled"; return false; }
+#if !defined(_WIN32)
+        // Release file-backed mmap PTEs faulted during GPU cache fill BEFORE allocating the RAM complement
+        // so process Peak RSS never double-counts GGUF/experts.bin mappings on top of the complement.
+        // On read-only MAP_SHARED file mappings, MADV_DONTNEED drops only this process's PTEs (OS page cache stays warm).
+        if (maps_.empty()) {
+            if (base_ != nullptr && !unmapped_ && mapped_bytes_ > 0)
+                (void) madvise((void*) base_, (size_t) mapped_bytes_, MADV_DONTNEED);
+        } else {
+            for (const Map& m : maps_)
+                if (!m.closed && m.base != nullptr && m.bytes > 0)
+                    (void) madvise((void*) m.base, (size_t) m.bytes, MADV_DONTNEED);
+        }
+#endif
         std::fprintf(stderr, "FileExpertSource: allocating %.2f GiB %s cache complement\n",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         log_complement_memory("before complement allocation", bytes);
@@ -5704,20 +5730,21 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                         if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
                     }
                     if (w > 0) {
-                        if (cudaHostRegister(arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                            cudaSuccess) {
-                            void* alias = nullptr;
-                            if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-                                device = (const uint8_t*) alias;
-                                partial_pin = w;
-                            } else {
-                                (void) cudaGetLastError();
-                                (void) cudaHostUnregister(arena);
-                                if (stop == nullptr) stop = "no device alias";
-                            }
+                        void* alias = nullptr;
+                        std::string alias_why;
+                        if (strata::core::win_hip_register_safe(
+                                arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
+                                alias_claims, &alias_why, &alias) == cudaSuccess) {
+                            device = (const uint8_t*) alias;
+                            partial_pin = w;
                         } else {
                             (void) cudaGetLastError();
-                            if (stop == nullptr) stop = "the driver refused to page-lock it";
+                            if (!alias_why.empty()) {
+                                note += (note.empty() ? "" : "; ") + ("left unregistered: " + alias_why + " (#3431)");
+                                if (stop == nullptr) stop = "GPU alias collision (#3431)";
+                            } else if (stop == nullptr) {
+                                stop = "the driver refused to page-lock it";
+                            }
                         }
                     }
                     lock_off = partial_pin > 0 ? std::min<uint64_t>(bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
@@ -5750,19 +5777,18 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                             if (offsets[i] < want && offsets[i] + b > want) { w = offsets[i]; break; }
                         }
                         if (w == 0) break;
-                        if (cudaHostRegister(arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                            cudaSuccess) {
-                            void* alias = nullptr;
-                            if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-                                device = (const uint8_t*) alias;
-                                partial_pin = w;
-                            } else {
-                                (void) cudaGetLastError();
-                                (void) cudaHostUnregister(arena);
-                            }
+                        void* alias = nullptr;
+                        std::string alias_why;
+                        if (strata::core::win_hip_register_safe(
+                                arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
+                                alias_claims, &alias_why, &alias) == cudaSuccess) {
+                            device = (const uint8_t*) alias;
+                            partial_pin = w;
                             break;
                         }
                         (void) cudaGetLastError();
+                        if (!alias_why.empty())
+                            note += (note.empty() ? "" : "; ") + ("left unregistered: " + alias_why + " (#3431)");
                         if (want <= step) break;
                     }
                     char msg[160];
@@ -5859,12 +5885,37 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 batch_bounce_bytes = 0;
                 return true;
             };
-            if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
-                std::vector<std::pair<int32_t, int32_t>> ahead;
-                for (int64_t expert = 0; expert < n_expert_; ++expert)
-                    if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
-                        ahead.emplace_back((int32_t) layer, (int32_t) expert);
-                (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
+#if defined(__linux__)
+            // GGUF shards in place: use pread() instead of faulting through the mmap view so copying the
+            // 10-18 GiB complement adds ZERO file-backed PTEs to process Peak RSS (warm OS page cache is
+            // still read at full memory bandwidth without double-residing the GGUF shard in RSS).
+            const bool use_gguf_pread = direct_.empty() && !role_ptr_.empty() && !maps_.empty();
+#else
+            const bool use_gguf_pread = false;
+#endif
+            if (direct_.empty()) {
+#if defined(__linux__)
+                if (use_gguf_pread) {
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t ri = (size_t) (3 * layer + r);
+                        if (ri >= role_file_.size() || ri >= role_ptr_.size() || ri >= role_bytes_.size()) continue;
+                        const size_t fi = (size_t) role_file_[ri];
+                        if (fi >= maps_.size() || maps_[fi].closed || maps_[fi].fd < 0 ||
+                            maps_[fi].base == nullptr || role_ptr_[ri] == nullptr) continue;
+                        const uint64_t role_off = (uint64_t) (role_ptr_[ri] - maps_[fi].base);
+                        const uint64_t role_len = (uint64_t) n_expert_ * role_bytes_[ri];
+                        if (role_len > 0)
+                            (void) posix_fadvise(maps_[fi].fd, (off_t) role_off, (off_t) role_len, POSIX_FADV_WILLNEED);
+                    }
+                } else
+#endif
+                {   // mapped reads: ask for the layer's blobs before copying them
+                    std::vector<std::pair<int32_t, int32_t>> ahead;
+                    for (int64_t expert = 0; expert < n_expert_; ++expert)
+                        if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
+                            ahead.emplace_back((int32_t) layer, (int32_t) expert);
+                    (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
+                }
             }
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 if (is_cancelled()) return;
@@ -5890,7 +5941,37 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                     }
                     continue;
                 }
-                if (!copy_from_files(layer, expert, dst)) {
+                bool copied_ok = false;
+#if defined(__linux__)
+                if (use_gguf_pread) {
+                    uint64_t at = 0;
+                    bool all_ok = true;
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t ri = (size_t) (3 * layer + r);
+                        if (ri >= role_file_.size() || ri >= role_ptr_.size() || ri >= role_bytes_.size()) {
+                            all_ok = false;
+                            break;
+                        }
+                        const uint64_t per = role_bytes_[ri];
+                        if (per == 0) continue;
+                        const size_t fi = (size_t) role_file_[ri];
+                        if (fi >= maps_.size() || maps_[fi].closed || maps_[fi].fd < 0 ||
+                            maps_[fi].base == nullptr || role_ptr_[ri] == nullptr || at + per > blob_bytes) {
+                            all_ok = false;
+                            break;
+                        }
+                        const uint64_t off_in_file =
+                            (uint64_t) (role_ptr_[ri] - maps_[fi].base) + (uint64_t) expert * per;
+                        if (!pread_full(maps_[fi].fd, dst + at, per, off_in_file)) {
+                            all_ok = false;
+                            break;
+                        }
+                        at += per;
+                    }
+                    copied_ok = all_ok && (at == blob_bytes);
+                }
+#endif
+                if (!copied_ok && !copy_from_files(layer, expert, dst)) {
                     fail("FileExpertSource: invalid blob bounds while building the cache complement");
                     return;
                 }
@@ -5922,26 +6003,37 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                     return;
                 }
 #endif
-            }
+            } else if (!bg_mode && !role_ptr_.empty()) {
+                // GGUF shards in place: drop any faulted process PTEs for this layer's roles (preserves warm OS page
+                // cache while keeping process RSS strictly bounded to the complement), and under low available RAM
+                // also release the kernel page cache via posix_fadvise.
+                const uint64_t page = (uint64_t) page_size;
 #if defined(__linux__)
-            else if (!bg_mode && pin_guard_val != 0) {
-                // GGUF shards in place: only release this layer's byte ranges AFTER copying it, and only when
-                // available RAM is genuinely low under STRATA_PIN_GUARD=1.
                 uint64_t av_cur = 0;
-                const bool need_trim = low_avail_guard || (available_memory_bytes(av_cur) && av_cur < pace_reserve);
-                if (need_trim) {
-                    for (int r = 0; r < 3; ++r) {
-                        const size_t ri = (size_t) (3 * layer + r);
-                        if (ri >= role_file_.size() || ri >= role_ptr_.size() || ri >= role_bytes_.size()) continue;
-                        const size_t fi = (size_t) role_file_[ri];
-                        if (fi >= maps_.size() || maps_[fi].fd < 0 || maps_[fi].base == nullptr || role_ptr_[ri] == nullptr) continue;
-                        const uint64_t role_off = (uint64_t) (role_ptr_[ri] - maps_[fi].base);
-                        const uint64_t role_len = (uint64_t) n_expert_ * role_bytes_[ri];
-                        if (role_len > 0) (void) posix_fadvise(maps_[fi].fd, (off_t) role_off, (off_t) role_len, POSIX_FADV_DONTNEED);
-                    }
+                const bool need_trim = pin_guard_val != 0 &&
+                                       (low_avail_guard || (available_memory_bytes(av_cur) && av_cur < pace_reserve));
+#endif
+                for (int r = 0; r < 3; ++r) {
+                    const size_t ri = (size_t) (3 * layer + r);
+                    if (ri >= role_file_.size() || ri >= role_ptr_.size() || ri >= role_bytes_.size()) continue;
+                    const size_t fi = (size_t) role_file_[ri];
+                    if (fi >= maps_.size() || maps_[fi].closed || maps_[fi].base == nullptr || role_ptr_[ri] == nullptr) continue;
+                    const uint64_t role_off = (uint64_t) (role_ptr_[ri] - maps_[fi].base);
+                    const uint64_t role_len = (uint64_t) n_expert_ * role_bytes_[ri];
+                    if (role_len == 0) continue;
+                    const uint64_t role_end = role_off + role_len;
+                    const uint64_t adv_start = role_off - role_off % page;
+                    const uint64_t end_rem = role_end % page;
+                    const uint64_t extra = end_rem == 0 ? 0 : page - end_rem;
+                    const uint64_t adv_end = extra > maps_[fi].bytes - role_end ? maps_[fi].bytes : role_end + extra;
+                    if (adv_end > adv_start)
+                        (void) madvise((void*) (maps_[fi].base + (size_t) adv_start), (size_t) (adv_end - adv_start), MADV_DONTNEED);
+#if defined(__linux__)
+                    if (need_trim && maps_[fi].fd >= 0)
+                        (void) posix_fadvise(maps_[fi].fd, (off_t) role_off, (off_t) role_len, POSIX_FADV_DONTNEED);
+#endif
                 }
             }
-#endif
 #endif
             const int64_t done = layers_done.fetch_add(1) + 1;
 #if defined(_WIN32)
@@ -6052,6 +6144,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
         complement_locked_ = locked;
         complement_lock_off_ = lock_off;
+        complement_alias_claims_ = std::move(alias_claims);
         complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
         complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
         complement_full_ = full_complement;
@@ -7844,7 +7937,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging (always clear even when fetch_admit is paused)
         if (P.bytes2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.bytes2[q] = (uint32_t) lay.blob_bytes(d.layers, ids[pcie_i0[q]]);
-        if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
@@ -7858,6 +7950,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
+            int layer_eligible_victims = 0;
+            bool layer_any_ram_res = false;
             if (lay.mixed_experts && nc > 0) {
                 // Item 7 Stage 4: hierarchical victim matching for multi-tier sized VRAM slots (zero VRAM overflow).
                 float cand_u[64];
@@ -7901,6 +7995,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     vr[nv] = room;
                     ++nv;
                 }
+                layer_eligible_victims = nv;
                 match_fetch_victims_hierarchical(cand_u, cand_req, nc, ve, vu, vr, nv, d.fetch_margin, matched_v);
                 for (int j = 0; j < nc; ++j) {
                     const int32_t v = matched_v[j];
@@ -7933,6 +8028,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     else continue;
                     for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
                 }
+                layer_eligible_victims = nv;
                 for (int j = 0; j < nc && j < nv; ++j) {
                     const int q = cq[j];
                     const int32_t e = ids[pcie_i0[q]], v = vic[j];
@@ -7951,6 +8047,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
                 }
             }
+            if (d.fetch_require_ram_victim && nc == 0) {
+                for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
+                    if (d.res_mut[lb + (size_t) e] >= 0 && d.src->in_ram_tier(d.layers, e)) {
+                        layer_any_ram_res = true;
+                        break;
+                    }
+                }
+            }
+            if (should_mark_fetch_avail(d.fetch_require_ram_victim, layer_eligible_victims, layer_any_ram_res) &&
+                (size_t) d.layers < d.fetch_avail.size())
+                d.fetch_avail[(size_t) d.layers] = 1;
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
         }

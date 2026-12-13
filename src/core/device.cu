@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -66,6 +67,12 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 #endif
 
 }  // namespace
+
+static std::atomic<bool> g_win_hip_dxgi_active{false};
+
+bool win_hip_dxgi_budget_active() noexcept {
+    return g_win_hip_dxgi_active.load(std::memory_order_acquire);
+}
 
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
@@ -195,25 +202,34 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
         const char* v = std::getenv("STRATA_WDDM_BUDGET");
         return v != nullptr && std::atoi(v) == 0;
     }();
-    if (e != hipSuccess || off || free_bytes == nullptr || total_bytes == nullptr) return e;
+    if (e != hipSuccess || off || free_bytes == nullptr || total_bytes == nullptr) {
+        if (off) strata::core::g_win_hip_dxgi_active.store(false, std::memory_order_release);
+        return e;
+    }
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) {
         (void) hipGetLastError();
+        strata::core::g_win_hip_dxgi_active.store(false, std::memory_order_release);
         return e;
     }
     IDXGIAdapter3* adapter = budget_adapter(device);
     DXGI_QUERY_VIDEO_MEMORY_INFO local{};
     if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
-        local.Budget == 0 || local.Budget >= *total_bytes)
+        local.Budget == 0) {
+        strata::core::g_win_hip_dxgi_active.store(false, std::memory_order_release);
         return e;
-    const size_t withheld = *total_bytes - (size_t) local.Budget;   // the desktop's and other programs' share
+    }
+    strata::core::g_win_hip_dxgi_active.store(true, std::memory_order_release);
+    const uint64_t dxgi_headroom = local.Budget > local.CurrentUsage ? (local.Budget - local.CurrentUsage) : 0;
     static std::atomic<bool> said{false};
     if (!said.exchange(true)) {
-        std::fprintf(stderr, "slenderengine: Windows budgets %llu of this card's %llu MiB for this process; free VRAM is "
-                             "counted within that (STRATA_WDDM_BUDGET=0: off)\n",
-                     (unsigned long long) (local.Budget >> 20), (unsigned long long) (*total_bytes >> 20));
+        std::fprintf(stderr, "slenderengine: Windows budgets %llu of this card's %llu MiB for this process "
+                             "(current usage %llu MiB, DXGI headroom %llu MiB); free VRAM is counted within that "
+                             "(STRATA_WDDM_BUDGET=0: off)\n",
+                     (unsigned long long) (local.Budget >> 20), (unsigned long long) (*total_bytes >> 20),
+                     (unsigned long long) (local.CurrentUsage >> 20), (unsigned long long) (dxgi_headroom >> 20));
     }
-    *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
+    *free_bytes = (size_t) strata::core::clamp_wddm_dxgi_free_bytes(*free_bytes, *total_bytes, local.Budget, local.CurrentUsage);
     return e;
 }
 }  // namespace strata::hip_compat

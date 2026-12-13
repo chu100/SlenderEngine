@@ -10897,8 +10897,11 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // Auto --resident-experts (RAM complement mode, 0-ULP exact) when model experts exceed VRAM and the full expert
-    // arena would crowd available host RAM (or exceed WDDM's ~50% RAM pinning limit on Windows).
+    // Auto --resident-experts (Complement-First mode, 0-ULP exact) when model experts exceed VRAM:
+    //   - On <= 36 GiB effective RAM hosts (including 16/24/32 GB PCs and cgroup / --memory-limit-mib caps),
+    //     always default to Complement-First so FULL_ARENA never duplicates ~2.8-4.5 GiB of VRAM experts in RAM
+    //     across EXL3-10.5G, EXL3-13.0G, EXL3-16.5G, and all Unsloth Dynamic UD quants (UD-Q4_K_M, UD-Q3_K_XL, etc.).
+    //   - On > 36 GiB hosts, enable when full arena + safe_keep would crowd available RAM (or exceed WDDM RAM/2).
     // Opt out via --no-resident-experts, STRATA_FORCE_ARENA=1, or SLENDER_AUTO_RESIDENT_EXPERTS=0.
     {
         const char* auto_re_env = slender::env_get("AUTO_RESIDENT_EXPERTS");
@@ -10912,11 +10915,9 @@ int main(int argc, char** argv) {
             const uint64_t total_ram = strata::platform::total_physical_memory();
             const auto hm = strata::core::sample_host_memory();
             const uint64_t avail_ram = hm ? hm->available : 0;
-            const uint64_t safe_keep = (o.ram_keep > 0)
-                                           ? o.ram_keep
-                                           : (total_ram >= (24ull << 30)
-                                                  ? (4ull << 30)
-                                                  : (std::min<uint64_t>)(4ull << 30, total_ram / 5));
+            uint64_t host_limit_ram = (hm && hm->limit > 0) ? hm->limit : 0;
+            if (const uint64_t lim = strata::core::memory_limit_bytes(); lim > 0 && (host_limit_ram == 0 || lim < host_limit_ram))
+                host_limit_ram = lim;
             const uint64_t arena_bytes = strata::core::arena_need_with_keep(alay.total, (uint64_t) alay.max_blob);
             uint64_t est_gpu_expert_bytes = 0;
             {
@@ -10931,23 +10932,24 @@ int main(int argc, char** argv) {
                     if (avail_v > 0) est_gpu_expert_bytes += (uint64_t) avail_v;
                 }
             }
-            const bool exceeds_vram = est_gpu_expert_bytes < alay.total;
-            const bool ram_tight = (avail_ram > 0 && arena_bytes + safe_keep > avail_ram) ||
-                                   (kWindowsHost && total_ram > 0 && arena_bytes > total_ram / 2);
-            if (exceeds_vram && ram_tight) {
+            const auto cf_plan = strata::core::plan_auto_complement_first(
+                total_ram, host_limit_ram, avail_ram, o.ram_keep,
+                alay.total, arena_bytes, est_gpu_expert_bytes, kWindowsHost);
+            if (cf_plan.enable) {
                 o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
                 o.resident_experts_auto = true;
-                o.resident_headroom = safe_keep;
+                o.resident_headroom = cf_plan.safe_keep_bytes;
                 if (const char* v = std::getenv("STRATA_RESIDENT_PIN"); v != nullptr && std::string(v) == "0")
                     o.resident_pin = false;
                 if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
                     o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
-                if (slender::env_verbose())
-                    std::fprintf(stderr, "slenderengine: auto-enabling --resident-experts (complement mode, ram_keep=%.1f GiB; "
-                                         "arena %.2f GiB vs avail %.2f GiB / total %.2f GiB; --no-resident-experts or "
+                if (slender::env_verbose() || cf_plan.host_ram_le_36gib)
+                    std::fprintf(stderr, "slenderengine: auto-enabling --resident-experts (Complement-First%s, ram_keep=%.1f GiB; "
+                                         "arena %.2f GiB vs avail %.2f GiB / effective RAM %.2f GiB; --no-resident-experts or "
                                          "SLENDER_AUTO_RESIDENT_EXPERTS=0 opts out)\n",
+                                 cf_plan.host_ram_le_36gib ? ", <=36 GiB host" : "",
                                  (double) o.resident_headroom / 1073741824.0, (double) arena_bytes / 1073741824.0,
-                                 (double) avail_ram / 1073741824.0, (double) total_ram / 1073741824.0);
+                                 (double) avail_ram / 1073741824.0, (double) cf_plan.effective_total_ram / 1073741824.0);
             }
         }
     }
@@ -11560,11 +11562,13 @@ int main(int argc, char** argv) {
                                      "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             } else if (tb_now > 0 && tb_now <= (uint64_t) (9.5 * 1073741824.0)) {
-                const int kWinHip8GbReserveMib = low_vram_profile ? 220 : 800;
+                const bool dxgi_active = strata::core::win_hip_dxgi_budget_active();
+                const int kWinHip8GbReserveMib = low_vram_profile ? 220 : (dxgi_active ? 512 : 800);
                 if (o.vram_reserve_mib != kWinHip8GbReserveMib) {
                     std::fprintf(stderr, "slenderengine: expert cache auto: Windows HIP 8 GB keeps %d MiB free "
-                                         "(was %d MiB) for WDDM compositor headroom; --vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
-                                 kWinHip8GbReserveMib, o.vram_reserve_mib);
+                                         "(was %d MiB%s) for WDDM compositor headroom; --vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
+                                 kWinHip8GbReserveMib, o.vram_reserve_mib,
+                                 dxgi_active ? ", DXGI CurrentUsage clamp active" : ", DXGI fallback");
                     o.vram_reserve_mib = kWinHip8GbReserveMib;
                 }
             }
@@ -15060,6 +15064,7 @@ int main(int argc, char** argv) {
             bg_comp_stage_pairs = std::move(stage_pairs);
             bg_comp_rank_all = rank_all;
         } else {
+        if (o.resident_pin) strata::core::pin_reserve_take();
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
         std::string whole_err;
@@ -15078,6 +15083,11 @@ int main(int argc, char** argv) {
                              whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
             else
                 err = whole_err + "; " + err;
+        }
+        if (o.resident_pin) {
+            strata::core::pin_note_arena(src.pinned_bytes());
+            strata::core::pin_sim_report("after the resident complement");
+            strata::core::pin_reserve_release_soft();
         }
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
@@ -16018,8 +16028,9 @@ int main(int argc, char** argv) {
         else if (o.serve && o.batch > 0 && o.batch_groups > 1) af_s = "off(batch_groups)";
         else if (o.serve && adapt_overlap()) af_s = "off(adapt_overlap)";
         else if (o.pcie_mode == "dma" || o.pcie_mode == "direct") af_s = "off(pcie_mode)";
-        else if (src.complement_ready()) af_s = "off(resident_complement)";
+        else if (src.complement_ready() && src.resident_lent_slots() <= 0) af_s = "off(resident_complement:no_ram_victims)";
         else if (o.pcie_frac <= 0.0) af_s = "off(no_pcie_share)";
+        else if (src.complement_ready()) af_s = "on(resident_complement)";
         else af_s = "on";
 
         std::string approx;
@@ -18764,10 +18775,10 @@ int main(int argc, char** argv) {
             // Resident-complement safety: FileExpertSource's complement holds only non-VRAM experts plus any
             // prompt-lendable slots kept in RAM (`resident_lent_slots()`). Because ADAPT_FETCH overwrites VRAM slots
             // in-place without D2H copy-back (`resident_stage_swaps` + `commit_exchanges`), evicting a non-RAM-backed
-            // VRAM slot would drop it to SSD (or nullptr if unmapped) and leak a pinned RAM slot. Allow ADAPT_FETCH in
-            // complement mode ONLY when RAM-backed VRAM victims exist (`resident_lent_slots() > 0`), with
-            // `fetch_require_ram_victim = true` (restricting victims to `in_ram_tier(l, v)`), and effective mode 1
-            // unless all VRAM slots are RAM-backed so the regular D2H-exchange tier keeps adapting non-lent slots.
+            // VRAM slot would drop it to SSD (or nullptr if unmapped) and leak a pinned RAM slot. Allow ADAPT_FETCH=2
+            // inside RES_COMP when RAM-backed VRAM victims exist (`resident_lent_slots() > 0`), with
+            // `fetch_require_ram_victim = true` (restricting victims to `in_ram_tier(l, v)`) and per-layer
+            // `fetch_avail[l]` gating so layers without RAM-backed victims stay adapted by the D2H-exchange tier.
             const bool comp_mode = (srcp == &src && src.complement_ready());
             const bool comp_has_ram_victims = comp_mode && src.resident_lent_slots() > 0;
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -18782,8 +18793,7 @@ int main(int argc, char** argv) {
                     else std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH is off (%s)\n", off);
                 }
             } else {
-                const bool partial_ram_victims = comp_mode && src.resident_lent_slots() < xcache.slots();
-                drive.d.fetch_admit = partial_ram_victims ? 1 : adapt_fetch();
+                drive.d.fetch_admit = adapt_fetch();
                 drive.d.fetch_require_ram_victim = (srcp == &src);
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
@@ -20725,8 +20735,6 @@ int main(int argc, char** argv) {
                     ver.set_adapt_fetch(false);
                 } else {
                     drive.d.fetch_require_ram_victim = true;
-                    if (src.resident_lent_slots() < xcache.slots() && drive.d.fetch_admit > 1)
-                        drive.d.fetch_admit = 1;
                 }
             }
             if (!src.complement_full()) {
@@ -28666,9 +28674,9 @@ int main(int argc, char** argv) {
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; default 2 on <= 16 GiB sm_120 and <= 13 GiB sm_86/sm_89)
-            // Resident-complement safety (see serve path): in complement mode, allow ADAPT_FETCH only into RAM-backed
-            // VRAM victims (`resident_lent_slots() > 0` + `fetch_require_ram_victim = true`), in mode 1 unless all
-            // VRAM slots are RAM-backed so regular D2H-exchange adaptation stays active for non-lent slots.
+            // Resident-complement safety (see serve path): in complement mode, unlock ADAPT_FETCH=2 into RAM-backed
+            // VRAM victims (`resident_lent_slots() > 0` + `fetch_require_ram_victim = true`), with per-layer
+            // `fetch_avail[l]` gating so layers without RAM-backed victims stay adapted by the D2H-exchange tier.
             const bool comp_mode = (srcp == &src && src.complement_ready());
             const bool comp_has_ram_victims = comp_mode && src.resident_lent_slots() > 0;
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -28683,8 +28691,7 @@ int main(int argc, char** argv) {
                     else std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH is off (%s)\n", off);
                 }
             } else {
-                const bool partial_ram_victims = comp_mode && src.resident_lent_slots() < xcache.slots();
-                drive.d.fetch_admit = partial_ram_victims ? 1 : adapt_fetch();
+                drive.d.fetch_admit = adapt_fetch();
                 drive.d.fetch_require_ram_victim = (srcp == &src);
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
