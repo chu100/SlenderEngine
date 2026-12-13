@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
@@ -42,6 +43,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include "pool_affinity_linux.hpp"
 #endif
 
@@ -338,6 +343,65 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
 }
 
 int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, affinity).host_core; }
+
+std::vector<int> aux_sibling_cores(PoolAffinity affinity) {
+    const std::vector<LogicalCpuInfo> layout = logical_cpu_layout();
+    if (layout.empty()) return {};
+    const CpuTopology topo = detect_cpu_topology(true, affinity);
+    long host_phys = -1;
+    for (const auto& c : layout) {
+        if (c.cpu == topo.host_core) {
+            host_phys = c.core;
+            break;
+        }
+    }
+    std::vector<long> worker_phys;
+    worker_phys.reserve(topo.worker_cores.size());
+    for (int wc : topo.worker_cores) {
+        for (const auto& c : layout) {
+            if (c.cpu == wc && c.core >= 0) {
+                worker_phys.push_back(c.core);
+                break;
+            }
+        }
+    }
+    auto is_worker_cpu = [&](int cpu) {
+        return std::find(topo.worker_cores.begin(), topo.worker_cores.end(), cpu) != topo.worker_cores.end();
+    };
+    auto is_worker_phys = [&](long core) {
+        return core >= 0 && std::find(worker_phys.begin(), worker_phys.end(), core) != worker_phys.end();
+    };
+
+    std::vector<int> spare_phys;
+    std::vector<int> non_host_smt;
+    for (const auto& c : layout) {
+        if (c.cpu < 0 || c.core < 0) continue;
+        if (c.cpu == topo.host_core || is_worker_cpu(c.cpu)) continue;
+        if (host_phys >= 0 && c.core == host_phys) continue;  // never share the host doorbell core
+        if (!is_worker_phys(c.core)) {
+            spare_phys.push_back(c.cpu);
+        } else {
+            non_host_smt.push_back(c.cpu);
+        }
+    }
+    // Order descending so aux/IOCP/adapt threads stay away from CPU 0 (Windows GPU ISR/DPCs) and worker 0.
+    std::sort(spare_phys.begin(), spare_phys.end(), std::greater<int>());
+    std::sort(non_host_smt.begin(), non_host_smt.end(), std::greater<int>());
+    std::vector<int> out;
+    out.reserve(spare_phys.size() + non_host_smt.size());
+    for (int cpu : spare_phys) out.push_back(cpu);
+    for (int cpu : non_host_smt) out.push_back(cpu);
+    return out;
+}
+
+int pin_aux_thread(int slot, PoolAffinity affinity) {
+    const std::vector<int> cands = aux_sibling_cores(affinity);
+    if (cands.empty()) return -1;
+    const size_t idx = (slot >= 0 ? (size_t) slot : 0u) % cands.size();
+    const int cpu = cands[idx];
+    const ThreadAffinity prev = pin_current_thread(cpu);
+    return prev.valid ? cpu : -1;
+}
 
 static void maybe_warn_x3d_ccd_parking(int phys_cores) {
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
@@ -924,6 +988,42 @@ WinMmTimer& winmm_timer() {
     static WinMmTimer t;
     return t;
 }
+
+// Dynamically load Windows 8+/10/11 WaitOnAddress & WakeByAddressAll so no extra Synchronization.lib link
+// flag is needed on MSVC or clang-cl, eliminating mutex contention on pool worker wakeups.
+struct WinWaitApi {
+    using WaitFn = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
+    using WakeAllFn = VOID(WINAPI*)(PVOID);
+    WaitFn wait_fn = nullptr;
+    WakeAllFn wake_all_fn = nullptr;
+
+    WinWaitApi() {
+        HMODULE m = GetModuleHandleW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (m == nullptr) m = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (m == nullptr) m = GetModuleHandleW(L"kernelbase.dll");
+        if (m != nullptr) {
+            wait_fn = reinterpret_cast<WaitFn>(reinterpret_cast<void*>(GetProcAddress(m, "WaitOnAddress")));
+            wake_all_fn = reinterpret_cast<WakeAllFn>(reinterpret_cast<void*>(GetProcAddress(m, "WakeByAddressAll")));
+        }
+    }
+    bool available() const { return wait_fn != nullptr && wake_all_fn != nullptr; }
+};
+
+const WinWaitApi& win_wait_api() {
+    static const WinWaitApi api;
+    return api;
+}
+#elif defined(__linux__)
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && alignof(std::atomic<uint32_t>) >= alignof(uint32_t),
+              "Linux futex requires a 32-bit aligned uint32_t atomic");
+
+inline void linux_futex_wait(std::atomic<uint32_t>& a, uint32_t expected) {
+    (void) syscall(SYS_futex, reinterpret_cast<uint32_t*>(&a), FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+}
+
+inline void linux_futex_wake_all(std::atomic<uint32_t>& a) {
+    (void) syscall(SYS_futex, reinterpret_cast<uint32_t*>(&a), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
 #endif
 
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
@@ -984,6 +1084,26 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const bool act_dump = std::getenv("STRATA_ACT_DUMP") != nullptr;
         exl3_fused_on_ = !act_dump && ((ef == nullptr || ef[0] == '\0') ? true : (std::atoi(ef) != 0));
     }
+    layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+    const PoolPlanInput plan_in = pool_plan_input(topo_);
+    const PoolPlan wplan = plan_pool_workers(plan_in);
+    // Desktop-resilient scheduling on <= 8 physical cores (e.g. 6C/12T Windows i5-10400 desktop under
+    // browser/Discord/VS Code load, or taskset <= 8 cores): 500 us _mm_pause spin -> OS futex / WaitOnAddress
+    // sleep + task_mult=6 dynamic work-stealing (64 KiB min task) so OS preemptions are cleanly absorbed by
+    // sibling workers without 20 ms busy-spin starvation. High-core (> 8) Linux servers stay 100% unchanged.
+    {
+        const char* de = std::getenv("STRATA_POOL_DESKTOP");
+        if (de != nullptr && de[0] != '\0') {
+            desktop_resilient_ = (std::atoi(de) != 0);
+        } else {
+            desktop_resilient_ = (wplan.cores > 0 && wplan.cores <= kDesktopMaxCores);
+        }
+    }
+    if (desktop_resilient_) {
+        task_mult_ = kDesktopTaskMult;
+        min_task_bytes_ = kDesktopMinTaskBytes;
+        spin_before_sleep_ = kDesktopSpinBeforeSleep;
+    }
     if (const char* e = std::getenv("STRATA_POOL_TASK_MULT")) {
         const int m = std::atoi(e);
         if (m >= 1 && m <= 64) task_mult_ = m;
@@ -992,7 +1112,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const int kb = std::atoi(e);
         if (kb >= 0) min_task_bytes_ = (int64_t) kb * 1024;
     }
-    layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
@@ -1006,8 +1125,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     bool auto_pool = pool_pick.choice == NumaPoolChoice::Auto;   // the split without STRATA_NUMA_SPLIT: only if it can run
     bool env_off = !auto_pool && (env == nullptr || *env == '\0' || std::strcmp(env, "0") == 0);
     bool env_known = auto_pool || (!env_off && (std::strcmp(env, "1") == 0 || std::strcmp(env, "test") == 0));
-    const PoolPlanInput plan_in = pool_plan_input(topo_);
-    const PoolPlan wplan = plan_pool_workers(plan_in);
     // --pool-cores (experimental, off by default): the person's own list of logical processors for the workers.  The plan above
     // was made from the real topology; only the cores the workers are pinned to (and, by default, their count) come from the list.
     if (!pool_cores_setting().empty()) {
@@ -1228,10 +1345,21 @@ void ExpertPool::publish() {
     // Both sides are seq_cst, and that is the whole lost-wakeup argument: a worker going to sleep does
     // `sleepers_++` and then reads `epoch_`, the host does `epoch_++` and then reads `sleepers_`.  In one total
     // order at least one of them sees the other's write - the worker sees the new epoch and does not sleep, or
-    // the host sees the sleeper and notifies under the mutex the worker holds until it is inside `wait`.
-    // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
+    // the host sees the sleeper and wakes it (lock-free via WaitOnAddress on Windows 10/11 or FUTEX_WAKE_PRIVATE
+    // on Linux, or via sleep_cv_ fallback elsewhere).
+    // On x86 the fetch_add is a locked xadd either way, so this costs the hot spinning token path nothing.
     epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (sleepers_.load(std::memory_order_seq_cst) != 0) {
+#if defined(_WIN32)
+        const auto& api = win_wait_api();
+        if (api.available()) {
+            api.wake_all_fn(static_cast<void*>(&epoch_));
+            return;
+        }
+#elif defined(__linux__)
+        linux_futex_wake_all(epoch_);
+        return;
+#endif
         std::lock_guard<std::mutex> lk(sleep_mu_);
         sleep_cv_.notify_all();
     }
@@ -1265,29 +1393,56 @@ void ExpertPool::worker(int id) {
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
+            if (spin_before_sleep_.count() > 0) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-            if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
-                _umonitor((void*) &epoch_);
-                if (epoch_.load(std::memory_order_acquire) != seen) break;
-                const uint64_t now = __rdtsc();
-                const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
-                _umwait(st, now + um);
-                if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
-            } else
+                if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
+                    _umonitor((void*) &epoch_);
+                    if (epoch_.load(std::memory_order_acquire) != seen) break;
+                    const uint64_t now = __rdtsc();
+                    const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
+                    _umwait(st, now + um);
+                    if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
+                } else
 #endif
-            {
-                strata_cpu_pause();
-                if ((++spins & 1023u) != 0) continue;
+                {
+                    strata_cpu_pause();
+                    if ((++spins & 1023u) != 0) continue;
+                }
+                if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
             }
-            if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
-            std::unique_lock<std::mutex> lk(sleep_mu_);
+            // Phase 2: OS wait (WaitOnAddress on Win10/11, FUTEX_WAIT_PRIVATE on Linux, cv fallback elsewhere).
+#if defined(_WIN32)
+            if (const auto& api = win_wait_api(); api.available()) {
+                wstate_[(size_t) id].v.store(kSleeping, std::memory_order_relaxed);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                uint32_t expected = seen;
+                while (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_relaxed)) {
+                    (void) api.wait_fn(static_cast<volatile VOID*>(&epoch_), &expected, sizeof(expected), INFINITE);
+                }
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+                continue;
+            }
+#elif defined(__linux__)
             wstate_[(size_t) id].v.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
-            sleep_cv_.wait(lk, [&] {
-                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
-            });
+            while (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_relaxed)) {
+                linux_futex_wait(epoch_, seen);
+            }
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
             wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+            continue;
+#endif
+            {
+                std::unique_lock<std::mutex> lk(sleep_mu_);
+                wstate_[(size_t) id].v.store(kSleeping, std::memory_order_relaxed);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                sleep_cv_.wait(lk, [&] {
+                    return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+                });
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+            }
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -1415,6 +1570,7 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
+    const auto yield_after = spin_before_sleep_.count() > 0 ? spin_before_sleep_ : kDesktopSpinBeforeSleep;
     while (parked_count() != (uint32_t) n_) {
         strata_cpu_pause();
         if ((++spins & 1023u) != 0) continue;
@@ -1427,6 +1583,8 @@ void ExpertPool::wait_parked(const char* what) {
             strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
             std::fflush(stderr);
             std::abort();
+        } else if (desktop_resilient_ && now - t0 >= yield_after) {
+            std::this_thread::yield();
         }
     }
 }
@@ -1436,6 +1594,7 @@ void ExpertPool::wait_done(int n) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
     std::chrono::steady_clock::time_point t0{};
+    const auto yield_after = spin_before_sleep_.count() > 0 ? spin_before_sleep_ : kDesktopSpinBeforeSleep;
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -1454,6 +1613,8 @@ void ExpertPool::wait_done(int n) {
             strata::core::release_gpu_waits(stderr);   // #267
             std::fflush(stderr);
             std::abort();
+        } else if (desktop_resilient_ && now - t0 >= yield_after) {
+            std::this_thread::yield();
         }
     }
 }
@@ -1869,8 +2030,8 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     jobs_ = jobs;
     const int threads = n_ + (host_works_ ? 1 : 0);
-    // about three tasks per thread in each phase, so the tail is short
-    parts_a_ = (std::max)(1, (3 * threads + n - 1) / n);
+    // task_mult_ tasks per thread in each phase (3 default; 6 in desktop-resilient mode for dynamic work-stealing)
+    parts_a_ = (std::max)(1, (task_mult_ * threads + n - 1) / n);
     parts_b_ = parts_a_;
     run_phase(1, n * parts_a_);
     for (int e = 0; e < n; ++e) act_quant_q8_1(split_[(size_t) e].ff, FF, split_[(size_t) e].a2);

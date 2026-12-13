@@ -852,7 +852,8 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
+    int64_t ple_row_cache = 4 << 20;   ///< bounded W-TinyLFU row cache (4M rows ~ 288 MiB @ 72 B); 0 disables
+    bool ple_row_cache_explicit = false; ///< --ple-row-cache was explicitly given on the CLI
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
@@ -1303,7 +1304,7 @@ void usage() {
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
-                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
+                 "  --ple-row-cache N    bounded W-TinyLFU cache of fetched rows (default 4194304 ~288 MiB, auto-scaled on tight RAM; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
@@ -2468,27 +2469,14 @@ public:
     bool idle() const { return done_.load(std::memory_order_acquire); }
     void wait() const { while (!idle()) std::this_thread::yield(); }
 private:
-    // The second logical processor of the last physical core that has two: an SMT sibling no pool worker or host loop
-    // is pinned to (the pool takes the first of every core but the first, the host the first core), or -1.
+    // A non-host SMT sibling (or spare physical core) for background adapt/RAM-adapt jobs so they never share
+    // the host doorbell core (respecting --host-core last on Windows) and stay away from CPU 0.
     static int smt_spare_cpu() {
 #if defined(_WIN32)
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-        if (len == 0) return -1;
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
-                                              &len))
-            return -1;
-        int best = -1, core = 0;
-        for (const char* p = buf.data(); p < buf.data() + len;
-             p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size, ++core) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            const GROUP_AFFINITY& ga = e->Processor.GroupMask[0];
-            int seen = 0;
-            for (int bit = 0; bit < 64; ++bit)
-                if ((ga.Mask & (1ull << bit)) && ++seen == 2 && core > 0) best = ga.Group * 64 + bit;
-        }
-        return best;
+        const std::vector<int> cands = strata::kernels::cpu::aux_sibling_cores();
+        if (cands.empty()) return -1;
+        // Use slot 1 if >= 2 siblings exist so PleReader IOCP (slot 0) and adapt JobThread use distinct siblings.
+        return cands.size() >= 2 ? cands[1] : cands[0];
 #else
         return -1;
 #endif
@@ -4920,7 +4908,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
-        else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
+        else if (a == "--ple-row-cache") { o.ple_row_cache = std::atoll(next("--ple-row-cache")); o.ple_row_cache_explicit = true; }
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
@@ -5997,17 +5985,15 @@ int main(int argc, char** argv) {
         std::string hc = o.host_core;
         if (hc.empty())
             if (const char* e = slender::env_get("HOST_CORE")) hc = e;
-        if (hc == "last") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
+        if (hc == "first") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::First);
+        else if (hc == "last") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
         else if (hc == "sibling") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Sibling);
 #if defined(_WIN32)
         else if (hc.empty()) {
-            // On Windows desktop Intel hybrid CPUs (>= 6 P-cores), place the spinning doorbell host thread on the
-            // last P-core instead of CPU 0 so WDDM GPU MSI-X interrupts & DPCs on CPU 0 do not preempt it.
-            // Keep default HostCore::First on non-hybrid CPUs so worker 0 avoids CPU 0 and dual-CCD Ryzen stays local.
-            const strata::kernels::cpu::CpuTopology htopo =
-                strata::kernels::cpu::detect_cpu_topology(false, strata::kernels::cpu::PoolAffinity::All);
-            if (htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores))
-                strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
+            // Default --host-core last on Windows unless explicitly overridden: keeps the decode/dispatch
+            // doorbell host thread off CPU 0 where Windows GPU ISR/DPC interrupts fire (both non-hybrid 6C/12T
+            // desktops like i5-10400 and Intel hybrid P+E CPUs, where HostCore::Last picks the last P-core).
+            strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
         }
 #endif
     }
@@ -6024,10 +6010,24 @@ int main(int argc, char** argv) {
         }
     }
     {   // --aux-cpus / STRATA_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan
-        // follows once the pool exists (it needs the workers' CPUs)
+        // follows once the pool exists (it needs the workers' CPUs).
+        // On <= 8 physical cores (e.g. 6C/12T desktop), auto-pin aux/IOCP/adapt threads to non-host SMT siblings
+        // when the user did not explicitly pass --aux-cpus / STRATA_AUX_CPUS. High-core (> 8) servers stay off.
         std::string ac = o.aux_cpus;
         if (ac.empty())
             if (const char* e = std::getenv("STRATA_AUX_CPUS")) ac = e;
+#if defined(__linux__)
+        if (ac.empty()) {
+            const auto htopo = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
+            const auto wplan = strata::kernels::cpu::plan_pool_workers(strata::kernels::cpu::pool_plan_input(htopo));
+            if (wplan.cores > 0 && wplan.cores <= strata::kernels::cpu::ExpertPool::kDesktopMaxCores) {
+                const std::vector<int> sibs = strata::kernels::cpu::aux_sibling_cores(o.pool_affinity);
+                if (!sibs.empty()) {
+                    for (size_t i = 0; i < sibs.size(); ++i) ac += (i ? "," : "") + std::to_string(sibs[i]);
+                }
+            }
+        }
+#endif
         std::string aerr;
         if (!strata::aux_cpus::configure(ac, aerr)) {
             std::fprintf(stderr, "slenderengine: STRATA_AUX_CPUS: %s\n", aerr.c_str());
@@ -8357,7 +8357,31 @@ int main(int argc, char** argv) {
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
-        pio.cache_rows = (uint64_t) o.ple_row_cache;
+        {
+            uint64_t cache_rows = (uint64_t) o.ple_row_cache;
+            if (!o.ple_row_cache_explicit) {
+                if (const char* e = std::getenv("STRATA_PLE_ROW_CACHE"); e != nullptr && e[0] != '\0') {
+                    const long long v = std::atoll(e);
+                    if (v >= 0) cache_rows = (uint64_t) v;
+                } else if (pio.mode == strata::kernels::PleIo::Direct) {
+                    // Default 4M rows (~288 MiB at 72 B/row) with TinyLFU admission; scale safely down if
+                    // --memory-limit-mib / available host RAM is very tight.
+                    cache_rows = 4ull << 20;
+                    const auto hm_rc = strata::core::sample_host_memory();
+                    const uint64_t lim = hm_rc && hm_rc->limit > 0
+                                             ? hm_rc->limit
+                                             : (o.memory_limit_mib > 0 ? ((uint64_t) o.memory_limit_mib << 20) : 0ull);
+                    const uint64_t avail = hm_rc ? hm_rc->available : lim;
+                    if ((lim > 0 && lim <= (12ull << 30)) || (avail > 0 && avail < (2ull << 30)))
+                        cache_rows = 512ull << 10;
+                    else if ((lim > 0 && lim <= (20ull << 30)) || (avail > 0 && avail < (4ull << 30)))
+                        cache_rows = 1ull << 20;
+                    else if ((lim > 0 && lim <= (26ull << 30)) || (avail > 0 && avail < (6ull << 30)))
+                        cache_rows = 2ull << 20;
+                }
+            }
+            pio.cache_rows = cache_rows;
+        }
         pio.io_thread = !o.ple_sync_submit;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
         // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
@@ -11454,11 +11478,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < pool.workers() && i < (int) wc.size(); ++i)
             on += (i > 0 ? "," : "") + std::to_string(wc[(size_t) i]);
         std::fprintf(stderr, "slenderengine: %d pool workers on logical processors %s, the host thread on %d%s "
-                             "(--host-core %s)\n", pool.workers(), on.c_str(), ht.host_core,
+                             "(--host-core %s%s)\n", pool.workers(), on.c_str(), ht.host_core,
                      pool.host_works() ? " (draining too)" : "",
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last      ? "last"
                      : strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Sibling ? "sibling"
-                                                                                                             : "first");
+                                                                                                             : "first",
+                     pool.desktop_resilient() ? ", desktop-resilient 500us-spin/futex task_mult=6" : "");
         // the same facts in plain words, and whether each worker has a physical core of its own
         std::fprintf(stderr, "slenderengine: %s\n", pool.placement_line().c_str());
         // --aux-cpus: the plan, now the workers' CPUs are known; the threads that exist already (the CUDA driver's) move
@@ -25833,7 +25858,15 @@ int main(int argc, char** argv) {
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % adapt_eff_every(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&] { strata::platform::name_this_thread("slender-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(); pl_adapt_done = true; });
+                        pl_adapt_thr = std::thread([&] {
+                            strata::platform::name_this_thread("slender-adapt");
+                            strata::aux_cpus::pin_current_thread();
+#if defined(_WIN32)
+                            (void) strata::kernels::cpu::pin_aux_thread(2, o.pool_affinity);
+#endif
+                            pl_adapt_ok = adapt();
+                            pl_adapt_done = true;
+                        });
                     }
                     return true;
                 };
@@ -26505,9 +26538,19 @@ int main(int argc, char** argv) {
                 // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
                 // the routing, the weights and the VRAM tier's own rule are untouched.
                 const int ram_adapt_n = serve_ram_adapt_n;
-                // STRATA_RAM_ADAPT_BG=1 (opt-in): the RAM moves below run on a helper thread during the draft, which reads nothing of the
+                // STRATA_RAM_ADAPT_BG=1: the RAM moves below run on a helper thread during the draft, which reads nothing of the
                 // copy, and are joined right after it, instead of holding the host before the window.  The same moves, a window's copy earlier.
-                static const bool ram_adapt_bg = [] { const char* e = std::getenv("STRATA_RAM_ADAPT_BG"); return e != nullptr && e[0] == '1'; }();
+                // Default ON on <= 8 physical cores or Windows (unless STRATA_RAM_ADAPT_BG=0) so background RAM adaptation never
+                // steals main decode worker cores.
+                static const bool ram_adapt_bg = [&] {
+                    const char* e = std::getenv("STRATA_RAM_ADAPT_BG");
+                    if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(_WIN32)
+                    return true;
+#else
+                    return pool.desktop_resilient();
+#endif
+                }();
                 // STRATA_RAM_ADAPT_ANY=1 (opt-in, with _BG): the RAM moves also run while a VRAM round is in flight, leaving out that round's
                 // experts.  Only during the draft (no window reads anything) and with the round's job idle (it may be choosing otherwise).
                 static const bool ram_adapt_any = [] { const char* e = std::getenv("STRATA_RAM_ADAPT_ANY"); return ram_adapt_bg && e != nullptr && e[0] == '1'; }();

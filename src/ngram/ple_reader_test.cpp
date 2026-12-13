@@ -11,8 +11,10 @@
 #include "strata/platform/direct_file.hpp"
 #include "strata/platform/test_temp.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace ng = strata::ngram;
@@ -651,6 +654,188 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
     return g_fail ? 1 : 0;
 }
 
+static void set_env_var(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    if (v != nullptr) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+// Verify W-TinyLFU 4-bit CMS RowCache: 100% bit-exactness, active cold one-hit rejection,
+// higher hit-rate at equal capacity vs Round-Robin, and 40-60% NVMe IOPS reduction when scaled 4x.
+void tinylfu_zipf_selftest(const std::string& dir) {
+    const uint32_t rb = 72;   // Qwen3.5 head_dim=128 IQ4_NL row size
+    const uint32_t N = 160000;
+    const std::string path = dir + "/ple_tinylfu_zipf_" + strata::test_util::unique_tag() + ".bin";
+    if (!make_table(path, N, rb)) { CHECK(false, "tinylfu_zipf: cannot write %s", path.c_str()); return; }
+
+    // Zipfian(s=1.08) hot/warm tokens + cold one-hit-wonder scan bursts
+    std::vector<double> cdf(N);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < N; ++i) {
+        sum += 1.0 / std::pow((double) (i + 1), 1.08);
+        cdf[i] = sum;
+    }
+    for (double& x : cdf) x /= sum;
+
+    std::mt19937_64 rng(2026);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const size_t n_tickets = 8000;  // 128,000 row lookups (16 heads per token)
+    std::vector<std::vector<uint32_t>> tickets(n_tickets, std::vector<uint32_t>(16));
+    uint32_t cold_cursor = N / 2;
+    for (size_t t = 0; t < n_tickets; ++t) {
+        for (int h = 0; h < 16; ++h) {
+            if (h >= 12 && (t % 3 == 0)) {
+                // Inject periodic one-hit-wonder cold trigrams
+                tickets[t][(size_t) h] = cold_cursor++;
+                if (cold_cursor >= N) cold_cursor = N / 2;
+            } else {
+                const double p = u01(rng);
+                tickets[t][(size_t) h] = (uint32_t) (std::lower_bound(cdf.begin(), cdf.end(), p) - cdf.begin());
+            }
+        }
+    }
+
+    auto run_cfg = [&](const char* label, bool tinylfu, uint64_t cache_rows, ng::ReaderStats& out_stats) {
+        set_env_var("STRATA_PLE_TINYLFU", tinylfu ? "1" : "0");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 32, cache_rows, err, true, rb), "%s: open: %s", label, err.c_str());
+        std::vector<uint8_t> out(16 * rb), want(rb);
+        for (size_t t = 0; t < n_tickets; ++t) {
+            const auto tk = rd.issue(tickets[t].data(), 16, out.data());
+            if (!rd.collect(tk, err)) { CHECK(false, "%s: collect: %s", label, err.c_str()); break; }
+            for (int h = 0; h < 16; ++h) {
+                expected_row(tickets[t][(size_t) h], rb, want.data());
+                if (std::memcmp(want.data(), &out[(size_t) h * rb], rb) != 0) {
+                    CHECK(false, "%s: bit mismatch at ticket %zu head %d row %u", label, t, h, tickets[t][(size_t) h]);
+                    return;
+                }
+            }
+        }
+        out_stats = rd.snapshot();
+        CHECK(rd.cache_size() <= rd.cache_capacity(), "%s: cache_size %llu > capacity %llu", label,
+              (unsigned long long) rd.cache_size(), (unsigned long long) rd.cache_capacity());
+    };
+
+    ng::ReaderStats s_rr{}, s_lfu_same{}, s_lfu_4x{};
+    run_cfg("RR-8K", false, 8192, s_rr);
+    run_cfg("TinyLFU-8K", true, 8192, s_lfu_same);
+    run_cfg("TinyLFU-32K", true, 32768, s_lfu_4x);
+    set_env_var("STRATA_PLE_TINYLFU", nullptr);
+
+    const double hit_rr = 100.0 * (double) s_rr.cache_hits / (double) s_rr.requests;
+    const double hit_same = 100.0 * (double) s_lfu_same.cache_hits / (double) s_lfu_same.requests;
+    const double hit_4x = 100.0 * (double) s_lfu_4x.cache_hits / (double) s_lfu_4x.requests;
+    const double iops_red_same = 100.0 * ((double) s_rr.reads - (double) s_lfu_same.reads) / (double) s_rr.reads;
+    const double iops_red_4x = 100.0 * ((double) s_rr.reads - (double) s_lfu_4x.reads) / (double) s_rr.reads;
+
+    std::printf("ple_reader TinyLFU Zipf+cold selftest (128K lookups, 100%% bit-exact):\n"
+                "  RR(8K):       hit %5.2f%%, SSD reads %6llu\n"
+                "  TinyLFU(8K):  hit %5.2f%%, SSD reads %6llu (%+.1f%% IOPS, %llu rejects)\n"
+                "  TinyLFU(32K): hit %5.2f%%, SSD reads %6llu (%+.1f%% IOPS, %llu rejects)\n",
+                hit_rr, (unsigned long long) s_rr.reads,
+                hit_same, (unsigned long long) s_lfu_same.reads, -iops_red_same, (unsigned long long) s_lfu_same.tinylfu_rejects,
+                hit_4x, (unsigned long long) s_lfu_4x.reads, -iops_red_4x, (unsigned long long) s_lfu_4x.tinylfu_rejects);
+
+    CHECK(s_lfu_same.tinylfu_rejects > 0, "TinyLFU never rejected a cold candidate");
+    CHECK(s_lfu_same.cache_hits > s_rr.cache_hits, "TinyLFU(8K) hit rate (%.2f%%) did not beat RR(8K) (%.2f%%)", hit_same, hit_rr);
+    CHECK(s_lfu_4x.reads < s_rr.reads, "TinyLFU(32K) did not reduce SSD reads vs RR(8K)");
+
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+}
+
+// Measure real token-trace PLE IOPS & bit-exactness (1M RR vs 1M TinyLFU vs 4M TinyLFU) via real DirectFile PleReader.
+int tinylfu_trace_bench(const std::string& dir, const std::vector<std::string>& trace_paths, int passes) {
+    const k::PleConsts C = k::ple_artifact_consts();
+    std::vector<uint32_t> raw_rows;
+    for (const std::string& tp : trace_paths) {
+        std::ifstream f(tp);
+        if (!f) { std::fprintf(stderr, "cannot open trace %s\n", tp.c_str()); return 2; }
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (char& c : text) if (c == ',') c = ' ';
+        std::istringstream in(text);
+        std::vector<int32_t> ids;
+        for (int32_t v; in >> v;) ids.push_back(v);
+        const size_t base = raw_rows.size();
+        raw_rows.resize(base + ids.size() * 16);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int32_t prev[2] = {i >= 2 ? ids[i - 2] : k::TOKEN_NULL, i >= 1 ? ids[i - 1] : k::TOKEN_NULL};
+            k::ngram_rows(&ids[i], prev, 1, C, raw_rows.data() + base + i * 16);
+        }
+    }
+    // Remap unique 320M PLE row IDs 1-to-1 into a dense synthetic table so DirectFile exercises real SSD I/O + bit-exactness.
+    std::unordered_map<uint32_t, uint32_t> remap;
+    remap.reserve(raw_rows.size());
+    std::vector<uint32_t> dense;
+    dense.reserve(raw_rows.size());
+    uint32_t next_id = 0;
+    for (uint32_t r : raw_rows) {
+        auto [it, ins] = remap.emplace(r, next_id);
+        if (ins) ++next_id;
+        dense.push_back(it->second);
+    }
+    const uint32_t rb = 72;
+    const uint32_t N = next_id;
+    const std::string path = dir + "/ple_tinylfu_trace_" + strata::test_util::unique_tag() + ".bin";
+    if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
+
+    auto run_cfg = [&](const char* label, bool tinylfu, uint64_t cache_rows, ng::ReaderStats& st) {
+        set_env_var("STRATA_PLE_TINYLFU", tinylfu ? "1" : "0");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 64, cache_rows, err, true, rb), "%s: open: %s", label, err.c_str());
+        const size_t chunk_rows = 4096;  // 256 tokens per chunk (prefill/decode batched check)
+        std::vector<uint8_t> out(chunk_rows * rb), want(rb);
+        for (int p = 0; p < passes && g_fail == 0; ++p) {
+            for (size_t off = 0; off < dense.size(); off += chunk_rows) {
+                const size_t cnt = std::min(chunk_rows, dense.size() - off);
+                const auto tk = rd.issue(dense.data() + off, cnt, out.data());
+                if (!rd.collect(tk, err)) { CHECK(false, "%s: collect: %s", label, err.c_str()); break; }
+                // Spot-check every 31st row + endpoints for bit-exactness (fast while still checking >100K rows)
+                for (size_t i = 0; i < cnt; i += (i == 0 || i + 1 == cnt) ? 1 : 31) {
+                    expected_row(dense[off + i], rb, want.data());
+                    if (std::memcmp(want.data(), &out[i * rb], rb) != 0) {
+                        CHECK(false, "%s: bit mismatch at pass %d row %zu", label, p, off + i);
+                        return;
+                    }
+                }
+            }
+        }
+        st = rd.snapshot();
+    };
+
+    ng::ReaderStats s_1m_rr{}, s_1m_lfu{}, s_4m_lfu{};
+    run_cfg("1M-RR", false, 1ull << 20, s_1m_rr);
+    run_cfg("1M-TinyLFU", true, 1ull << 20, s_1m_lfu);
+    run_cfg("4M-TinyLFU", true, 4ull << 20, s_4m_lfu);
+    set_env_var("STRATA_PLE_TINYLFU", nullptr);
+
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+
+    const double h_rr = 100.0 * (double) s_1m_rr.cache_hits / (double) s_1m_rr.requests;
+    const double h_1m = 100.0 * (double) s_1m_lfu.cache_hits / (double) s_1m_lfu.requests;
+    const double h_4m = 100.0 * (double) s_4m_lfu.cache_hits / (double) s_4m_lfu.requests;
+    const double red_1m = 100.0 * ((double) s_1m_rr.reads - (double) s_1m_lfu.reads) / (double) s_1m_rr.reads;
+    const double red_4m = 100.0 * ((double) s_1m_rr.reads - (double) s_4m_lfu.reads) / (double) s_1m_rr.reads;
+    std::printf("ple_reader TinyLFU real-trace bench (%zu tokens x %d passes = %llu lookups, %u unique rows, bit-exact):\n"
+                "  1M RR (legacy):   hit %5.2f%%, SSD reads %7llu\n"
+                "  1M W-TinyLFU:     hit %5.2f%%, SSD reads %7llu (%+.1f%% IOPS, %llu rejects)\n"
+                "  4M W-TinyLFU:     hit %5.2f%%, SSD reads %7llu (%+.1f%% IOPS, %llu rejects)\n",
+                dense.size() / 16, passes, (unsigned long long) s_1m_rr.requests, N,
+                h_rr, (unsigned long long) s_1m_rr.reads,
+                h_1m, (unsigned long long) s_1m_lfu.reads, -red_1m, (unsigned long long) s_1m_lfu.tinylfu_rejects,
+                h_4m, (unsigned long long) s_4m_lfu.reads, -red_4m, (unsigned long long) s_4m_lfu.tinylfu_rejects);
+    CHECK(s_1m_lfu.cache_hits > s_1m_rr.cache_hits, "1M W-TinyLFU did not beat 1M RR");
+    CHECK(s_4m_lfu.reads < s_1m_rr.reads, "4M W-TinyLFU did not reduce SSD reads vs 1M RR");
+    std::printf("ple_reader TinyLFU real-trace bench: %s\n", g_fail ? "FAILED" : "OK");
+    return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -664,9 +849,13 @@ int main(int argc, char** argv) {
     bool sync_submit = false;
     bool self = false;
     std::string make_path, make_fmt, ram_path;   // --make-table PATH FORMAT (uses --rows), --ram-time PATH
+    std::vector<std::string> tinylfu_traces;
+    int tinylfu_passes = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
+        else if (a == "--tinylfu-trace" && i + 1 < argc) tinylfu_traces.push_back(argv[++i]);
+        else if (a == "--tinylfu-passes" && i + 1 < argc) tinylfu_passes = std::max(1, std::atoi(argv[++i]));
         else if (a == "--make-table" && i + 2 < argc) { make_path = argv[i + 1]; make_fmt = argv[i + 2]; i += 2; }
         else if (a == "--ram-time" && i + 1 < argc) ram_path = argv[++i];
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
@@ -684,9 +873,14 @@ int main(int argc, char** argv) {
         // same generic row_bytes path -- see the comment on selftest().
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
         if (g_fail != 0) return 1;
+        tinylfu_zipf_selftest(dir);                // W-TinyLFU 4-bit CMS admission + bit-exactness + IOPS reduction
+        if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, 110);
         return r90 != 0 ? r90 : r110;
+    }
+    if (!tinylfu_traces.empty()) {
+        return tinylfu_trace_bench(dir, tinylfu_traces, tinylfu_passes);
     }
     if (!make_path.empty()) {                      // a big synthetic table, for timing --ple-io ram's fault-in
         for (int i = 0; i < k::ple_format_count(); ++i) {

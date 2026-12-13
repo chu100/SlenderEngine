@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -13,6 +15,16 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace strata::ngram {
 
@@ -37,42 +49,285 @@ constexpr uint32_t kMaxCoalescePages = 4;                  // 16 KiB max contigu
 constexpr uint32_t kSlotBytes = kMaxCoalescePages * PAGE;  // 16 KiB per aligned bounce slot
 constexpr int kHarvestBatch = 128;                         // completions harvested per DirectFile::wait()
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+#if defined(_WIN32)
+// Pin the PleReader IOCP worker to a non-host SMT sibling on Windows (staying off CPU 0 and off the last
+// physical core where --host-core last places the doorbell thread) unless STRATA_AUX_CPUS=off.
+void pin_ple_io_worker_win() {
+    if (const char* ac = std::getenv("STRATA_AUX_CPUS")) {
+        if (std::strcmp(ac, "off") == 0 || std::strcmp(ac, "0") == 0) return;
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return;
+    std::vector<int> siblings;
+    for (const char* p = buf.data(); p < buf.data() + len;) {
+        const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(p);
+        if (e->Relationship == RelationProcessorCore) {
+            int seen = 0;
+            for (WORD gi = 0; gi < e->Processor.GroupCount; ++gi) {
+                const GROUP_AFFINITY& ga = e->Processor.GroupMask[gi];
+                for (int bit = 0; bit < 64; ++bit) {
+                    if (ga.Mask & (KAFFINITY(1) << bit)) {
+                        if (++seen == 2) siblings.push_back((int) (ga.Group * 64 + bit));
+                    }
+                }
+            }
+        }
+        p += e->Size;
+    }
+    if (siblings.empty()) return;
+    // Prefer the second-to-last physical core's SMT sibling (avoids both CPU 0 and the last core / host core).
+    const int target_cpu = siblings.size() >= 3 ? siblings[siblings.size() - 2] : siblings.back();
+    ULONG bytes = 0;
+    if (!GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        return;
+    std::vector<unsigned char> csbuf(bytes);
+    if (bytes == 0 ||
+        !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(csbuf.data()), bytes, &bytes,
+                                    GetCurrentProcess(), 0))
+        return;
+    constexpr size_t hdr_sz = offsetof(SYSTEM_CPU_SET_INFORMATION, CpuSet);
+    for (size_t off = 0; off + hdr_sz <= bytes;) {
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(csbuf.data() + off);
+        if (info->Size < hdr_sz || info->Size > bytes - off) break;
+        if (info->Type == CpuSetInformation && info->Size >= sizeof(SYSTEM_CPU_SET_INFORMATION) &&
+            info->CpuSet.Group == (WORD) (target_cpu / 64) &&
+            info->CpuSet.LogicalProcessorIndex == (BYTE) (target_cpu & 63) &&
+            (!info->CpuSet.Allocated || info->CpuSet.AllocatedToTargetProcess)) {
+            ULONG id = info->CpuSet.Id;
+            (void) SetThreadSelectedCpuSets(GetCurrentThread(), &id, 1);
+            return;
+        }
+        off += info->Size;
+    }
+}
+#endif
+
+/// Cache-line-blocked 4-bit Count-Min Sketch (d=4 banks per 64 B block) + 2-hash 1-bit Doorkeeper for W-TinyLFU.
+/// Prevents one-hit-wonder cold tokens from polluting frequency counts or evicting hot syntax/punctuation rows.
+struct TinyLfuSketch {
+    uint64_t block_mask = 0;
+    uint64_t dk_mask = 0;
+    std::vector<uint64_t> cms;   // num_blocks * 8 uint64_t (64 B per block = 4 x 16 B banks = 128 x 4-bit counters)
+    std::vector<uint64_t> dk;    // 1-bit Doorkeeper Bloom filter
+    uint64_t adds = 0;
+    uint64_t reset_at = 0;
+
+    static uint64_t mix64(uint64_t x) {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        return x;
+    }
+
+    static uint64_t next_pow2(uint64_t v) {
+        uint64_t p = 1;
+        while (p < v && p < (1ull << 30)) p <<= 1;
+        return p;
+    }
+
+    void init(uint64_t cache_rows) {
+        if (cache_rows == 0) {
+            cms.clear();
+            cms.shrink_to_fit();
+            dk.clear();
+            dk.shrink_to_fit();
+            block_mask = dk_mask = adds = reset_at = 0;
+            return;
+        }
+        const uint64_t per_bank = std::max<uint64_t>(512, next_pow2(cache_rows));
+        const uint64_t num_blocks = per_bank / 32;
+        block_mask = num_blocks - 1;
+        cms.assign((size_t) (num_blocks * 8), 0ull);
+
+        const uint64_t dk_bits = std::max<uint64_t>(1024, next_pow2(cache_rows * 2));
+        dk_mask = dk_bits - 1;
+        dk.assign((size_t) (dk_bits / 64), 0ull);
+
+        adds = 0;
+        reset_at = std::max<uint64_t>(256, cache_rows * 8);
+    }
+
+    bool dk_test_and_set(uint64_t h) {
+        const uint64_t b0 = h & dk_mask;
+        const uint64_t b1 = (h >> 23) & dk_mask;
+        const uint64_t m0 = 1ull << (b0 & 63u);
+        const uint64_t m1 = 1ull << (b1 & 63u);
+        const bool seen = ((dk[(size_t) (b0 >> 6)] & m0) != 0) && ((dk[(size_t) (b1 >> 6)] & m1) != 0);
+        dk[(size_t) (b0 >> 6)] |= m0;
+        dk[(size_t) (b1 >> 6)] |= m1;
+        return seen;
+    }
+
+    bool dk_test(uint64_t h) const {
+        const uint64_t b0 = h & dk_mask;
+        const uint64_t b1 = (h >> 23) & dk_mask;
+        return (((dk[(size_t) (b0 >> 6)] >> (b0 & 63u)) & 1ull) != 0) &&
+               (((dk[(size_t) (b1 >> 6)] >> (b1 & 63u)) & 1ull) != 0);
+    }
+
+    void reset() {
+        for (uint64_t& w : cms) w = (w >> 1) & 0x7777777777777777ull;
+        std::fill(dk.begin(), dk.end(), 0ull);
+        adds >>= 1;
+    }
+
+    void increment(uint32_t row) {
+        if (cms.empty()) return;
+        const uint64_t h = mix64(row);
+        if (!dk_test_and_set(h)) {
+            if (++adds >= reset_at) reset();
+            return;
+        }
+        const uint64_t blk = (h >> 16) & block_mask;
+        uint64_t* base = &cms[(size_t) (blk * 8)];
+        const uint32_t h2 = (uint32_t) (h ^ (h >> 32));
+        bool inc_any = false;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t idx = (h2 >> (i * 5)) & 31u;
+            uint64_t& w = base[(size_t) (i * 2 + (idx >> 4))];
+            const unsigned shift = (idx & 15u) * 4u;
+            if (((w >> shift) & 0xFull) < 15u) {
+                w += (1ull << shift);
+                inc_any = true;
+            }
+        }
+        if (inc_any && ++adds >= reset_at) reset();
+    }
+
+    uint32_t estimate(uint32_t row) const {
+        if (cms.empty()) return 0;
+        const uint64_t h = mix64(row);
+        const uint32_t dk_hit = dk_test(h) ? 1u : 0u;
+        const uint64_t blk = (h >> 16) & block_mask;
+        const uint64_t* base = &cms[(size_t) (blk * 8)];
+        const uint32_t h2 = (uint32_t) (h ^ (h >> 32));
+        uint32_t mn = 15u;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t idx = (h2 >> (i * 5)) & 31u;
+            const uint64_t w = base[(size_t) (i * 2 + (idx >> 4))];
+            const uint32_t c = (uint32_t) ((w >> ((idx & 15u) * 4u)) & 0xFull);
+            if (c < mn) mn = c;
+        }
+        return mn + dk_hit;
+    }
+};
+
+/// Set-associative 8-way row cache with W-TinyLFU admission (way 0 = recency window, ways 1..7 = 4-bit CMS
+/// TinyLFU frequency-filtered main cache; STRATA_PLE_TINYLFU=0 falls back to legacy round-robin for A/B).
+/// Bounded by construction; 100% bit-exact row lookup.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
+    bool use_tinylfu = true;        // STRATA_PLE_TINYLFU (default 1)
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    std::vector<uint8_t> next;      // per-set clock/RR pointer
+    std::vector<uint8_t> ref;       // per-set 8-bit hit mask (bit w = way w hit since last sweep)
+    TinyLfuSketch sketch;
     uint64_t used = 0;
 
-    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES, bool tinylfu = true) {
         sets = rows / WAYS;
         rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
+        use_tinylfu = tinylfu && sets > 0;
+        keys.assign((size_t) (sets * WAYS), EMPTY);
+        data.assign((size_t) (sets * WAYS * rb), 0);
+        next.assign((size_t) sets, use_tinylfu ? (uint8_t) 1 : (uint8_t) 0);
+        if (use_tinylfu) {
+            ref.assign((size_t) sets, 0);
+            sketch.init(sets * WAYS);
+        } else {
+            ref.clear();
+            ref.shrink_to_fit();
+            sketch.init(0);
+        }
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
-    const uint8_t* find(uint32_t row) const {
+    const uint8_t* find(uint32_t row) {
         if (sets == 0) return nullptr;
+        if (use_tinylfu) sketch.increment(row);
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        const uint64_t base = s * WAYS;
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[(size_t) (base + w)] == row) {
+                if (use_tinylfu) ref[(size_t) s] |= (uint8_t) (1u << w);
+                return &data[(size_t) ((base + w) * rb)];
+            }
+        }
         return nullptr;
     }
-    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+    /// Returns true if the row entered cache (or replaced a colder entry), false if a candidate was rejected by TinyLFU.
+    bool insert(uint32_t row, const uint8_t* bytes) {
+        if (sets == 0) return false;
         const uint64_t s = mix(row) % sets;
-        uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
+        const uint64_t base = s * WAYS;
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[(size_t) (base + w)] == row) return true;
+        }
+        if (!use_tinylfu) {
+            uint32_t w = next[(size_t) s];
+            next[(size_t) s] = (uint8_t) ((w + 1) % WAYS);
+            if (keys[(size_t) (base + w)] == EMPTY) ++used;
+            keys[(size_t) (base + w)] = row;
+            std::memcpy(&data[(size_t) ((base + w) * rb)], bytes, rb);
+            return true;
+        }
+        // Fill any EMPTY way first so warmup never drops entries.
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[(size_t) (base + w)] == EMPTY) {
+                keys[(size_t) (base + w)] = row;
+                std::memcpy(&data[(size_t) ((base + w) * rb)], bytes, rb);
+                ref[(size_t) s] &= (uint8_t) ~(1u << w);
+                ++used;
+                return true;
+            }
+        }
+        // W-TinyLFU: the newly fetched row enters Window (way 0); the displaced window occupant `cand`
+        // competes against the minimum-frequency victim in Main (ways 1..7) via the 4-bit CMS.
+        const uint32_t cand = keys[(size_t) base];
+        const bool cand_hit_in_win = (ref[(size_t) s] & 1u) != 0;
+        uint32_t hand = next[(size_t) s];
+        if (hand < 1u || hand >= WAYS) hand = 1u;
+        uint32_t best_w = hand;
+        uint32_t best_f = 100u;
+        bool best_r = true;
+        for (uint32_t k = 0; k < WAYS - 1u; ++k) {
+            const uint32_t w = 1u + ((hand - 1u + k) % (WAYS - 1u));
+            const uint32_t f = sketch.estimate(keys[(size_t) (base + w)]);
+            const bool r = (ref[(size_t) s] & (1u << w)) != 0;
+            if (f < best_f || (f == best_f && !r && best_r)) {
+                best_f = f;
+                best_r = r;
+                best_w = w;
+                if (best_f == 0u && !best_r) break;
+            }
+        }
+        if (best_r) ref[(size_t) s] &= 1u;  // clock second-chance sweep on main ways
+        const uint32_t cand_f = sketch.estimate(cand);
+        const bool admit_to_main = (cand_f > best_f) || (cand_f == best_f && (cand_hit_in_win || !best_r));
+        if (admit_to_main) {
+            keys[(size_t) (base + best_w)] = cand;
+            std::memcpy(&data[(size_t) ((base + best_w) * rb)], &data[(size_t) (base * rb)], rb);
+            if (cand_hit_in_win) ref[(size_t) s] |= (uint8_t) (1u << best_w);
+            else ref[(size_t) s] &= (uint8_t) ~(1u << best_w);
+            next[(size_t) s] = (uint8_t) (1u + (best_w % (WAYS - 1u)));
+        }
+        keys[(size_t) base] = row;
+        std::memcpy(&data[(size_t) (base * rb)], bytes, rb);
+        ref[(size_t) s] &= (uint8_t) ~1u;
+        return admit_to_main;
     }
 };
 
@@ -294,7 +549,9 @@ struct PleReader::Impl {
             }
             for (uint32_t ui = 0; ui < j.use_count; ++ui) {
                 std::memcpy(uses[ui].dst, buf + uses[ui].in_page, row_bytes);
-                cache.insert(uses[ui].row, buf + uses[ui].in_page);
+                if (!cache.insert(uses[ui].row, buf + uses[ui].in_page) && cache.use_tinylfu) {
+                    ++stats.tinylfu_rejects;
+                }
             }
         }
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -410,7 +667,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    bool use_tinylfu = true;
+    if (const char* tf = std::getenv("STRATA_PLE_TINYLFU")) {
+        if (tf[0] != '\0') use_tinylfu = (std::atoi(tf) != 0);
+    }
+    impl_->cache.init(cache_rows, row_bytes, use_tinylfu);
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -421,7 +682,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->threaded = io_thread;
     if (io_thread) {
         try {
-            impl_->worker = std::thread([this] { strata::aux_cpus::pin_current_thread(); impl_->worker_loop(); });
+            impl_->worker = std::thread([this] {
+                strata::platform::name_this_thread("slender-ple-io");
+                strata::aux_cpus::pin_current_thread();
+#if defined(_WIN32)
+                pin_ple_io_worker_win();
+#endif
+                impl_->worker_loop();
+            });
         } catch (const std::exception& e) {
             err = std::string("PleReader: cannot create I/O worker: ") + e.what();
             close();

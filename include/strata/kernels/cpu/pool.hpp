@@ -138,6 +138,15 @@ CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity = PoolAff
 /// The logical processor the host thread is pinned to under the current setting (-1: no topology).
 int planned_host_core(PoolAffinity affinity = PoolAffinity::All);
 
+/// Spare / non-host SMT sibling logical processors suitable for auxiliary / IOCP / background adapt threads,
+/// ordered away from the host's physical core (and away from CPU 0 when possible) so background work never
+/// starves the latency-critical host doorbell core. Empty when no spare cores or non-host SMT siblings exist.
+std::vector<int> aux_sibling_cores(PoolAffinity affinity = PoolAffinity::All);
+
+/// Pin the calling auxiliary/background thread to a non-host SMT sibling (slot selects round-robin among
+/// available candidates). Returns the pinned CPU id, or -1 if no suitable sibling was available or pinning failed.
+int pin_aux_thread(int slot = 0, PoolAffinity affinity = PoolAffinity::All);
+
 /// One logical processor per PHYSICAL core, so a worker is never scheduled onto an SMT sibling of another
 /// worker.  On the 6-core/12-thread machine this project measures on, `hardware_concurrency()/2` workers on
 /// logical processors 0..5 would put every worker on a sibling pair and halve the useful bandwidth - which is
@@ -219,6 +228,11 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
+    /// True when desktop-resilient scheduling is active (<= 8 physical cores, or STRATA_POOL_DESKTOP=1):
+    /// 500 us _mm_pause spin -> OS futex/WaitOnAddress wait + task_mult=6 fine-grained dynamic work-stealing.
+    bool desktop_resilient() const { return desktop_resilient_; }
+    int task_mult() const { return task_mult_; }
+    std::chrono::microseconds spin_before_sleep() const { return spin_before_sleep_; }
     /// What bounded the default worker count (pool_plan.hpp; "" when a count was configured), the physical cores
     /// and logical processors counted - for the start-up line.
     const char* plan_limit() const { return plan_limit_; }
@@ -299,6 +313,13 @@ public:
     /// also sleep mid-request - which the claim protocol above must survive (issue #29).
     /// `STRATA_POOL_SPIN_US` overrides it (a test knob: a short spin makes the workers sleep constantly).
     static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
+    /// Desktop-resilient mode (<= kDesktopMaxCores physical cores, or STRATA_POOL_DESKTOP=1): shorter 500 us
+    /// _mm_pause spin before OS futex / WaitOnAddress sleep + finer dynamic work-stealing (kDesktopTaskMult)
+    /// so background desktop apps / DWM never starve or cause 20 ms scheduling stalls.
+    static constexpr std::chrono::microseconds kDesktopSpinBeforeSleep{500};
+    static constexpr int kDesktopMaxCores = 8;
+    static constexpr int kDesktopTaskMult = 6;
+    static constexpr int64_t kDesktopMinTaskBytes = 64 * 1024;
     /// A pool wait that sees no completion for this long is a bug; the engine stops with a message instead of
     /// spinning forever, and the server starts it again (issue #29).
     static constexpr std::chrono::seconds kStall{60};
@@ -306,8 +327,9 @@ public:
 private:
     int phase_tasks(int64_t rows, int64_t row_bytes = 0, int64_t align = 16, int nb = 0) const;
     int tasks_ = 0;
-    int task_mult_ = 3;                             // STRATA_POOL_TASK_MULT (default 3)
-    int64_t min_task_bytes_ = 128 * 1024;           // STRATA_POOL_MIN_TASK_KB (default 128 KiB)
+    bool desktop_resilient_ = false;                // <= 8 physical cores (or STRATA_POOL_DESKTOP=1)
+    int task_mult_ = 3;                             // STRATA_POOL_TASK_MULT (default 3; 6 in desktop-resilient mode)
+    int64_t min_task_bytes_ = 128 * 1024;           // STRATA_POOL_MIN_TASK_KB (default 128 KiB; 64 KiB in desktop mode)
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
