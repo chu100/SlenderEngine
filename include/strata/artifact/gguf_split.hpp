@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/artifact/native_probe.hpp"
+
 namespace strata {
 
 // Split models: `<name>-00001-of-0000N.gguf` ... `<name>-0000N-of-0000N.gguf`, as llama.cpp's gguf-split names

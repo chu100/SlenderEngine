@@ -10537,6 +10537,7 @@ int qwen_run_backend(strata::runtime::ModelBackend& be, int argc, char** argv) {
 }
 
 std::string qwen_arch_of(const std::string& path) {
+    if (::strata::artifact::is_directory_path(path)) return ::strata::artifact::probe_native_arch(path);
     try {
         const strata::GgufFile meta(strata::gguf_split_paths(path).front());
         if (const strata::MetaValue* a = meta.get("general.architecture")) return a->s;

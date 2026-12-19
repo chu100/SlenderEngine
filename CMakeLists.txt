@@ -373,7 +373,8 @@ endif()
 # small JSON parser both it and config.json need, and the checkpoint's naming table.  It is its own static library
 # because a safetensors checkpoint is a FILE, not a header-only transform, and because the CPU-only test targets
 # (`safetensors_test`, `native_ckpt_test`) must link it without CUDA.
-add_library(strata_native_ckpt STATIC src/artifact/safetensors_reader.cpp src/artifact/native_ckpt.cpp)
+add_library(strata_native_ckpt STATIC src/artifact/safetensors_reader.cpp src/artifact/native_ckpt.cpp
+                                    src/artifact/native_probe.cpp)
 target_include_directories(strata_native_ckpt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_native_ckpt PUBLIC strata_artifact)
 
@@ -1393,6 +1394,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
                                                strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
   endif()  # minicpm5
+  # NemoChonk-Nano-95B-A7B (MistralLarge5): Phase 1 CPU-only skeleton (params.json config, native weight map,
+  # MXFP4/MXFP8 CPU codecs, 4K-aligned DirectFile expert bank and backend stub). No GPU forward kernels yet.
+  add_library(strata_nemochonk STATIC src/models/nemochonk/nc_config.cpp
+                                      src/models/nemochonk/nc_weights.cpp
+                                      src/models/nemochonk/nc_expert_bank.cpp
+                                      src/models/nemochonk/nc_backend.cpp)
+  target_include_directories(strata_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(strata_nemochonk PUBLIC strata_artifact strata_warnings)
+  if(STRATA_BUILD_TESTS)
+    add_executable(nemochonk_unit_test tests/models/nemochonk_unit_test.cpp
+                   src/platform/direct_file.cpp src/runtime/registry.cpp)
+    target_include_directories(nemochonk_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(nemochonk_unit_test PRIVATE strata_nemochonk strata_artifact strata_warnings Threads::Threads)
+    add_test(NAME nemochonk_unit_test COMMAND nemochonk_unit_test)
+  endif()
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1413,9 +1431,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1)
   endif()
   if(NOT STRATA_ENABLE_HIP)
-    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4)
+    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)
   endif()
   if((STRATA_ENABLE_CUDA OR STRATA_HIP_VISION) AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
     target_link_libraries(strata_qwen35 PRIVATE strata_vision)

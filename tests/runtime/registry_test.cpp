@@ -76,18 +76,19 @@ int main() {
             p += title.size() + 1;
             manifest.emplace_back(arch, title);
         }
-        check(manifest.size() == 4, "the manifest names exactly the four families");
-        const char* want[] = {"qwen35moe", "inkling2", "minicpm5_moe", "gemma4"};
+        check(manifest.size() == 5, "the manifest names exactly the five families");
+        const char* want[] = {"qwen35moe", "inkling2", "minicpm5_moe", "gemma4", "nemochonk"};
         for (size_t i = 0; i < manifest.size(); ++i) {
             check(manifest[i].first == want[i], "the manifest's architectures, in order");
             check(!manifest[i].second.empty(), "the family has a display name");
         }
         check(manifest[3].second == "Gemma 4 26B-A4B", "gemma4 is Gemma 4 26B-A4B");
+        check(manifest[4].second == "NemoChonk-Nano-95B-A7B-Preview", "nemochonk is the MistralLarge5 preview");
         check(manifest[2].second == "MiniCPM5-15B-A2.5B", "minicpm5_moe keeps its title");
         // the same pairs through the table: what register_backends() would add is what the manifest says
         clear_backends();
         for (const auto& kv : manifest) register_backend({{kv.first.c_str(), kv.second.c_str()}, &not_openable});
-        check(backends().size() == 4, "the manifest's pairs register as four distinct architectures");
+        check(backends().size() == 5, "the manifest's pairs register as five distinct architectures");
         for (const char* f : want) check(find_backend(f) != nullptr, "every family in the manifest is findable");
         clear_backends();
     }

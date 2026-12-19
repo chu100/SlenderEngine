@@ -3817,7 +3817,7 @@ int main(int argc, char** argv) {
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
 #if defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe inkling2 minicpm5_moe gemma4\n");
+            std::printf("qwen4exp qwen35moe inkling2 minicpm5_moe gemma4 nemochonk\n");
 #else
             std::printf("qwen4exp\n");
 #endif
@@ -4760,8 +4760,11 @@ int main(int argc, char** argv) {
             bool other = false;
             std::error_code ec;
             const bool is_dir = std::filesystem::is_directory(model_val, ec);
-            if (is_dir && std::filesystem::exists(std::filesystem::path(model_val) / "config.json", ec)) {
-                // Native safetensors checkpoint directory (e.g. Inkling-2-Mini NVFP4): dispatch to the registry runtime.
+            const bool native_config = is_dir && std::filesystem::exists(std::filesystem::path(model_val) / "config.json", ec);
+            const bool native_params = is_dir && std::filesystem::exists(std::filesystem::path(model_val) / "params.json", ec);
+            if (native_config || native_params) {
+                // Native safetensors checkpoint directory (e.g. Inkling-2-Mini NVFP4, NemoChonk/Mistral params.json):
+                // dispatch to the registry runtime.
                 other = true;
             } else {
                 try {
