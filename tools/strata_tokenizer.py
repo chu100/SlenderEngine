@@ -23,6 +23,25 @@ import threading
 
 import regex
 
+if __package__:
+    from .tekken_tokenizer import (  # noqa: F401  (re-exported: tools.strata_tokenizer.TekkenTokenizer)
+        TEKKEN_FILENAME,
+        TekkenTokenizer,
+        format_token_ids,
+        load_tekken_tokenizer,
+        parse_token_ids,
+        read_token_ids_file,
+    )
+else:
+    from tekken_tokenizer import (  # noqa: F401
+        TEKKEN_FILENAME,
+        TekkenTokenizer,
+        format_token_ids,
+        load_tekken_tokenizer,
+        parse_token_ids,
+        read_token_ids_file,
+    )
+
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
     """The GPT-2 byte encoder: 256 bytes -> 256 printable characters, reversibly.
@@ -584,6 +603,39 @@ class PromptEncoder:
             self.entries = [e for e in self.entries if e[2] != ids]
 
 
+# ------------------------------------------------------------------ opening a model's tokenizer
+def open_tokenizer(model_path, *, pack_dir=None):
+    """Open the tokenizer for a model directory or file, auto-detecting the family.
+
+    * ``<dir>/tekken.json`` (a native Mistral/NemoChonk snapshot; nothing else in the directory needs to
+      exist) -> :class:`~tools.tekken_tokenizer.TekkenTokenizer`, exact Tekken v15 encode/decode.
+    * a pack's ``tokenizer/`` directory (``vocab.json`` + ``token_type.json``) -> :meth:`Tokenizer.from_dir`.
+    * a ``.gguf`` file -> :meth:`Tokenizer.from_gguf`.
+
+    Existing GGUF/Inkling-2/HF model paths keep their old behaviour; only a directory carrying
+    ``tekken.json`` takes the Tekken path.
+    """
+    p = pathlib.Path(model_path)
+    if p.is_dir() or p.suffix.lower() == ".safetensors":
+        base = p if p.is_dir() else p.parent
+        dirs = [base, base / "tokenizer"]
+        if pack_dir:
+            dirs = [pathlib.Path(pack_dir) / "tokenizer", pathlib.Path(pack_dir)] + dirs
+        for d in dirs:
+            if (d / TEKKEN_FILENAME).is_file():
+                return TekkenTokenizer(d / TEKKEN_FILENAME)
+        for d in dirs:
+            if (d / "vocab.json").is_file() and (d / "token_type.json").is_file():
+                return Tokenizer.from_dir(d)
+        raise FileNotFoundError(
+            "no tokenizer in %s: expected tekken.json (Tekken v15) or a pack tokenizer/ directory "
+            "(vocab.json + token_type.json)" % base
+        )
+    if p.name == TEKKEN_FILENAME:
+        return TekkenTokenizer(p)
+    return Tokenizer.from_gguf(p)
+
+
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
 def extract(gguf_path, out_dir) -> dict:
     """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
@@ -688,15 +740,89 @@ def extract_hf(model_dir, out_dir) -> dict:
     return cfg
 
 
+def _decode_ids_arg(value: str) -> list[int]:
+    return parse_token_ids(value)
+
+
+def _encode_then_print(tk, text: str) -> int:
+    print(format_token_ids(tk.encode(text)))
+    return 0
+
+
 def main() -> int:
     import argparse
-    ap = argparse.ArgumentParser()
-    src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--gguf")
-    src.add_argument("--hf", help="a Hugging Face model folder (Inkling 2's tokenizer.json)")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
+    ap = argparse.ArgumentParser(
+        description=(
+            "SlenderEngine tokenizer tool.  Extract a GGUF/HF tokenizer/ directory, or encode/decode with a "
+            "model's tokenizer (--model auto-detects a Mistral/NemoChonk snapshot's tekken.json)."
+        )
+    )
+    src = ap.add_mutually_exclusive_group(required=False)
+    src.add_argument("--gguf", help="GGUF pack whose tokenizer/ directory is extracted (with --out)")
+    src.add_argument("--hf", help="a Hugging Face model folder (Inkling 2's tokenizer.json; with --out)")
+    src.add_argument(
+        "--model", metavar="DIR",
+        help="model/snapshot directory or tekken.json: encode/decode with its tokenizer "
+             "(a directory containing tekken.json takes the exact Tekken v15 path)",
+    )
+    ap.add_argument("--out", help="where to write tokenizer/ (required with --gguf / --hf)")
+    ap.add_argument("--check", action="store_true", help="round-trip a corpus and report (with --gguf / --hf)")
+    ops = ap.add_mutually_exclusive_group()
+    ops.add_argument("--encode", metavar="TEXT", help="encode TEXT, print comma-separated token IDs")
+    ops.add_argument("--encode-file", metavar="PATH", help="encode the UTF-8 text in PATH, print comma-separated IDs")
+    ops.add_argument("--decode", metavar="IDS", help="decode comma/space-separated token IDs, print text")
+    ops.add_argument(
+        "--decode-file", metavar="PATH",
+        help="decode IDs read from PATH: a text list, the engine's `gen: ...` line, a JSON list, or a "
+             "metrics JSON object with gen_ids/token_ids/ids",
+    )
+    ops.add_argument(
+        "--encode-chat", action="store_true",
+        help="render a Mistral v15 chat prompt from --user (and optional --system) and print its token IDs",
+    )
+    ap.add_argument("--user", default=None, help="user message for --encode-chat")
+    ap.add_argument("--system", default=None, help="optional system prompt for --encode-chat")
+    ap.add_argument("--reasoning-effort", default=None, help="low|high|max for --encode-chat (default: high)")
+    ap.add_argument("--show-prompt", action="store_true", help="with --encode-chat, print the rendered prompt to stderr")
     args = ap.parse_args()
+
+    if args.model is not None:
+        if not any((args.encode is not None, args.encode_file is not None, args.decode is not None,
+                    args.decode_file is not None, args.encode_chat)):
+            ap.error("--model needs one of --encode/--encode-file/--decode/--decode-file/--encode-chat")
+        tk = open_tokenizer(args.model)
+        if args.encode is not None:
+            return _encode_then_print(tk, args.encode)
+        if args.encode_file is not None:
+            return _encode_then_print(tk, pathlib.Path(args.encode_file).read_text(encoding="utf-8"))
+        if args.decode is not None:
+            print(tk.decode(_decode_ids_arg(args.decode)))
+            return 0
+        if args.decode_file is not None:
+            print(tk.decode(read_token_ids_file(args.decode_file)))
+            return 0
+        if args.encode_chat:
+            root = str(pathlib.Path(__file__).resolve().parents[1])
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from server.chat import render_mistral_v15_prompt
+            if args.user is None:
+                ap.error("--encode-chat needs --user")
+            msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [
+                {"role": "user", "content": args.user}]
+            prompt = render_mistral_v15_prompt(msgs, reasoning_effort=args.reasoning_effort or "high")
+            if args.show_prompt:
+                print(prompt, file=sys.stderr)
+            print(format_token_ids(tk.encode(prompt)))
+            return 0
+
+    if args.gguf is None and args.hf is None:
+        ap.error("pass --model <dir> for encode/decode, or --gguf/--hf with --out to extract tokenizer/")
+    if args.out is None:
+        ap.error("--out is required with --gguf / --hf")
+    if any((args.encode is not None, args.encode_file is not None, args.decode is not None,
+            args.decode_file is not None, args.encode_chat)):
+        ap.error("--encode/--decode/--encode-chat need --model <dir>")
     cfg = extract_hf(args.hf, args.out) if args.hf else extract(args.gguf, args.out)
     print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
           % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))

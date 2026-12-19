@@ -35,6 +35,7 @@ slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dr
 - [Quality Standard (Q-STD)](fork/QUALITY.md) — numerical accuracy gates and parity checks
 - [Paged Experts](PAGED_EXPERTS.md) — PCIe overlap, lookahead pre-copy, and SLRU cache design
 - [Qwen3.6-35B-A3B on 12 GB VRAM](fork/QWEN36-12GB.md) — 262K RAM-paged KV setup and measurements
+- [NemoChonk-Nano-95B-A7B Day-0 on 12 GB VRAM](fork/NEMOCHONK.md) — 4K expert-bank pack, runtime env, Tekken v15 tokenizer/chat, and first live numbers
 - [Laptop RTX 4060 Notes](fork/LAPTOP-RTX4060.md) — 8 GB mobile GPU tuning
 - [Prompt Room Lending](fork/PROMPT-ROOM.md) — DFlash2 & expert-cache temporary prompt room sharing
 - [Performance History](fork/PERFORMANCE.md) & [Fork Architecture](../FORK.md)

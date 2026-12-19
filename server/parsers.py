@@ -328,13 +328,19 @@ def _hold_prefix(buf: str, tags: tuple[str, ...]) -> int:
 
 
 class OutputParser:
-    """Per-request streaming parser supporting Qwen, Gemma 4, and Inkling 2 thinking + tool calls."""
+    """Per-request streaming parser supporting Qwen, Gemma 4, Inkling 2, and Mistral v15 thinking + tool calls."""
 
     def __init__(self, *, think_style: str = "think", tool_format: str = "qwen", thinking: bool = True,
                  think_prefilled: bool = False, tools: list[dict[str, Any]] | None = None):
         self._is_inkling = think_style in ("inkling", "inkling2") or tool_format in ("inkling", "inkling2")
         g4t, g4c = think_style == "gemma4", tool_format == "gemma4"
-        self.think_open, self.think_close = ("<|channel>thought", "<channel|>") if g4t else ("<think>", "</think>")
+        if think_style in ("mistral", "nemochonk", "tekken"):
+            # Mistral v15 / NemoChonk wraps reasoning in the [THINK] / [/THINK] special tokens; on the wire
+            # they arrive as their literal text from the Detokenizer and are stripped from the visible answer.
+            # The generation prompt ends at [/INST], so the model opens [THINK] itself (think_prefilled=False).
+            self.think_open, self.think_close = "[THINK]", "[/THINK]"
+        else:
+            self.think_open, self.think_close = ("<|channel>thought", "<channel|>") if g4t else ("<think>", "</think>")
         self.tool_open, self.tool_close = ("<|tool_call>", "<tool_call|>") if g4c else ("<tool_call>", "</tool_call>")
         self.tool_format = "inkling2" if self._is_inkling else ("gemma4" if g4c else "qwen")
         self.schemas = {t["name"]: t for t in (tools or []) if isinstance(t, dict) and t.get("name")}

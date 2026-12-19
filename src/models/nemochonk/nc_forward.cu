@@ -399,7 +399,13 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool load_weights(const NemochonkCheckpoint& ck, std::string& err) {
+    bool load_weights(const std::string& model_dir, std::string& err) {
+        // The 4 mmapped safetensors shards live only inside this function: every helper below copies its tensor bytes
+        // (into VRAM or a host vector), so the checkpoint is destroyed on return, unmapping the shard views before
+        // the pager allocates the pinned RAM cache.  Keeping the mappings alive past load made ~9.8 GiB of
+        // file-backed shard pages overlap the 8 GiB cache allocation in the process working set.
+        NemochonkCheckpoint ck;
+        if (!ck.open_dir(model_dir, err)) return false;
         const int H = cfg.hidden_size;
         std::vector<float> tmp;
         if (host_embed) {
@@ -990,9 +996,9 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
     const char* he = std::getenv("STRATA_NC_HOST_EMBED");
     impl->host_embed = (he != nullptr && he[0] == '1');
-    NemochonkCheckpoint ck;
-    if (!ck.open_dir(opts.model_dir, err)) return nullptr;
-    if (!impl->load_weights(ck, err)) return nullptr;
+    // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
+    // upload + host-embed copy finish — before the pager allocates the RAM cache and before inference begins.
+    if (!impl->load_weights(opts.model_dir, err)) return nullptr;
 
     if (impl->cfg.n_moe_blocks > 0) {
         impl->expert_layout = make_expert_layout(impl->cfg);
