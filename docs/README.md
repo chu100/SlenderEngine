@@ -14,6 +14,7 @@ python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft p
 slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
 ```
 
+- **One-command setup:** `python tools/slender_setup.py` builds for your GPU, packs the experts (`iq_pack` for Qwen4 / Flash-Next, `nc_pack_bank` for NemoChonk), optionally copies the pack/bank to a second SSD, and writes the preset, config and launchers (`run-<model>-web` / `run-<model>-cli`).
 - **Always-visible 1-line startup summary:** Every run prints `slenderengine: auto: ctx=... kv=... kv_res=... spec=... prefill=... experts=... cache=... adapt_fetch=... [exact|approx: ...]` showing the exact resolved configuration at a glance. Pass `--verbose` (or `SLENDER_VERBOSE=1`) for detailed per-kernel diagnostics.
 - **LoRA adapters (`--lora`):** Pass `--lora <file.gguf>[:scale]` (or `--lora-scaled <file.gguf> <scale>`, repeatable) to stack canonical GGUF LoRAs across both **2D dense projections** and **3D MoE routed experts** — with **0.00 ms overhead when unused**.
 - **In-process Vision (`libstrata_vision`):** **0 MiB VRAM at rest** via pinned host RAM streaming. Works everywhere on CUDA — auto-discovers sibling `*mmproj*.gguf` files (or pass `--mmproj <path>` / opt out with `--no-mmproj`) and runs in-process under `python -m server` over `GENI`/`BGENI` with no external `strata-vision` binary or 2 GiB VRAM reserve. See [VISION.md](VISION.md).
@@ -27,15 +28,15 @@ slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dr
 | **[DFlash2, MTP, DSpark & Mixed Quant](DFLASH2_AND_SPECULATIVE.md)** | Speculative decoding comparison, verified `--draft <pack>` / DFlash2 CLI flags, `tools/dflash2_pack.py` (`--q4_0 --q4_0-selector`, RadixArk auto-header inference, `--config`, `--target-layers`), and `tools/iq_pack.py` mixed per-expert quant v6 (`--cold-gguf`). |
 | **[In-Process Vision](VISION.md)** | Built-in `libstrata_vision` (0 MiB VRAM at rest) everywhere on CUDA, automatic `*mmproj*.gguf` sibling discovery, `--mmproj` / `--no-mmproj`, `python -m server` (`GENI`/`BGENI`), and direct `--image` CLI examples. |
 | **[Serving, Web UI & APIs](SERVING_AND_WEBUI.md)** | Running `python -m server` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, Codex `/v1/responses`, Model Switcher / Presets / Split Settings Web UI at `web/`, `--lora`, `--tp`, `--batch`, in-process vision) vs `slenderengine --serve`. |
-| **[Models & CLI Quick Reference](MODELS_QUICKREF.md)** | All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI flags, `--lora`, `--help-env` / `SLENDER_*` env vars, in-process Vision, and the quantization compatibility matrix. |
+| **[Models & CLI Quick Reference](MODELS_QUICKREF.md)** | All 5 model families (Qwen4-35B-A3B / Qwen3.8-Flash-Next, NemoChonk-Nano-95B-A7B, Inkling-2-Mini, MiniCPM5-15B-A2.5B and Gemma 4 26B-A4B), zero-config CLI flags, `--lora`, `--help-env` / `SLENDER_*` env vars, in-process Vision, and the quantization compatibility matrix. |
 | **[Benchmarks, Verification & Baselines](BENCHMARKS.md)** | **Authoritative source for all current measured numbers**, mandatory benchmarking rules, pre-push CTest / `--deterministic` / `--serve` park-restore / CUDA register-spill checklist, depth-ladder (`2K`→`225K`) & hardware-tier recipes, and Q-STD quality gates. |
 
 ## SlenderEngine Technical & Benchmark Notes
 
 - [Quality Standard (Q-STD)](fork/QUALITY.md) — numerical accuracy gates and parity checks
 - [Paged Experts](PAGED_EXPERTS.md) — PCIe overlap, lookahead pre-copy, and SLRU cache design
-- [Qwen3.6-35B-A3B on 12 GB VRAM](fork/QWEN36-12GB.md) — 262K RAM-paged KV setup and measurements
-- [NemoChonk-Nano-95B-A7B Day-0 on 12 GB VRAM](fork/NEMOCHONK.md) — 4K expert-bank pack, runtime env, Tekken v15 tokenizer/chat, and first live numbers
+- ~~[Qwen3.6-35B-A3B on 12 GB VRAM](fork/QWEN36-12GB.md)~~ — retired in UX Pass 1 (the Qwen3.6-35B-A3B engine path was removed; the page is kept for history only).
+- [NemoChonk-Nano-95B-A7B Day-0 on 12 GB VRAM](fork/NEMOCHONK.md) — expert-bank pack, CLI flags and OOM-safe auto defaults, dual-SSD, Tekken v15 tokenizer/chat, and first live numbers
 - [Laptop RTX 4060 Notes](fork/LAPTOP-RTX4060.md) — 8 GB mobile GPU tuning
 - [Prompt Room Lending](fork/PROMPT-ROOM.md) — DFlash2 & expert-cache temporary prompt room sharing
 - [Performance History](fork/PERFORMANCE.md) & [Fork Architecture](../FORK.md)

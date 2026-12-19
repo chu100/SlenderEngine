@@ -22,18 +22,62 @@ marked otherwise.
   `consolidated-*-of-00004.safetensors` shards, and `tekken.json`. Treat it as read-only; never write the bank or
   logs into it.
 - About 45 GiB free on a fast drive for `nc_experts.bank` (44.625 GiB).
-- A 12 GB NVIDIA GPU and 32 GB of system RAM. The engine must be built with `STRATA_ENABLE_CUDA=ON` (the fork's
-  build directory is `build/`; `slenderengine.exe --families` lists `nemochonk`).
+- A 12 GB NVIDIA GPU and 32 GB of system RAM. The engine must be built with CUDA (`STRATA_ENABLE_CUDA=ON`; presets
+  set it for you). Preset builds put the engine at `build/<preset>/slenderengine[.exe]` and the bank packer at
+  `build/<preset>/nc_pack_bank[.exe]`; `slenderengine --families` lists `nemochonk`.
 - Python 3 for the tokenizer/chat tools; the Tekken v15 path is standard library only (the web server needs its
   usual Python packages).
 
-## 1. Pack the routed-expert bank once
+**Easiest path:** `python tools/slender_setup.py --model nemochonk` does the build, the pack and the launcher for
+you (section 1). The manual steps follow it.
+
+## 1. Build and pack the bank
+
+### Setup wizard (builds both targets and packs)
+
+```
+python tools/slender_setup.py --model nemochonk
+```
+
+It builds `strata` and `nc_pack_bank` with the preset for your GPU, prompts for the snapshot directory and a bank
+path, checks for ~45 GiB free, runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size,
+optionally copies the bank to a second SSD with `--ssd2`, and writes the preset + launchers (`run-nemochonk-web` /
+`run-nemochonk-cli`). The wizard prompts only when stdin is a real terminal; in a script or CI it uses the flags (or
+its defaults). Pass `--model-path "<snapshot_dir>"` and `--ssd "<bank_path>"` to skip the prompts; `--ssd`/`--ssd2`
+accept a bank file path or an existing directory (the wizard appends `nc_experts.bank`). `--no-pack` skips packing
+and the mirror copy and prints the manual commands, `--no-build` skips the build, and `--dry-run` prints the planned
+commands, configs and launcher text without building, packing, copying or writing files.
+
+### Manual build
+
+`nc_pack_bank` is a **standard build target** — it sits outside the tests block, so it is built by
+`--target strata nc_pack_bank` and does **not** need `STRATA_BUILD_TESTS=ON`. Preset builds put both binaries in
+`build/<preset>/`:
+
+```
+# Windows (VS 2022 x64 Native Tools prompt): win-msvc-cuda-sm89 for Ada / RTX 40
+cmake --preset win-msvc-cuda-sm89
+cmake --build --preset win-msvc-cuda-sm89 --target strata nc_pack_bank
+# -> build\win-msvc-cuda-sm89\slenderengine.exe and build\win-msvc-cuda-sm89\nc_pack_bank.exe
+
+# Linux: cuda-native (or cuda-sm89, ...)
+cmake --preset cuda-native
+cmake --build --preset cuda-native --target strata nc_pack_bank
+# -> build/cuda-native/slenderengine and build/cuda-native/nc_pack_bank
+```
+
+Presets enable CUDA and `Release` automatically; a manual `cmake -S . -B` build needs `-DSTRATA_ENABLE_CUDA=ON`.
+After a manual build, run `python tools/slender_setup.py --model nemochonk --no-build` to let the wizard handle the
+pack check, the dual-SSD copy and the launchers without rebuilding.
+
+### Pack the routed-expert bank once
 
 The engine does not read the ~44.6 GiB of routed-expert tensors from the shards at open. Pack them once with
 `nc_pack_bank` (`tests/models/nc_pack_bank.cpp`), writing the bank **outside** the snapshot:
 
 ```
-build\nc_pack_bank.exe "<snapshot_dir>" "<bank_path>\nc_experts.bank"
+build\<preset>\nc_pack_bank.exe "<snapshot_dir>" "<bank_path>\nc_experts.bank"
+# Linux: build/<preset>/nc_pack_bank "<snapshot_dir>" "<bank_path>/nc_experts.bank"
 ```
 
 - Output layout: 28 MoE blocks x 512 experts x 3,342,336-byte expert records (`w1` codes, `w1` scales, `w2` codes,
@@ -50,21 +94,37 @@ build\nc_pack_bank.exe "<snapshot_dir>" "<bank_path>\nc_experts.bank"
 - A spot check of first/middle/last MoE blocks and first/last experts against the shard bytes matched 20/20 record
   parts byte-for-byte.
 
-Point `STRATA_NC_BANK` at the bank. The engine falls back to `<model_dir>/nc_experts.bank` when the variable is
-unset, which would put the bank inside the snapshot; prefer the environment variable.
+Point the engine at the bank with `--ssd <bank_path>` (alias `--bank`) or `STRATA_NC_BANK`. When neither is given,
+the engine falls back to `<model_dir>/nc_experts.bank`, which would put the bank inside the snapshot; prefer the
+flag (or the env var).
 
 ## 2. Run the engine
 
-PowerShell:
+### Command-line flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--model <dir>`, `-m <dir>`, `--native <dir>` | NemoChonk snapshot directory (required). |
+| `--ssd <bank>`, `--bank <bank>` | Primary expert bank **file** path. Wins over `STRATA_NC_BANK`; falls back to `<model_dir>/nc_experts.bank`. |
+| `--ssd2 <bank2>`, `--bank2 <bank2>` | Second bank **file** path on the second drive; must be a full copy of the first bank. Wins over `STRATA_NC_BANK2`; never guessed. |
+| `--ram-cache-gib <GiB>`, `--ram <GiB>` | Pinned host-RAM expert cache budget. Non-negative number; `0` = pure SSD streaming. Auto when omitted (see below). Negative, NaN/Inf and non-numeric values are rejected. |
+| `--host-embed` / `--no-host-embed` | Keep the ~1.5 GiB BF16 `tok_embeddings` table in host RAM (`--host-embed`) or in VRAM (`--no-host-embed`). Auto when omitted. `--host-embed=1` is rejected (use the switch). |
+| `--vram-slots <N>` | VRAM expert staging slots, integer 1..1024 (default 32; 32 slots = 107 MB). The CLI rejects out-of-range values; the env path clamps to 1..1024. |
+| `--ctx <N>`, `--max-context <N>`, `-c <N>` | KV/indexer state capacity. Positive integer; default 8192, capped by `max_position_embeddings`. `--ctx 0` and non-integer values now error. 4096 was used for the measurements. The engine CLI expands `262k`-style sizes to tokens before dispatch; `python -m server` takes plain integers. |
+
+**Precedence:** explicit CLI flag > `STRATA_NC_*` env var > OOM-safe auto default > built-in default. Explicit flags
+and env values always win. The auto rules only choose placement and the RAM-cache budget (host vs VRAM embedding,
+how much host RAM to pin); they are numerically identical to the explicit flags and cannot change forward results.
+Long flags accept both `--flag value` and `--flag=value`; short aliases (`-m`, `-c`) take the space form only.
+
+Windows (flags are the preferred form; the measured run passed the equivalent `STRATA_NC_HOST_EMBED=1` and
+`STRATA_NC_RAM_CACHE_GIB=8` env values). One line, works in `cmd.exe` and PowerShell:
 
 ```
-$env:STRATA_NC_BANK = "<bank_path>\nc_experts.bank"
-$env:STRATA_NC_HOST_EMBED = "1"
-$env:STRATA_NC_RAM_CACHE_GIB = "8"
-build\slenderengine.exe --model "<snapshot_dir>" --tokens <comma-separated ids> --n 128 --ctx 4096 --stop-eos
+build\win-msvc-cuda-sm89\slenderengine.exe --model "<snapshot_dir>" --ssd "<bank_path>\nc_experts.bank" --ram 8 --host-embed --vram-slots 32 --ctx 4096 --tokens <comma-separated ids> --n 128 --stop-eos
 ```
 
-`cmd.exe` uses `set STRATA_NC_BANK=...` for the same variables.
+`cmd.exe` uses `set STRATA_NC_BANK=...` for env values; PowerShell uses `$env:STRATA_NC_BANK = "..."`.
 
 - `--tokens LIST` is the prompt as comma-separated Tekken token IDs; `--tokens @file` reads the list from a file.
   Tokens come from the tokenizer in section 3 (or from your own chat template).
@@ -78,19 +138,102 @@ build\slenderengine.exe --model "<snapshot_dir>" --tokens <comma-separated ids> 
   (row k is the logits that produced generated token k), for verification. `--dump-logits` is a GGUF-path flag and
   is silently ignored for NemoChonk.
 - stdout carries `gen: <ids>`; stderr carries the `nemochonk: opened ...` line (vocab, capacity, RAM cache slots,
-  VRAM slots), the timing line, and the pager line:
+  VRAM slots), the auto-default lines, the timing line, and the pager line:
   `nemochonk: experts fetched N (nvme reads X, ram hits Y), ram slots S, vram slots V, bf16_trunk=0`.
 
-Environment variables:
+Environment variables (now **fallbacks** for the CLI flags above):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `STRATA_NC_BANK` | `<model_dir>/nc_experts.bank` | Path to the packed expert bank. Set it to keep the snapshot read-only. |
-| `STRATA_NC_HOST_EMBED` | `0` | `1` keeps `tok_embeddings.weight` (1.5 GiB BF16) in host RAM and uploads one row per token; recommended on a 12 GB card. `0` puts the full table in VRAM. |
-| `STRATA_NC_RAM_CACHE_GIB` | `8` | Pinned host-RAM expert cache. `8` GiB = 2,570 records; `0` = pure cold streaming through one pinned staging record. Never leave it unbudgeted on a 32 GB PC. |
-| `STRATA_NC_VRAM_SLOTS` | `32` | VRAM expert staging slots (32 slots = 107 MB). |
+| `STRATA_NC_BANK` | `<model_dir>/nc_experts.bank` | Fallback for `--ssd` / `--bank`. Set it to keep the snapshot read-only. |
+| `STRATA_NC_BANK2` | unset | Fallback for `--ssd2` / `--bank2`; a full copy of the bank on the second drive. Never guessed. A `--ssd2`/`--bank2` flag wins over it; when it is set in the environment there is no CLI way to unset it (unset the variable or drop it in the shell). |
+| `STRATA_NC_HOST_EMBED` | auto (see below) | `1` keeps `tok_embeddings.weight` (1.5 GiB BF16) in host RAM and uploads one row per token; `0` puts the full table in VRAM. When unset, the auto rule picks. |
+| `STRATA_NC_RAM_CACHE_GIB` | auto (see below) | Pinned host-RAM expert cache, non-negative GiB; `0` = pure cold streaming. When unset, the auto rule picks. |
+| `STRATA_NC_VRAM_SLOTS` | `32` | VRAM expert staging slots; clamped to 1..1024 (the CLI `--vram-slots` rejects out-of-range instead). |
 | `STRATA_NC_BF16_TRUNK` | `0` | `1` stores the 104 qscale linears as BF16 instead of MXFP8 (reference/control; more VRAM). |
 | `STRATA_NC_DUMP_TENSORS` | unset | Directory for raw FP32 tensor dumps (diagnostics only; unset = no dump work). |
+
+### OOM-safe auto defaults
+
+- **Pinned RAM cache (`--ram-cache-gib` / `--ram`):** when neither the flag nor `STRATA_NC_RAM_CACHE_GIB` is set, the
+  budget is `clamp(available host RAM - 10 GiB, 0, 8 GiB)` — the cache never eats the last 10 GiB of available RAM.
+  So `<= 10 GiB` available gives `0` = pure SSD streaming; the formula gives 2 GiB at 12 GiB available; the measured
+  ~19.6 GiB available gives 8.00 GiB (capped). If the OS query fails (Windows `GlobalMemoryStatusEx`, Linux `/proc/meminfo`
+  `MemAvailable`), the fallback is 4.00 GiB. Auto prints one line, e.g.:
+  `nemochonk: RAM cache: auto 8.00 GiB (available host RAM 19.60 GiB - 10.00 GiB headroom = 9.60 GiB, capped at 8.00 GiB; ...)`.
+- **Host embedding (`--host-embed` / `--no-host-embed`):** when neither the flag nor `STRATA_NC_HOST_EMBED` is set,
+  the ~1.5 GiB BF16 `tok_embeddings` table stays in host RAM (`host_embed` ON) when free VRAM is **below 10.5 GiB**,
+  and stays in VRAM (OFF) when free VRAM is **10.5 GiB or more**. If `cudaMemGetInfo` fails, it keeps the embedding
+  in host RAM (ON, the safe choice). Auto prints one line, e.g.:
+  `nemochonk: host_embed: auto OFF (free VRAM 10.80 GiB >= 10.50 GiB threshold; the embedding stays in VRAM; ...)`.
+- The auto rules only choose placement/budget; explicit flags and env values always win. On the measured 12 GB card,
+  idle free VRAM was 10.64–10.80 GiB, so the auto rule picks `host_embed: auto OFF`; the measured runs passed
+  `STRATA_NC_HOST_EMBED=1` explicitly instead. Available host RAM was 19.4–19.6 GiB, so auto picks
+  `RAM cache: auto 8.00 GiB`.
+- Not exercised on the measured PC: the auto-ON host-embed branch (free VRAM stayed above the 10.5 GiB threshold),
+  the `auto 0.00 GiB` clamp (available RAM was ~19.5 GiB), and the 4.00 GiB fallback. Explicit `--host-embed` ON
+  was exercised and gave the same bits as the other placement.
+
+### Dual-SSD setup
+
+Pass both bank files on the command line:
+
+```
+build\win-msvc-cuda-sm89\slenderengine.exe --model "<snapshot_dir>" --ssd "<drive1>\nc_experts.bank" --ssd2 "<drive2>\nc_experts.bank" --ctx 4096 --tokens <ids> --n 128 --stop-eos
+```
+
+- `--ssd` is the primary bank (drive 0) and `--ssd2` is the second bank (drive 1). The second file must be a **full
+  copy** of the first with the exact same 47,915,728,896-byte size. Only the size is validated on `bank2` at open; a
+  same-size file with different content would change odd-expert reads, so copy the real bank.
+- Reads are split by `expert_id & 1`: **even** expert IDs are read from drive 0 (the first bank), **odd** expert IDs
+  from drive 1 (the second bank). The engine logs
+  `nemochonk: expert banks: drive 0 <bank1> (even expert ids), drive 1 <bank2> (odd expert ids); reads split by expert_id & 1`.
+- A missing or wrong-size second bank fails loudly at open (`cannot open second bank ...` / `second bank size mismatch
+  ...`, naming `--ssd2` / `STRATA_NC_BANK2`, the path and the expected bytes); it never falls back to one drive
+  silently.
+- **Verified:** on the synthetic checkpoint (2,228,224-byte bank: 2 MoE blocks x 8 experts), the default path, the
+  `--ssd`/`--ssd2` path, and `--ssd`/`--ssd2 --ram-cache-gib 0 --vram-slots 8 --host-embed` (pure SSD streaming) all
+  produced the same 8 argmaxes and **8/8 logits files bitwise identical** to the pre-change baseline. The real 95B
+  was not re-measured with two drives, so no dual-SSD speedup number is claimed here; this is a correctness check.
+- The setup wizard can copy the bank for you: `python tools/slender_setup.py --model nemochonk --ssd2 <second drive or
+  bank path>` copies the bank in 64 MiB chunks with percent progress (to a `.part` file, then an atomic replace) and
+  wires `--ssd`/`--ssd2` into the launcher and preset. With an explicit `--ssd2` and no `--no-pack`/`--dry-run` the
+  copy runs automatically; the interactive wizard asks before copying (default yes; only an explicit `n`/`no` skips);
+  `--no-pack` prints the manual copy command and `--dry-run` prints the planned copy, and both still wire the paths.
+  To copy by hand: `copy "<drive1>\nc_experts.bank" "<drive2>\nc_experts.bank"`
+  (Windows) or `cp "<drive1>/nc_experts.bank" "<drive2>/nc_experts.bank"` (Linux), then pass both paths as above.
+
+### Server launch and Web UI
+
+```
+python -m server -m "<snapshot_dir>" --ssd "<bank_path>\nc_experts.bank" [--ssd2 "<bank2_path>\nc_experts.bank"] --ctx 4096 --port 8080
+```
+
+- **`python -m server`** is the HTTP server and Web UI (default port 8080; `--port` belongs to the server only).
+  **`slenderengine --serve`** is the internal stdin/stdout worker (`READY` / `GEN` / `GENI` / `BGEN`) that the server
+  supervises; it has no HTTP port. Under `--serve` the worker prints `INFO batch_slots=1` then `READY ...`.
+- The server auto-discovers `build/<preset>/slenderengine[.exe]` (and `build/<preset>/Release/`); if you built
+  somewhere else, pass `--bin-dir build/<preset>`. When no binary is found it fails with a message listing the
+  directories it searched and how to build one.
+- The server's `--ctx` (alias `--max-context`) takes an integer, e.g. `--ctx 4096`. The engine CLI also accepts
+  `-c 262k`-style sizes, which the server does not.
+- `--ssd` / `--ssd2` take the bank **file** paths on the server too. `--ram` / `--ram-cache-gib`,
+  `--host-embed` / `--no-host-embed`, and `--vram-slots` work through the server the same way as on the engine CLI.
+- `--model-dir <parent>` lists the `params.json` snapshot directory in the Web UI **Model Switcher** (native
+  `params.json` NemoChonk snapshots and `config.json` + `.safetensors` directories are now listed alongside `.gguf`
+  files; the NemoChonk entry reports arch `nemochonk`, context from `max_position_embeddings`, blocks from
+  `n_layers`, and quant from `moe.experts_fake_quant`, e.g. MXFP4).
+- **Unsupported flags are warned about and dropped** (never silently ignored): NemoChonk warns and drops `--kv`,
+  `--lora`, `--draft`, `--spec`, `--pack`, `--mtp`, `--mmproj`, `--vram-budget`, `--host-cap`, `--reserve-mib` and
+  the Qwen4-only resident/cache flags; `--pack` hints to use `--model <snapshot_dir>` + `--ssd`, and `--ssd-stripe`
+  hints to use `--ssd`/`--ssd2`. NemoChonk has a fixed FP8 KV cache and no vision, LoRA or speculative decoding.
+  (`--tp` is not a soft warning: a `--tp > 1` / `--tp auto` request on NemoChonk fails with a clear error — see
+  Single-slot below.)
+- **Single-slot:** the engine reports `INFO batch_slots=1`; `--batch > 1` is clamped to 1 with a `[warn]` line and
+  the server sends solo `GEN` (never a `BGEN` the engine would reject). `--tp` is Qwen4 / Flash-Next only:
+  `--tp > 1` or `--tp auto` on NemoChonk fails with a clear error; use `--gpu <id>` to pick a card.
+- Day-0 is greedy and text only. Chat uses the Mistral v15 template and the Tekken v15 tokenizer (the server detects
+  `tekken.json`); tool and image layouts are not wired for this format yet.
 
 ### Reasoning budget
 
@@ -187,33 +330,51 @@ load peaked at 19,756 MiB working set with 2.5 GiB minimum available RAM; after 
 - **Greedy only.** The CLI runtime path ignores sampling flags and always picks the argmax. No temperature/top-p.
 - **Thinking is on.** The model always emits `[THINK]...[/THINK]`, including at `reasoning_effort: "low"`; there is no
   off switch. Give `--n` enough room for the trace plus the answer, or the cut lands mid-thought.
-- **RAM.** 32 GB is recommended with `STRATA_NC_RAM_CACHE_GIB=8` + `STRATA_NC_HOST_EMBED=1` (about 9.5 GiB anonymous
-  host use plus reclaimable page cache). For less host RAM, lower `STRATA_NC_RAM_CACHE_GIB` (e.g. 4) or set it to 0
-  for cold NVMe streaming; the 2-token check shows the same bits either way. `STRATA_NC_HOST_EMBED=0` trades the
-  1.5 GiB host embedding for ~1.5 GiB more VRAM.
-- **VRAM.** A 12 GB card fits with ~3.8-4.1 GiB headroom; smaller cards were not measured. If the driver/driver
-  context uses more than expected, close other GPU apps.
-- **Bank size mismatch.** `NEMOCHONK pager: bank size mismatch ...` means the bank is not the 47,915,728,896-byte
-  file for this checkpoint (wrong path, partial pack, or a different model). Re-run `nc_pack_bank` and check
-  `STRATA_NC_BANK`.
+- **RAM.** The pinned cache is now auto-sized: `clamp(available host RAM - 10 GiB, 0, 8 GiB)` (0 = pure SSD streaming
+  when <= 10 GiB is available). On the 32 GB measured PC that gives 8 GiB; on a smaller machine lower it with
+  `--ram-cache-gib` / `--ram` (e.g. 4) or set 0 for cold NVMe streaming. The 2-token check shows the same bits
+  either way. `--host-embed` / `--no-host-embed` (or `STRATA_NC_HOST_EMBED`) trades the 1.5 GiB host embedding for
+  ~1.5 GiB more VRAM; auto keeps the embedding in host RAM when free VRAM is below 10.5 GiB.
+- **VRAM.** A 12 GB card fits with ~3.8-4.1 GiB headroom; smaller cards were not measured. The auto host-embed rule
+  targets 8-10 GB cards by keeping the 1.5 GiB embedding table in host RAM, but no card below 12 GB was measured.
+  If the driver context uses more than expected, close other GPU apps.
+- **Primary bank missing or wrong size.** `NEMOCHONK pager: primary bank open failed: DirectFile: cannot open
+  <path>: ...` means `--ssd`/`--bank` (or `STRATA_NC_BANK`) points at a file that is not there; the error appends a
+  hint with the exact `nc_pack_bank <model_dir> <out_bank>` command and the ways to point at an existing bank
+  (`--ssd <path>` / `--bank <path>` / `STRATA_NC_BANK=<path>`). `NEMOCHONK pager: bank size mismatch for <path>
+  (expected 47915728896 bytes, got <N>)` means the file is not the 47,915,728,896-byte bank for this checkpoint
+  (wrong path, partial pack, or a different model): re-run `nc_pack_bank` and check `--ssd`.
+- **Second bank missing or wrong size.** `NEMOCHONK pager: cannot open second bank (--ssd2 / STRATA_NC_BANK2) at
+  <path2> (expected 47915728896 bytes; it must be a full copy of the first bank <bank>)` means the second drive has no
+  bank yet: copy the bank there, or drop `--ssd2` / `STRATA_NC_BANK2` to use one drive. `NEMOCHONK pager: second bank
+  size mismatch for <path2> (--ssd2 / STRATA_NC_BANK2): expected 47915728896 bytes, got <N> bytes; ... copy the bank
+  file to <path2>, or drop --ssd2 / STRATA_NC_BANK2 to use a single drive` means the second file is not a full copy
+  (a partial split is not supported). The primary bank still goes in `--ssd`; the snapshot goes in `--model`.
+- **Bad flag values.** `nemochonk: invalid --ram-cache-gib value '...' (expected a non-negative number of GiB; 0 =
+  pure SSD streaming)`, `nemochonk: invalid --vram-slots value '...' (expected an integer in 1..1024)`,
+  `nemochonk: invalid --ctx value '...' (expected a positive integer)` and `nemochonk: --host-embed does not take a
+  value` are rejected up front. `--host-embed=1` is not accepted; use `--host-embed` or `--no-host-embed`.
 - **Output looks like a truncated thought.** That is the `--n` budget; raise it. A stop at ID 2 (`</s>`) is a clean
   end of turn. With `--dump-full-logits`, check finiteness if you suspect a numerical problem; the real checkpoint
   produced 0 NaN/Inf across Prompt A and Prompt B.
 - **No tool/image rendering.** The Mistral v15 chat path renders system/user/assistant text only; tool and image
   layouts are not wired for this family yet.
-- **Build.** This page was measured on a CUDA (sm_89) build from `build/` configured with
-  `STRATA_NATIVE_EXPERTS=ON`, `STRATA_GGML_DIR=<pinned llama.cpp>`, `STRATA_BUILD_SPLIT=OFF`. HIP/Metal builds of
+- **Build.** This page was measured on a CUDA (sm_89) build (Ninja Release) from a standalone build directory; preset
+  builds now put the same binaries in `build/<preset>/`. The build was configured with `STRATA_NATIVE_EXPERTS=ON`,
+  `STRATA_GGML_DIR=<pinned llama.cpp>` and `STRATA_BUILD_SPLIT=OFF`. `nc_pack_bank` is a standard target, not a
+  test-only one, so `STRATA_BUILD_TESTS=ON` is not needed to build or run it. HIP/Metal builds of
   `src/models/nemochonk` were not tested.
 
 ## 6. Tests
 
 ```
-ctest --test-dir "<build_dir>" --output-on-failure -R "nemochonk_unit_test|runtime_registry_test"
-python -m pytest tests/server/test_nemochonk_mistral_v15.py -q --basetemp=<writable dir>
-python -m pytest tests/server -q --basetemp=<writable dir>
-python -m pytest tools/test_strata_tokenizer.py tools/test_tokenizer_plain_spans.py -q
+ctest --test-dir "build/<preset>" --output-on-failure -R "nemochonk_unit_test|runtime_registry_test"
+python -m pytest tests/server/test_nemochonk_mistral_v15.py -q -p no:cacheprovider --basetemp=<writable dir>
+python -m pytest tests/server -q -p no:cacheprovider --basetemp=<writable dir>
+python -m pytest tools/test_strata_tokenizer.py tools/test_tokenizer_plain_spans.py -q -p no:cacheprovider
 ```
 
-If pytest reports `PermissionError` on its `tmp_path` base (a stale `%TEMP%\pytest-of-<user>` ACL on some Windows
-machines), pass `--basetemp <writable dir>`. The tokenizer tests skip cleanly when the snapshot or the llama.cpp
-vocab vectors are not present.
+`ctest` needs a build configured with `-DSTRATA_BUILD_TESTS=ON`. If pytest reports `PermissionError` on its
+`tmp_path` base (a stale `%TEMP%\pytest-of-<user>` ACL on some Windows machines), pass
+`--basetemp=<writable dir>` as shown. The tokenizer tests skip cleanly when the snapshot or the llama.cpp vocab
+vectors are not present.

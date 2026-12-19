@@ -8,9 +8,10 @@ import re
 import shlex
 import shutil
 import struct
+import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 GGUF_MAGIC = 0x46554747
 _SCALAR_FMT = {
@@ -39,6 +40,8 @@ ENGINE_KEYS = (
     "expert_cache", "expert_profile", "gpu", "prefill_gpu", "peer_prefill_rows", "tp", "tp_weights",
     "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
     "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
+    "ram_cache_gib", "vram_budget", "host_cap", "reserve_mib", "drafter",
+    "ssd", "ssd2", "ssd_stripe", "host_embed", "vram_slots",
     "extra_args",
 )
 _WANT_FIXED = frozenset({
@@ -126,8 +129,44 @@ def _normalize_config_arch(cfg_doc: dict[str, Any]) -> str:
     return raw_mt.lower()
 
 
+def _peek_nemochonk_params_meta(cfg_dir: Path) -> dict[str, Any]:
+    """Metadata for a native NemoChonk snapshot directory.
+
+    A NemoChonk snapshot has `params.json` (Mistral/Megatron geometry) and usually `tekken.json`.  It is recognized as
+    `arch="nemochonk"` when `params.json` carries the Mistral NemoChonk fields (`hybrid_layer_pattern` + `gdp`) or when
+    `tekken.json` sits beside it.
+    """
+    pfile = cfg_dir / "params.json"
+    if not pfile.is_file():
+        return {}
+    try:
+        doc = json.loads(pfile.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    has_mistral_nc_fields = "hybrid_layer_pattern" in doc and "gdp" in doc
+    if not has_mistral_nc_fields and not (cfg_dir / "tekken.json").is_file():
+        return {}
+    ctx = doc.get("max_position_embeddings")
+    blocks = doc.get("n_layers")
+    quant = ""
+    moe = doc.get("moe")
+    if isinstance(moe, dict):
+        fq = str(moe.get("experts_fake_quant") or "").strip()
+        if fq:
+            quant = fq.upper()
+    return {
+        "arch": "nemochonk",
+        "name": cfg_dir.name or "nemochonk",
+        "quant": quant,
+        "context_length": int(ctx) if isinstance(ctx, (int, float)) and int(ctx) > 0 else None,
+        "block_count": int(blocks) if isinstance(blocks, (int, float)) and int(blocks) > 0 else None,
+    }
+
+
 def peek_model_meta(path: Path | str) -> dict[str, Any]:
-    """Read lightweight metadata for a GGUF file or a safetensors checkpoint directory/file."""
+    """Read lightweight metadata for a GGUF file, a native NemoChonk `params.json` snapshot, or a `config.json` checkpoint."""
     p = Path(path)
     if p.is_file() and p.suffix.lower() != ".safetensors":
         try:
@@ -135,6 +174,9 @@ def peek_model_meta(path: Path | str) -> dict[str, Any]:
         except Exception:
             pass
     cfg_dir = p if p.is_dir() else p.parent
+    nc_meta = _peek_nemochonk_params_meta(cfg_dir)
+    if nc_meta:
+        return nc_meta
     cfg_path = cfg_dir / "config.json"
     if not cfg_path.is_file():
         return {}
@@ -252,7 +294,11 @@ def _pack_matches_model(pack_dir: Path, model_name: str) -> int:
 
 
 def _find_siblings(model_path: Path) -> dict[str, Any]:
-    dirs = [model_path.parent] + ([model_path.parent.parent] if model_path.parent.parent != model_path.parent else [])
+    # A GGUF model's siblings live beside the file (its parent directory); a native checkpoint directory's siblings
+    # may sit inside the checkpoint folder or beside it.
+    dirs = ([model_path] if model_path.is_dir() else []) + [model_path.parent]
+    if model_path.parent.parent != model_path.parent:
+        dirs.append(model_path.parent.parent)
     mmproj = pack = ple = draft = None
     pack_score = -2
     loras: list[str] = []
@@ -301,8 +347,30 @@ def _walk_ggufs(root: Path, max_depth: int = 3) -> list[Path]:
     return found
 
 
+def _walk_native_dirs(root: Path, max_depth: int = 3) -> list[Path]:
+    """Find native checkpoint directories: a `params.json` or `config.json` beside at least one `.safetensors` file."""
+    if not root.exists() or root.is_file():
+        return []
+    found, base = [], len(root.parts)
+    for dp, dnames, fnames in os.walk(root):
+        cur = Path(dp)
+        if len(cur.parts) - base >= max_depth:
+            dnames[:] = []
+        dnames[:] = sorted(d for d in dnames if not d.startswith("."))
+        lows = {f.lower() for f in fnames}
+        has_meta = "params.json" in lows or "config.json" in lows
+        has_weights = any(f.endswith(".safetensors") for f in lows)
+        if has_meta and has_weights:
+            found.append(cur)
+    return found
+
+
 def discover_models(dirs: list[str | Path]) -> list[dict[str, Any]]:
-    """Scan directories for GGUF models, grouping multi-shard sets and detecting sibling assets."""
+    """Scan directories for GGUF models and native checkpoint directories, grouping shards and detecting siblings.
+
+    Native directories are listed alongside GGUF files so the WebUI Model Switcher can find NemoChonk `params.json`
+    snapshots and `config.json` + `.safetensors` checkpoints (e.g. Inkling 2 Mini) automatically.
+    """
     groups: dict[str, dict[str, Any]] = {}
     seen: set[Path] = set()
     for d in dirs:
@@ -341,6 +409,45 @@ def discover_models(dirs: list[str | Path]) -> list[dict[str, Any]]:
             "size_bytes": g["size"], "size_gb": size_gb, "vram_est_gb": round(size_gb * 1.15 + 0.5, 2),
             **sib,
         })
+
+    # Native checkpoint directories (`params.json` NemoChonk snapshots, `config.json` + `.safetensors` checkpoints).
+    seen_native: set[Path] = set()
+    for d in dirs:
+        for nd in _walk_native_dirs(Path(d)):
+            try:
+                rn = nd.resolve()
+            except OSError:
+                rn = nd
+            if rn in seen_native:
+                continue
+            seen_native.add(rn)
+            meta = peek_model_meta(nd)
+            if not meta or not meta.get("arch"):
+                continue
+            try:
+                weights = sorted(
+                    (p for p in nd.iterdir() if p.is_file() and p.suffix.lower() == ".safetensors"),
+                    key=lambda p: p.name.lower(),
+                )
+                total = sum(p.stat().st_size for p in weights)
+            except OSError:
+                continue
+            if not weights:
+                continue
+            sib = _find_siblings(nd)
+            size_gb = round(total / (1024 ** 3), 2)
+            entry: dict[str, Any] = {
+                "path": str(nd), "name": meta.get("name") or nd.name, "arch": meta.get("arch") or "",
+                "quant": meta.get("quant") or "", "context_length": meta.get("context_length"),
+                "block_count": meta.get("block_count"),
+                "shard_count": len(weights), "size_bytes": total, "size_gb": size_gb,
+                "vram_est_gb": round(size_gb * 1.15 + 0.5, 2),
+                **sib,
+            }
+            if (nd / "nc_experts.bank").is_file():
+                entry["bank"] = str(nd / "nc_experts.bank")
+            models.append(entry)
+    models.sort(key=lambda m: str(m["path"]).lower())
     return models
 
 
@@ -420,15 +527,48 @@ def _find_in_dirs(names: list[str], dirs: list[Path], *, search_path: bool = Fal
     return None
 
 
+_UNIFIED_BINARY_NAMES = ["slenderengine", "strata", "strata-generate"]
+
+
+class EngineBinaryNotFound(RuntimeError):
+    """Raised when no built `slenderengine` binary can be found in the searched directories or on PATH."""
+
+    def __init__(self, message: str, searched: list[str] | None = None):
+        super().__init__(message)
+        self.searched = list(searched or [])
+
+
+def _repo_root() -> Path:
+    """Repository root: the folder that holds `server/`, `build/` and `bin/`."""
+    return Path(__file__).resolve().parent.parent
+
+
 def _default_bin_dirs() -> list[Path]:
-    root = Path(__file__).resolve().parent.parent
-    return [
+    root = _repo_root()
+    dirs: list[Path] = [
         root / "build",
         root / "build" / "Release",
         root / "build" / "src" / "split",
         root / "build" / "src" / "split" / "Release",
         root / "bin",
     ]
+    # CMake presets build into `build/<preset>/` (and optionally `build/<preset>/Release/`).  Scan every immediate
+    # subdirectory of `build/` so a fresh `cmake --preset cuda-native` (etc.) is found without `--bin-dir`.
+    build_root = root / "build"
+    try:
+        children = sorted(
+            (c for c in build_root.iterdir() if c.is_dir() and not c.name.startswith(".")),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        children = []
+    for child in children:
+        if child not in dirs:
+            dirs.append(child)
+        rel = child / "Release"
+        if rel.is_dir() and rel not in dirs:
+            dirs.append(rel)
+    return dirs
 
 
 def _find_existing_binary(names: list[str], bin_dir: Path | None) -> str | None:
@@ -441,8 +581,24 @@ def _find_binary(names: list[str], bin_dir: Path | None) -> str:
     if hit:
         return hit
     suf = _exe_suffix()
-    fn0 = names[0] + suf if suf and not names[0].endswith(suf) else names[0]
-    return str((bin_dir / fn0) if bin_dir else fn0)
+    looked: list[str] = []
+    for name in names:
+        fn = name + suf if suf and not name.endswith(suf) else name
+        if fn not in looked:
+            looked.append(fn)
+    searched: list[str] = []
+    for d in ([str(bin_dir)] if bin_dir else []) + [str(p) for p in _default_bin_dirs()] + ["PATH"]:
+        if d not in searched:
+            searched.append(d)
+    raise EngineBinaryNotFound(
+        f"SlenderEngine binary not found (looked for {', '.join(looked)}).\n"
+        f"Searched: {'; '.join(searched)}.\n"
+        "Build it with the preset for your GPU, for example:\n"
+        "  cmake --preset cuda-native          (Windows: win-msvc-cuda-native)\n"
+        "  cmake --build --preset cuda-native --target strata\n"
+        f"or pass --bin-dir <dir> pointing at the folder that contains {looked[0]}.",
+        searched=searched,
+    )
 
 
 _NONNEG_INT_RE = re.compile(r"^[0-9]+$")
@@ -629,10 +785,594 @@ def plan_prefill_gpu(cfg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) -> tuple[list[str], str]:
-    """Build clean engine argv and return (argv, backend_kind) where backend_kind is 'slenderengine' or 'sfnx'."""
-    pg_plan = plan_prefill_gpu(cfg)
+# ---------------------------------------------------------------------------------------------------------------
+# Family detection, per-family flag normalization and the OOM-safe conversation-cache default.
+# ---------------------------------------------------------------------------------------------------------------
+_FAMILY_LABELS = {
+    "qwen4exp": "Qwen4 / Flash-Next",
+    "inkling2": "Inkling 2 Mini",
+    "minicpm5_moe": "MiniCPM5-15B-A2.5B",
+    "gemma4": "Gemma 4 26B-A4B",
+    "nemochonk": "NemoChonk-Nano-95B-A7B",
+}
+_REGISTRY_FAMILIES = ("nemochonk", "inkling2", "minicpm5_moe", "gemma4")
+_COMMON_REGISTRY_KEYS = frozenset({"model", "max_context", "gpu", "batch", "tp", "park", "extra_args"})
+_FAMILY_SUPPORTED_KEYS = {
+    "nemochonk": _COMMON_REGISTRY_KEYS | {"ssd", "ssd2", "ram_cache_gib", "host_embed", "vram_slots"},
+    "inkling2": _COMMON_REGISTRY_KEYS | {"vram_budget", "spec", "mtp", "drafter", "draft", "kv", "inkling_kv"},
+    "minicpm5_moe": _COMMON_REGISTRY_KEYS | {"vram_budget", "spec", "mtp", "drafter", "draft"},
+    "gemma4": _COMMON_REGISTRY_KEYS | {"host_cap", "reserve_mib", "vram_reserve_mib", "mmproj", "no_mmproj", "mtp", "kv"},
+}
+# Server-side conversation-parking settings (used by server/park.py) and the explicit extra_args escape hatch are not
+# engine flags for the registry families and never produce "unsupported" warnings.
+_EXEMPT_REGISTRY_KEYS = frozenset({
+    "extra_args", "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
+})
+_BOOL_CFG_KEYS = frozenset({"resident_experts", "batch_mtp", "no_mmproj", "host_embed"})
+_EXTRA_FLAG_ALIASES = {
+    # extra_args spelling -> canonical first-class cfg key
+    "--ram": "ram_cache_gib",
+    "--bank": "ssd",
+    "--bank2": "ssd2",
+    "--expert-vram": "vram_budget",
+    "--no-host-embed": "host_embed",
+    "--no-vision": "no_mmproj",
+}
+_EXTRA_FLAG_ONLY = ("--draft-model", "--draft-pack")  # DFlash2-only; no registry family takes them
+_EXTRA_FLAG_RENAMES = {
+    "inkling2": {"--draft": "--drafter"},
+    "minicpm5_moe": {"--draft": "--drafter"},
+    "gemma4": {"--vram-reserve-mib": "--reserve-mib"},
+    "nemochonk": {},
+}
+# First-class keys the legacy Qwen4 / Flash-Next path does NOT accept; they are warned about and dropped there.
+_LEGACY_UNSUPPORTED_KEYS = ("ram_cache_gib", "vram_budget", "host_cap", "reserve_mib", "drafter", "host_embed", "vram_slots")
+_LEGACY_UNSUPPORTED_HINTS = {
+    "--ram-cache-gib": "the pinned host-RAM expert cache is a NemoChonk option; use --ram-keep-gib / --resident-budget-gib for Qwen4 / Flash-Next.",
+    "--vram-budget": "use --vram-reserve-mib (free VRAM headroom) or --resident-budget-gib (host experts) for Qwen4 / Flash-Next.",
+    "--host-cap": "the host-RAM cap is a Gemma 4 option.",
+    "--reserve-mib": "use --vram-reserve-mib for Qwen4 / Flash-Next.",
+    "--drafter": "Qwen4 / Flash-Next use --draft <pack> (DFlash2) or --mtp <path>; --drafter is for Inkling 2 Mini / MiniCPM5.",
+    "--host-embed": "the host-embedding switch is a NemoChonk option.",
+    "--vram-slots": "VRAM staging slots are a NemoChonk option.",
+}
+
+
+def _normalize_family(raw: Any) -> str | None:
+    """Map an engine architecture string to the active family id used by the server (or None when unknown)."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    if s == "qwen4exp" or s.startswith("qwen4"):
+        return "qwen4exp"
+    if s.startswith("inkling"):
+        return "inkling2"
+    if s.startswith("minicpm5"):
+        return "minicpm5_moe"
+    if s.startswith("gemma4") or s.startswith("gemma_4"):
+        return "gemma4"
+    if s == "nemochonk":
+        return "nemochonk"
+    return None
+
+
+def detect_model_family(cfg: dict[str, Any]) -> str | None:
+    """Detect the active model family from an existing `--model` path (`qwen4exp`, `inkling2`, `minicpm5_moe`, `gemma4`, `nemochonk`).
+
+    Returns None when the model path does not exist or its architecture is unknown (for example an unsupported
+    architecture or a unit test that passes a placeholder path).  Callers treat None as the legacy parser.
+    """
+    raw_model = cfg.get("model")
+    if not raw_model or isinstance(raw_model, (list, tuple, dict, bool)):
+        return None
+    p = Path(str(raw_model).strip())
+    if not p.exists():
+        return None
+    try:
+        meta = peek_model_meta(p)
+    except Exception:
+        meta = {}
+    return _normalize_family(meta.get("arch"))
+
+
+def _make_warn(warn: Callable[[str], None] | None) -> Callable[[str], None]:
+    if warn is not None:
+        return warn
+
+    def _stderr(msg: str) -> None:
+        print(f"[server] warning: {msg}", file=sys.stderr)
+
+    return _stderr
+
+
+def _cfg_str(value: Any) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple)):
+        return ""
+    return str(value).strip()
+
+
+def _cfg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_num(value: Any) -> str:
+    """Render a numeric budget compactly (8.0 -> '8', 9.5 -> '9.5', 'auto' passes through)."""
+    s = _cfg_str(value)
+    if s.lower() == "auto":
+        return "auto"
+    try:
+        f = float(s)
+    except (TypeError, ValueError):
+        return s
+    if f.is_integer():
+        return str(int(f))
+    return f"{f:g}"
+
+
+def _cfg_present(cfg: dict[str, Any], key: str) -> bool:
+    """True when a first-class engine key carries a meaningful value (a switch counts only when turned on)."""
+    if key not in cfg:
+        return False
+    v = cfg[key]
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        if key == "host_embed":
+            return True  # False is a real value: --no-host-embed
+        return bool(v)
+    if isinstance(v, (list, tuple)):
+        return len(v) > 0
+    if isinstance(v, str):
+        return v.strip() != ""
+    return True
+
+
+def _gpu_csv(raw_gpu: Any) -> str:
+    if raw_gpu is None or isinstance(raw_gpu, bool):
+        return ""
+    if isinstance(raw_gpu, (list, tuple)):
+        return ",".join(str(x).strip() for x in raw_gpu if str(x).strip())
+    return ",".join(part.strip() for part in str(raw_gpu).split(",") if part.strip())
+
+
+def _tp_label(value: Any) -> str | None:
+    """Return 'auto' or the number for a tensor-parallel request above 1; None when single-GPU."""
+    s = str(value).strip().lower()
+    if s == "auto":
+        return "auto"
+    try:
+        n = int(float(s))
+    except (TypeError, ValueError):
+        return None
+    return str(n) if n > 1 else None
+
+
+def _requested_tp_label(cfg: dict[str, Any], extra_list: list[str]) -> str | None:
+    """Last-wins tensor-parallel request from first-class `tp` and `--extra-arg --tp` (None = single GPU)."""
+    label: str | None = None
+    raw_tp = cfg.get("tp")
+    if raw_tp is not None and not isinstance(raw_tp, bool) and str(raw_tp).strip() != "":
+        label = _tp_label(raw_tp)
+    i = 0
+    while i < len(extra_list):
+        tok = extra_list[i]
+        if tok == "--tp":
+            if i + 1 < len(extra_list) and not extra_list[i + 1].startswith("-"):
+                label = _tp_label(extra_list[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("--tp="):
+            label = _tp_label(tok.split("=", 1)[1])
+        i += 1
+    return label
+
+
+def _unsupported_hint(family: str, flag: str) -> str:
+    """One helpful sentence for a flagged first-class option that this family does not take."""
+    if flag == "--ssd":
+        return ("dual-SSD striping (--ssd/--ssd2) is for Qwen4 / Flash-Next expert directories and NemoChonk bank files; "
+                "this family runs from its GGUF or native checkpoint.")
+    if flag == "--ssd2":
+        return ("--ssd2 is for Qwen4 / Flash-Next expert directories and NemoChonk bank files; this family runs from its "
+                "GGUF or native checkpoint.")
+    if flag == "--ssd-stripe":
+        if family == "nemochonk":
+            return "use --ssd <bank> and --ssd2 <bank2> (two full copies of the bank) instead."
+        return "SSD striping is for Qwen4 / Flash-Next; NemoChonk uses --ssd/--ssd2."
+    if flag == "--ram-cache-gib":
+        if family == "qwen4exp":
+            return "the pinned host-RAM expert cache is a NemoChonk option; use --ram-keep-gib / --resident-budget-gib for Qwen4 / Flash-Next."
+        return "the pinned host-RAM expert cache is a NemoChonk option."
+    if flag == "--vram-budget":
+        return "VRAM budgeting is an Inkling 2 Mini / MiniCPM5 option (Gemma 4 uses --reserve-mib / --host-cap, Qwen4 uses --vram-reserve-mib)."
+    if flag == "--host-cap":
+        return "the host-RAM cap is a Gemma 4 option."
+    if flag == "--reserve-mib":
+        if family == "qwen4exp":
+            return "use --vram-reserve-mib for Qwen4 / Flash-Next."
+        return "Gemma 4 uses --reserve-mib (the server maps --vram-reserve-mib to it for Gemma 4)."
+    if flag == "--drafter":
+        if family == "gemma4":
+            return "Gemma 4 uses --mtp <path> for its assistant drafter."
+        if family == "qwen4exp":
+            return "Qwen4 / Flash-Next use --draft <pack> (DFlash2) or --mtp <path>; --drafter is for Inkling 2 Mini / MiniCPM5."
+        return "use --draft <pack> for Qwen4 / Flash-Next, or --mtp <path> for Gemma 4."
+    if flag == "--host-embed":
+        return "the host-embedding switch is a NemoChonk option."
+    if flag == "--vram-slots":
+        return "VRAM staging slots are a NemoChonk option."
+    if flag == "--pack":
+        if family == "nemochonk":
+            return "NemoChonk reads the model from --model <snapshot_dir> and the expert bank from --ssd/--ssd2."
+        return "only Qwen4 / Flash-Next read an expert pack (--pack); this family runs from its GGUF or native checkpoint."
+    if flag == "--kv":
+        if family == "minicpm5_moe":
+            return "MiniCPM5 uses a fixed internal Q8 KV cache."
+        if family == "nemochonk":
+            return "NemoChonk uses a fixed FP8 KV cache."
+        return "this family chooses its own KV cache; drop --kv."
+    if flag == "--lora":
+        return "LoRA adapters are not supported for this family."
+    if flag == "--mtp":
+        if family == "nemochonk":
+            return "NemoChonk has no MTP / speculative decoding."
+        return "use --drafter <auto|path> or --spec <N> for this family."
+    if flag == "--spec":
+        if family == "nemochonk":
+            return "NemoChonk has no speculative decoding."
+        if family == "gemma4":
+            return "Gemma 4 has no --spec switch; use --mtp <path> (its assistant drafter)."
+        return "this family does not take --spec."
+    if flag in ("--mmproj", "--no-mmproj"):
+        if family == "nemochonk":
+            return "NemoChonk has no vision path on Day 0."
+        return "vision is not supported by this family (Qwen4 / Flash-Next and Gemma 4 have the vision path)."
+    if flag in ("--resident-experts", "--resident-budget-gib", "--ram-keep-gib", "--expert-cache",
+                "--expert-profile", "--prefill", "--kv-resident", "--ple", "--ple-io", "--prefill-gpu",
+                "--peer-prefill-rows", "--tp-weights", "--conversation-cache-mib", "--conversation-cache-slots",
+                "--conversation-cache-min-free-mib", "--prompt-cache", "--draft-vocab", "--draft-fallback",
+                "--spec-min-p", "--batch-mtp"):
+        return "this option is Qwen4 / Flash-Next only (the legacy expert engine); this family has its own memory plan."
+    if flag == "--vram-reserve-mib":
+        return "use --vram-budget for Inkling 2 Mini / MiniCPM5, or --ram-cache-gib / --vram-slots for NemoChonk."
+    return ""
+
+
+def _drop_extra_flag_values(args: list[str], flags: set[str], values: set[str]) -> tuple[list[str], str | None]:
+    """Drop `--flag <value>` / `--flag=<value>` pairs from extra_args when the value is in `values`."""
+    out: list[str] = []
+    dropped: str | None = None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        head, eq, val = tok.partition("=")
+        if head in flags:
+            if eq:
+                if val.strip().lower() in values:
+                    dropped = val.strip()
+                    i += 1
+                    continue
+            elif i + 1 < len(args) and not args[i + 1].startswith("-"):
+                if args[i + 1].strip().lower() in values:
+                    dropped = args[i + 1].strip()
+                    i += 2
+                    continue
+        out.append(tok)
+        i += 1
+    return out, dropped
+
+
+def _rename_extra_flags(args: list[str], renames: dict[str, str]) -> list[str]:
+    """Rename alias flag spellings in extra_args (e.g. `--draft` -> `--drafter` for Inkling / MiniCPM5)."""
+    if not renames:
+        return list(args)
+    out: list[str] = []
+    for tok in args:
+        if tok.startswith("--") and "=" in tok:
+            head, val = tok.split("=", 1)
+            out.append(f"{renames.get(head, head)}={val}")
+        else:
+            out.append(renames.get(tok, tok))
+    return out
+
+
+def _registry_unsupported_map(family: str) -> dict[str, str]:
+    """Map every first-class / alias flag spelling this registry family does not take to its canonical flag name."""
+    unsupported_keys = {
+        k for k in ENGINE_KEYS if k not in _FAMILY_SUPPORTED_KEYS[family] and k not in _EXEMPT_REGISTRY_KEYS
+    }
+    out: dict[str, str] = {}
+    for key in unsupported_keys:
+        flag = "--" + key.replace("_", "-")
+        out[flag] = flag
+    for alias, key in _EXTRA_FLAG_ALIASES.items():
+        if key in unsupported_keys:
+            out[alias] = "--" + key.replace("_", "-")
+    for flag in _EXTRA_FLAG_ONLY:
+        out.setdefault(flag, flag)
+    return out
+
+
+_EXTRA_BOOL_CANONICAL = frozenset({"--resident-experts", "--batch-mtp", "--no-mmproj", "--host-embed"})
+
+
+def _strip_extra_unsupported(args: list[str], flag_map: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Remove flags this family does not take from extra_args; returns (kept_args, canonical_dropped_flags)."""
+    out: list[str] = []
+    dropped: list[str] = []
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        head = tok.split("=", 1)[0] if "=" in tok else tok
+        canon = flag_map.get(head)
+        if canon is not None:
+            dropped.append(canon)
+            is_bool = canon in _EXTRA_BOOL_CANONICAL or head in ("--no-host-embed", "--no-vision")
+            if is_bool or "=" in tok:
+                i += 1
+            elif i + 1 < n and not args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out, dropped
+
+
+def _available_host_ram_gib() -> tuple[float | None, float | None]:
+    """Return (available_gib, total_gib) of host physical RAM, or (None, None) when it cannot be read."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(_MemStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return (None, None)
+            return (round(st.ullAvailPhys / (1024 ** 3), 2), round(st.ullTotalPhys / (1024 ** 3), 2))
+        total = avail = None
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total = round(int(line.split()[1]) / (1024 ** 2), 2)
+                elif line.startswith("MemAvailable:"):
+                    avail = round(int(line.split()[1]) / (1024 ** 2), 2)
+        if avail is None or total is None:
+            return (None, None)
+        return (avail, total)
+    except Exception:
+        return (None, None)
+
+
+def _safe_conversation_cache_mib(avail_gib: float | None, total_gib: float | None) -> int:
+    """OOM-safe explicit `--conversation-cache-mib` cap instead of the engine's auto-grab (up to 8 GiB).
+
+    `0` when available host RAM is unknown or below 12 GiB; `2048` on 16-24 GB-class machines; `4096` on 32 GB+.
+    """
+    if avail_gib is None or avail_gib < 12.0:
+        return 0
+    if total_gib is not None and total_gib >= 30.0:
+        return 4096
+    return 2048
+
+
+def _build_registry_argv(
+    cfg: dict[str, Any], family: str, bdir: Path | None, warn: Callable[[str], None],
+) -> tuple[list[str], str]:
+    """Build argv for the four registry families with per-family flag normalization and loud unsupported-flag warnings."""
     extra_list = _extract_extra_args(cfg.get("extra_args"))
+    exe_path = _find_binary(_UNIFIED_BINARY_NAMES, bdir)
+    argv: list[str] = [exe_path, "--serve"]
+    override_val: set[str] = set()
+    override_bool: set[str] = set()
+    warned: set[str] = set()
+    label = _FAMILY_LABELS[family]
+
+    def _warn(msg: str) -> None:
+        if msg in warned:
+            return
+        warned.add(msg)
+        warn(msg)
+
+    model = _cfg_str(cfg.get("model"))
+    if model:
+        argv += ["--model", model]
+        override_val.update({"--model", "-m", "--native"})
+    ctx = _cfg_str(cfg.get("max_context"))
+    if ctx:
+        argv += ["--ctx", ctx]
+        override_val.update({"--ctx", "--max-context", "-c"})
+    gpu = _gpu_csv(cfg.get("gpu"))
+    if gpu:
+        argv += ["--gpu", gpu]
+        override_val.add("--gpu")
+    batch = _cfg_int(cfg.get("batch"))
+    if batch is not None and batch > 1:
+        argv += ["--batch", str(batch)]
+        override_val.add("--batch")
+
+    if family == "nemochonk":
+        ssd = _cfg_str(cfg.get("ssd"))
+        if ssd:
+            argv += ["--ssd", ssd]
+            override_val.update({"--ssd", "--bank"})
+        ssd2 = _cfg_str(cfg.get("ssd2"))
+        if ssd2:
+            argv += ["--ssd2", ssd2]
+            override_val.update({"--ssd2", "--bank2"})
+        if _cfg_present(cfg, "ram_cache_gib"):
+            argv += ["--ram-cache-gib", _fmt_num(cfg.get("ram_cache_gib"))]
+            override_val.update({"--ram-cache-gib", "--ram"})
+        host_embed = cfg.get("host_embed")
+        if host_embed is True:
+            argv.append("--host-embed")
+            override_bool.update({"--host-embed", "--no-host-embed"})
+        elif host_embed is False:
+            argv.append("--no-host-embed")
+            override_bool.update({"--host-embed", "--no-host-embed"})
+        if _cfg_present(cfg, "vram_slots"):
+            slots = _cfg_int(cfg.get("vram_slots"))
+            argv += ["--vram-slots", str(slots if slots is not None else _cfg_str(cfg.get("vram_slots")))]
+            override_val.add("--vram-slots")
+    elif family == "inkling2":
+        if _cfg_present(cfg, "vram_budget"):
+            argv += ["--vram-budget", _fmt_num(cfg.get("vram_budget"))]
+            override_val.update({"--vram-budget", "--expert-vram"})
+        drafter = _cfg_str(cfg.get("drafter"))
+        draft = _cfg_str(cfg.get("draft"))
+        if drafter and draft and drafter != draft:
+            _warn(f"--draft {draft!r} is ignored for {label} because --drafter is already set to {drafter!r}.")
+        eff_drafter = drafter or draft
+        if eff_drafter:
+            argv += ["--drafter", eff_drafter]
+            override_val.update({"--drafter", "--draft", "--draft-model", "--draft-pack"})
+        spec_n = _cfg_int(cfg.get("spec"))
+        if spec_n is not None:
+            argv += ["--spec", str(spec_n)]
+            override_val.add("--spec")
+        mtp = _cfg_str(cfg.get("mtp"))
+        if mtp:
+            argv += ["--mtp", mtp]
+            override_val.add("--mtp")
+        kv = _cfg_str(cfg.get("kv"))
+        inkv = _cfg_str(cfg.get("inkling_kv"))
+        if inkv and kv and inkv != kv:
+            _warn(f"--kv {kv!r} is ignored for {label} because --inkling-kv is already set to {inkv!r}.")
+        eff_kv = inkv or kv
+        if eff_kv:
+            if eff_kv.lower() in ("fp16", "f16"):
+                _warn(f"--kv {eff_kv} is not supported for {label} (allowed: q8_0, q4_0, f32); dropping it so the engine uses its default q8_0 KV cache.")
+                override_val.update({"--kv", "--inkling-kv"})
+            else:
+                argv += ["--inkling-kv" if inkv else "--kv", eff_kv]
+                override_val.update({"--kv", "--inkling-kv"})
+    elif family == "minicpm5_moe":
+        if _cfg_present(cfg, "vram_budget"):
+            argv += ["--vram-budget", _fmt_num(cfg.get("vram_budget"))]
+            override_val.update({"--vram-budget", "--expert-vram"})
+        drafter = _cfg_str(cfg.get("drafter"))
+        draft = _cfg_str(cfg.get("draft"))
+        if drafter and draft and drafter != draft:
+            _warn(f"--draft {draft!r} is ignored for {label} because --drafter is already set to {drafter!r}.")
+        eff_drafter = drafter or draft
+        if eff_drafter:
+            argv += ["--drafter", eff_drafter]
+            override_val.update({"--drafter", "--draft", "--draft-model", "--draft-pack"})
+        spec_n = _cfg_int(cfg.get("spec"))
+        if spec_n is not None:
+            argv += ["--spec", str(spec_n)]
+            override_val.add("--spec")
+        mtp = _cfg_str(cfg.get("mtp"))
+        if mtp:
+            argv += ["--mtp", mtp]
+            override_val.add("--mtp")
+    elif family == "gemma4":
+        if _cfg_present(cfg, "host_cap"):
+            argv += ["--host-cap", _fmt_num(cfg.get("host_cap"))]
+            override_val.add("--host-cap")
+        reserve = _cfg_int(cfg.get("reserve_mib"))
+        vres = _cfg_int(cfg.get("vram_reserve_mib"))
+        if reserve is not None:
+            if vres is not None and vres != reserve:
+                _warn(f"--vram-reserve-mib {vres} is ignored for {label} because --reserve-mib is already set to {reserve}.")
+            argv += ["--reserve-mib", str(reserve)]
+            override_val.update({"--reserve-mib", "--vram-reserve-mib"})
+        elif vres is not None:
+            argv += ["--reserve-mib", str(vres)]
+            override_val.update({"--reserve-mib", "--vram-reserve-mib"})
+        if cfg.get("no_mmproj"):
+            argv.append("--no-mmproj")
+            override_bool.update({"--no-mmproj", "--no-vision"})
+            override_val.add("--mmproj")
+        elif _cfg_str(cfg.get("mmproj")):
+            argv += ["--mmproj", _cfg_str(cfg.get("mmproj"))]
+            override_val.add("--mmproj")
+            override_bool.update({"--no-mmproj", "--no-vision"})
+        mtp = _cfg_str(cfg.get("mtp"))
+        if mtp:
+            argv += ["--mtp", mtp]
+            override_val.add("--mtp")
+        kv = _cfg_str(cfg.get("kv"))
+        if kv:
+            argv += ["--kv", kv]
+            override_val.add("--kv")
+
+    # Warn once about every present first-class option this family does not take (never silently ignore it).
+    # The `park*` keys are server-side conversation parking settings (used by server/park.py), not engine flags, so they
+    # never warn; `extra_args` is the explicit escape hatch for flags the server does not model.
+    unsupported_map = _registry_unsupported_map(family)
+    warned_flags: set[str] = set()
+
+    def _warn_unsupported(flag: str) -> None:
+        if flag in warned_flags:
+            return
+        warned_flags.add(flag)
+        hint = _unsupported_hint(family, flag)
+        _warn(f"{flag} is not supported for {label}; ignoring it." + (f" {hint}" if hint else ""))
+
+    for key in ENGINE_KEYS:
+        if key in _EXEMPT_REGISTRY_KEYS or key in _FAMILY_SUPPORTED_KEYS[family]:
+            continue
+        if _cfg_present(cfg, key):
+            _warn_unsupported("--" + key.replace("_", "-"))
+
+    # Sanitize extra_args: rename alias spellings this family knows, drop `--kv fp16` on Inkling (it would make the
+    # Inkling backend reject the launch), and drop flags for first-class options this family does not take so a stray
+    # `--pack`/`--kv` in a preset's extra_args is reported instead of silently ignored.
+    extra_list = _rename_extra_flags(extra_list, _EXTRA_FLAG_RENAMES.get(family, {}))
+    if family == "inkling2":
+        extra_list, dropped_kv = _drop_extra_flag_values(extra_list, {"--kv", "--inkling-kv"}, {"fp16", "f16"})
+        if dropped_kv:
+            _warn(f"--kv {dropped_kv} in extra_args is not supported for {label} (allowed: q8_0, q4_0, f32); dropping it so the engine uses its default q8_0 KV cache.")
+            override_val.update({"--kv", "--inkling-kv"})
+    extra_list, dropped_extra = _strip_extra_unsupported(extra_list, unsupported_map)
+    for flag in dropped_extra:
+        _warn_unsupported(flag)
+    if extra_list:
+        argv.extend(_dedupe_extra_args(_strip_cli_flags(extra_list, override_val, override_bool)))
+    return argv, "slenderengine"
+
+
+def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None, *,
+                      warn: Callable[[str], None] | None = None) -> tuple[list[str], str]:
+    """Build clean engine argv and return (argv, backend_kind) where backend_kind is 'slenderengine' or 'sfnx'.
+
+    `warn` receives user-facing warnings (unsupported family flags, dropped options); when omitted they are printed to
+    stderr as `[server] warning: ...`.
+    """
+    _warn = _make_warn(warn)
+    family = detect_model_family(cfg)
+    extra_list = _extract_extra_args(cfg.get("extra_args"))
+    tp_label = _requested_tp_label(cfg, extra_list)
+    if tp_label is not None and family not in (None, "qwen4exp"):
+        raise ValueError(
+            f"--tp {tp_label} is only supported for Qwen4 / Flash-Next models (tensor parallelism and the Qwen4 split "
+            f"dispatcher); {_FAMILY_LABELS.get(family, family)} runs on one GPU. Drop --tp and pick a card with --gpu <id> "
+            "if needed."
+        )
+    if family in _REGISTRY_FAMILIES:
+        return _build_registry_argv(cfg, family, Path(bin_dir) if bin_dir else None, _warn)
+    pg_plan = plan_prefill_gpu(cfg)
     raw_tp = cfg.get("tp")
     tp_auto = isinstance(raw_tp, str) and raw_tp.strip().lower() == "auto"
     tp = 1 if tp_auto else int(raw_tp or 1)
@@ -717,8 +1457,15 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             override_val_flags.update(_FLAG_ALIASES.get(flag, {flag}))
             continue
         if cfg.get(key) is not None and str(cfg[key]).strip() != "":
-            argv += [flag, str(cfg[key]).strip()]
-            override_val_flags.update(_FLAG_ALIASES.get(flag, {flag}))
+            val = str(cfg[key]).strip()
+            argv += [flag, val]
+            aliases = set(_FLAG_ALIASES.get(flag, {flag}))
+            if flag == "--draft" and val.lower() in ("dflash2", "mtp", "auto"):
+                # `--draft dflash2` is the selector; a companion `--draft-pack PATH` / `--draft-model PATH` in
+                # extra_args is not a duplicate and must survive (only a bare `--draft` in extra_args is overridden).
+                # A first-class draft *path* still wins over any --draft-pack / --draft-model in extra_args.
+                aliases = {"--draft"}
+            override_val_flags.update(aliases)
     if is_split and tp == 4 and "--kv" not in override_val_flags and not _has_cli_flag(extra_list, "--kv"):
         # 4-GPU 64 GB class: default to lossless FP16 KV cache unless caller explicitly overrides --kv.
         argv += ["--kv", "f16"]
@@ -771,6 +1518,13 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         override_val_flags.add("--conversation-cache-mib")
     elif has_conv_mib:
         argv += ["--conversation-cache-mib", str(int(conv_mib_raw))]
+        override_val_flags.add("--conversation-cache-mib")
+    elif family == "qwen4exp":
+        # OOM-safe server default for Qwen4 / Flash-Next: the engine's auto conversation cache can grow to 8 GiB.
+        # Pass an explicit cap from the host's real available RAM; an explicit --conversation-cache-mib is untouched,
+        # and --park off / --park ssd keep their existing 0 behavior above.
+        avail_gib, total_gib = _available_host_ram_gib()
+        argv += ["--conversation-cache-mib", str(_safe_conversation_cache_mib(avail_gib, total_gib))]
         override_val_flags.add("--conversation-cache-mib")
     if is_multi_tp:
         # Never leak single-GPU-only flags (e.g. --ram-keep-gib, --ple-io) into split / --tp auto argv.
@@ -860,6 +1614,37 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     for item in ([loras] if isinstance(loras, str) else (loras or [])):
         if item and str(item).strip():
             argv += ["--lora", str(item).strip()]
+    # ---- Happy-path SSD flags on the legacy Qwen4 / Flash-Next parser ----
+    # `--ssd` + `--ssd2` are the two expert directories; map them to the engine's `--ssd-stripe D1,D2`.  An explicit
+    # `--ssd-stripe` wins.  A lone `--ssd` has no single-drive meaning for this family, so say so instead of ignoring it.
+    ssd_val = _cfg_str(cfg.get("ssd"))
+    ssd2_val = _cfg_str(cfg.get("ssd2"))
+    stripe_val = _cfg_str(cfg.get("ssd_stripe"))
+    if stripe_val:
+        argv += ["--ssd-stripe", stripe_val]
+        override_val_flags.add("--ssd-stripe")
+        if ssd_val or ssd2_val:
+            _warn("--ssd/--ssd2 are ignored because --ssd-stripe is set explicitly.")
+    elif ssd_val and ssd2_val:
+        for lbl, val in (("--ssd", ssd_val), ("--ssd2", ssd2_val)):
+            if not Path(val).is_dir():
+                raise ValueError(
+                    f"{lbl} {val!r} is not a directory: for Qwen4 / Flash-Next dual-SSD striping --ssd and --ssd2 must be "
+                    "the two expert directories (each holding experts.bin or the matching GGUF shard files)."
+                )
+        argv += ["--ssd-stripe", f"{ssd_val},{ssd2_val}"]
+        override_val_flags.add("--ssd-stripe")
+    elif ssd_val or ssd2_val:
+        given = "--ssd" if ssd_val else "--ssd2"
+        _warn(f"{given} alone has no effect for Qwen4 / Flash-Next: experts stream from the pack (--pack). "
+              "Pass both --ssd <dir1> --ssd2 <dir2> to stripe across two SSDs, or drop it.")
+    # New happy-path flags the legacy Qwen4 / Flash-Next parser does not take: warn once and drop.
+    for key in _LEGACY_UNSUPPORTED_KEYS:
+        if not _cfg_present(cfg, key):
+            continue
+        flag = "--" + key.replace("_", "-")
+        hint = _LEGACY_UNSUPPORTED_HINTS.get(flag, "")
+        _warn(f"{flag} is not supported for {_FAMILY_LABELS['qwen4exp']}; ignoring it." + (f" {hint}" if hint else ""))
     if extra_list:
         argv.extend(_dedupe_extra_args(_strip_cli_flags(extra_list, override_val_flags, override_bool_flags)))
     return argv, ("sfnx" if is_split else "slenderengine")

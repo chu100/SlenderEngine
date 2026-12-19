@@ -256,7 +256,7 @@ async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path, mon
 
         real_build_argv = engine_mod.build_engine_argv
 
-        def _cross_platform_mock_argv(cfg: dict, bin_dir: str | Path | None = None):
+        def _cross_platform_mock_argv(cfg: dict, bin_dir: str | Path | None = None, **_kwargs):
             argv, backend = real_build_argv(cfg, bin_dir)
             assert Path(argv[0]) == fake_exe
             return [

@@ -216,6 +216,31 @@ def _parse_prefill_gpu(value: str) -> int:
     return int(s)
 
 
+def _parse_budget(value: str) -> str | float:
+    """Accept a non-negative number or the literal `auto` (VRAM budget / host cap)."""
+    s = str(value).strip()
+    if s.lower() == "auto":
+        return "auto"
+    try:
+        num = float(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (expected a number or 'auto')") from exc
+    if num < 0:
+        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (must be >= 0 or 'auto')")
+    return num
+
+
+def _parse_nonneg_float(value: str) -> float:
+    """Accept a non-negative number (e.g. GiB budgets; 0 is meaningful)."""
+    try:
+        num = float(str(value).strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (expected a non-negative number)") from exc
+    if num < 0:
+        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (must be >= 0)")
+    return num
+
+
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p = argparse.ArgumentParser(prog="python -m server", description="SlenderEngine async HTTP server")
     p.add_argument("--host", default="127.0.0.1")
@@ -235,7 +260,8 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--pack", default=None)
     p.add_argument("--ple", default=None)
     p.add_argument("--ple-io", default=None)
-    p.add_argument("--max-context", type=int, default=None)
+    p.add_argument("--ctx", "--max-context", dest="max_context", type=int, default=None,
+                   help="KV/state capacity in tokens (aliases: --ctx, --max-context)")
     p.add_argument("--kv", default=None)
     p.add_argument("--kv-resident", type=int, default=None)
     p.add_argument("--inkling-kv", default=None)
@@ -281,13 +307,40 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--conversation-cache-slots", type=int, default=None, help="Max in-engine RAM parked conversation slots")
     p.add_argument("--conversation-cache-min-free-mib", type=int, default=None, help="Minimum free host RAM in MiB kept outside the RAM conversation cache")
     p.add_argument("--prompt-cache", type=int, default=None, help="In-engine prompt checkpoint count (0 = off)")
+    # Happy-path flags: each is forwarded only to the family that uses it; unsupported uses are warned about and dropped.
+    p.add_argument("--ram", "--ram-cache-gib", dest="ram_cache_gib", type=_parse_nonneg_float, default=None,
+                   help="NemoChonk pinned host-RAM expert cache in GiB (0 = pure SSD streaming; default: auto clamp(available RAM - 10 GiB, 0, 8 GiB))")
+    p.add_argument("--vram-budget", "--expert-vram", dest="vram_budget", type=_parse_budget, default=None,
+                   help="Inkling 2 Mini / MiniCPM5 VRAM budget in GiB or 'auto'")
+    p.add_argument("--host-cap", dest="host_cap", type=_parse_budget, default=None,
+                   help="Gemma 4 host-RAM cap in GiB ('auto'/0 = automatic)")
+    p.add_argument("--reserve-mib", dest="reserve_mib", type=int, default=None,
+                   help="Gemma 4 free VRAM headroom in MiB reserved outside the expert cache")
+    p.add_argument("--drafter", default=None,
+                   help="Drafter for Inkling 2 Mini / MiniCPM5 (auto|none|mtp|dspark|<path>); --draft is mapped to it for those families")
+    p.add_argument("--ssd", default=None,
+                   help="NemoChonk: expert bank file; Qwen4 / Flash-Next: first expert directory (with --ssd2 -> --ssd-stripe)")
+    p.add_argument("--ssd2", default=None,
+                   help="NemoChonk: second bank file (full copy); Qwen4 / Flash-Next: second expert directory")
+    p.add_argument("--ssd-stripe", dest="ssd_stripe", default=None,
+                   help="Qwen4 / Flash-Next expert directories DIR1,DIR2 (overrides --ssd/--ssd2)")
+    p.add_argument("--host-embed", dest="host_embed", action="store_true", default=None,
+                   help="NemoChonk: keep the BF16 embedding table in host RAM (default: auto when free VRAM < 10.5 GiB)")
+    p.add_argument("--no-host-embed", dest="host_embed", action="store_false",
+                   help="NemoChonk: keep the BF16 embedding table in VRAM")
+    p.add_argument("--vram-slots", dest="vram_slots", type=int, default=None,
+                   help="NemoChonk VRAM expert staging slots (1..1024, default 32)")
     p.add_argument("--extra-arg", action="append", default=None, dest="extra_args")
     args = p.parse_args(argv)
 
     eng: dict[str, Any] = {}
     for k in ENGINE_KEYS:
         v = getattr(args, k, None)
-        if v is not None and v is not False:
+        if k == "host_embed":
+            # Tri-state: unset -> auto, True -> --host-embed, False -> --no-host-embed.
+            if v is not None:
+                eng[k] = bool(v)
+        elif v is not None and v is not False:
             eng[k] = v
     try:
         plan_prefill_gpu(eng)
