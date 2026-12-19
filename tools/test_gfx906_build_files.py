@@ -17,47 +17,48 @@ GENERATE = (ROOT / "src" / "program" / "generate.cpp").read_text(encoding="utf-8
 class Gfx906CMake(unittest.TestCase):
     def test_retired_engine_library_and_q36_executable_are_gone(self):
         # UX Pass 1 retires src/models/qwen36/, the engine library that compiled it and the standalone strata-q36 binary.
-        # The separate reference target strata-q36ref (src/qwen35/q36ref.cu) is not the engine and stays.
+        # Housekeeping Pass 1 also removes the retired Qwen3.6 reference target strata-q36ref.
         self.assertNotIn("strata_qwen35", TEXT)
         self.assertNotIn("STRATA_HAVE_QWEN35", TEXT)
-        self.assertIsNone(re.search(r"add_executable\(strata-q36(?!ref)", TEXT))
-        self.assertIn("add_executable(strata-q36ref EXCLUDE_FROM_ALL src/qwen35/q36ref.cu)", TEXT)
+        self.assertIsNone(re.search(r"add_executable\(strata-q36", TEXT))
+        self.assertNotIn("strata-q36ref", TEXT)
         self.assertNotIn("qwen36/q36_swq.cu", TEXT)
         self.assertNotIn("src/models/qwen36/", TEXT)
 
     def test_backends_manifest_and_strata_link_the_families(self):
         # The family manifest is its own static library (src/models/backends.cpp), defined before the strata link lines,
-        # and strata links the runtime, the manifest and each family module directly with the same HIP opt-in logic.
+        # and strata links the runtime and the manifest.  The manifest is the one place naming and linking each family:
+        # its PUBLIC interface links each selected module once and carries the matching STRATA_HAVE_* macro to strata.
         self.assertIn("add_library(strata_backends STATIC src/models/backends.cpp)", TEXT)
         self.assertLess(TEXT.index("add_executable(strata src/program/generate.cpp)"),
                         TEXT.index("add_library(strata_backends STATIC src/models/backends.cpp)"))
         self.assertIn("target_link_libraries(strata_backends PRIVATE strata_runtime strata_warnings", TEXT)
         self.assertIn("target_link_libraries(strata PRIVATE strata_runtime strata_backends", TEXT)
         self.assertIn("target_compile_definitions(strata PRIVATE STRATA_HAVE_BACKENDS=1)", TEXT)
-        # The per-family macros are on the manifest (which factory is registered) and on strata (which family the family
-        # switch / --families may name), and the non-HIP link list names all four modules in both places.
+        # The per-family macros are PUBLIC on the manifest (which factory is registered, and the consumer's family
+        # switch / --families), and the non-HIP link list names all four modules once, on the manifest only.
         for macro in ("INKLING2", "MINICPM5", "GEMMA4", "NEMOCHONK"):
             self.assertIn(f"STRATA_HAVE_{macro}=1", TEXT)
-        self.assertIn("target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_INKLING2=1)", TEXT)
-        self.assertIn("target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)", TEXT)
-        self.assertIn("target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)", TEXT)
-        self.assertIn("target_compile_definitions(strata PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)", TEXT)
+        self.assertIn("target_compile_definitions(strata_backends PUBLIC STRATA_HAVE_INKLING2=1)", TEXT)
+        self.assertIn("target_compile_definitions(strata_backends PUBLIC STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)", TEXT)
+        self.assertNotIn("target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)", TEXT)
+        self.assertNotIn("target_compile_definitions(strata PRIVATE STRATA_HAVE_MINICPM5=1", TEXT)
         non_hip = "target_link_libraries(strata PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)"
-        self.assertIn(non_hip, TEXT)
-        self.assertIn("target_link_libraries(strata_backends PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)", TEXT)
-        # HIP opt-in: each family is linked (and defined) only when its switch is on, on both the manifest and strata,
-        # as the old engine library did.
+        self.assertNotIn(non_hip, TEXT)
+        self.assertIn("target_link_libraries(strata_backends PUBLIC strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)", TEXT)
+        # HIP opt-in: each family is linked (and defined) only when its switch is on, on the manifest, which is the
+        # single link path to strata.
         for switch, lib, macro in (("STRATA_HIP_INKLING2", "strata_inkling2", "INKLING2"),
                                     ("STRATA_HIP_GEMMA4", "strata_gemma4", "GEMMA4"),
                                     ("STRATA_HIP_MINICPM5", "strata_minicpm5", "MINICPM5")):
             blocks = [m.group(1) for m in
                       re.finditer(rf"if\(STRATA_ENABLE_HIP AND {switch}\)\n(.*?)\n  endif\(\)", TEXT, re.S)]
-            self.assertGreaterEqual(len(blocks), 2, switch)
+            self.assertEqual(len(blocks), 1, switch)
             joined = "\n".join(blocks)
-            self.assertIn(f"target_link_libraries(strata_backends PRIVATE {lib})", joined)
-            self.assertIn(f"target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_{macro}=1)", joined)
-            self.assertIn(f"target_link_libraries(strata PRIVATE {lib})", joined)
-            self.assertIn(f"target_compile_definitions(strata PRIVATE STRATA_HAVE_{macro}=1)", joined)
+            self.assertIn(f"target_link_libraries(strata_backends PUBLIC {lib})", joined)
+            self.assertIn(f"target_compile_definitions(strata_backends PUBLIC STRATA_HAVE_{macro}=1)", joined)
+            self.assertNotIn(f"target_link_libraries(strata PRIVATE {lib})", joined)
+            self.assertNotIn(f"target_compile_definitions(strata PRIVATE STRATA_HAVE_{macro}=1)", joined)
 
     def test_runtime_runner_is_in_strata_runtime(self):
         rt = re.search(r"add_library\(strata_runtime STATIC[^)]*\)", TEXT, re.S)

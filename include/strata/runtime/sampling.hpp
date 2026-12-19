@@ -6,8 +6,7 @@
 // (tests/runtime/sampling_test.cpp) runs without a card.
 //
 // Moved verbatim from include/strata/qwen35/sampling.hpp + q36_engine.cu's anonymous namespace (MR-2, a pure move:
-// same arithmetic, same RNG use, same tie order).  include/strata/qwen35/sampling.hpp is kept as a shim that
-// re-exports these names, so the q36 engine and its existing test compile unchanged.
+// same arithmetic, same RNG use, same tie order).  The old qwen35 header shim is gone; every caller includes this.
 #pragma once
 
 #include <cstddef>
