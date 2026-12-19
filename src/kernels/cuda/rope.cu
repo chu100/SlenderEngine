@@ -25,9 +25,9 @@
 // `freq_scale`; YaRN blends extrapolation and interpolation along the pairs (ggml's `rope_yarn`) and folds
 // the mscale magnitude correction into the same cos/sin values.  All of it float64, in the reference's
 // order, so `rope_parity` can hold every variant to a bit-exact float64 transcription of the same spec.
-#include "strata/kernels/rope.hpp"
-#include "strata/kernels/mrope.hpp"
-#include "strata/core/rope_table_skip.hpp"
+#include "slender/kernels/rope.hpp"
+#include "slender/kernels/mrope.hpp"
+#include "slender/core/rope_table_skip.hpp"
 
 #include <cuda_runtime.h>
 
@@ -35,7 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 
 namespace {
 // The process's rope config (rope_scaling.hpp).  One writer - the engine's startup thread, before
@@ -99,7 +99,7 @@ template <bool USE_TAB>
 __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long rows,
                                  int head_dim, int n_rot, const float* __restrict__ cos_tab,
                                  const float* __restrict__ sin_tab, const int* __restrict__ pos,
-                                 const int32_t* __restrict__ mtab, strata::core::RopeSkipDeviceArgs rskip) {
+                                 const int32_t* __restrict__ mtab, slender::core::RopeSkipDeviceArgs rskip) {
     const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const int half = n_rot / 2;
@@ -115,7 +115,7 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
             c = cos_tab[toff + i];
             s = sin_tab[toff + i];
         } else {
-            strata::core::rope_skip_cs(rskip, p, i, n_rot, c, s);
+            slender::core::rope_skip_cs(rskip, p, i, n_rot, c, s);
         }
         // THE PAIRING AND THE SIGNS COME FROM `rope_neox_pair`, shared with the indexer's pooling kernel.
         rope_neox_pair(xr[i], xr[half + i], c, s, orow[i], orow[half + i]);
@@ -133,7 +133,7 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     }
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
-    const strata::core::RopeSkipDeviceArgs rskip = strata::core::make_rope_skip_device_args(n_rot, rope_scaling());
+    const slender::core::RopeSkipDeviceArgs rskip = slender::core::make_rope_skip_device_args(n_rot, rope_scaling());
     if (cos_tab != nullptr && sin_tab != nullptr) {
         rope_neox_kernel<true><<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
                                                                             sin_tab, pos, mrope_table(), rskip);
@@ -149,4 +149,4 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     if (stream == nullptr) cudaDeviceSynchronize();
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

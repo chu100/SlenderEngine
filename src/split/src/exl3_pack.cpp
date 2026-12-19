@@ -1,13 +1,13 @@
 // src/split/src/exl3_pack.cpp - Native v8 EXL3 pack loader, 0-ULP H_128-aligned TP2/TP4/EP2/EP4
-// slicer, and strata_kernels decode/prefill adapter for strata-split.
+// slicer, and slender_kernels decode/prefill adapter for slender-split.
 #include "exl3_pack.hpp"
-#include "strata/kernels/exl3_la.hpp"
+#include "slender/kernels/exl3_la.hpp"
 
 #include "env.hpp"
-#include "strata/kernels/exl3_common.hpp"
+#include "slender/kernels/exl3_common.hpp"
 #if defined(FNX_EXL3) && FNX_EXL3
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -33,14 +33,14 @@
 namespace FNX_NS {
 namespace {
 
-using strata::kernels::Exl3BlobOffsets;
-using strata::kernels::Exl3ExpertHeader;
-using strata::kernels::exl3_bpw_x2;
-using strata::kernels::exl3_expert_blob_bytes;
-using strata::kernels::exl3_expert_blob_offsets;
-using strata::kernels::exl3_parse_type_name;
-using strata::kernels::is_exl3_type;
-using strata::kernels::kExl3HeaderVersion;
+using slender::kernels::Exl3BlobOffsets;
+using slender::kernels::Exl3ExpertHeader;
+using slender::kernels::exl3_bpw_x2;
+using slender::kernels::exl3_expert_blob_bytes;
+using slender::kernels::exl3_expert_blob_offsets;
+using slender::kernels::exl3_parse_type_name;
+using slender::kernels::is_exl3_type;
+using slender::kernels::kExl3HeaderVersion;
 
 #if defined(FNX_EXL3) && FNX_EXL3
 inline void ck_exl3(cudaError_t e, const char* what) {
@@ -118,9 +118,10 @@ ParsedExl3Layout parse_exl3_layout(const std::string& pack_dir) {
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         if (line[0] == '#') {
-            static const char tag[] = "# strata native experts v";
-            if (line.compare(0, sizeof(tag) - 1, tag) == 0) {
-                L.version = std::atoi(line.c_str() + sizeof(tag) - 1);
+            static const char tag[] = "native experts v";
+            const size_t at_tag = line.find(tag);
+            if (at_tag != std::string::npos) {
+                L.version = std::atoi(line.c_str() + at_tag + sizeof(tag) - 1);
             }
             const size_t at = line.find("(n_expert ");
             if (at != std::string::npos) {
@@ -251,7 +252,7 @@ ParsedExl3Layout parse_exl3_layout(const std::string& pack_dir) {
     return L;
 }
 
-// Converts split router_route's Job[0..njobs[0]) array into strata::kernels::exl3_expert_grouped_mixed's
+// Converts split router_route's Job[0..njobs[0]) array into slender::kernels::exl3_expert_grouped_mixed's
 // (grp_ptr, grp_start, n_groups, ent_dst, ent_tok) tables on device with zero host sync.
 __global__ void k_exl3_jobs_to_groups(const Job* __restrict__ jobs_gu,
                                       const int* __restrict__ njobs,
@@ -512,7 +513,7 @@ std::unique_ptr<Exl3SplitPack> Exl3SplitPack::load(const std::string& pack_dir,
     (void) pack_dir;
     (void) model_cards;
     (void) ep_mode;
-    throw std::runtime_error("exl3_pack: native EXL3 pack requires CUDA build with strata_kernels (FNX_EXL3=1)");
+    throw std::runtime_error("exl3_pack: native EXL3 pack requires CUDA build with slender_kernels (FNX_EXL3=1)");
 #else
     if (static_cast<int>(model_cards.size()) != NCARD) {
         throw std::runtime_error("exl3_pack: card count mismatch");
@@ -632,8 +633,8 @@ std::unique_ptr<Exl3SplitPack> Exl3SplitPack::load(const std::string& pack_dir,
             ck_exl3(cudaMalloc(&cd.d_ent_dst,   static_cast<size_t>(kCap) * sizeof(int32_t)), "cudaMalloc ent_dst");
             ck_exl3(cudaMalloc(&cd.d_ent_tok,   static_cast<size_t>(kCap) * sizeof(int32_t)), "cudaMalloc ent_tok");
             const size_t sb_max = (std::max)(
-                strata::kernels::native_expert_scratch_bytes(kCap + 1, cd.n_ff),
-                strata::kernels::native_expert_scratch_bytes(TOPK, cd.n_ff));
+                slender::kernels::native_expert_scratch_bytes(kCap + 1, cd.n_ff),
+                slender::kernels::native_expert_scratch_bytes(TOPK, cd.n_ff));
             cd.dec_scratch_bytes = sb_max;
             ck_exl3(cudaMalloc(&cd.d_dec_scratch, cd.dec_scratch_bytes), "cudaMalloc dec_scratch");
 
@@ -747,7 +748,7 @@ std::unique_ptr<Exl3SplitPack> Exl3SplitPack::load(const std::string& pack_dir,
         cleanup_stage();
 
         // Transparent in-place EXL3-LA super-tile repack across all cards (0 extra bytes, 0-ULP bit-exact).
-        if (strata::kernels::exl3_la_enabled()) {
+        if (slender::kernels::exl3_la_enabled()) {
             std::vector<std::thread> repack_th;
             repack_th.reserve(NCARD);
             for (int c = 0; c < NCARD; ++c) {
@@ -764,7 +765,7 @@ std::unique_ptr<Exl3SplitPack> Exl3SplitPack::load(const std::string& pack_dir,
                     }
                     if (!offs.empty()) {
                         offs.push_back(static_cast<uint64_t>(cd.arena_bytes));
-                        (void) strata::kernels::exl3_la_repack_cache_slots_gpu(
+                        (void) slender::kernels::exl3_la_repack_cache_slots_gpu(
                             static_cast<uint8_t*>(cd.d_arena), offs.data(), 0,
                             static_cast<int64_t>(offs.size() - 1u), nullptr);
                     }
@@ -810,7 +811,7 @@ void Exl3SplitPack::alloc_prefill(int c, int pf_c) {
     }
     cd.pf_sub_c = sub_c;
     const int64_t p_sub = static_cast<int64_t>(sub_c) * static_cast<int64_t>(TOPK);
-    const size_t grp_b  = (strata::kernels::exl3_prefill_group_bytes(p_sub, NEXP) + 255u) & ~static_cast<size_t>(255u);
+    const size_t grp_b  = (slender::kernels::exl3_prefill_group_bytes(p_sub, NEXP) + 255u) & ~static_cast<size_t>(255u);
     const size_t idx_b  = static_cast<size_t>(p_sub) * sizeof(int32_t);
     const size_t dm_b   = static_cast<size_t>(p_sub) * static_cast<size_t>(N) * sizeof(float);
 
@@ -865,7 +866,7 @@ void Exl3SplitPack::run_decode(int c, int layer, int T,
     const int64_t cap_entries = use_mma ? static_cast<int64_t>(P + 1) : static_cast<int64_t>(P);
     const int64_t grid_groups = static_cast<int64_t>(P);
 
-    strata::kernels::exl3_expert_grouped_mixed(
+    slender::kernels::exl3_expert_grouped_mixed(
         N, cd.n_ff, /*act=*/0,
         bpw_g_u[layer], bpw_u_u[layer], bpw_d_u[layer],
         cd.d_grp_ptr, cd.d_grp_start, cd.d_n_groups,
@@ -902,7 +903,7 @@ void Exl3SplitPack::run_prefill(int c, int layer, int C,
         const uint16_t* x_sub   = x_f16 + static_cast<size_t>(c0) * static_cast<size_t>(N);
         float* part_sub         = part_f32 + static_cast<size_t>(c0) * static_cast<size_t>(TOPK) * static_cast<size_t>(N);
 
-        strata::kernels::exl3_prefill_group(
+        slender::kernels::exl3_prefill_group(
             topi_sub, P_cur, TOPK, NEXP, cd.d_pf_grp, cd.d_pf_slot, cd.d_pf_src, stream);
 
         const size_t h16_need = static_cast<size_t>(P_cur) * static_cast<size_t>(cd.n_ff) * sizeof(uint16_t);
@@ -917,14 +918,14 @@ void Exl3SplitPack::run_prefill(int c, int layer, int C,
             throw std::runtime_error("exl3_pack: insufficient h16 scratch for EXL3 prefill");
         }
 
-        for (int e0 = 0; e0 < NEXP; e0 += strata::kernels::kExl3PrefillMaxBatch) {
-            const int e1 = (std::min)(NEXP, e0 + strata::kernels::kExl3PrefillMaxBatch);
-            strata::kernels::Exl3PrefillBatch eb{};
+        for (int e0 = 0; e0 < NEXP; e0 += slender::kernels::kExl3PrefillMaxBatch) {
+            const int e1 = (std::min)(NEXP, e0 + slender::kernels::kExl3PrefillMaxBatch);
+            slender::kernels::Exl3PrefillBatch eb{};
             eb.e0 = e0;
             eb.e1 = e1;
             eb.keep_unrotated_h = false;
             std::memcpy(eb.blob, lptrs + e0, static_cast<size_t>(e1 - e0) * sizeof(const uint8_t*));
-            strata::kernels::exl3_prefill_experts(
+            slender::kernels::exl3_prefill_experts(
                 eb, NEXP, P_cur, N, cd.n_ff, /*act=*/0,
                 cd.d_pf_grp, x_sub, cd.d_pf_src, h16_use, cd.d_pf_dm, stream);
         }

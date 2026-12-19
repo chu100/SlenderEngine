@@ -23,9 +23,9 @@
 
 namespace {
 
-using strata::models::gemma4::G4Engine;
-using strata::models::gemma4::G4Opts;
-using strata::models::gemma4::KvType;
+using slender::models::gemma4::G4Engine;
+using slender::models::gemma4::G4Opts;
+using slender::models::gemma4::KvType;
 
 double ms_since(const std::chrono::steady_clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -115,17 +115,17 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
         else if (a == "--fast") {
-            const char* legacy = std::getenv("STRATA_G4_LEGACY_DP4A_DENSE");
+            const char* legacy = std::getenv("SLENDER_G4_LEGACY_DP4A_DENSE");
             if (legacy != nullptr && legacy[0] != '\0' && std::strcmp(legacy, "0") != 0) {
                 std::fprintf(stderr,
-                             "g4_run: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
+                             "g4_run: warning: --fast with SLENDER_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
                              "(disables CUDA Graphs, TC prefill, bp_head, and MTP).\n");
                 fast = true;
                 fast_dense = false;
             } else {
                 std::fprintf(stderr,
                              "g4_run: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
-                             "bit-plane head, and MTP — is already ON by default). Set STRATA_G4_LEGACY_DP4A_DENSE=1 "
+                             "bit-plane head, and MTP — is already ON by default). Set SLENDER_G4_LEGACY_DP4A_DENSE=1 "
                              "only for legacy debugging.\n");
             }
         }
@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
     }
     G4Opts o;
     o.ctx = ctx;
-    o.kv = strata::models::gemma4::kv_from_name(kv);
+    o.kv = slender::models::gemma4::kv_from_name(kv);
     o.attn = attn == "flash" ? 3 : (attn == "split" ? 1 : (attn == "mma" ? 2 : 0));
     o.kv_derive = kv_derive;
     o.host_cap_gib = host_cap;
@@ -213,23 +213,23 @@ int main(int argc, char** argv) {
     o.vision_budget = vision_budget;
 
     std::string err;
-    G4Engine* e = strata::models::gemma4::g4_open(model, o, err);
+    G4Engine* e = slender::models::gemma4::g4_open(model, o, err);
     if (!e) {
         std::fprintf(stderr, "g4_run: %s\n", err.c_str());
         return 1;
     }
     size_t free_b = 0, total_b = 0;
     double pinned = 0;
-    strata::models::gemma4::g4_set_picks_file(e, dump_picks.c_str());
-    strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+    slender::models::gemma4::g4_set_picks_file(e, dump_picks.c_str());
+    slender::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
     std::fprintf(stderr, "g4_run: cudaMemGetInfo: %.1f MiB free of %.1f MiB; pinned host experts %.2f GiB; vocab %d\n",
-                 (double) free_b / (1 << 20), (double) total_b / (1 << 20), pinned, strata::models::gemma4::g4_vocab(e));
+                 (double) free_b / (1 << 20), (double) total_b / (1 << 20), pinned, slender::models::gemma4::g4_vocab(e));
 
     std::vector<int32_t> prompt = parse_ids(tokens);
     const std::vector<int32_t> forced = parse_ids(force);
     // If raw --image files were supplied and the prompt has single <|image|> placeholders, auto-expand each to its planned cell count.
-    if (!image_paths.empty() && !prompt.empty() && strata::models::gemma4::g4_has_vision_encoder(e)) {
-        const int32_t img_tok = strata::models::gemma4::g4_image_token_id(e);
+    if (!image_paths.empty() && !prompt.empty() && slender::models::gemma4::g4_has_vision_encoder(e)) {
+        const int32_t img_tok = slender::models::gemma4::g4_image_token_id(e);
         size_t n_runs = 0;
         bool all_single = true;
         for (size_t i = 0; i < prompt.size();) {
@@ -247,9 +247,9 @@ int main(int argc, char** argv) {
             for (int32_t tok : prompt) {
                 if (tok == img_tok) {
                     int cells = 0, pw = 0, ph = 0;
-                    if (!strata::models::gemma4::g4_plan_image_file(e, image_paths[img_idx], cells, pw, ph, err)) {
+                    if (!slender::models::gemma4::g4_plan_image_file(e, image_paths[img_idx], cells, pw, ph, err)) {
                         std::fprintf(stderr, "g4_run: %s\n", err.c_str());
-                        strata::models::gemma4::g4_close(e);
+                        slender::models::gemma4::g4_close(e);
                         return 1;
                     }
                     expanded.insert(expanded.end(), (size_t) cells, img_tok);
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
                                                      ? image_paths
                                                      : (!emb_path.empty() ? std::vector<std::string>{emb_path}
                                                                           : std::vector<std::string>{});
-    const int V = strata::models::gemma4::g4_vocab(e);
+    const int V = slender::models::gemma4::g4_vocab(e);
     std::vector<float> lg((size_t) V);
 
     if (bench_pp > 0 || bench_tg > 0) {
@@ -277,25 +277,25 @@ int main(int argc, char** argv) {
             t = (int32_t) ((s >> 8) % 200000u);
         }
         for (int rep = 0; rep < 3; ++rep) {
-            strata::models::gemma4::g4_reset(e);
+            slender::models::gemma4::g4_reset(e);
             const auto t0 = std::chrono::steady_clock::now();
-            strata::models::gemma4::g4_prefill(e, ids.data(), (int) ids.size());
-            int nx = strata::models::gemma4::g4_argmax(e);
+            slender::models::gemma4::g4_prefill(e, ids.data(), (int) ids.size());
+            int nx = slender::models::gemma4::g4_argmax(e);
             const double pp = ms_since(t0);
             const auto t1 = std::chrono::steady_clock::now();
-            if (strata::models::gemma4::g4_has_mtp(e)) {
+            if (slender::models::gemma4::g4_has_mtp(e)) {
                 int32_t out_toks[16];
                 int gen_cnt = 0;
                 while (gen_cnt < bench_tg) {
                     const int want = std::min(bench_tg - gen_cnt, 16);
-                    const int n_emit = strata::models::gemma4::g4_spec_step(e, nx, out_toks, want);
+                    const int n_emit = slender::models::gemma4::g4_spec_step(e, nx, out_toks, want);
                     gen_cnt += n_emit;
                     nx = (int) out_toks[n_emit - 1];
                 }
             } else {
                 for (int i = 0; i < bench_tg; ++i) {
-                    strata::models::gemma4::g4_step(e, nx);
-                    nx = strata::models::gemma4::g4_argmax(e);
+                    slender::models::gemma4::g4_step(e, nx);
+                    nx = slender::models::gemma4::g4_argmax(e);
                 }
             }
             const double tg = ms_since(t1);
@@ -303,50 +303,50 @@ int main(int argc, char** argv) {
                         (double) ids.size() / (pp / 1000.0), bench_tg, bench_tg > 0 ? bench_tg / (tg / 1000.0) : 0.0);
             std::fflush(stdout);
         }
-        strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+        slender::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
         std::fprintf(stderr, "g4_run: after bench: %.1f MiB free, pinned host %.2f GiB\n", (double) free_b / (1 << 20),
                      pinned);
-        const char* tline = strata::models::gemma4::g4_tier_line(e);
+        const char* tline = slender::models::gemma4::g4_tier_line(e);
         if (tline && *tline) std::fprintf(stderr, "g4_run: %s\n", tline);
         double rho = 0, wire_gib = 0;
         long long picks = 0, cold = 0;
-        if (strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
+        if (slender::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(stderr, "g4_run: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
         }
         long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
         double s_accept_rate = 0.0, s_avg_len = 0.0;
-        if (strata::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+        if (slender::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
             std::fprintf(stderr, "g4_run: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
                          s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
         }
-        strata::models::gemma4::g4_close(e);
+        slender::models::gemma4::g4_close(e);
         return 0;
     }
     if (prompt.empty()) {
         std::fprintf(stderr, "g4_run: --tokens or --bench-pp is required\n");
-        strata::models::gemma4::g4_close(e);
+        slender::models::gemma4::g4_close(e);
         return 2;
     }
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
     FILE* fl = dump_layers.empty() ? nullptr : std::fopen(dump_layers.c_str(), "wb");
-    std::vector<float> lstate((size_t) strata::models::gemma4::g4_n_layers(e) *
-                              (size_t) strata::models::gemma4::g4_n_embd(e));
+    std::vector<float> lstate((size_t) slender::models::gemma4::g4_n_layers(e) *
+                              (size_t) slender::models::gemma4::g4_n_embd(e));
     for (int pass = 0; pass < (std::max)(1, repeat); ++pass) {
-        strata::models::gemma4::g4_reset(e);
+        slender::models::gemma4::g4_reset(e);
         std::vector<int> gen;
         int next = -1;
         const int total = (int) prompt.size() + n_gen - 1;
         if (total > ctx) {
             std::fprintf(stderr, "g4_run: %d positions do not fit --ctx %d\n", total, ctx);
-            strata::models::gemma4::g4_close(e);
+            slender::models::gemma4::g4_close(e);
             return 2;
         }
         if (!media_paths.empty()) {
-            std::vector<strata::models::gemma4::G4ImageRef> refs;
-            if (!strata::models::gemma4::g4_load_images(e, media_paths, prompt, {}, refs, err)) {
+            std::vector<slender::models::gemma4::G4ImageRef> refs;
+            if (!slender::models::gemma4::g4_load_images(e, media_paths, prompt, {}, refs, err)) {
                 std::fprintf(stderr, "g4_run: %s\n", err.c_str());
-                strata::models::gemma4::g4_close(e);
+                slender::models::gemma4::g4_close(e);
                 return 1;
             }
         }
@@ -354,22 +354,22 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         double pp_ms = 0;
         if (!fl && n_gen >= 1) {
-            strata::models::gemma4::g4_prefill(e, prompt.data(), (int) prompt.size());
-            const int a0 = strata::models::gemma4::g4_argmax(e);
+            slender::models::gemma4::g4_prefill(e, prompt.data(), (int) prompt.size());
+            const int a0 = slender::models::gemma4::g4_argmax(e);
             pp_ms = ms_since(t0);
             if (ff) {
-                strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                slender::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
                 std::fwrite(lg.data(), 4, lg.size(), ff);
             }
             next = gen.size() < forced.size() ? (int) forced[gen.size()] : a0;
             gen.push_back(a0);
             if (is_eos(a0)) {
                 // done
-            } else if (strata::models::gemma4::g4_has_mtp(e) && !ff && forced.empty()) {
+            } else if (slender::models::gemma4::g4_has_mtp(e) && !ff && forced.empty()) {
                 int32_t out_toks[16];
                 while ((int) gen.size() < n_gen) {
                     const int want = (std::min)(n_gen - (int) gen.size(), 16);
-                    const int n_emit = strata::models::gemma4::g4_spec_step(e, next, out_toks, want);
+                    const int n_emit = slender::models::gemma4::g4_spec_step(e, next, out_toks, want);
                     bool hit_eos = false;
                     for (int j = 0; j < n_emit; ++j) {
                         gen.push_back((int) out_toks[j]);
@@ -380,10 +380,10 @@ int main(int argc, char** argv) {
                 }
             } else {
                 for (int g = 1; g < n_gen; ++g) {
-                    strata::models::gemma4::g4_step(e, next);
-                    const int a = strata::models::gemma4::g4_argmax(e);
+                    slender::models::gemma4::g4_step(e, next);
+                    const int a = slender::models::gemma4::g4_argmax(e);
                     if (ff) {
-                        strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                        slender::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
                         std::fwrite(lg.data(), 4, lg.size(), ff);
                     }
                     next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
@@ -395,16 +395,16 @@ int main(int argc, char** argv) {
             for (int i = 0; i < total; ++i) {
                 const int tok = i < (int) prompt.size() ? (int) prompt[(size_t) i] : next;
                 const auto ts = std::chrono::steady_clock::now();
-                strata::models::gemma4::g4_step(e, tok);
+                slender::models::gemma4::g4_step(e, tok);
                 if (fl) {
-                    strata::models::gemma4::g4_copy_layer_states(e, lstate.data());
+                    slender::models::gemma4::g4_copy_layer_states(e, lstate.data());
                     std::fwrite(lstate.data(), 4, lstate.size(), fl);
                 }
                 if (i + 1 >= (int) prompt.size()) {
-                    const int a = strata::models::gemma4::g4_argmax(e);
+                    const int a = slender::models::gemma4::g4_argmax(e);
                     if (i + 1 == (int) prompt.size()) pp_ms = ms_since(t0);
                     if (ff) {
-                        strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                        slender::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
                         std::fwrite(lg.data(), 4, lg.size(), ff);
                     }
                     next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
@@ -427,30 +427,30 @@ int main(int argc, char** argv) {
     }
     if (ff) std::fclose(ff);
     if (fl) std::fclose(fl);
-    strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
+    slender::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
     std::fprintf(stderr, "g4_run: after the run: %.1f MiB of %u MiB free (reserve kept: %d MiB), pinned host %.2f GiB\n",
                  (double) free_b / (1 << 20), (unsigned) (total_b >> 20), reserve_mib, pinned);
     {
         double rho = 0, wire_gib = 0;
         long long picks = 0, cold = 0;
-        if (strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
+        if (slender::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(stderr, "g4_run: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
         }
         long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
         double s_accept_rate = 0.0, s_avg_len = 0.0;
-        if (strata::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+        if (slender::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
             std::fprintf(stderr, "g4_run: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
                          s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
         }
         long long v_imgs = 0;
         double v_tot_ms = 0.0, v_last_ms = 0.0, v_peak_mib = 0.0;
         std::string v_mode;
-        if (strata::models::gemma4::g4_vision_stats(e, &v_imgs, &v_tot_ms, &v_last_ms, &v_peak_mib, &v_mode)) {
+        if (slender::models::gemma4::g4_vision_stats(e, &v_imgs, &v_tot_ms, &v_last_ms, &v_peak_mib, &v_mode)) {
             std::fprintf(stderr, "g4_run: vision stats: images=%lld, total_encode_ms=%.1f, last_ms=%.1f, peak_transient=%.1f MiB (%s)\n",
                          v_imgs, v_tot_ms, v_last_ms, v_peak_mib, v_mode.c_str());
         }
     }
-    strata::models::gemma4::g4_close(e);
+    slender::models::gemma4::g4_close(e);
     return 0;
 }

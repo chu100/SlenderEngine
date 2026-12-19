@@ -10,8 +10,8 @@
 //   - RDNA 3/3.5/4 (gfx11xx/gfx120x):
 //     * Compile-guarded native __builtin_amdgcn_wmma_f32_16x16x16_{f16,bf16}_w32(_gfx12).
 
-#include "strata/kernels/hip_dense_gemm.hpp"
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/kernels/hip_dense_gemm.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kThreads = 256;
@@ -32,20 +32,20 @@ constexpr int kThreads = 256;
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
-#define STRATA_HIP_DG_W11 1
+#define SLENDER_HIP_DG_W11 1
 #else
-#define STRATA_HIP_DG_W11 0
+#define SLENDER_HIP_DG_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12)
-#define STRATA_HIP_DG_W12 1
+#define SLENDER_HIP_DG_W12 1
 #else
-#define STRATA_HIP_DG_W12 0
+#define SLENDER_HIP_DG_W12 0
 #endif
 
-#define STRATA_HIP_DG_WMMA (STRATA_HIP_DG_W11 || STRATA_HIP_DG_W12)
+#define SLENDER_HIP_DG_WMMA (SLENDER_HIP_DG_W11 || SLENDER_HIP_DG_W12)
 
 typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
 
@@ -485,8 +485,8 @@ hip_dense_gemm_64x64_kernel(const uint16_t* __restrict__ X, const uint16_t* __re
 // =================================================================================================
 // RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) Native WMMA FP16/BF16 -> FP32 GEMM (64x128x32)
 // =================================================================================================
-#if STRATA_HIP_DG_WMMA
-#if STRATA_HIP_DG_W11
+#if SLENDER_HIP_DG_WMMA
+#if SLENDER_HIP_DG_W11
 constexpr int kWmmaKL = 16;
 #define DG_W_KOFF(hi) 0
 #define DG_W_ROW(i, hi) (2 * (i) + (hi))
@@ -506,7 +506,7 @@ __device__ __forceinline__ wf8_t hip_wmma_16(const uint16_t* a_ptr, const uint16
         wbf_t af, bf;
         __builtin_memcpy(&af, a_ptr, sizeof(af));
         __builtin_memcpy(&bf, b_ptr, sizeof(bf));
-#if STRATA_HIP_DG_W11
+#if SLENDER_HIP_DG_W11
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, bf, c);
 #else
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, c);
@@ -515,7 +515,7 @@ __device__ __forceinline__ wf8_t hip_wmma_16(const uint16_t* a_ptr, const uint16
         wh_t af, bf;
         __builtin_memcpy(&af, a_ptr, sizeof(af));
         __builtin_memcpy(&bf, b_ptr, sizeof(bf));
-#if STRATA_HIP_DG_W11
+#if SLENDER_HIP_DG_W11
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, c);
 #else
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
@@ -641,7 +641,7 @@ static DevInfo device_gemm_info(int dev) {
     if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
         mode = 1;
     } else if (gfx_arch_is_gfx11_wmma(prop.gcnArchName) || gfx_arch_is_gfx12(prop.gcnArchName)) {
-#if STRATA_HIP_DG_WMMA
+#if SLENDER_HIP_DG_WMMA
         mode = 2;
 #else
         mode = 1;
@@ -657,7 +657,7 @@ template <bool IS_BF16>
 bool launch_dense_gemm(const uint16_t* X, const uint16_t* W, float* Y,
                        int64_t T, int64_t N, int64_t K, int64_t ldx, int64_t ldy,
                        float beta, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldx; (void) ldy; (void) beta; (void) stream;
     return false;
 #else
@@ -692,7 +692,7 @@ bool launch_dense_gemm(const uint16_t* X, const uint16_t* W, float* Y,
         return hipGetLastError() == hipSuccess;
     }
 
-#if STRATA_HIP_DG_WMMA
+#if SLENDER_HIP_DG_WMMA
     if (info.mode == 2 && T >= 16 && N >= 16) {
         const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((T + 63) / 64));
         hip_dense_gemm_wmma_kernel<IS_BF16><<<grid, kThreads, 0, st>>>(
@@ -726,7 +726,7 @@ bool launch_dense_gemm(const uint16_t* X, const uint16_t* W, float* Y,
 }  // namespace
 
 bool hip_dense_gemm_enabled() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     const char* e = std::getenv("SLENDER_HIP_NATIVE_GEMM");
@@ -752,4 +752,4 @@ bool hip_dense_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
     return launch_dense_gemm<true>(X, W, Y, T, N, K, ldx, ldy, beta, stream);
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

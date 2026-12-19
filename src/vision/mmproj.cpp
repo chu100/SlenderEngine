@@ -1,5 +1,5 @@
-// src/vision/mmproj.cpp - see include/strata/vision/mmproj.hpp.
-#include "strata/vision/mmproj.hpp"
+// src/vision/mmproj.cpp - see include/slender/vision/mmproj.hpp.
+#include "slender/vision/mmproj.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,7 +25,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::vision {
+namespace slender::vision {
 
 namespace {
 
@@ -594,4 +594,4 @@ std::string resolve_mmproj_path(const std::string& explicit_path, const std::vec
     return {};
 }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

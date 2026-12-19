@@ -8,7 +8,7 @@
 
 #include "models/gemma4/g4_profile.hpp"
 
-using namespace strata::models::gemma4;
+using namespace slender::models::gemma4;
 
 namespace {
 

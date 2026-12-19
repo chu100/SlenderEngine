@@ -36,14 +36,14 @@ python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
 
 ### How `--tp auto`, `--tp-weights`, `--kv nvfp4`, and Mixed GGUFs Work
 
-- **In-process embedded dispatch (`src/split/include/strata/split/split_entry.hpp`):** `slenderengine` links `strata_split_qwen4_{2,4}_lib` and `strata_split_fnx_2_lib` directly (controlled by `STRATA_BUILD_SPLIT=ON` and `STRATA_BUILD_SPLIT_EMBEDDED=ON`, both default ON on CUDA Linux & Windows). Optional standalone `slenderengine-split-*` executables are `EXCLUDE_FROM_ALL` unless you pass `-DSTRATA_BUILD_SPLIT_STANDALONE=ON`.
-- **Router (`include/strata/program/multi_gpu_router.hpp`):** Probes each visible GPU's compute capability (`min_cc_for_tp = 75`), memory bandwidth (`max_bw_ratio = 2.2`), and free VRAM (with safety margin), checks for embedded (or sibling standalone) split support and supported quant/card count (`{2, 4}` for Qwen4, `{2, 3, 4}` for Flash-Next), and selects **Weighted Asymmetric TP** when all checks pass or **Smart Asymmetric Layer-Split** otherwise (e.g. `RTX 3060 Ti 8 GB + RTX 4060 8 GB` falls back cleanly to bandwidth-weighted layer-split with the fastest/largest card on `last_st`).
+- **In-process embedded dispatch (`src/split/include/slender/split/split_entry.hpp`):** `slenderengine` links `slender_split_qwen4_{2,4}_lib` and `slender_split_fnx_2_lib` directly (controlled by `SLENDER_BUILD_SPLIT=ON` and `SLENDER_BUILD_SPLIT_EMBEDDED=ON`, both default ON on CUDA Linux & Windows). Optional standalone `slenderengine-split-*` executables are `EXCLUDE_FROM_ALL` unless you pass `-DSLENDER_BUILD_SPLIT_STANDALONE=ON`.
+- **Router (`include/slender/program/multi_gpu_router.hpp`):** Probes each visible GPU's compute capability (`min_cc_for_tp = 75`), memory bandwidth (`max_bw_ratio = 2.2`), and free VRAM (with safety margin), checks for embedded (or sibling standalone) split support and supported quant/card count (`{2, 4}` for Qwen4, `{2, 3, 4}` for Flash-Next), and selects **Weighted Asymmetric TP** when all checks pass or **Smart Asymmetric Layer-Split** otherwise (e.g. `RTX 3060 Ti 8 GB + RTX 4060 8 GB` falls back cleanly to bandwidth-weighted layer-split with the fastest/largest card on `last_st`).
 - **Weighted Asymmetric TP (`--tp-weights auto | w0,w1,...`, env `SLENDER_TP_WEIGHTS`):** Uses water-filling bandwidth & VRAM simplex projection (`src/split/src/card_split.hpp`) with a **`1.05` symmetry deadband** (cards within 5% stay evenly split) and 32-aligned `ff` / `gdn` / `vocab` partitioners — e.g. `5060 Ti 16 GB + 3060 12 GB` automatically partitions `56:44` with 128/128 bit-exact parity vs uniform TP4.
 - **Native `--kv nvfp4` (alias `--kv fp4`, env `FNX_KV_FMT=nvfp4`):** Cuts KV VRAM **`-45%` vs `int8`** with better KL than `int8` (`9.42e-3` vs `1.16e-2` on Qwen4-35B-A3B), zero Hadamard rotation, and fused sigmoid gate ON. Verified live through unified `slenderengine`:
   - **TP4 1M context (`--max-context 1048576`):** `2.23 GiB/card` KV (`-5.50 GiB` total vs `3.61 GiB/card` `int8`), `4.8–4.9 GiB/card` free, `391.7 tok/s`.
   - **TP2 256K context (`--tp-weights 56,44 --max-context 262144`):** `0.95 GiB/card` KV, `217.6 tok/s`.
 - **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`, including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) work out of the box in TP2/TP4 and `--tp auto` via load-time `pack_mixed_expert_rows2_q8_0`.
-- **Multi-arch fatbins (`-DSTRATA_SPLIT_ARCHS`):** Compile one unified `slenderengine` / `slenderengine.exe` binary for mixed GPU generations with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSTRATA_SPLIT_ARCHS="86;120"` (or include `75`/`89`). Per-card runtime SM dispatch (`CardCap`) ensures every card runs its native kernels with 0 register spills.
+- **Multi-arch fatbins (`-DSLENDER_SPLIT_ARCHS`):** Compile one unified `slenderengine` / `slenderengine.exe` binary for mixed GPU generations with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSLENDER_SPLIT_ARCHS="86;120"` (or include `75`/`89`). Per-card runtime SM dispatch (`CardCap`) ensures every card runs its native kernels with 0 register spills.
 
 ### Windows MSVC + WDDM Multi-GPU Support
 
@@ -61,7 +61,7 @@ Both Qwen4 TP2/TP4 and Flash-Next TP2/TP3/TP4 support stacked GGUF LoRA adapters
 
 ## Multi-GPU Wave 3C & NUMA Environment Switches
 
-Canonical `SLENDER_*` environment variables for `src/split/` (legacy `STRATA_*` / `FNX_*` aliases remain accepted):
+Canonical `SLENDER_*` environment variables for `src/split/` (legacy `SLENDER_*` / `FNX_*` aliases remain accepted):
 
 | Environment Variable | Values / Default | What It Does |
 |---|---|---|
@@ -85,7 +85,7 @@ sFNX as originally published required CUDA peer-to-peer writes, which GeForce dr
 
 ## AMD HIP Split Builds (`gfx1201` & Opt-In `gfx11xx`/`gfx1200`)
 
-The same `src/split/` sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_SPLIT=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`): gfx12 WMMA tiles, wave32, and the HIP runtime through `include/strata/platform/hip_compat/`.
+The same `src/split/` sources build for HIP (`-DSLENDER_ENABLE_HIP=ON -DSLENDER_BUILD_SPLIT=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`): gfx12 WMMA tiles, wave32, and the HIP runtime through `include/slender/platform/hip_compat/`.
 
 - **Self-test on unvalidated AMD targets (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1200`):** Runs `src/split/src/hip/selftest_policy.hpp` (expert + attention WMMA shapes) before loading weights (`FNX_SELFTEST=1` runs it on `gfx1201` too).
 - **Peer push vs host exchange:** By default (`FNX_PEER` unset), probes each directed card pair at startup and uses kernel stores into peer memory if all pass, falling back to host-memory exchange (`FNX_PEER=0`) on any failure. `FNX_PF_RCCL=1` (opt-in) sums prompt chunks via `dlopen`'d `librccl.so.1`.
@@ -96,38 +96,38 @@ Pass `--draft dflash2 --draft-pack <file.pack>` (or shorthand `--draft <file.pac
 
 ## Build (Linux & Windows MSVC + CUDA)
 
-Multi-GPU TP is **embedded directly into `slenderengine` / `slenderengine.exe` by default** on CUDA (`STRATA_BUILD_SPLIT=ON`, `STRATA_BUILD_SPLIT_EMBEDDED=ON`, `STRATA_SPLIT_QWEN4_CARDS="2;4"`, `STRATA_SPLIT_CARDS="2"`). With the Build-Speed Pack, NCARD-independent split kernels are compiled **once** per model family into shared static libraries (cutting per-card kernel TUs from 10 to 2), `FNX_KPART=2` is 4-way split for parallel `nvcc`, and `STRATA_BUILD_TESTS=OFF` by default so plain `cmake --build` finishes quickly.
+Multi-GPU TP is **embedded directly into `slenderengine` / `slenderengine.exe` by default** on CUDA (`SLENDER_BUILD_SPLIT=ON`, `SLENDER_BUILD_SPLIT_EMBEDDED=ON`, `SLENDER_SPLIT_QWEN4_CARDS="2;4"`, `SLENDER_SPLIT_CARDS="2"`). With the Build-Speed Pack, NCARD-independent split kernels are compiled **once** per model family into shared static libraries (cutting per-card kernel TUs from 10 to 2), `FNX_KPART=2` is 4-way split for parallel `nvcc`, and `SLENDER_BUILD_TESTS=OFF` by default so plain `cmake --build` finishes quickly.
 
 ```bash
 # Linux — standard single-arch or native unified build (includes embedded TP2/TP4!)
 cmake --preset cuda-native
-cmake --build --preset cuda-native --target strata
+cmake --build --preset cuda-native --target slender
 
 # Linux — mismatched multi-GPU rig (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
 cmake -S . -B build/multi-arch-tp -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
+  -DSLENDER_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES="86;120a" \
-  -DSTRATA_SPLIT_ARCHS="86;120"
-cmake --build build/multi-arch-tp --target strata -j
+  -DSLENDER_SPLIT_ARCHS="86;120"
+cmake --build build/multi-arch-tp --target slender -j
 ```
 
 ```bat
 :: Windows (inside "x64 Native Tools Command Prompt for VS 2022")
 :: Single-arch / native unified build (includes embedded TP2/TP4 in slenderengine.exe!)
 cmake --preset win-msvc-cuda-native
-cmake --build --preset win-msvc-cuda-native --target strata
+cmake --build --preset win-msvc-cuda-native --target slender
 
 :: Windows — mismatched multi-GPU rig (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
 cmake -S . -B build\win-multi-tp -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-  -DSTRATA_ENABLE_CUDA=ON ^
+  -DSLENDER_ENABLE_CUDA=ON ^
   -DCMAKE_CUDA_ARCHITECTURES="86;120a" ^
-  -DSTRATA_SPLIT_ARCHS="86;120"
-cmake --build build\win-multi-tp --target strata
+  -DSLENDER_SPLIT_ARCHS="86;120"
+cmake --build build\win-multi-tp --target slender
 ```
 
 - **Build options:**
-  - `-DSTRATA_SPLIT_ARCHS="86;89;120"`: Multi-arch CUDA fatbin list for `src/split/` (inherits `CMAKE_CUDA_ARCHITECTURES` when omitted; legacy single-arch `-DSTRATA_SPLIT_ARCH=89` still works).
-  - `-DSTRATA_BUILD_TESTS=OFF` (default): Fast engine-only build; pass `-DSTRATA_BUILD_TESTS=ON` when running `ctest`.
-  - `-DSTRATA_BUILD_SPLIT_STANDALONE=ON` (default `OFF`): Opt-in to also build legacy standalone `slenderengine-split-qwen4-{2,4}` and `slenderengine-split-{2,3,4}` executables alongside `slenderengine`.
-  - `-DSTRATA_BUILD_SPLIT=OFF`: Disable split TP embedding completely if you only want single-GPU `slenderengine`.
-  - `-DSTRATA_GGML_DIR=<path>`: Point at a local pinned `llama.cpp` checkout for offline builds.
+  - `-DSLENDER_SPLIT_ARCHS="86;89;120"`: Multi-arch CUDA fatbin list for `src/split/` (inherits `CMAKE_CUDA_ARCHITECTURES` when omitted; legacy single-arch `-DSLENDER_SPLIT_ARCH=89` still works).
+  - `-DSLENDER_BUILD_TESTS=OFF` (default): Fast engine-only build; pass `-DSLENDER_BUILD_TESTS=ON` when running `ctest`.
+  - `-DSLENDER_BUILD_SPLIT_STANDALONE=ON` (default `OFF`): Opt-in to also build legacy standalone `slenderengine-split-qwen4-{2,4}` and `slenderengine-split-{2,3,4}` executables alongside `slenderengine`.
+  - `-DSLENDER_BUILD_SPLIT=OFF`: Disable split TP embedding completely if you only want single-GPU `slenderengine`.
+  - `-DSLENDER_GGML_DIR=<path>`: Point at a local pinned `llama.cpp` checkout for offline builds.

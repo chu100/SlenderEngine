@@ -15,10 +15,10 @@
 //   * the reader after a failed read: the next issue/collect must fail, not wait for ever (Linux: the file is cut
 //     short under the open reader);
 //   * --big: a sparse table whose rows sit at file offsets around 2^31 and 2^32 and at the end of a 5 GiB file.
-#include "strata/ngram/ple_reader.hpp"
-#include "strata/platform/direct_file.hpp"
+#include "slender/ngram/ple_reader.hpp"
+#include "slender/platform/direct_file.hpp"
 
-#include "strata/platform/test_temp.hpp"
+#include "slender/platform/test_temp.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -47,7 +47,7 @@
 #include <unistd.h>
 #endif
 
-namespace ng = strata::ngram;
+namespace ng = slender::ngram;
 
 namespace {
 
@@ -238,7 +238,7 @@ void client(ng::PleReader& rd, const Spec& s, const Picker& pk, const std::strin
 
 bool run_config(const std::string& dir, const Spec& s, const Config& c, double seconds, uint32_t seed) {
     const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + "_" +
-                             std::to_string(strata::test_util::current_pid()) + ".bin";
+                             std::to_string(slender::test_util::current_pid()) + ".bin";
     std::mt19937 rng(seed);
     Picker pk(s, rng);
     ng::PleReader rd;
@@ -290,7 +290,7 @@ bool run_config(const std::string& dir, const Spec& s, const Config& c, double s
 /// After a failed read the reader must keep failing (collect returns false) and must not hang.
 void error_does_not_hang(const std::string& dir) {
     const Spec s{"error", 90, 192, 20000, 0};
-    const std::string path = dir + "/ple_stress_error_" + strata::test_util::unique_tag() + ".bin";
+    const std::string path = dir + "/ple_stress_error_" + slender::test_util::unique_tag() + ".bin";
     if (!make_table(path, s)) { CHECK(false, "cannot write %s", path.c_str()); return; }
     for (bool threaded : {true, false}) {
         if (!make_table(path, s)) { CHECK(false, "cannot rewrite %s", path.c_str()); return; }
@@ -397,7 +397,7 @@ void big_offsets(const std::string& dir) {
         fill_row(r, RB, b.data());
         pieces.emplace_back(HEADER + (uint64_t) r * RB, std::move(b));
     }
-    const std::string path = dir + "/ple_stress_big_" + strata::test_util::unique_tag() + ".bin";
+    const std::string path = dir + "/ple_stress_big_" + slender::test_util::unique_tag() + ".bin";
     if (!make_sparse(path, size, pieces)) {
         std::fprintf(stderr, "  big table: cannot create the sparse file here, skipped\n");
         return;
@@ -435,7 +435,7 @@ void big_offsets(const std::string& dir) {
 
 int main(int argc, char** argv) {
     try {
-    std::string dir = strata::test_util::temp_root().string();
+    std::string dir = slender::test_util::temp_root().string();
     double seconds = 0.3;
     bool big = false, only_error = false;
     for (int i = 1; i < argc; ++i) {
@@ -448,7 +448,7 @@ int main(int argc, char** argv) {
     }
     // a file system without direct reads (tmpfs on an older kernel): say so and skip
     {
-        const std::string probe = dir + "/ple_stress_probe_" + strata::test_util::unique_tag() + ".bin";
+        const std::string probe = dir + "/ple_stress_probe_" + slender::test_util::unique_tag() + ".bin";
         const Spec s{"probe", 90, 192, 1000, 0};
         if (!make_table(probe, s)) { std::fprintf(stderr, "cannot write in %s\n", dir.c_str()); return 2; }
         ng::PleReader rd;
@@ -484,7 +484,7 @@ int main(int argc, char** argv) {
     for (const Spec& s : specs) {
         if (only_error) break;
         const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + "_" +
-                             std::to_string(strata::test_util::current_pid()) + ".bin";
+                             std::to_string(slender::test_util::current_pid()) + ".bin";
         if (!make_table(path, s)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
         for (const Config& c : cfgs) {
             if (!run_config(dir, s, c, seconds, ++seed)) return 2;

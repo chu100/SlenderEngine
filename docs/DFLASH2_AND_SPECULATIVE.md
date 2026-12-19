@@ -106,7 +106,7 @@ slenderengine \
   -c 32k --bench-pp 512 --bench-tg 128
 ```
 
-Run `slenderengine --help-env` to inspect canonical `SLENDER_DF2_*` tuning variables (e.g. `SLENDER_DF2_OVERLAP`, `SLENDER_DF2_CONF`, `SLENDER_DF2_SCREEN_VOCAB`; legacy `STRATA_DF2_*` aliases remain accepted).
+Run `slenderengine --help-env` to inspect canonical `SLENDER_DF2_*` tuning variables (e.g. `SLENDER_DF2_OVERLAP`, `SLENDER_DF2_CONF`, `SLENDER_DF2_SCREEN_VOCAB`; legacy `SLENDER_DF2_*` aliases remain accepted).
 
 ### Multi-GPU DFlash2 (Wave 3C Shared Sharded Screen & LoRA)
 

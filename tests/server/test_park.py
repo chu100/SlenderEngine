@@ -17,7 +17,7 @@ from server.console import ConsoleLog
 from server.engine import AsyncEngineSupervisor
 from server.park import ConversationParker, ParkEntry, build_model_key, compute_prefix_hashes
 from server.presets import ENGINE_KEYS, PresetStore, build_engine_argv
-from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+from tools.slender_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent

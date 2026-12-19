@@ -9,7 +9,7 @@ import pytest
 
 from server.chat import ChatFormatter, _load_hf_tokenizer_json
 from server.engine import AsyncEngineSupervisor
-from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+from tools.slender_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
 

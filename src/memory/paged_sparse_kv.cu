@@ -24,7 +24,7 @@
 
 #include "memory/detail.hpp"
 
-namespace strata::memory {
+namespace slender::memory {
 namespace {
 
 // ------------------------------------------------------------------------------------------------ layouts
@@ -1611,4 +1611,4 @@ void PagedSparseKv::dequant_page(uint64_t page_ptr, float* d_k, float* d_v, int6
     dequantize_at(qv, (const uint8_t*) (page_ptr + (uint64_t) m.k_bytes), d_v, n_values, st);
 }
 
-}  // namespace strata::memory
+}  // namespace slender::memory

@@ -1,4 +1,4 @@
-// src/prefill/moe_fused_iq.cu - see include/strata/prefill/moe_fused_iq.hpp (#136: the native packs' prompt experts on
+// src/prefill/moe_fused_iq.cu - see include/slender/prefill/moe_fused_iq.hpp (#136: the native packs' prompt experts on
 // the fused int8 kernels of moe_fused.cu).
 //
 // The arithmetic.  An activation block of 32 values is x = d_x * a, a = round(x / d_x) in -127..127, stored in natural
@@ -19,21 +19,21 @@
 // to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
-#include "strata/prefill/moe_fused_iq.hpp"
-#include "strata/prefill/gemm.hpp"
-#include "strata/prefill/pf_fused_override.hpp"
-#include "strata/prefill/fused_tile_rule.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/lora.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/gfx12_platform_defaults.hpp"
+#include "slender/prefill/moe_fused_iq.hpp"
+#include "slender/prefill/gemm.hpp"
+#include "slender/prefill/pf_fused_override.hpp"
+#include "slender/prefill/fused_tile_rule.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/lora.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/gfx12_platform_defaults.hpp"
 
 #if defined(__HIPCC__)
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
-#if !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/hip_moe_prefill.hpp"
+#if !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/hip_moe_prefill.hpp"
 #endif
 #endif
 
@@ -53,7 +53,7 @@
 #include <mutex>
 #include <type_traits>
 
-namespace strata::prefill::fused {
+namespace slender::prefill::fused {
 namespace {
 
 void ck(cudaError_t e, const char* what) {
@@ -63,7 +63,7 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-__device__ __forceinline__ void strata_red_add_f32(float* addr, float val) {
+__device__ __forceinline__ void slender_red_add_f32(float* addr, float val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val) : "memory");
 #else
@@ -103,18 +103,18 @@ constexpr bool T75_DEV = false;
 constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
 
 // the formats (ggml type ids)
-static_assert(GGML_TYPE_IQ2_XXS == strata::prefill::fused_tile::kTypeIq2Xxs &&
-              GGML_TYPE_IQ2_XS == strata::prefill::fused_tile::kTypeIq2Xs &&
-              GGML_TYPE_IQ2_S == strata::prefill::fused_tile::kTypeIq2S &&
-              GGML_TYPE_IQ3_XXS == strata::prefill::fused_tile::kTypeIq3Xxs &&
-              GGML_TYPE_IQ3_S == strata::prefill::fused_tile::kTypeIq3S &&
-              GGML_TYPE_IQ4_XS == strata::prefill::fused_tile::kTypeIq4Xs,
+static_assert(GGML_TYPE_IQ2_XXS == slender::prefill::fused_tile::kTypeIq2Xxs &&
+              GGML_TYPE_IQ2_XS == slender::prefill::fused_tile::kTypeIq2Xs &&
+              GGML_TYPE_IQ2_S == slender::prefill::fused_tile::kTypeIq2S &&
+              GGML_TYPE_IQ3_XXS == slender::prefill::fused_tile::kTypeIq3Xxs &&
+              GGML_TYPE_IQ3_S == slender::prefill::fused_tile::kTypeIq3S &&
+              GGML_TYPE_IQ4_XS == slender::prefill::fused_tile::kTypeIq4Xs,
               "fused_tile_rule.hpp's default_gate_format uses ggml's type ids");
-static_assert(GGML_TYPE_Q5_1 == strata::prefill::fused_tile::kTypeQ5_1 &&
-              GGML_TYPE_Q8_0 == strata::prefill::fused_tile::kTypeQ8_0 &&
-              GGML_TYPE_Q4_K == strata::prefill::fused_tile::kTypeQ4K &&
-              GGML_TYPE_Q5_K == strata::prefill::fused_tile::kTypeQ5K &&
-              GGML_TYPE_Q6_K == strata::prefill::fused_tile::kTypeQ6K,
+static_assert(GGML_TYPE_Q5_1 == slender::prefill::fused_tile::kTypeQ5_1 &&
+              GGML_TYPE_Q8_0 == slender::prefill::fused_tile::kTypeQ8_0 &&
+              GGML_TYPE_Q4_K == slender::prefill::fused_tile::kTypeQ4K &&
+              GGML_TYPE_Q5_K == slender::prefill::fused_tile::kTypeQ5K &&
+              GGML_TYPE_Q6_K == slender::prefill::fused_tile::kTypeQ6K,
               "fused_tile_rule.hpp's wide_pair and kq_flash_kind use ggml's type ids");
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
@@ -265,7 +265,7 @@ __device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uin
         : "r"(a0), "r"(a1), "r"(b0), "r"(MAGIC));
 }
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
-// F16 (STRATA_PF_FUSED_F16): d += A (16 x 16 f16, row) * B (16 x 8 f16, col), FP32 accumulators in place
+// F16 (SLENDER_PF_FUSED_F16): d += A (16 x 16 f16, row) * B (16 x 8 f16, col), FP32 accumulators in place
 __device__ __forceinline__ void mma16h(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -291,7 +291,7 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
 }
 
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing (STRATA_PF_FUSED_SM75): plain copies instead of cp.async (the same bytes; the barriers around them stay), and
+// Turing (SLENDER_PF_FUSED_SM75): plain copies instead of cp.async (the same bytes; the barriers around them stay), and
 // the s8 MMAs as m8n8k16 - m16n8k32 is four (rows g / g + 8 by k 0-15 / 16-31), m16n8k16 two (rows g / g + 8), each
 // pair starting from MAGIC.  The int32 sums are exact in any order: the same d as the sm_80 instructions.
 __device__ __forceinline__ void cp16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
@@ -317,7 +317,7 @@ __device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uin
     mma8_s8_c(d[2], d[3], a1, b0, MAGIC);
 }
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
-// F16 (STRATA_PF_FUSED_F16) is sm_80+ only (dev_info stops before the NT = 256 setup on Turing): stubs so that its
+// F16 (SLENDER_PF_FUSED_F16) is sm_80+ only (dev_info stops before the NT = 256 setup on Turing): stubs so that its
 // native_kernel instantiations compile here
 __device__ __forceinline__ void mma16h(float (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __trap(); }
 __device__ __forceinline__ void i8x4_h2(uint32_t, __half2, uint32_t&, uint32_t&) { __trap(); }
@@ -369,8 +369,8 @@ __device__ __forceinline__ uint4 sign_entry(int i, bool parity) {
 #endif
 // 8 nibbles of q4 through a 16-entry int8 table (4 words): the low nibbles' values in .x, the high ones' in .y
 // W (X5): direct-selector form on gfx: p = low 3 bits of each nibble picks within the table half, bit 3 picks the half;
-// exhaustively bit-exact over all 2^32 inputs (X5). Disable with -DSTRATA_W_NO_T16.
-#if defined(__HIPCC__) && !defined(STRATA_W_NO_T16)
+// exhaustively bit-exact over all 2^32 inputs (X5). Disable with -DSLENDER_W_NO_T16.
+#if defined(__HIPCC__) && !defined(SLENDER_W_NO_T16)
 __device__ __forceinline__ uint32_t table16_one(uint32_t x, const uint32_t (&t)[4]) {
     const uint32_t p = x & 0x07070707u;
     const uint32_t a = __builtin_amdgcn_perm(t[1], t[0], p), b = __builtin_amdgcn_perm(t[3], t[2], p);
@@ -674,12 +674,12 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // tokens' activations, SwiGLU, H to int8 per 32 features into `out`.  !GU: down rows (format WT) against H, FP32 into
 // `dm`.  Warp (wf, wt): weight rows 64 wf.. as four m16 tiles (GU: a tile = 8 features, gate rows as mma rows 0-7 and
 // up rows as 8-15, so a lane holds gate and up of one feature), routed rows 16 wt.. as two n8.
-// NT (STRATA_PF_FUSED_NT=256, sm_80+ opt-in): 256 threads, two blocks a multiprocessor - one block's products run while
+// NT (SLENDER_PF_FUSED_NT=256, sm_80+ opt-in): 256 threads, two blocks a multiprocessor - one block's products run while
 // the other waits at a barrier.  WW 2 only (its 2 WR = 256 decode units are the block's threads); a work item is 128
 // weight rows x one 64-row tile.  Every output is the same thread's sum in the same order: the same bits.  The NT = 256
-// instances take a WideBatch (STRATA_PF_BATCH up to kBatchRoom experts a launch), the default ones Batch.
+// instances take a WideBatch (SLENDER_PF_BATCH up to kBatchRoom experts a launch), the default ones Batch.
 //
-// F16 (STRATA_PF_FUSED_F16=1, NT 256 only; changes the output at rounding level): the decoded weights times their
+// F16 (SLENDER_PF_FUSED_F16=1, NT 256 only; changes the output at rounding level): the decoded weights times their
 // scales as F16 and the activations times theirs as F16, m16n8k16 F16 products into FP32 accumulators - no FP32 work
 // per 32 values.  The k order inside a 16-value group is permuted the same way for both operands (stored half2 word t
 // holds values 4t, 4t + 1 and word 4 + t values 4t + 2, 4t + 3), so the activations' int8 ldmatrix fragments become
@@ -1225,7 +1225,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         const int32_t tok = tok_r[n][q & 1];
                         if (tok >= 0) {
                             const int col = rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g;
-                            strata_red_add_f32(b.scatter_acc + (size_t) tok * N_EMBD + col, acc[i][n][q] * w_r[n][q & 1]);
+                            slender_red_add_f32(b.scatter_acc + (size_t) tok * N_EMBD + col, acc[i][n][q] * w_r[n][q & 1]);
                         }
                     }
                 }
@@ -2476,12 +2476,12 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
 #pragma unroll
                     for (int r = 0; r < NR; ++r) {
                         if (va) {
-                            strata_red_add_f32(base_a + r * 8 + 0, acc[mt][r][0] * wa);
-                            strata_red_add_f32(base_a + r * 8 + 1, acc[mt][r][1] * wa);
+                            slender_red_add_f32(base_a + r * 8 + 0, acc[mt][r][0] * wa);
+                            slender_red_add_f32(base_a + r * 8 + 1, acc[mt][r][1] * wa);
                         }
                         if (vb) {
-                            strata_red_add_f32(base_b + r * 8 + 0, acc[mt][r][2] * wb);
-                            strata_red_add_f32(base_b + r * 8 + 1, acc[mt][r][3] * wb);
+                            slender_red_add_f32(base_b + r * 8 + 0, acc[mt][r][2] * wb);
+                            slender_red_add_f32(base_b + r * 8 + 1, acc[mt][r][3] * wb);
                         }
                     }
                 }
@@ -2516,41 +2516,41 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
 #endif  // !defined(__HIPCC__)
 
 #if !defined(__HIPCC__)
-// STRATA_PF_FUSED_WS=1 (sm_80+, opt-in; the F16 products of native_kernel's F16 path, so the same rounding as
-// STRATA_PF_FUSED_F16): warp-specialized.  16 warps at the defaults: warps 8-15 (the producers, STRATA_WS_PROD threads)
+// SLENDER_PF_FUSED_WS=1 (sm_80+, opt-in; the F16 products of native_kernel's F16 path, so the same rounding as
+// SLENDER_PF_FUSED_F16): warp-specialized.  16 warps at the defaults: warps 8-15 (the producers, SLENDER_WS_PROD threads)
 // decode the weights to F16 and copy the activations into a ring of WS_SLOTS stages; warps 0-7 (the consumers, WS_CONS
 // threads, native_kernel's NT = 256 tiling: 128 weight rows x 64 routed rows) run the products.  Named barriers per
 // slot (full: producers arrive, consumers wait; empty: the reverse) replace the block-wide barrier per stage, and the
 // ring runs on across work items, so the decode of the next stages and of the next item overlaps the products and the
 // epilogue.
-#ifndef STRATA_WS_PROD
-#define STRATA_WS_PROD 256
+#ifndef SLENDER_WS_PROD
+#define SLENDER_WS_PROD 256
 #endif
-#ifndef STRATA_WS_SLOTS
-#define STRATA_WS_SLOTS 2
+#ifndef SLENDER_WS_SLOTS
+#define SLENDER_WS_SLOTS 2
 #endif
-// STRATA_WS_NB: n8 tiles a consumer warp (2: 8 consumer warps of 16 routed rows; 4: 4 warps of 32 rows, each weight
+// SLENDER_WS_NB: n8 tiles a consumer warp (2: 8 consumer warps of 16 routed rows; 4: 4 warps of 32 rows, each weight
 // fragment read from shared memory once for twice the products)
-#ifndef STRATA_WS_NB
-#define STRATA_WS_NB 2
+#ifndef SLENDER_WS_NB
+#define SLENDER_WS_NB 2
 #endif
-constexpr int WS_NB = STRATA_WS_NB;
-constexpr int WS_CONS = 32 * 2 * (64 / (8 * WS_NB)), WS_PROD = STRATA_WS_PROD, WS_THREADS = WS_CONS + WS_PROD, WS_SLOTS = STRATA_WS_SLOTS;
-// STRATA_WS_KS: 64-value stages per ring slot (one handshake per slot: fewer barriers per product)
-#ifndef STRATA_WS_KS
-#define STRATA_WS_KS 2
+constexpr int WS_NB = SLENDER_WS_NB;
+constexpr int WS_CONS = 32 * 2 * (64 / (8 * WS_NB)), WS_PROD = SLENDER_WS_PROD, WS_THREADS = WS_CONS + WS_PROD, WS_SLOTS = SLENDER_WS_SLOTS;
+// SLENDER_WS_KS: 64-value stages per ring slot (one handshake per slot: fewer barriers per product)
+#ifndef SLENDER_WS_KS
+#define SLENDER_WS_KS 2
 #endif
-constexpr int WS_KS = STRATA_WS_KS;
-// STRATA_WS_HTAB (default 0, off; 1 or 2 on): IQ3_XXS / IQ3_S producers decode through one table of (codebook entry,
+constexpr int WS_KS = SLENDER_WS_KS;
+// SLENDER_WS_HTAB (default 0, off; 1 or 2 on): IQ3_XXS / IQ3_S producers decode through one table of (codebook entry,
 // 4 sign bits) -> the four signed values as F16 (32 / 64 KB of shared memory): one 8-byte load and two packed multiplies
 // a quad instead of the codebook load, the sign masks, the int8 -> F16 conversion.  Exact small integers either way: the
 // same bits.
-#ifndef STRATA_WS_HTAB
-#define STRATA_WS_HTAB 0
+#ifndef SLENDER_WS_HTAB
+#define SLENDER_WS_HTAB 0
 #endif
-__host__ __device__ constexpr bool ws_htab(int t) { return STRATA_WS_HTAB && (t == T_IQ3_XXS || t == T_IQ3_S); }
+__host__ __device__ constexpr bool ws_htab(int t) { return SLENDER_WS_HTAB && (t == T_IQ3_XXS || t == T_IQ3_S); }
 __host__ __device__ constexpr size_t ws_htab_bytes(int t) {
-    return !ws_htab(t) ? 0 : STRATA_WS_HTAB == 2 ? (size_t) (t == T_IQ3_S ? 512 : 256) * 8 + 16 * 8
+    return !ws_htab(t) ? 0 : SLENDER_WS_HTAB == 2 ? (size_t) (t == T_IQ3_S ? 512 : 256) * 8 + 16 * 8
                                                 : (size_t) (t == T_IQ3_S ? 512 : 256) * 16 * 8;
 }
 __host__ __device__ constexpr size_t ws_smem_bytes(int t) {
@@ -2585,7 +2585,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         for (int i = tid; i < grid_bytes(WT) / 4; i += WS_THREADS) ((uint32_t*) sgrid)[i] = gs[i];
     }
-    if constexpr (ws_htab(WT) && STRATA_WS_HTAB == 2) {
+    if constexpr (ws_htab(WT) && SLENDER_WS_HTAB == 2) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         constexpr int NE = WT == T_IQ3_S ? 512 : 256;
         for (int i = tid; i < NE + 16; i += WS_THREADS) {
@@ -2697,7 +2697,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                                 s8 = (w[2] >> (8 * l)) & 255;
                             }
                             uint2 e0, e1;
-                            if constexpr (STRATA_WS_HTAB == 2) {
+                            if constexpr (SLENDER_WS_HTAB == 2) {
                                 constexpr int NE = WT == T_IQ3_S ? 512 : 256;
                                 const uint2 g0 = htab[i0], g1 = htab[i1], m0 = htab[NE + (s8 & 15)], m1 = htab[NE + (s8 >> 4)];
                                 e0 = make_uint2(g0.x ^ m0.x, g0.y ^ m0.y);
@@ -2842,7 +2842,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
                             const int32_t tok = __ldg(b.scatter_tok + (row0 + r));
                             const float w = __ldg(b.scatter_w + (row0 + r));
                             const int col = rbase + 64 * wf + 16 * i + 8 * (c >> 1) + g;
-                            strata_red_add_f32(b.scatter_acc + (size_t) tok * 2560 + col, acc[i][n][c] * w);
+                            slender_red_add_f32(b.scatter_acc + (size_t) tok * 2560 + col, acc[i][n][c] * w);
                         }
                     }
                 }
@@ -2883,17 +2883,17 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
 // D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
 // (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-#define STRATA_NAT_W11 1
+#define SLENDER_NAT_W11 1
 #else
-#define STRATA_NAT_W11 0
+#define SLENDER_NAT_W11 0
 #endif
 #if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_NAT_W12 1
+#define SLENDER_NAT_W12 1
 #else
-#define STRATA_NAT_W12 0
+#define SLENDER_NAT_W12 0
 #endif
-#define STRATA_NAT_WMMA (STRATA_NAT_W11 || STRATA_NAT_W12)
-#if STRATA_NAT_W12
+#define SLENDER_NAT_WMMA (SLENDER_NAT_W11 || SLENDER_NAT_W12)
+#if SLENDER_NAT_W12
 #define NW_DROW(i, hi) (8 * (hi) + (i))
 #else
 #define NW_DROW(i, hi) (2 * (i) + (hi))
@@ -2907,18 +2907,18 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
 // takes 61-66% more time, and Q8_0 down (18 spilled) took -1.9% to +1.9% time.  The test is the clang major version:
 // other clang 23 builds are not measured, and clang 24 and newer keep the clang 22 rule.  NW_LB is the variant's
 // template argument, the same in the host and every device pass (the launch names that instance); whether its cap
-// applies is decided per architecture and format in the device pass (nw_capped).  -DSTRATA_W_LB=N sets the cap on
+// applies is decided per architecture and format in the device pass (nw_capped).  -DSLENDER_W_LB=N sets the cap on
 // every architecture and format.
-#if defined(STRATA_W_LB)
-constexpr int NW_LB = STRATA_W_LB;
+#if defined(SLENDER_W_LB)
+constexpr int NW_LB = SLENDER_W_LB;
 #else
 constexpr int NW_LB = 8;
 #endif
 constexpr bool nw_capped(int wt) {
-#if defined(STRATA_W_LB) || !defined(__clang_major__) || __clang_major__ < 22
+#if defined(SLENDER_W_LB) || !defined(__clang_major__) || __clang_major__ < 22
     (void) wt;
     return true;
-#elif defined(__gfx1151__) && (__clang_major__ == 23 || (__clang_major__ >= 24 && !defined(STRATA_W_NOCAP24)))
+#elif defined(__gfx1151__) && (__clang_major__ == 23 || (__clang_major__ >= 24 && !defined(SLENDER_W_NOCAP24)))
     return wt != T_IQ2_XS && wt != T_Q8_0;
 #else
     (void) wt;
@@ -2932,7 +2932,7 @@ constexpr int NW_ROWS = 128;
 constexpr int NW_THREADS = 256;
 
 // one A / B fragment: gfx11 16 int8 per lane (uint4), gfx12 8 (uint2)
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
 typedef uint2 nw_frag;
 typedef nw_i2 nw_ab;
 __device__ __forceinline__ nw_ab nw_v(uint2 v) { return nw_ab{(int) v.x, (int) v.y}; }
@@ -2945,7 +2945,7 @@ __device__ __forceinline__ nw_ab nw_v(uint4 v) { return nw_ab{(int) v.x, (int) v
 // the compiler may drop the s_waitcnt before __syncthreads()'s s_barrier (llvm/llvm-project#220357), so a read after the
 // barrier can overtake another wave's LDS store.  Release/acquire fences keep LDS accesses from moving across it.
 __device__ __forceinline__ void nw_barrier() {
-#if STRATA_NAT_W11
+#if SLENDER_NAT_W11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: expcnt [2:0], lgkmcnt [9:4], vmcnt [15:10]: lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
@@ -2955,9 +2955,9 @@ __device__ __forceinline__ void nw_barrier() {
 #endif
 }
 __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
-#if STRATA_NAT_W11
+#if SLENDER_NAT_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
-#elif STRATA_NAT_W12
+#elif SLENDER_NAT_W12
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 #else
     __builtin_trap();
@@ -2967,12 +2967,12 @@ __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
 
 // W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap)
 // where nw_capped(WT) says the cap applies.
-// Disable both with -DSTRATA_W_NO_OCC (the launch sites then use <WT, GU, false, 0> and grid factor wgp_blocks).
+// Disable both with -DSLENDER_W_NO_OCC (the launch sites then use <WT, GU, false, 0> and grid factor wgp_blocks).
 template <int WT, bool GU, bool ALIAS = false, int LB = 0>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(LB > 0 && nw_capped(WT) ? LB : 1)))
 native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if STRATA_NAT_WMMA
+#if SLENDER_NAT_WMMA
     const int NS = (GU ? geo.n_embd : geo.n_ff) / 64;     // 64-value stages along K
     const int NFB = (GU ? 2 * geo.n_ff : geo.n_embd) / NW_ROWS; // work items per tile
     const int ACT_LD = NS * AB;
@@ -3054,7 +3054,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         auto fetch_b = [&](int s, nw_frag (&q)[2][4], float2 (&x)[2], float2 (&sm)[2]) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
                 const uint2* p = reinterpret_cast<const uint2*>(brow[nt] + s * AB + 8 * hi);   // k 16 j + 8 hi .. + 7
                 q[nt][0] = p[0]; q[nt][1] = p[2]; q[nt][2] = p[4]; q[nt][3] = p[6];
 #else
@@ -3068,7 +3068,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         };
         if (on) fetch_b(0, bq, bx, bsum);
         for (int s = 0; s < NS; ++s) {
-#ifndef STRATA_Q_TWOBAR
+#ifndef SLENDER_Q_TWOBAR
             nw_barrier();                                         // stage s's weights are in buffer s & 1
 #else
             __syncthreads();                                      // stage s's weights are in buffer s & 1
@@ -3083,7 +3083,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
                         const int rb = 32 * wm + 16 * mt;
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
                         // k 32 h + 8 hi .. + 7 (A0) and 32 h + 16 + 8 hi .. + 7 (A1) of row rb + l16
                         const uint2* ap = reinterpret_cast<const uint2*>(&wt[bf][rb + l16][32 * h + 8 * hi]);
                         const nw_ab A0 = nw_v(ap[0]), A1 = nw_v(ap[2]);
@@ -3123,7 +3123,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             }
             if (s + 1 < NS) {
                 put(raw, (s + 1) & 1);                            // the other buffer: its readers passed this barrier
-#ifndef STRATA_Q_TWOBAR
+#ifndef SLENDER_Q_TWOBAR
                 // (the next stage's first barrier orders these writes: nw_barrier waits for them explicitly)
 #else
                 __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
@@ -3147,7 +3147,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
                         // lane l: local rows rb + 8 hi + i = features 16 wm + 8 mt + 4 hi + j, gate (i = 2j) and up (2j + 1)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
@@ -3200,17 +3200,17 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                             if (b.scatter_acc != nullptr) {
                                 const int32_t tok = b.scatter_tok[row0 + r];
                                 const float w = b.scatter_w[row0 + r];
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
                                 float* d = b.scatter_acc + (size_t) tok * geo.n_embd + rbase + 32 * wm + 16 * mt + 8 * hi;
 #pragma unroll
-                                for (int i = 0; i < 8; ++i) strata_red_add_f32(d + i, acc[mt][nt][i] * w);
+                                for (int i = 0; i < 8; ++i) slender_red_add_f32(d + i, acc[mt][nt][i] * w);
 #else
                                 float* d = b.scatter_acc + (size_t) tok * geo.n_embd + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
-                                for (int i = 0; i < 8; ++i) strata_red_add_f32(d + 2 * i, acc[mt][nt][i] * w);
+                                for (int i = 0; i < 8; ++i) slender_red_add_f32(d + 2 * i, acc[mt][nt][i] * w);
 #endif
                             } else {
-#if STRATA_NAT_W12
+#if SLENDER_NAT_W12
                                 // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
                                 float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * geo.n_embd + rbase + 32 * wm + 16 * mt + 8 * hi);
                                 d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
@@ -3231,7 +3231,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #endif
 }
 
-// STRATA_PF_F16=1 (gfx11): the other native formats on the F16 matrix cores - moe_f16_common.cuh's work item,
+// SLENDER_PF_F16=1 (gfx11): the other native formats on the F16 matrix cores - moe_f16_common.cuh's work item,
 // staged activations and epilogues.  load_unit / convert decode each sub-block once into the weight tile in LDS (int8
 // codes, the scales as half2), and each wave turns its own 16 rows into F16 before its products.  Gate/up rows 0..63
 // are the item's gate rows, 64..127 its up rows; down rows are output rows.  The output differs from
@@ -3244,7 +3244,7 @@ template <int WT, bool GU, int BN, int N_EMBD = 2560, int N_FF = 640>
 __global__ void __launch_bounds__(f16::THREADS)
 native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if STRATA_F16_DEVICE
+#if SLENDER_F16_DEVICE
     // (moe_fused_iq.cu has its own THREADS and AB: the f16 names are qualified where they collide)
     using namespace f16;
     constexpr int NS = (GU ? N_EMBD : N_FF) / 64;         // 64-value stages along K
@@ -3373,8 +3373,8 @@ struct DevInfo {
     bool done = false, ok = false;
     bool g1151 = false; // gfx1151 (Strix Halo): Q8_0 down layers on the F16 kernel by default (q8d_f16_default)
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
-    bool t75 = false;   // Turing (STRATA_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
-    bool q2n = false;   // sm_80+ with STRATA_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up is set up as well (opt-in)
+    bool t75 = false;   // Turing (SLENDER_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
+    bool q2n = false;   // sm_80+ with SLENDER_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up is set up as well (opt-in)
     uint64_t ok_2048_gu = 0;         // sm_80+: per-format (2048, 512) gate/up availability (NT = 512)
     uint64_t ok_2048_d = 0;          // sm_80+: per-format (2048, 512) down availability (NT = 512)
     uint8_t occ_2048_gu[64] = {};    // per-format occupancy of (2048, 512) gate/up (NT = 512)
@@ -3383,31 +3383,31 @@ struct DevInfo {
     uint64_t ok_nt_2048_d = 0;       // sm_80+: per-format (2048, 512) down WideBatch availability (NT = 256)
     uint8_t occ_nt_2048_gu[64] = {}; // per-format occupancy of (2048, 512) gate/up WideBatch (NT = 256)
     uint8_t occ_nt_2048_d[64] = {};  // per-format occupancy of (2048, 512) down WideBatch (NT = 256)
-    bool s86 = false;   // sm_86 rule class (8.0 / 8.6 / 8.9; STRATA_PF_FUSED_SM86=0 off)
+    bool s86 = false;   // sm_86 rule class (8.0 / 8.6 / 8.9; SLENDER_PF_FUSED_SM86=0 off)
     bool s89 = false;   // compute capability 8.9 (Ada: RTX 4070 Ti / 4080 / 4090)
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
     bool s121 = false;  // GB10 (sm_121, DGX Spark): 128-row tiles win from 65,536 routed rows a launch up (pick_ww)
-    int s120_mid_all_env = -1;       // STRATA_PF_S120_MID_ALL (-1 unset, 0 off, 1 on)
-    int kqd_env = -1;                // STRATA_PF_FUSED_KQD (-1 unset, 0 off, 1 on)
-    bool kqd_on = false;             // STRATA_PF_FUSED_KQD effective state (default ON for sm_120, sm_89, sm_86)
+    int s120_mid_all_env = -1;       // SLENDER_PF_S120_MID_ALL (-1 unset, 0 off, 1 on)
+    int kqd_env = -1;                // SLENDER_PF_FUSED_KQD (-1 unset, 0 off, 1 on)
+    bool kqd_on = false;             // SLENDER_PF_FUSED_KQD effective state (default ON for sm_120, sm_89, sm_86)
     int sms = 0, occ = 1;
     int occ_nt = 0;     // blocks per multiprocessor of the NT = 256 kernels (0: not set up)
-    bool ws = false;    // STRATA_PF_FUSED_WS: the warp-specialized kernels are set up
+    bool ws = false;    // SLENDER_PF_FUSED_WS: the warp-specialized kernels are set up
 #if !defined(__HIPCC__)
-    bool q50 = false;   // (2560, 640) STRATA_PF_FUSED_Q50=1: Q5_0 down kernels set up
+    bool q50 = false;   // (2560, 640) SLENDER_PF_FUSED_Q50=1: Q5_0 down kernels set up
     int occ_q50 = 1;
-    bool kq = false;    // (2560, 640) Q4_K / Q5_K GU + Q5_1 down (default via fused_tile::kq_takes, STRATA_PF_FUSED_KQ=0|1)
+    bool kq = false;    // (2560, 640) Q4_K / Q5_K GU + Q5_1 down (default via fused_tile::kq_takes, SLENDER_PF_FUSED_KQ=0|1)
     int occ_kq = 1;
     bool kq8 = false;   // (2560, 640) Q8_0 down behind K-quant GU
     int occ_kq8 = 1;
-    bool q8d = false;   // (2560, 640) STRATA_PF_FUSED_Q8D=1: Q8_0 down behind i-quant GU
+    bool q8d = false;   // (2560, 640) SLENDER_PF_FUSED_Q8D=1: Q8_0 down behind i-quant GU
     bool q8gu = false;  // (2560, 640) Q8_0 GU + Q8_0 down
     int occ_q8gu = 1;
     bool q6k = false;   // (2560, 640) Q6_K GU + Q8_0 down
     int occ_q6k = 1;
     // Phase 2 (v2) direct-register-unpack INT8 TC kernels (sm_80+):
     //   - 64x128x128 (128T, 2 CTAs/SM; CompactB uses NST_B=2 for Q4_K/IQ4_XS/Q8_0)
-    //   - 128x128x128 (256T, 1 CTA/SM, NST_A=2 NST_B=2, <= 96.5 KiB SMEM; STRATA_PF_IQ_V2_BT128=0 disables)
+    //   - 128x128x128 (256T, 1 CTA/SM, NST_A=2 NST_B=2, <= 96.5 KiB SMEM; SLENDER_PF_IQ_V2_BT128=0 disables)
     uint64_t ok_v2_64_2048_gu = 0, ok_v2_64_2048_d = 0;
     uint8_t occ_v2_64_2048_gu[64] = {}, occ_v2_64_2048_d[64] = {};
     uint64_t ok_v2_db_2048_gu = 0, ok_v2_db_2048_d = 0;
@@ -3432,9 +3432,9 @@ DevInfo g_dev[32];
 // nvcc before 12.1 caps kernel parameters at 4096 bytes; WideBatch kernels take > 4096 bytes
 #if !defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ < 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ < 1))
-#define STRATA_PF_WIDE_PARAMS 0
+#define SLENDER_PF_WIDE_PARAMS 0
 #else
-#define STRATA_PF_WIDE_PARAMS 1
+#define SLENDER_PF_WIDE_PARAMS 1
 #endif
 
 #if !defined(__HIPCC__)
@@ -3446,24 +3446,24 @@ int host_astages() {
     if (!per[dev]) {
         int major = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        per[dev] = strata::cc_major_of(major) < 8 ? 2 : ASTAGES;
+        per[dev] = slender::cc_major_of(major) < 8 ? 2 : ASTAGES;
     }
     return per[dev];
 }
 bool q50_cuda_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q50"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_Q50"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool q8d_cuda_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8D"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_Q8D"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool q8gu_cuda_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8GU"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_Q8GU"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool q6k_cuda_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q6K"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_Q6K"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false, int N_EMBD = 2560, int N_FF = 640>
@@ -3478,7 +3478,7 @@ bool setup_ww(int& occ) {
         int dev = 0, optin = 0;
         cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-            sm + fa.sharedSizeBytes > (size_t) strata::smem_optin_of(optin)) {
+            sm + fa.sharedSizeBytes > (size_t) slender::smem_optin_of(optin)) {
             return false;
         }
     }
@@ -3510,7 +3510,7 @@ void try_setup_2048(uint64_t& mask, uint8_t (&occ_tab)[64]) {
 }
 template <int T, bool GU>
 void try_setup_nt_2048(uint64_t& mask, uint8_t (&occ_tab)[64]) {
-#if !STRATA_PF_WIDE_PARAMS
+#if !SLENDER_PF_WIDE_PARAMS
     (void) mask; (void) occ_tab;
 #else
     static_assert(T >= 0 && T < 64, "ggml type fits 64-bit mask");
@@ -3521,34 +3521,34 @@ void try_setup_nt_2048(uint64_t& mask, uint8_t (&occ_tab)[64]) {
     }
 #endif
 }
-// STRATA_PF_FUSED_NT=256 (sm_80+, opt-in): the 256-thread kernels (native_kernel's NT)
-// STRATA_PF_FUSED_F16=1 (sm_80+, opt-in, changes the output at rounding level): the NT = 256 kernels' F16 products
+// SLENDER_PF_FUSED_NT=256 (sm_80+, opt-in): the 256-thread kernels (native_kernel's NT)
+// SLENDER_PF_FUSED_F16=1 (sm_80+, opt-in, changes the output at rounding level): the NT = 256 kernels' F16 products
 bool f16c_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_F16"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_F16"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool nt256_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_NT"); return v != nullptr && std::atoi(v) == 256; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_NT"); return v != nullptr && std::atoi(v) == 256; }();
     return on || f16c_requested();
 }
 bool wide_batch_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_BATCH"); return v != nullptr && std::atoi(v) > kMaxBatch; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_BATCH"); return v != nullptr && std::atoi(v) > kMaxBatch; }();
     return on;
 }
 bool ws_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_WS"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_PF_FUSED_WS"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool v2_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_V2");
+        const char* v = std::getenv("SLENDER_PF_FUSED_V2");
         return !(v != nullptr && v[0] == '0');
     }();
     return on;
 }
 int v2_bt128_mode() {
     static const int mode = [] {
-        const char* v = std::getenv("STRATA_PF_IQ_V2_BT128");
+        const char* v = std::getenv("SLENDER_PF_IQ_V2_BT128");
         if (v == nullptr || v[0] == '\0') return -1;  // auto
         return std::atoi(v) != 0 ? 1 : 0;             // 1 force, 0 off
     }();
@@ -3567,7 +3567,7 @@ void try_setup_v2(uint64_t& mask, uint8_t (&occ_tab)[64]) {
     int dev = 0, optin = 0;
     cudaGetDevice(&dev);
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-        sm + fa.sharedSizeBytes > (size_t) strata::smem_optin_of(optin)) {
+        sm + fa.sharedSizeBytes > (size_t) slender::smem_optin_of(optin)) {
         return;
     }
     (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -3584,7 +3584,7 @@ void try_setup_v2(uint64_t& mask, uint8_t (&occ_tab)[64]) {
     occ_tab[T] = (uint8_t) (std::min)(o, 255);
 }
 template <int T, bool GU> bool setup_ws() {
-#if !STRATA_PF_WIDE_PARAMS
+#if !SLENDER_PF_WIDE_PARAMS
     return false;
 #else
     cudaFuncAttributes fa{};
@@ -3596,7 +3596,7 @@ template <int T, bool GU> bool setup_ws() {
 #endif
 }
 template <int T, bool GU> bool setup_nt(int& occ) {
-#if !STRATA_PF_WIDE_PARAMS
+#if !SLENDER_PF_WIDE_PARAMS
     (void) occ;
     return false;
 #else
@@ -3610,10 +3610,10 @@ template <int T, bool GU> bool setup_nt(int& occ) {
 // WGP (two CUs, which these kernels use as one in the default WGP mode) as one multiprocessor, and the occupancy query
 // answers 1 block for these kernels where 2 run side by side - so the grid was half the GPU's room.  gfx1151 (20
 // WGPs), 8192 tokens x top 10, IQ3_S / IQ4_NL, one layer: 1 block per WGP 60.7 ms, 2 44.7, 3 49.9, 4 45.2 (the same
-// work items and arithmetic: the results do not change).  STRATA_PF_OCC=N sets the blocks per WGP (an experiment knob).
+// work items and arithmetic: the results do not change).  SLENDER_PF_OCC=N sets the blocks per WGP (an experiment knob).
 static int wgp_blocks(int occ) {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_OCC");
+        const char* v = std::getenv("SLENDER_PF_OCC");
         return v != nullptr ? std::atoi(v) : 0;
     }();
     return env > 0 ? env : 2 * std::max(occ, 1);
@@ -3623,10 +3623,10 @@ static int wgp_blocks(int occ) {
 // clang 23): gate/up IQ2_S (37,120 B of LDS) and IQ2_XS (203 VGPRs) 3, every other one 4.  R9700, IQ2_S / IQ4_NL, one
 // layer, 4 runs each: 4K 8.80-8.93 ms at 4, 8.18-8.33 at 3; 16K -3%; IQ3_S / IQ4_NL 2-3% slower at 3.  gfx11 keeps 4
 // (measured on gfx1151).  Not from the occupancy API: it counts 64 KB of LDS per multiprocessor (37,120 B -> 1 block).
-// STRATA_PF_OCC_W=N sets it for every occupancy variant (an experiment knob).
+// SLENDER_PF_OCC_W=N sets it for every occupancy variant (an experiment knob).
 static int occ_blocks(bool w12, int type, bool gu) {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_OCC_W");
+        const char* v = std::getenv("SLENDER_PF_OCC_W");
         return v != nullptr ? std::atoi(v) : 0;
     }();
     if (env > 0) return env;
@@ -3642,7 +3642,7 @@ const DevInfo& dev_info() {
     DevInfo& d = g_dev[dev & 31];
     if (d.done) return d;
     d.done = true;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     // gfx906 reports compute capability 9.0 through HIP, but the mma.sync bodies above are CUDA sm_80+ only and
     // empty in a hipcc build: never available here (the prompt path keeps its own expert GEMMs)
     return d;
@@ -3652,13 +3652,13 @@ const DevInfo& dev_info() {
         cudaDeviceProp prop;
         hipFuncAttributes fa{};
         const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
-        d.w12 = props && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
-        d.g1151 = props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-        // the arch lists of STRATA_NAT_W11 / STRATA_NAT_W12 (gfx_arch.hpp: never a prefix - another gfx11 / gfx12 part
+        d.w12 = props && slender::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
+        d.g1151 = props && slender::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
+        // the arch lists of SLENDER_NAT_W11 / SLENDER_NAT_W12 (gfx_arch.hpp: never a prefix - another gfx11 / gfx12 part
         // has the trapping body, which hipFuncGetAttributes and the occupancy query still accept).  And the body this
         // build loaded for the device is the real one: the __builtin_trap() stub (a gfx11-generic / gfx12-generic or
         // SPIR-V build on a listed card) declares no LDS, the real kernel at least its weight buffers.
-        if (!props || !(strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) || d.w12) ||
+        if (!props || !(slender::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) || d.w12) ||
             hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_w11_kernel<T_IQ3_XXS, true>)) != hipSuccess ||
             fa.sharedSizeBytes < (size_t) 2 * NW_ROWS * WLD) {
             cudaGetLastError();
@@ -3676,25 +3676,25 @@ const DevInfo& dev_info() {
     int raw_major = 0, raw_minor = 0;
     cudaDeviceGetAttribute(&raw_major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&raw_minor, cudaDevAttrComputeCapabilityMinor, dev);
-    d.s120 = strata::sm120_default(raw_major, raw_minor);   // (takes the raw attributes, as is_sm120 does)
+    d.s120 = slender::sm120_default(raw_major, raw_minor);   // (takes the raw attributes, as is_sm120 does)
     d.s121 = raw_major == 12 && raw_minor == 1;             // GB10 (DGX Spark): its own tile threshold, see pick_ww
-    // sm_86 rule class (compute capability 8.0, 8.6, 8.9): STRATA_PF_FUSED_SM86=0 disables the default class
-    static const bool sm86_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM86"); return v != nullptr && v[0] == '0'; }();
-    d.s86 = strata::prefill::fused_tile::s86_class(raw_major, raw_minor, sm86_off);
-    // STRATA_PF_S120_MID_ALL: -1 unset (true for n_ff % 256 == 0, else kS120MidAllDefault), 0 off, 1 on
-    static const int mid_all_env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_S120_MID_ALL"));
+    // sm_86 rule class (compute capability 8.0, 8.6, 8.9): SLENDER_PF_FUSED_SM86=0 disables the default class
+    static const bool sm86_off = [] { const char* v = std::getenv("SLENDER_PF_FUSED_SM86"); return v != nullptr && v[0] == '0'; }();
+    d.s86 = slender::prefill::fused_tile::s86_class(raw_major, raw_minor, sm86_off);
+    // SLENDER_PF_S120_MID_ALL: -1 unset (true for n_ff % 256 == 0, else kS120MidAllDefault), 0 off, 1 on
+    static const int mid_all_env = slender::prefill::fused_tile::pf_env(std::getenv("SLENDER_PF_S120_MID_ALL"));
     d.s120_mid_all_env = mid_all_env;
-    // STRATA_PF_FUSED_KQD: Qwen4 n_ff=512 K-quant / Q6_K / Q8_0 / IQ4_XS->Q4_K pairs.
-    // Default ON for sm_120, sm_89, sm_86 (unset); STRATA_PF_FUSED_KQD=0 disables; =1 forces on any sm_80+.
-    static const int kqd_env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED_KQD"));
+    // SLENDER_PF_FUSED_KQD: Qwen4 n_ff=512 K-quant / Q6_K / Q8_0 / IQ4_XS->Q4_K pairs.
+    // Default ON for sm_120, sm_89, sm_86 (unset); SLENDER_PF_FUSED_KQD=0 disables; =1 forces on any sm_80+.
+    static const int kqd_env = slender::prefill::fused_tile::pf_env(std::getenv("SLENDER_PF_FUSED_KQD"));
     d.kqd_env = kqd_env;
     d.kqd_on = kqd_env < 0 ? (d.s120 || (d.s86 && (raw_minor == 6 || raw_minor == 9))) : (kqd_env > 0);
-    const int major = strata::cc_major_of(raw_major);   // STRATA_EMULATE_CC counts (tests)
-    const int minor = strata::cc_minor_of(raw_minor);
+    const int major = slender::cc_major_of(raw_major);   // SLENDER_EMULATE_CC counts (tests)
+    const int minor = slender::cc_minor_of(raw_minor);
     d.s89 = (major == 8 && minor == 9);
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
-    // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
-    static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
+    // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (SLENDER_PF_FUSED_SM75=1)
+    static const bool sm75 = [] { const char* v = std::getenv("SLENDER_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
     if (major < 8 && !(major == 7 && minor == 5 && sm75)) return d;
     int occ = 1 << 20;
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
@@ -3707,16 +3707,16 @@ const DevInfo& dev_info() {
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
            setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
            setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ);   // (Q2_0 gate/up: the Turing opt-in's, or below)
-    // STRATA_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up on these kernels here too.
-    static const bool q2n = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q2N"); return v != nullptr && v[0] == '1'; }();
+    // SLENDER_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up on these kernels here too.
+    static const bool q2n = [] { const char* v = std::getenv("SLENDER_PF_FUSED_Q2N"); return v != nullptr && v[0] == '1'; }();
     if (int o2 = occ; q2n && d.ok && setup_one<T_Q2_0, true>(o2)) { d.q2n = true; occ = o2; }
     d.occ = d.ok ? occ : 1;
-    // (2560, 640) Q5_0 down (opt-in STRATA_PF_FUSED_Q50=1), with its own occupancy
+    // (2560, 640) Q5_0 down (opt-in SLENDER_PF_FUSED_Q50=1), with its own occupancy
     if (int o3 = 1 << 20; d.ok && q50_cuda_requested() && setup_one<T_Q5_0, false>(o3)) { d.q50 = true; d.occ_q50 = o3; }
-    // (2560, 640) K-quant experts (Q4_K / Q5_K GU, Q5_1 / Q8_0 down): default via fused_tile::kq_takes, STRATA_PF_FUSED_KQ=0|1
-    static const int kq_env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED_KQ"));
-    static const int kq_sm40_env = strata::prefill::fused_tile::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40"));
-    const bool kq_want = strata::prefill::fused_tile::kq_takes(kq_env, {d.s120, d.s121, d.sms, d.s86}, kq_sm40_env);
+    // (2560, 640) K-quant experts (Q4_K / Q5_K GU, Q5_1 / Q8_0 down): default via fused_tile::kq_takes, SLENDER_PF_FUSED_KQ=0|1
+    static const int kq_env = slender::prefill::fused_tile::pf_env(std::getenv("SLENDER_PF_FUSED_KQ"));
+    static const int kq_sm40_env = slender::prefill::fused_tile::sm40_env_of(std::getenv("SLENDER_PF_FUSED_SM40"));
+    const bool kq_want = slender::prefill::fused_tile::kq_takes(kq_env, {d.s120, d.s121, d.sms, d.s86}, kq_sm40_env);
     if (int o4 = 1 << 20; d.ok && kq_want && setup_one<T_Q4_K, true>(o4) && setup_one<T_Q5_K, true>(o4) && setup_one<T_Q5_1, false>(o4)) {
         d.kq = true;
         d.occ_kq = o4;
@@ -3881,16 +3881,16 @@ const DevInfo& dev_info() {
         const bool ok2 = setup_nt<T_IQ2_XXS, true>(o2) && setup_nt<T_IQ2_XS, true>(o2) && setup_nt<T_IQ2_S, true>(o2) &&
                          setup_nt<T_IQ3_XXS, true>(o2) && setup_nt<T_IQ3_S, true>(o2) && setup_nt<T_IQ4_XS, true>(o2) &&
                          setup_nt<T_Q2_0, false>(o2) && setup_nt<T_IQ4_NL, false>(o2) &&
-                         (!d.q2n || setup_nt<T_Q2_0, true>(o2));   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
+                         (!d.q2n || setup_nt<T_Q2_0, true>(o2));   // (the Q2_0 gate/up of SLENDER_PF_FUSED_Q2N=1 too)
         d.occ_nt = ok2 ? o2 : 0;
-        if (!ok2) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_NT=256 is not available here\n");
+        if (!ok2) std::fprintf(stderr, "prefill fused experts (native): SLENDER_PF_FUSED_NT=256 is not available here\n");
     }
     if (d.ok && ws_requested()) {
         d.ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
                setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
                setup_ws<T_Q2_0, false>() && setup_ws<T_IQ4_NL, false>() &&
-               (!d.q2n || setup_ws<T_Q2_0, true>());   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
-        if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_WS=1 is not available here\n");
+               (!d.q2n || setup_ws<T_Q2_0, true>());   // (the Q2_0 gate/up of SLENDER_PF_FUSED_Q2N=1 too)
+        if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): SLENDER_PF_FUSED_WS=1 is not available here\n");
     }
     cudaGetLastError();
 #endif
@@ -3898,16 +3898,16 @@ const DevInfo& dev_info() {
 }
 
 #if defined(__HIPCC__)
-// opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
+// opt-in on top of SLENDER_PF_FUSED=1: SLENDER_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
 // expert path's at rounding level; KL-gated, see aurora_s23.md)
 bool kq_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_KQ");
+        const char* v = std::getenv("SLENDER_PF_FUSED_KQ");
         return v != nullptr && v[0] == '1';
     }();
     return on;
 }
-// STRATA_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
+// SLENDER_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
 bool f16_gu(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
@@ -3916,7 +3916,7 @@ bool f16_d(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q8_0; }
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
-           || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or STRATA_PF_FUSED_Q2N=1 on sm_80+
+           || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or SLENDER_PF_FUSED_Q2N=1 on sm_80+
 #endif
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
@@ -3932,16 +3932,16 @@ bool d_covered(int t) {
         ;
 }
 #if defined(__HIPCC__)
-// d_covered on this device: STRATA_PF_F16=1 also takes Q8_0 down on gfx11 without STRATA_PF_FUSED_KQ - the F16 kernel
+// d_covered on this device: SLENDER_PF_F16=1 also takes Q8_0 down on gfx11 without SLENDER_PF_FUSED_KQ - the F16 kernel
 // has no minimum term, and its output already differs from the int8 kernels' (UD-IQ4_XS: the five Q8_0-down layers
 // would otherwise leave the fused path for MMQ).
-// gfx1151: a Q8_0 down (UD-IQ4_XS and UD-Q4_K_XL keep five layers of it) takes the F16 matrix-core kernel without STRATA_PF_F16,
+// gfx1151: a Q8_0 down (UD-IQ4_XS and UD-Q4_K_XL keep five layers of it) takes the F16 matrix-core kernel without SLENDER_PF_F16,
 // whose output differs from the int8 kernels' only for that layer; every other format keeps the bits it has.  Without it those
 // layers leave the fused path for MMQ: UD-IQ4_XS 4K / 8K prompts 1,057 / 1,128 against 1,192 / 1,257 tok/s with it (Windows
-// gfx1151, eng034 with STRATA_PF_F16=1, which also covers these layers; A/B in phaseA-tests/strix-u).  STRATA_PF_Q8D_F16=0 turns it off.
+// gfx1151, eng034 with SLENDER_PF_F16=1, which also covers these layers; A/B in phaseA-tests/strix-u).  SLENDER_PF_Q8D_F16=0 turns it off.
 bool q8d_f16_default(const DevInfo& d) {
     if (d.w12 || !d.g1151) return false;
-    static const bool off = [] { const char* v = std::getenv("STRATA_PF_Q8D_F16"); return v != nullptr && v[0] == '0'; }();
+    static const bool off = [] { const char* v = std::getenv("SLENDER_PF_Q8D_F16"); return v != nullptr && v[0] == '0'; }();
     return !off;
 }
 #endif
@@ -3956,7 +3956,7 @@ bool geom_ok(int n_embd, int n_ff) {
     return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
 }
 #if defined(__HIPCC__)
-// STRATA_PF_F16=1 on gfx1151 (the one gfx11 part this was run on): Qwen4-35B-A3B's Q8_0 / Q8_0 experts on native_f16_kernel
+// SLENDER_PF_F16=1 on gfx1151 (the one gfx11 part this was run on): Qwen4-35B-A3B's Q8_0 / Q8_0 experts on native_f16_kernel
 bool q8_f16_2048(int n_embd, int n_ff, const DevInfo& d) {
     return d.ok && d.g1151 && n_embd == 2048 && n_ff == 512 && f16::requested();
 }
@@ -3964,7 +3964,7 @@ bool q8_f16_2048(int n_embd, int n_ff, const DevInfo& d) {
 bool is_kq_or_q8(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q8_0 || t == T_Q5_0 || t == T_Q5_1; }
 #if !defined(__HIPCC__)
 bool is_kqd_2048_pair(int gu_type, int d_type) {
-    // Qwen4 n_ff=512 (D_ROWS_K % 256 == 0) expert pairs gated by STRATA_PF_FUSED_KQD:
+    // Qwen4 n_ff=512 (D_ROWS_K % 256 == 0) expert pairs gated by SLENDER_PF_FUSED_KQD:
     // (Q4_K|Q5_K -> Q5_K|Q6_K|Q4_K|Q5_1|Q8_0), (Q6_K -> Q6_K|Q8_0), (Q8_0 -> Q8_0), (IQ4_XS -> Q4_K), and K-quant downs.
     if ((gu_type == T_Q4_K || gu_type == T_Q5_K) &&
         (d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K || d_type == T_Q5_1 || d_type == T_Q8_0)) return true;
@@ -3984,8 +3984,8 @@ bool wide_fast_path(const NativeGeom& g, const DevInfo& d) {
 bool gu_covered_on(int t, int n_embd, int n_ff, const DevInfo& d) {
     if (!geom_ok(n_embd, n_ff)) return false;
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq_gu_supported(t, n_embd, n_ff)) return true;
+#if !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_moe_prefill_kq_gu_supported(t, n_embd, n_ff)) return true;
 #endif
     if (t == T_Q8_0) return q8_f16_2048(n_embd, n_ff, d);
     return d.ok && gu_covered(t);
@@ -4004,8 +4004,8 @@ bool gu_covered_on(int t, int n_embd, int n_ff, const DevInfo& d) {
 bool d_covered_geom(int t, int n_embd, int n_ff, const DevInfo& d) {
     if (!geom_ok(n_embd, n_ff)) return false;
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq_d_supported(t, n_embd, n_ff)) return true;
+#if !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_moe_prefill_kq_d_supported(t, n_embd, n_ff)) return true;
 #endif
     return d.ok && d_covered_on(t, d);
 #else
@@ -4045,7 +4045,7 @@ void launch_v2_one(unsigned grid, const Batch& b, const NativeGeom& g, const Tab
 }
 bool v2_compact_b_ok(const Batch& b, const NativeGeom& g, bool gu, int wt) {
     static const bool compact_kq = [] {
-        const char* v = std::getenv("STRATA_PF_V2_COMPACT_KQ");
+        const char* v = std::getenv("SLENDER_PF_V2_COMPACT_KQ");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     uintptr_t align_mask = 0u;
@@ -4248,7 +4248,7 @@ void launch_geom(int ww, unsigned g_gu, unsigned g_d, const Batch& b, const Nati
 template <int T, bool GU>
 void launch_nt_2048(unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const void* act,
                     const int32_t* src, void* out, float* dm, cudaStream_t s) {
-#if STRATA_PF_WIDE_PARAMS
+#if SLENDER_PF_WIDE_PARAMS
     native_kernel<T, GU, 2, 256, false, 2048, 512><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, false, GU, 512), s>>>(
         b, g, tb, (const uint8_t*) act, src, (uint8_t*) out, dm);
 #else
@@ -4294,14 +4294,14 @@ void launch_wide_2048(unsigned g_gu, unsigned g_d, const WideBatch& b, const Nat
     }
 }
 #endif
-// the NT = 256 kernels (WW 2), their F16 form (STRATA_PF_FUSED_F16) or the warp-specialized kernel (ws:
-// STRATA_PF_FUSED_WS)
+// the NT = 256 kernels (WW 2), their F16 form (SLENDER_PF_FUSED_F16) or the warp-specialized kernel (ws:
+// SLENDER_PF_FUSED_WS)
 template <int T, bool GU>
 void launch(bool ws, unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const void* act,
             const int32_t* src, void* out, float* dm, cudaStream_t s) {
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
-#if STRATA_PF_WIDE_PARAMS
+#if SLENDER_PF_WIDE_PARAMS
 #if !defined(__HIPCC__)   // (native_ws_kernel and the F16 path are CUDA only; d.ws is never set on HIP)
     if (ws)
         native_ws_kernel<T, GU><<<grid, WS_THREADS, ws_smem_bytes(T), s>>>(b, g, tb, a, src, o, dm);
@@ -4321,11 +4321,11 @@ void launch(bool ws, unsigned grid, const WideBatch& b, const NativeGeom& g, con
 // Weight-staging guard (fused_tile::StagedGuard): verifies device/managed memory and 2-byte alignment of expert blobs
 // and row/offset geometry on the first 256 launches; falls back cleanly to unstaged WW=4 (identical bits) on mismatch.
 std::mutex g_staged_mu;
-strata::prefill::fused_tile::StagedGuard g_staged_guard;
+slender::prefill::fused_tile::StagedGuard g_staged_guard;
 int g_staged_fallbacks = 0;
 
 bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
-    namespace ft = strata::prefill::fused_tile;
+    namespace ft = slender::prefill::fused_tile;
     {
         std::lock_guard<std::mutex> lk(g_staged_mu);
         const ft::StagedGuard::Step st = g_staged_guard.next();
@@ -4365,7 +4365,7 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
 
 int forced_ww() {
     static const int forced = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_TILE");
+        const char* v = std::getenv("SLENDER_PF_FUSED_TILE");
         const int t = v ? std::atoi(v) : 0;
         return t == 64 ? 4 : t == 128 ? 2 : 0;
     }();
@@ -4375,13 +4375,13 @@ int pick_ww(int64_t n, int n_expert, bool staged, bool wide, int kq, bool kqd_ge
     const int forced = forced_ww();
     if (forced) return forced;
     const DevInfo& d = dev_info();
-    const bool mid_all = d.s120_mid_all_env < 0 ? (kqd_geo || strata::prefill::fused_tile::kS120MidAllDefault)
+    const bool mid_all = d.s120_mid_all_env < 0 ? (kqd_geo || slender::prefill::fused_tile::kS120MidAllDefault)
                                                 : (d.s120_mid_all_env != 0);
-    const strata::prefill::fused_tile::Pick pk =
-        strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86, mid_all}, n, n_expert, staged, wide, kq);
-    using strata::prefill::fused_tile::Why;
+    const slender::prefill::fused_tile::Pick pk =
+        slender::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86, mid_all}, n, n_expert, staged, wide, kq);
+    using slender::prefill::fused_tile::Why;
     if (pk.why != Why::kBand) {
-        static const bool dbg = [] { const char* v = std::getenv("STRATA_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
+        static const bool dbg = [] { const char* v = std::getenv("SLENDER_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
         if (dbg) {
             const double avg = (double) n / std::max(n_expert, 1);
             const char* cls = pk.why == Why::kS121 ? "s121" : pk.why == Why::kS120Small ? "s120 small"
@@ -4397,10 +4397,10 @@ int launch_ww(const Batch& b, const NativeGeom& g, int64_t n, int n_expert, bool
     const DevInfo& dv = dev_info();
     if (dv.t75) {
         const int f = forced_ww();
-        return f != 0 ? f : strata::prefill::fused_tile::t75_pick(n, n_expert, g.gu_type == T_Q2_0);
+        return f != 0 ? f : slender::prefill::fused_tile::t75_pick(n, n_expert, g.gu_type == T_Q2_0);
     }
     if ((staged || sw_on(g.d_type, false, g.n_ff)) && !staged_blobs_ok(b, g))
-        return strata::prefill::fused_tile::kUnstagedWw;
+        return slender::prefill::fused_tile::kUnstagedWw;
     return pick_ww(n, n_expert, staged, wide, kq, g.n_ff % 256 == 0);
 }
 #endif
@@ -4409,33 +4409,33 @@ int launch_ww(const Batch& b, const NativeGeom& g, int64_t n, int n_expert, bool
 
 bool gfx12_iq2s_default() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_IQ2S");
-        const char* all = std::getenv("STRATA_PF_FUSED");
+        const char* v = std::getenv("SLENDER_PF_FUSED_IQ2S");
+        const char* all = std::getenv("SLENDER_PF_FUSED");
         // ON by default on gfx12 (owner decision 11-01, amd-q RESULTS.md section 12; the quick quality suite lost 2 of 19 tasks with it on, the full suite
-        // decided).  STRATA_PF_FUSED_IQ2S=0 turns it off, as does STRATA_PF_FUSED=0.
-        return strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
+        // decided).  SLENDER_PF_FUSED_IQ2S=0 turns it off, as does SLENDER_PF_FUSED=0.
+        return slender::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
     }();
     return on;
 }
 
 bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
-    static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
-        const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
+    static const bool off = [] {   // SLENDER_PF_FUSED_NATIVE=0: the native packs keep MMQ under SLENDER_PF_FUSED=1 (A/B)
+        const char* v = std::getenv("SLENDER_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
     }();
     // gfx12: fused::available() (the Q2_0 pack's expert_w11_kernel, not ported) stays false, so requested() does too; the
-    // same opt-in (STRATA_PF_FUSED=1) is read here.  Every other device: requested() as before.
+    // same opt-in (SLENDER_PF_FUSED=1) is read here.  Every other device: requested() as before.
     // unset: on by default on gfx12 for IQ3_S, IQ3_XXS and (148-amd) Q2_0 gate/up (R9700: prompt +13..+20%, first-token KL against the FP16
     // prompt path equal to MMQ's within noise, 96 prompts each; Q2_0: prompt 4K +16.7%, 20K +19.0%, teacher-forced KL 0.0004 / 0.0016,
-    // tasks equal to MMQ's); STRATA_PF_FUSED=0 turns it off, =1 keeps the opt-in for every covered format
+    // tasks equal to MMQ's); SLENDER_PF_FUSED=0 turns it off, =1 keeps the opt-in for every covered format
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED");
+        const char* v = std::getenv("SLENDER_PF_FUSED");
         return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
     }();
     if (off || env == 0 || !geom_ok(n_embd, n_ff)) return false;
-    if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
+    if (slender::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
 #endif
     const DevInfo& d = dev_info();
     if (!gu_covered_on(gu_type, n_embd, n_ff, d) || !d_covered_geom(d_type, n_embd, n_ff, d)) return false;
@@ -4443,7 +4443,7 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
     if (n_embd == 2048 && n_ff == 512) {
         // Qwen4-35B-A3B (2048, 512; D_ROWS_K % 256 == 0):
         // KQD pairs (Q4_K/Q5_K -> Q5_K/Q6_K/Q4_K, Q6_K -> Q6_K, Q8_0 -> Q8_0, IQ4_XS -> Q4_K, etc.) are controlled by
-        // STRATA_PF_FUSED_KQD (default ON on sm_120, sm_89, sm_86; STRATA_PF_FUSED_KQD=0 disables; =1 enables on sm_80+).
+        // SLENDER_PF_FUSED_KQD (default ON on sm_120, sm_89, sm_86; SLENDER_PF_FUSED_KQD=0 disables; =1 enables on sm_80+).
         if (is_kqd_2048_pair(gu_type, d_type)) {
             if (d.kqd_env == 0) return false;
             if (env < 0) return d.kqd_on && d.sms >= 32 && !d.t75;
@@ -4471,24 +4471,24 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
         return d.ok && d.q50 && !d.t75 && d.occ_nt <= 0 && !d.ws;
     }
     if (env < 0) {
-        // the native Q2_0 pack's Q2_0 / Q2_0 layers: only with STRATA_PF_FUSED_Q2N=1 (d.q2n), on any sm_80+ card
+        // the native Q2_0 pack's Q2_0 / Q2_0 layers: only with SLENDER_PF_FUSED_Q2N=1 (d.q2n), on any sm_80+ card
         if (gu_type == T_Q2_0) return d.ok && d.q2n && d_type == T_Q2_0;
-        if (!strata::prefill::fused_tile::default_gate_format(gu_type)) return false;
+        if (!slender::prefill::fused_tile::default_gate_format(gu_type)) return false;
         if (d_type != T_Q2_0 && d_type != T_IQ4_NL) return false;
-        static const int sm40_env = strata::prefill::fused_tile::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40"));
+        static const int sm40_env = slender::prefill::fused_tile::sm40_env_of(std::getenv("SLENDER_PF_FUSED_SM40"));
         const bool staged_gu = sw_on(gu_type, true, 640);
         return d.ok && !d.t75 &&
-               (strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, staged_gu, true, gu_type) ||
+               (slender::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, staged_gu, true, gu_type) ||
                 ((d.s120 || d.s89) && d.sms >= 32 && d.sms < 40 && staged_gu));
     }
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in takes the Q2_0 / Q2_0 pair only for (2560, 640)
     return requested();
 #else
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
+#if !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
 #endif
-    if (gu_type == T_Q8_0) return d_type == T_Q8_0 && requested();   // (gu_covered_on: STRATA_PF_F16=1, 2048 x 512)
-    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn) &&
+    if (gu_type == T_Q8_0) return d_type == T_Q8_0 && requested();   // (gu_covered_on: SLENDER_PF_F16=1, 2048 x 512)
+    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && slender::core::kGfx12PromptDefaultsOn) &&
         !(gfx12_iq2s_default() && (gu_type == T_IQ2_S || gu_type == T_IQ4_XS))) return false;
     if (env < 0) return d.w12;
     return requested() || d.w12;
@@ -4497,9 +4497,9 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_native_prefill_moe_enabled()) {
-        strata::kernels::hip_moe_prefill_f32_to_f16(x, rows, cols, xa, stream);
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_native_prefill_moe_enabled()) {
+        slender::kernels::hip_moe_prefill_f32_to_f16(x, rows, cols, xa, stream);
         ck(cudaGetLastError(), "quantize_act_native (hip f16)");
         return;
     }
@@ -4519,8 +4519,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                     const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (b.scatter_acc == nullptr && strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+    if (b.scatter_acc == nullptr && slender::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
         ck(cudaGetLastError(), "experts_native (hip_prefill_kq)");
         return;
     }
@@ -4540,7 +4540,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         // Q4_K / Q5_K gate/up and Q5_1 down spill 100+ and keep the old launch).
         // Those counts are from a clang before 22; from clang 22 nw_capped decides which of these kernels get the cap
         // (above NW_LB), and the launch is the same.
-#ifdef STRATA_W_NO_OCC
+#ifdef SLENDER_W_NO_OCC
         const bool occ_gu = false, occ_d = false;
 #else
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
@@ -4557,13 +4557,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
-#define STRATA_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
-        // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
+#define SLENDER_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+        // SLENDER_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
         // f16_gu / f16_d (gfx12's WMMA layout differs, so it keeps the int8 kernels; 2560x640 only)
         const bool f16 = !d.w12 && g.n_embd == 2560 && g.n_ff == 640 && f16::requested();
         const bool f16_q8d = !f16 && g.n_embd == 2560 && g.n_ff == 640 && g.d_type == T_Q8_0 && q8d_f16_default(d);   // (the Q8_0 down only)
         const bool f16_wide = f16::pick_bn(n, n_expert) == 2 * kTileRows;
-#define STRATA_F16_LAUNCH(T, GU, NFB, ACT, OUT, DM) do { \
+#define SLENDER_F16_LAUNCH(T, GU, NFB, ACT, OUT, DM) do { \
     const unsigned grid_f = (unsigned) std::max<int64_t>(1, tiles * (NFB)); \
     if (f16_wide) native_f16_kernel<T, GU, 2 * kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
     else native_f16_kernel<T, GU, kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
@@ -4587,47 +4587,47 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
         if (f16 && f16kq::covers(g.gu_type)) f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, xa8, src, ha8, s);
         else if (f16 && f16_gu(g.gu_type)) {
-#define STRATA_F16_GU(T) STRATA_F16_LAUNCH(T, true, f16::GU_NFB, xa8, ha8, nullptr)
+#define SLENDER_F16_GU(T) SLENDER_F16_LAUNCH(T, true, f16::GU_NFB, xa8, ha8, nullptr)
             switch (g.gu_type) {
-                case T_IQ2_XXS: STRATA_F16_GU(T_IQ2_XXS); break;
-                case T_IQ2_XS: STRATA_F16_GU(T_IQ2_XS); break;
-                case T_IQ2_S: STRATA_F16_GU(T_IQ2_S); break;
-                case T_IQ3_XXS: STRATA_F16_GU(T_IQ3_XXS); break;
-                case T_IQ3_S: STRATA_F16_GU(T_IQ3_S); break;
-                default: STRATA_F16_GU(T_IQ4_XS); break;
+                case T_IQ2_XXS: SLENDER_F16_GU(T_IQ2_XXS); break;
+                case T_IQ2_XS: SLENDER_F16_GU(T_IQ2_XS); break;
+                case T_IQ2_S: SLENDER_F16_GU(T_IQ2_S); break;
+                case T_IQ3_XXS: SLENDER_F16_GU(T_IQ3_XXS); break;
+                case T_IQ3_S: SLENDER_F16_GU(T_IQ3_S); break;
+                default: SLENDER_F16_GU(T_IQ4_XS); break;
             }
-#undef STRATA_F16_GU
+#undef SLENDER_F16_GU
         }
         else switch (g.gu_type) {
-            case T_IQ2_XXS: STRATA_NW_GU(T_IQ2_XXS); break;
-            case T_IQ2_XS: STRATA_NW_GU(T_IQ2_XS); break;
-            case T_IQ2_S: STRATA_NW_GU(T_IQ2_S); break;
-            case T_IQ3_XXS: STRATA_NW_GU(T_IQ3_XXS); break;
-            case T_IQ3_S: STRATA_NW_GU(T_IQ3_S); break;
-            case T_Q2_0: STRATA_NW_GU(T_Q2_0); break;
-            case T_Q4_K: STRATA_NW_GU(T_Q4_K); break;
-            case T_Q5_K: STRATA_NW_GU(T_Q5_K); break;
-            default: STRATA_NW_GU(T_IQ4_XS); break;
+            case T_IQ2_XXS: SLENDER_NW_GU(T_IQ2_XXS); break;
+            case T_IQ2_XS: SLENDER_NW_GU(T_IQ2_XS); break;
+            case T_IQ2_S: SLENDER_NW_GU(T_IQ2_S); break;
+            case T_IQ3_XXS: SLENDER_NW_GU(T_IQ3_XXS); break;
+            case T_IQ3_S: SLENDER_NW_GU(T_IQ3_S); break;
+            case T_Q2_0: SLENDER_NW_GU(T_Q2_0); break;
+            case T_Q4_K: SLENDER_NW_GU(T_Q4_K); break;
+            case T_Q5_K: SLENDER_NW_GU(T_Q5_K); break;
+            default: SLENDER_NW_GU(T_IQ4_XS); break;
         }
-#undef STRATA_NW_GU
-#define STRATA_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+#undef SLENDER_NW_GU
+#define SLENDER_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
         if (b.scatter_acc == nullptr && f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s);
         else if (b.scatter_acc == nullptr && ((f16 && f16_d(g.d_type)) || f16_q8d)) {
-            if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
-            else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
-            else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
+            if (g.d_type == T_Q2_0) SLENDER_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
+            else if (g.d_type == T_Q8_0) SLENDER_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
+            else SLENDER_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
         }
-        else if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
-        else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
-        else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
-        else STRATA_NW_D(T_IQ4_NL);
-#undef STRATA_NW_D
-#undef STRATA_F16_LAUNCH
+        else if (g.d_type == T_Q2_0) SLENDER_NW_D(T_Q2_0);
+        else if (g.d_type == T_Q5_1) SLENDER_NW_D(T_Q5_1);
+        else if (g.d_type == T_Q8_0) SLENDER_NW_D(T_Q8_0);
+        else SLENDER_NW_D(T_IQ4_NL);
+#undef SLENDER_NW_D
+#undef SLENDER_F16_LAUNCH
         ck(cudaGetLastError(), "experts_native");
         return;
     }
 #else
-    if ((nt256_requested() || d.ws) && wide_fast_path(g, d)) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
+    if ((nt256_requested() || d.ws) && wide_fast_path(g, d)) {   // SLENDER_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
         WideBatch w;
         w.e0 = b.e0;
         w.e1 = b.e1;
@@ -4640,10 +4640,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
     const bool kqd_geo = (g.n_ff % 256 == 0);
     const bool staged = sw_on(g.gu_type, true, g.n_ff) ||
-                        (kqd_geo && sw_on(g.d_type, false, g.n_ff) && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
+                        (kqd_geo && sw_on(g.d_type, false, g.n_ff) && slender::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
     const bool wide = g.gu_type == T_Q6_K || g.gu_type == T_Q8_0 ||
-                      (kqd_geo && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
-    const int kq_kind = kqd_geo ? 0 : strata::prefill::fused_tile::kq_flash_kind(g.gu_type, g.d_type);
+                      (kqd_geo && slender::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
+    const int kq_kind = kqd_geo ? 0 : slender::prefill::fused_tile::kq_flash_kind(g.gu_type, g.d_type);
     const int ww = launch_ww(b, g, n, n_expert, staged, wide, kq_kind);
     auto occ_2560_gu = [&](int t) {
         if (t == T_Q4_K || t == T_Q5_K) return d.occ_kq;
@@ -4826,12 +4826,12 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     ck(cudaGetLastError(), "experts_native (NT = 256)");
 }
 
-}  // namespace strata::prefill::fused
+}  // namespace slender::prefill::fused
 
 // ========================================================================================================
 // F04: Universal sm_80+ 16-Bit-Exact 2-Pass INT8 IMMA All-UD MoE Engine + Folded Gate/Up LoRA Fast Path
 // ========================================================================================================
-namespace strata::prefill::imma2 {
+namespace slender::prefill::imma2 {
 
 #if defined(__HIPCC__)
 
@@ -6628,7 +6628,7 @@ bool imma2_device_ok() {
         cudaGetLastError(); cache[dev] = 1; return false;
     }
     cudaFuncAttributes fa{};
-    const bool ok = (strata::cc_major_of(major) >= 8) &&
+    const bool ok = (slender::cc_major_of(major) >= 8) &&
                     (cudaFuncGetAttributes(&fa, k_moe_gu_imma_sb256_fast<T_Q4_K, false>) == cudaSuccess) &&
                     (fa.ptxVersion >= 75);
     if (!ok) cudaGetLastError();
@@ -6696,22 +6696,22 @@ void launch_down_imma2(dim3 grid, const fused::Batch& b, const fused::NativeGeom
 }  // namespace
 
 bool moe_enabled() {
-    if (strata::prefill::pf_imma_2pass_env_mode() <= 0) return false;
+    if (slender::prefill::pf_imma_2pass_env_mode() <= 0) return false;
     static const bool fused_off = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED");
+        const char* v = std::getenv("SLENDER_PF_FUSED");
         return v != nullptr && v[0] == '0';
     }();
     static const bool native_off = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
+        const char* v = std::getenv("SLENDER_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
     }();
     if (fused_off || native_off) return false;
-    if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;
+    if (slender::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;
     return imma2_device_ok();
 }
 
 bool moe_force_all() {
-    return moe_enabled() && strata::prefill::pf_imma_2pass_env_mode() >= 2;
+    return moe_enabled() && slender::prefill::pf_imma_2pass_env_mode() >= 2;
 }
 
 bool moe_supported(int gu_type, int d_type, int n_embd, int n_ff) {
@@ -6745,7 +6745,7 @@ void experts_native(const fused::Batch& b, const fused::NativeGeom& g, int n_exp
     const dim3 grid_gu(static_cast<unsigned>((g.n_ff + kImmaGuOut - 1) / kImmaGuOut), gy);
     const dim3 grid_d(static_cast<unsigned>((g.n_embd + kImmaBN - 1) / kImmaBN), gy);
 
-    const auto* lora = static_cast<const strata::core::MoePrefillLora*>(lora_opaque);
+    const auto* lora = static_cast<const slender::core::MoePrefillLora*>(lora_opaque);
     const bool has_gu_lora = (lora != nullptr && lora->has_gu());
 
     ImmaGuLoraParams lp{};
@@ -6812,4 +6812,4 @@ void experts_native(const fused::WideBatch& b, const fused::NativeGeom& g, int n
 
 #endif  // !defined(__HIPCC__)
 
-}  // namespace strata::prefill::imma2
+}  // namespace slender::prefill::imma2

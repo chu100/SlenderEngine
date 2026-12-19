@@ -1,4 +1,4 @@
-// src/models/nemochonk/nc_dump.hpp - debug tensor dump harness (STRATA_NC_DUMP_TENSORS=<dir>), off by default.
+// src/models/nemochonk/nc_dump.hpp - debug tensor dump harness (SLENDER_NC_DUMP_TENSORS=<dir>), off by default.
 #pragma once
 
 #include <cstdint>
@@ -11,7 +11,7 @@
 
 #include <cuda_runtime.h>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 /// Writes raw little-endian FP32 tensors named `t<pos>_...` plus `index.txt` (`name count` per line).  Every hook is a
 /// no-op when the environment variable is unset, so the normal forward does no copy and no file work.
@@ -21,7 +21,7 @@ public:
 
     void open_from_env() {
         if (index_ != nullptr) return;
-        const char* dir = std::getenv("STRATA_NC_DUMP_TENSORS");
+        const char* dir = std::getenv("SLENDER_NC_DUMP_TENSORS");
         if (dir == nullptr || dir[0] == '\0') return;
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -100,4 +100,4 @@ private:
     std::vector<float> host_;
 };
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

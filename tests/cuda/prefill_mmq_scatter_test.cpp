@@ -3,7 +3,7 @@
 // q8_1 bytes, the whole buffer, for every q8_1 layout MMQ uses (D4: Q2_0 Q8_0 IQ2_XS, DS4: Q4_1, D2S6: Q2_K), on a
 // routing built the way Prefill builds it (10 of 512 experts a token, rows grouped by expert), with an all-zero
 // token and token counts that are not multiples of anything.  --bench: both at 2K, 8K and 32K tokens.
-#include "strata/prefill/moe_mmq.hpp"
+#include "slender/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
 
@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace {
-namespace mmq = strata::prefill::mmq;
+namespace mmq = slender::prefill::mmq;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));

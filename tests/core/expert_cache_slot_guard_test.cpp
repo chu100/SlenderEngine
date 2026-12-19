@@ -1,7 +1,7 @@
-// STRATA_MMQ_DIRECT: the expert cache's slot guard (set_slot_guard), slot_room and slot_tail on the uniform cache
+// SLENDER_MMQ_DIRECT: the expert cache's slot guard (set_slot_guard), slot_room and slot_tail on the uniform cache
 // (open: off_ empty, the stride is the largest blob) and on the sized one (open_sized: off_ holds each slot's start).
 // No guard asked (the default) must give today's sized layout byte for byte.  Needs a CUDA device (exits 77 without).
-#include "strata/core/expert_cache.hpp"
+#include "slender/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,7 +28,7 @@ int main() {
         std::puts("no CUDA device: skipped");
         return 77;
     }
-    using strata::core::ExpertCache;
+    using slender::core::ExpertCache;
     std::string err;
 
     // slot_stride: the blob plus the guard, 256-byte aligned; guard 0 is the old (b + 255) / 256 * 256
@@ -128,7 +128,7 @@ int main() {
         // Check 8 GB (1707 uniform), 12 GB (3605 uniform), 16 GB (5684 uniform) budgets: expect ~+30%..+36% more slots.
         for (const int64_t uni : {int64_t{1707}, int64_t{3605}, int64_t{5684}}) {
             const uint64_t cap = (uint64_t) uni * kQ5K;
-            const auto plan = strata::core::plan_mixed_sized_slots(prof, cap, 0, kQ5K, tier_blob);
+            const auto plan = slender::core::plan_mixed_sized_slots(prof, cap, 0, kQ5K, tier_blob);
             check(plan.uniform_slots == uni, "stage4 plan: uniform_slots matches cap/max_blob");
             check(plan.total_bytes <= cap, "stage4 plan: total_bytes stays within cap");
             check((int64_t) plan.slot_bytes.size() > uni * 125 / 100,
@@ -142,7 +142,7 @@ int main() {
         }
         // Homogeneous pack: 0% behavior change (exact uniform slot count, single tier).
         const uint64_t homo_cap = 3605ull * kIQ4XS;
-        const auto homo = strata::core::plan_mixed_sized_slots(
+        const auto homo = slender::core::plan_mixed_sized_slots(
             prof, homo_cap, 0, kIQ4XS, [](int32_t, int32_t) { return kIQ4XS; });
         check((int64_t) homo.slot_bytes.size() == 3605 && homo.uniform_slots == 3605,
               "stage4 plan: homogeneous pack keeps exact uniform slot count");
@@ -194,9 +194,9 @@ int main() {
         constexpr uint64_t kQ5K = 2162688ull;
         constexpr uint64_t kIQ4XS = 1671168ull;
         constexpr uint64_t kIQ3S = 1351680ull;
-        using strata::core::MixedAdaptCand;
-        using strata::core::MixedAdaptVict;
-        using strata::core::MixedAdaptSwap;
+        using slender::core::MixedAdaptCand;
+        using slender::core::MixedAdaptVict;
+        using slender::core::MixedAdaptSwap;
 
         // 6a. Q5_K candidate NEVER lands in IQ4_XS or IQ3_S slot even if victims have u=0.0.
         {
@@ -206,7 +206,7 @@ int main() {
                 {0.0f, 101, 0, 3, 11, kIQ4XS, kIQ4XS, true},
             };
             std::vector<MixedAdaptSwap> out;
-            strata::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
+            slender::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
             check(out.empty(), "stage4 adapt: Q5_K refuses smaller IQ4_XS/IQ3_S slots");
         }
 
@@ -221,7 +221,7 @@ int main() {
                 {0.5f, 101, 0, 21, 1, kIQ3S, kIQ3S, true},
             };
             std::vector<MixedAdaptSwap> out;
-            strata::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
+            slender::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
             check(out.size() == 2, "stage4 adapt: exact-tier Pass 1 pairs both candidates");
             bool q5k_got_q5k = false, iq3s_got_iq3s = false;
             for (const auto& s : out) {
@@ -239,14 +239,14 @@ int main() {
                 {0.0f, 100, 0, 20, 0, kQ5K, kQ5K, true},    // larger slot is dead cold
             };
             std::vector<MixedAdaptSwap> out;
-            strata::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
+            slender::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, false, out);
             check(out.size() == 1 && out[0].in == 10 && out[0].out == 20,
                   "stage4 adapt: Pass 2 lets hot IQ3_S borrow cold Q5_K slot");
             // Next round: hot Q5_K reclaims slot 0 (which still has slot_room == kQ5K even though occupant is IQ3_S!).
             std::vector<MixedAdaptCand> cands2 = {{15.0f, 0, 0, 30, kQ5K, kQ5K}};
             std::vector<MixedAdaptVict> victs2 = {{2.0f, 50, 0, 10, 0, kQ5K, kIQ3S, true}};
             std::vector<MixedAdaptSwap> out2;
-            strata::core::pick_mixed_adaptive_swaps(cands2, victs2, 1.0f, false, out2);
+            slender::core::pick_mixed_adaptive_swaps(cands2, victs2, 1.0f, false, out2);
             check(out2.size() == 1 && out2[0].in == 30 && out2[0].out == 10,
                   "stage4 adapt: hot Q5_K reclaims Q5_K slot currently holding IQ3_S");
         }
@@ -258,7 +258,7 @@ int main() {
                 {0.0f, 100, 0, 20, 0, kQ5K, kQ5K, /*has_ram_copy=*/false},
             };
             std::vector<MixedAdaptSwap> out;
-            strata::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, /*complement_ram=*/true, out);
+            slender::core::pick_mixed_adaptive_swaps(cands, victs, 1.0f, /*complement_ram=*/true, out);
             check(out.empty(), "stage4 adapt: complement RAM rejects IQ3_S evicting VRAM-only Q5_K");
         }
 
@@ -270,7 +270,7 @@ int main() {
             const float vu[3] = {0.0f, 0.5f, 0.2f};
             const uint64_t vrm[3] = {kQ5K, kIQ3S, kIQ3S};
             int32_t matched[3] = {-1, -1, -1};
-            strata::core::match_fetch_victims_hierarchical(cu, creq, 3, ve, vu, vrm, 3, 0.5f, matched);
+            slender::core::match_fetch_victims_hierarchical(cu, creq, 3, ve, vu, vrm, 3, 0.5f, matched);
             // cand 0 (IQ3_S, 10.0) gets coldest IQ3_S victim 102 (0.2) in Pass 1;
             // cand 1 (Q5_K, 8.0) gets Q5_K victim 100 (0.0) in Pass 1;
             // cand 2 (IQ4_XS, 7.0) CANNOT take remaining IQ3_S victim 101 -> -1!

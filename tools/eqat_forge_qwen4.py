@@ -1200,7 +1200,7 @@ def forge_pack(args):
     qtmp.replace(out / "expert_quants.bin")
 
     head = (
-        f"# strata native experts v7: layer gu_type d_type offset blob_bytes "
+        f"# slender native experts v7: layer gu_type d_type offset blob_bytes "
         f"warm_gu_type warm_d_type warm_blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
         f"(n_expert {n_expert}, total {off}; 3-tier {mode_str}: "
         f"hot=Q5_K({args.hot_frac:.2f}) warm=IQ4_XS({args.warm_frac:.2f}) cold=IQ3_S({1-args.hot_frac-args.warm_frac:.2f}))\n"

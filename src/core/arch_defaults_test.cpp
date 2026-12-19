@@ -1,9 +1,9 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
-#include "strata/core/arch_defaults.hpp"
-#include "strata/core/gfx12_platform_defaults.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/defaults_026.hpp"
-#include "strata/core/spill_gate.hpp"
+#include "slender/core/arch_defaults.hpp"
+#include "slender/core/gfx12_platform_defaults.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/defaults_026.hpp"
+#include "slender/core/spill_gate.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,10 +29,10 @@ static void put(const char* k, const char* v) {
 }
 
 int main() {
-    using namespace strata::core;
-    unset("STRATA_GFX1151_DEFAULTS");
+    using namespace slender::core;
+    unset("SLENDER_GFX1151_DEFAULTS");
     // 0.2.10: the parallel-request stack, Windows gfx1151 with 2 or more batch slots only
-    unset("STRATA_GFX1151_DEFAULTS");
+    unset("SLENDER_GFX1151_DEFAULTS");
     CHECK(parallel_default_env("gfx1151", true, 4).size() == 9);
     CHECK(parallel_default_env("gfx1151:sramecc-:xnack-", true, 2).size() == 9);
     CHECK(parallel_default_env("gfx1151", true, 1).empty());
@@ -40,20 +40,20 @@ int main() {
     CHECK(parallel_default_env("gfx1151", false, 4).empty());      // Linux: the launcher sets its own stack
     CHECK(parallel_default_env("gfx1201", true, 4).empty());
     CHECK(parallel_default_env("", true, 4).empty());
-    put("STRATA_GFX1151_DEFAULTS", "0");
+    put("SLENDER_GFX1151_DEFAULTS", "0");
     CHECK(parallel_default_env("gfx1151", true, 4).empty());
-    unset("STRATA_GFX1151_DEFAULTS");
-    for (const auto& kv : parallel_default_env("gfx1151", true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
+    unset("SLENDER_GFX1151_DEFAULTS");
+    for (const auto& kv : parallel_default_env("gfx1151", true, 4)) CHECK(kv.first != "SLENDER_BATCH_CONCURRENT_READ");
     // 0.2.10 (STRIX-TDR): the helper-thread launch, Windows gfx1151 only
-    unset("STRATA_GFX1151_DEFAULTS");
-    CHECK(launch_default_env("gfx1151", true).size() == 1 && launch_default_env("gfx1151", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH");
+    unset("SLENDER_GFX1151_DEFAULTS");
+    CHECK(launch_default_env("gfx1151", true).size() == 1 && launch_default_env("gfx1151", true)[0].first == "SLENDER_VERIFY_ASYNC_LAUNCH");
     CHECK(launch_default_env("gfx1151:sramecc-:xnack-", true).size() == 1);
     CHECK(launch_default_env("gfx1151", false).empty());
     CHECK(launch_default_env("gfx1201", true).empty());
     CHECK(launch_default_env("", true).empty());
-    put("STRATA_GFX1151_DEFAULTS", "0");
+    put("SLENDER_GFX1151_DEFAULTS", "0");
     CHECK(launch_default_env("gfx1151", true).empty());
-    unset("STRATA_GFX1151_DEFAULTS");
+    unset("SLENDER_GFX1151_DEFAULTS");
     // other architectures (and CUDA, which passes an empty name): nothing
     CHECK(arch_default_env("gfx1100").empty());
     CHECK(arch_default_env("gfx1150").empty());
@@ -66,13 +66,13 @@ int main() {
         const auto t = arch_default_env(a);
         CHECK(t.size() >= 10);
         for (const auto& kv : t) {
-            CHECK(kv.first.rfind("STRATA_", 0) == 0);
-            for (const char* bits : {"STRATA_PF_GEMM", "STRATA_PF_FUSED", "STRATA_HC_UPMIX", "STRATA_PA_FAST", "STRATA_HIP_WMMA",
-                                     "STRATA_SELECT_WMMA", "STRATA_HC_Q8", "STRATA_PF_HCDOWN", "STRATA_WMMA_GEMM"})
+            CHECK(kv.first.rfind("SLENDER_", 0) == 0);
+            for (const char* bits : {"SLENDER_PF_GEMM", "SLENDER_PF_FUSED", "SLENDER_HC_UPMIX", "SLENDER_PA_FAST", "SLENDER_HIP_WMMA",
+                                     "SLENDER_SELECT_WMMA", "SLENDER_HC_Q8", "SLENDER_PF_HCDOWN", "SLENDER_WMMA_GEMM"})
                 CHECK(kv.first != bits);
         }
     }
-    // 0.2.7: STRATA_SH_STREAM.  Windows gfx1151 leaves the shared-expert fork off (it measured slower there, same ids); Linux gfx1151,
+    // 0.2.7: SLENDER_SH_STREAM.  Windows gfx1151 leaves the shared-expert fork off (it measured slower there, same ids); Linux gfx1151,
     // the 026 master switch and every other architecture are unchanged.  Pure rule: the platform is an argument.
     {
         auto find = [](const std::vector<std::pair<std::string, std::string>>& t, const char* k) -> const std::string* {
@@ -84,11 +84,11 @@ int main() {
             const auto win = arch_default_env(a, false, true);
             const auto lin26 = arch_default_env(a, true, false);
             const auto win26 = arch_default_env(a, true, true);
-            const std::string* l = find(lin, "STRATA_SH_STREAM");
+            const std::string* l = find(lin, "SLENDER_SH_STREAM");
             CHECK(l != nullptr && *l == "1");                      // Linux gfx1151: unchanged, the fork is on
-            CHECK(find(win, "STRATA_SH_STREAM") == nullptr);       // Windows gfx1151: not in the table, so the HIP default (off) applies
-            CHECK(find(win26, "STRATA_SH_STREAM") != nullptr);     // STRATA_DEFAULTS=026: v0.2.6's table on Windows too
-            CHECK(find(lin26, "STRATA_SH_STREAM") != nullptr);
+            CHECK(find(win, "SLENDER_SH_STREAM") == nullptr);       // Windows gfx1151: not in the table, so the HIP default (off) applies
+            CHECK(find(win26, "SLENDER_SH_STREAM") != nullptr);     // SLENDER_DEFAULTS=026: v0.2.6's table on Windows too
+            CHECK(find(lin26, "SLENDER_SH_STREAM") != nullptr);
             CHECK(win26 == lin26 && win26 == lin);                 // under 026 and on Linux the whole table is the same
             CHECK(win.size() + 1 == lin.size());                   // Windows loses that one entry and nothing else
             for (const auto& kv : win) CHECK(find(lin, kv.first.c_str()) != nullptr && *find(lin, kv.first.c_str()) == kv.second);
@@ -99,99 +99,99 @@ int main() {
             CHECK(arch_default_env(a, true, true) == arch_default_env(a, true, false));
         }
         CHECK(arch_default_env(nullptr, false, true).empty());
-        // the build's own platform answers like the explicit form (the one-argument form reads STRATA_DEFAULTS, unset here)
-        unset("STRATA_DEFAULTS");
+        // the build's own platform answers like the explicit form (the one-argument form reads SLENDER_DEFAULTS, unset here)
+        unset("SLENDER_DEFAULTS");
 #if defined(_WIN32)
         CHECK(arch_default_env("gfx1151") == arch_default_env("gfx1151", false, true));
-        CHECK(find(arch_default_env("gfx1151"), "STRATA_SH_STREAM") == nullptr);
+        CHECK(find(arch_default_env("gfx1151"), "SLENDER_SH_STREAM") == nullptr);
 #else
         CHECK(arch_default_env("gfx1151") == arch_default_env("gfx1151", false, false));
-        CHECK(find(arch_default_env("gfx1151"), "STRATA_SH_STREAM") != nullptr);
+        CHECK(find(arch_default_env("gfx1151"), "SLENDER_SH_STREAM") != nullptr);
 #endif
-        // applying the table: an explicit STRATA_SH_STREAM=1 stays 1, an explicit 0 stays 0, and the Windows table does not set it
-        unset("STRATA_QFUSE");
-        put("STRATA_SH_STREAM", "1");
+        // applying the table: an explicit SLENDER_SH_STREAM=1 stays 1, an explicit 0 stays 0, and the Windows table does not set it
+        unset("SLENDER_QFUSE");
+        put("SLENDER_SH_STREAM", "1");
         apply_arch_defaults("gfx1151");
-        CHECK(std::getenv("STRATA_SH_STREAM") != nullptr && std::string(std::getenv("STRATA_SH_STREAM")) == "1");
-        put("STRATA_SH_STREAM", "0");
+        CHECK(std::getenv("SLENDER_SH_STREAM") != nullptr && std::string(std::getenv("SLENDER_SH_STREAM")) == "1");
+        put("SLENDER_SH_STREAM", "0");
         apply_arch_defaults("gfx1151");
-        CHECK(std::string(std::getenv("STRATA_SH_STREAM")) == "0");
-        unset("STRATA_SH_STREAM");
-        unset("STRATA_QFUSE");
+        CHECK(std::string(std::getenv("SLENDER_SH_STREAM")) == "0");
+        unset("SLENDER_SH_STREAM");
+        unset("SLENDER_QFUSE");
         const auto applied = apply_arch_defaults("gfx1151");
         bool sh_set = false;
-        for (const auto& n : applied) sh_set = sh_set || n == "STRATA_SH_STREAM";
+        for (const auto& n : applied) sh_set = sh_set || n == "SLENDER_SH_STREAM";
 #if defined(_WIN32)
         CHECK(!sh_set);
-        CHECK(std::getenv("STRATA_SH_STREAM") == nullptr || std::string(std::getenv("STRATA_SH_STREAM")).empty());
+        CHECK(std::getenv("SLENDER_SH_STREAM") == nullptr || std::string(std::getenv("SLENDER_SH_STREAM")).empty());
 #else
         CHECK(sh_set);
-        CHECK(std::getenv("STRATA_SH_STREAM") != nullptr && std::string(std::getenv("STRATA_SH_STREAM")) == "1");
+        CHECK(std::getenv("SLENDER_SH_STREAM") != nullptr && std::string(std::getenv("SLENDER_SH_STREAM")) == "1");
 #endif
-        unset("STRATA_SH_STREAM");
-        unset("STRATA_QFUSE");
-        unset("STRATA_TSUM");
+        unset("SLENDER_SH_STREAM");
+        unset("SLENDER_QFUSE");
+        unset("SLENDER_TSUM");
     }
     // AMD-Q: the CPU prefill share is a default of a gfx12 card only (the caller adds single card / experts missing)
-    unset("STRATA_GFX12_DEFAULTS");
+    unset("SLENDER_GFX12_DEFAULTS");
     CHECK(gfx12_prefill_share_default("gfx1201", false) && gfx12_prefill_share_default("gfx1200", false) &&
           gfx12_prefill_share_default("gfx1201:sramecc-:xnack-", false));
-    CHECK(!gfx12_prefill_share_default("gfx1201", true));   // STRATA_DEFAULTS=026
+    CHECK(!gfx12_prefill_share_default("gfx1201", true));   // SLENDER_DEFAULTS=026
     for (const char* a : {"gfx1151", "gfx1150", "gfx1103", "gfx1100", "gfx1030", "gfx906", "gfx90a", ""}) CHECK(!gfx12_prefill_share_default(a, false));
-    put("STRATA_GFX12_DEFAULTS", "0");
+    put("SLENDER_GFX12_DEFAULTS", "0");
     CHECK(!gfx12_prefill_share_default("gfx1201", false));
-    unset("STRATA_GFX12_DEFAULTS");
+    unset("SLENDER_GFX12_DEFAULTS");
     // gfx12: the five prompt switches and seven bit-identical decode switches, no bit-changing one
-    unset("STRATA_GFX12_DEFAULTS");
+    unset("SLENDER_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
         CHECK(t.size() == 12);
         bool attn_lane = false, attn_merge = false, tsum = false, expdec = false;
         for (const auto& kv : t) {
-            if (kv.first == "STRATA_ATTN_LANECELL") attn_lane = kv.second == "1";
-            if (kv.first == "STRATA_ATTN_MERGE_V2") attn_merge = kv.second == "1";
-            if (kv.first == "STRATA_TSUM") tsum = kv.second == "1";
-            if (kv.first == "STRATA_EXPDEC") expdec = kv.second == "1";
+            if (kv.first == "SLENDER_ATTN_LANECELL") attn_lane = kv.second == "1";
+            if (kv.first == "SLENDER_ATTN_MERGE_V2") attn_merge = kv.second == "1";
+            if (kv.first == "SLENDER_TSUM") tsum = kv.second == "1";
+            if (kv.first == "SLENDER_EXPDEC") expdec = kv.second == "1";
         }
         CHECK(attn_lane && attn_merge && tsum && expdec);   // the 0.2.7 R9700 decode measurement, bit-identical
-        for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
+        for (const auto& kv : t) CHECK(kv.first != "SLENDER_HCD_EXACT");
         for (const auto& kv : t) {
-            CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
-                  kv.first != "STRATA_PF_FUSED");
+            CHECK(kv.first != "SLENDER_Q8_PACKED" && kv.first != "SLENDER_SH_STREAM" && kv.first != "SLENDER_PF_GEMM" &&
+                  kv.first != "SLENDER_PF_FUSED");
         }
     }
     CHECK(arch_default_env("gfx12010").empty());
-    put("STRATA_GFX12_DEFAULTS", "0");
+    put("SLENDER_GFX12_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1201").empty());
-    unset("STRATA_GFX12_DEFAULTS");
+    unset("SLENDER_GFX12_DEFAULTS");
     // gfx103x (RDNA2): wave32 speed defaults without Q8_PACKED (8 GB VRAM guard) or HIP_PROMPT_F16
-    unset("STRATA_GFX103_DEFAULTS");
+    unset("SLENDER_GFX103_DEFAULTS");
     for (const char* a : {"gfx1030", "gfx1031", "gfx1032", "gfx1030:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a, false);
         CHECK(t.size() == 16);
         CHECK(arch_default_env(a, true).empty());
         bool has_kq = false, has_gu = false, has_adapt = false;
         for (const auto& kv : t) {
-            if (kv.first == "STRATA_KQ_SPLIT" && kv.second == "1") has_kq = true;
-            if (kv.first == "STRATA_GU_SWIGLU" && kv.second == "1") has_gu = true;
-            if (kv.first == "STRATA_ADAPT_FETCH" && kv.second == "2") has_adapt = true;
-            CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_HIP_PROMPT_F16");
+            if (kv.first == "SLENDER_KQ_SPLIT" && kv.second == "1") has_kq = true;
+            if (kv.first == "SLENDER_GU_SWIGLU" && kv.second == "1") has_gu = true;
+            if (kv.first == "SLENDER_ADAPT_FETCH" && kv.second == "2") has_adapt = true;
+            CHECK(kv.first != "SLENDER_Q8_PACKED" && kv.first != "SLENDER_HIP_PROMPT_F16");
         }
         CHECK(has_kq && has_gu && has_adapt);
     }
     CHECK(arch_default_env("gfx10300").empty());
-    put("STRATA_GFX103_DEFAULTS", "0");
+    put("SLENDER_GFX103_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1030").empty());
-    unset("STRATA_GFX103_DEFAULTS");
+    unset("SLENDER_GFX103_DEFAULTS");
     // a user's setting wins, whatever it is; the rest are set
-    put("STRATA_TSUM", "0");
-    unset("STRATA_QFUSE");
+    put("SLENDER_TSUM", "0");
+    unset("SLENDER_QFUSE");
     const auto set = apply_arch_defaults("gfx1151");
-    CHECK(std::getenv("STRATA_TSUM") != nullptr && std::string(std::getenv("STRATA_TSUM")) == "0");
-    CHECK(std::getenv("STRATA_QFUSE") != nullptr && std::string(std::getenv("STRATA_QFUSE")) == "1");
-    for (const auto& n : set) CHECK(n != "STRATA_TSUM");
+    CHECK(std::getenv("SLENDER_TSUM") != nullptr && std::string(std::getenv("SLENDER_TSUM")) == "0");
+    CHECK(std::getenv("SLENDER_QFUSE") != nullptr && std::string(std::getenv("SLENDER_QFUSE")) == "1");
+    for (const auto& n : set) CHECK(n != "SLENDER_TSUM");
     // the opt-out
-    put("STRATA_GFX1151_DEFAULTS", "0");
+    put("SLENDER_GFX1151_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1151").empty());
     CHECK(apply_arch_defaults("gfx1151").empty());
     // the two approved gfx12 prompt defaults (WMMA attention, Q2_0 fused experts): on for Linux, off for Windows
@@ -222,8 +222,8 @@ int main() {
         {"an integrated gfx1201 would not get it", "gfx1201",              true,  false},
         {"CUDA (no gcn name)",                  "",                        true,  false},
     };
-    unset("STRATA_IGPU_DEFAULTS");
-    unset("STRATA_IGPU_PROMPT_SET");
+    unset("SLENDER_IGPU_DEFAULTS");
+    unset("SLENDER_IGPU_PROMPT_SET");
     // 021-minipc: with nothing set the prompt set is the default of the Radeon 780M only (gfx1103, integrated, not Windows)
     CHECK(kIgpuPromptSetDefaultOn);
     CHECK(igpu_prompt_set_enabled("gfx1103", false));
@@ -243,26 +243,26 @@ int main() {
 #endif
     }
 #if !defined(_WIN32)
-    for (const char* k : {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"}) unset(k);
+    for (const char* k : {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_SELECT_WMMA", "SLENDER_HC_UPMIX"}) unset(k);
     CHECK(apply_arch_defaults("gfx1103", true).size() == 5);       // a 780M gets the set with nothing set
-    for (const char* k : {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"}) unset(k);
+    for (const char* k : {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_SELECT_WMMA", "SLENDER_HC_UPMIX"}) unset(k);
     CHECK(apply_arch_defaults("gfx1150", true).empty());           // 880M / 890M: no hardware, stays as it was
-    for (const char* k : {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"}) unset(k);
+    for (const char* k : {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_SELECT_WMMA", "SLENDER_HC_UPMIX"}) unset(k);
 #endif
     // the off switches
-    put("STRATA_IGPU_PROMPT_SET", "0");
+    put("SLENDER_IGPU_PROMPT_SET", "0");
     CHECK(!igpu_prompt_set_enabled("gfx1103", false));
     CHECK(igpu_default_env("gfx1103", true).empty());
-    unset("STRATA_IGPU_PROMPT_SET");
-    put("STRATA_IGPU_DEFAULTS", "0");
+    unset("SLENDER_IGPU_PROMPT_SET");
+    put("SLENDER_IGPU_DEFAULTS", "0");
     CHECK(!igpu_prompt_set_enabled("gfx1103", false));
-    unset("STRATA_IGPU_DEFAULTS");
-    // opt-in per run for the other arches: STRATA_IGPU_PROMPT_SET=1; the checks below run with it on (every mock arch of the list)
-    put("STRATA_IGPU_PROMPT_SET", "1");
+    unset("SLENDER_IGPU_DEFAULTS");
+    // opt-in per run for the other arches: SLENDER_IGPU_PROMPT_SET=1; the checks below run with it on (every mock arch of the list)
+    put("SLENDER_IGPU_PROMPT_SET", "1");
     CHECK(igpu_prompt_set_enabled("gfx1150", false));
-    put("STRATA_IGPU_DEFAULTS", "0");
+    put("SLENDER_IGPU_DEFAULTS", "0");
     CHECK(!igpu_prompt_set_enabled("gfx1150", false));   // the whole-set off switch wins
-    unset("STRATA_IGPU_DEFAULTS");
+    unset("SLENDER_IGPU_DEFAULTS");
     for (const Mock& m : mocks) {
         const auto t = igpu_default_env(m.gcn, m.integrated);
         CHECK(t.empty() == !m.expect_on);
@@ -272,16 +272,16 @@ int main() {
             halo_win = std::string(m.gcn).rfind("gfx1151", 0) == 0;
 #endif
             CHECK(t.size() == (halo_win ? 7u : 5u));
-            std::vector<const char*> want = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_HC_UPMIX"};
-            want.push_back("STRATA_SELECT_WMMA");
-            if (halo_win) { want.push_back("STRATA_PF_FUSED"); want.push_back("STRATA_PF_F16"); }
+            std::vector<const char*> want = {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_HC_UPMIX"};
+            want.push_back("SLENDER_SELECT_WMMA");
+            if (halo_win) { want.push_back("SLENDER_PF_FUSED"); want.push_back("SLENDER_PF_F16"); }
             for (const char* w : want) {
                 bool found = false;
                 for (const auto& kv : t) found = found || (kv.first == w && kv.second == "1");
                 CHECK(found);
             }
-            for (const auto& kv : t) CHECK(kv.first != "STRATA_HC_Q8" && kv.first != "STRATA_PF_HCDOWN");
-            if (!halo_win) { for (const auto& kv : t) CHECK(kv.first != "STRATA_PF_FUSED"); }
+            for (const auto& kv : t) CHECK(kv.first != "SLENDER_HC_Q8" && kv.first != "SLENDER_PF_HCDOWN");
+            if (!halo_win) { for (const auto& kv : t) CHECK(kv.first != "SLENDER_PF_FUSED"); }
         }
         if (!m.expect_on) std::printf("  (not on) %s\n", m.name);
     }
@@ -291,48 +291,48 @@ int main() {
     // the exact tables are untouched: gfx1103 / gfx1150 stay out of arch_default_env, gfx1151 keeps no bit-changing switch
     CHECK(arch_default_env("gfx1103").empty());
     // the opt-out of the whole set
-    put("STRATA_IGPU_DEFAULTS", "0");
+    put("SLENDER_IGPU_DEFAULTS", "0");
     CHECK(igpu_default_env("gfx1103", true).empty());
-    unset("STRATA_IGPU_DEFAULTS");
-    put("STRATA_IGPU_PROMPT_SET", "0");
+    unset("SLENDER_IGPU_DEFAULTS");
+    put("SLENDER_IGPU_PROMPT_SET", "0");
     CHECK(igpu_default_env("gfx1103", true).empty());
-    put("STRATA_IGPU_PROMPT_SET", "1");
+    put("SLENDER_IGPU_PROMPT_SET", "1");
     // apply: a discrete card sets nothing, an iGPU sets the five, a switch the user set (even to 0) is kept
-    const char* five[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"};
+    const char* five[] = {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_SELECT_WMMA", "SLENDER_HC_UPMIX"};
     for (const char* k : five) unset(k);
     CHECK(apply_arch_defaults("gfx1100", false).empty());
     // gfx12: a discrete RDNA4 card gets its own twelve switches (five prompt, seven decode); a second call has nothing to do
-    const char* g12[] = {"STRATA_GDN_HEAD", "STRATA_GDN_PP",  "STRATA_GDN_CONVL2",    "STRATA_GDN_NOY", "STRATA_CVEC_FUSE",
-                         "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2", "STRATA_TSUM", "STRATA_EXPDEC"};
+    const char* g12[] = {"SLENDER_GDN_HEAD", "SLENDER_GDN_PP",  "SLENDER_GDN_CONVL2",    "SLENDER_GDN_NOY", "SLENDER_CVEC_FUSE",
+                         "SLENDER_ATTN_LANECELL", "SLENDER_ATTN_MERGE_V2", "SLENDER_TSUM", "SLENDER_EXPDEC"};
     for (const char* k : g12) unset(k);
-    unset("STRATA_SMALL_UNR"); unset("STRATA_GR_Q32_G"); unset("STRATA_GR_Q8_PFS");
+    unset("SLENDER_SMALL_UNR"); unset("SLENDER_GR_Q32_G"); unset("SLENDER_GR_Q8_PFS");
     const auto g12set = apply_arch_defaults("gfx1201", false);
     CHECK(g12set.size() == 12);
     for (const char* k : g12) {
         CHECK(std::getenv(k) != nullptr);
-        CHECK(std::string(std::getenv(k)) == (std::strcmp(k, "STRATA_GDN_PP") == 0 ? "2" : "1"));
+        CHECK(std::string(std::getenv(k)) == (std::strcmp(k, "SLENDER_GDN_PP") == 0 ? "2" : "1"));
     }
-    CHECK(std::string(std::getenv("STRATA_SMALL_UNR")) == "3" && std::string(std::getenv("STRATA_GR_Q32_G")) == "2" &&
-          std::string(std::getenv("STRATA_GR_Q8_PFS")) == "1");
+    CHECK(std::string(std::getenv("SLENDER_SMALL_UNR")) == "3" && std::string(std::getenv("SLENDER_GR_Q32_G")) == "2" &&
+          std::string(std::getenv("SLENDER_GR_Q8_PFS")) == "1");
     CHECK(apply_arch_defaults("gfx1201", false).empty());
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS"); unset("STRATA_HEAD_MIX_MULTI");   // gfx12_extra.hpp's defaults (own test: gfx12_extra_test)
+    unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS"); unset("SLENDER_HEAD_MIX_MULTI");   // gfx12_extra.hpp's defaults (own test: gfx12_extra_test)
     CHECK(apply_arch_defaults("gfx1103", false).empty());   // integrated == false: a mixed box (iGPU + dGPU) keeps the old defaults
     for (const char* k : five) CHECK(std::getenv(k) == nullptr);
-    put("STRATA_HC_UPMIX", "0");
+    put("SLENDER_HC_UPMIX", "0");
     const auto on = apply_arch_defaults("gfx1103", true);
     CHECK(on.size() == 4);
-    for (const char* k : {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA"})
+    for (const char* k : {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_SELECT_WMMA"})
         CHECK(std::getenv(k) != nullptr && std::string(std::getenv(k)) == "1");
-    CHECK(std::getenv("STRATA_HC_UPMIX") != nullptr && std::string(std::getenv("STRATA_HC_UPMIX")) == "0");
+    CHECK(std::getenv("SLENDER_HC_UPMIX") != nullptr && std::string(std::getenv("SLENDER_HC_UPMIX")) == "0");
     for (const char* k : five) unset(k);
-    unset("STRATA_IGPU_PROMPT_SET");
+    unset("SLENDER_IGPU_PROMPT_SET");
 #if defined(_WIN32)
     // 0.2.8: Strix Halo (gfx1151) on Windows gets the matrix-core prompt set with nothing asked.  Measured on the strix
     // box (Qwen3.8-Flash-Next IQ3_S, engine 0.1.52, 4K / 8K ids prompts): 4K 690 -> 1,090, 8K 785 -> 1,183 (x1.58 /
     // x1.51), KL 0.0088 mean against the HC_Q8 bar of 0.0228.  The set is HIP_WMMA + PF_GEMM + PA_FAST + HC_UPMIX +
     // PF_FUSED (0.2.9 adds SELECT_WMMA and PF_F16 to the Windows gfx1151 set), and the 780M / 890M keep exactly what was measured on them.
-    unset("STRATA_IGPU_DEFAULTS");
-    unset("STRATA_GFX1151_DEFAULTS");   // the 19-switch gfx1151 table is live in this block (the checks above turned it off)
+    unset("SLENDER_IGPU_DEFAULTS");
+    unset("SLENDER_GFX1151_DEFAULTS");   // the 19-switch gfx1151 table is live in this block (the checks above turned it off)
     CHECK(igpu_prompt_set_enabled("gfx1151", true));
     CHECK(igpu_prompt_set_enabled("gfx1151:sramecc-:xnack-", true));
     CHECK(!igpu_prompt_set_enabled("gfx1151", false));      // Linux gfx1151: still opt-in
@@ -345,15 +345,15 @@ int main() {
             for (const auto& kv : t) if (kv.first == k) return kv.second == "1";
             return false;
         };
-        CHECK(has("STRATA_HIP_WMMA") && has("STRATA_PF_GEMM") && has("STRATA_PA_FAST") && has("STRATA_HC_UPMIX") &&
-              has("STRATA_PF_FUSED") && has("STRATA_SELECT_WMMA") && has("STRATA_PF_F16"));
+        CHECK(has("SLENDER_HIP_WMMA") && has("SLENDER_PF_GEMM") && has("SLENDER_PA_FAST") && has("SLENDER_HC_UPMIX") &&
+              has("SLENDER_PF_FUSED") && has("SLENDER_SELECT_WMMA") && has("SLENDER_PF_F16"));
         CHECK(igpu_default_env("gfx1151", false).empty());   // a gfx1151 reported as a discrete card
         CHECK(igpu_default_env("gfx1150", true).empty());    // 890M: unchanged
         CHECK(igpu_default_env("gfx1103", true).empty());    // 780M on Windows: unchanged
     }
     {
-        const char* halo[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_HC_UPMIX", "STRATA_PF_FUSED",
-                              "STRATA_SELECT_WMMA", "STRATA_PF_F16"};
+        const char* halo[] = {"SLENDER_HIP_WMMA", "SLENDER_PF_GEMM", "SLENDER_PA_FAST", "SLENDER_HC_UPMIX", "SLENDER_PF_FUSED",
+                              "SLENDER_SELECT_WMMA", "SLENDER_PF_F16"};
         for (const char* k : halo) unset(k);
         const auto set = apply_arch_defaults("gfx1151", true);
         for (const char* k : halo) {
@@ -364,27 +364,27 @@ int main() {
         }
         // a switch the user set (even to 0) is kept, and the whole set turns off with either switch
         for (const char* k : halo) unset(k);
-        put("STRATA_HC_UPMIX", "0");
+        put("SLENDER_HC_UPMIX", "0");
         const auto set2 = apply_arch_defaults("gfx1151", true);
-        CHECK(std::getenv("STRATA_HC_UPMIX") != nullptr && std::string(std::getenv("STRATA_HC_UPMIX")) == "0");
-        for (const auto& n : set2) CHECK(n != "STRATA_HC_UPMIX");
-        CHECK(std::getenv("STRATA_PF_FUSED") != nullptr);
-        unset("STRATA_HC_UPMIX");
+        CHECK(std::getenv("SLENDER_HC_UPMIX") != nullptr && std::string(std::getenv("SLENDER_HC_UPMIX")) == "0");
+        for (const auto& n : set2) CHECK(n != "SLENDER_HC_UPMIX");
+        CHECK(std::getenv("SLENDER_PF_FUSED") != nullptr);
+        unset("SLENDER_HC_UPMIX");
         for (const char* k : halo) unset(k);
-        put("STRATA_IGPU_PROMPT_SET", "0");
+        put("SLENDER_IGPU_PROMPT_SET", "0");
         CHECK(igpu_default_env("gfx1151", true).empty());
-        unset("STRATA_IGPU_PROMPT_SET");
-        put("STRATA_IGPU_DEFAULTS", "0");
+        unset("SLENDER_IGPU_PROMPT_SET");
+        put("SLENDER_IGPU_DEFAULTS", "0");
         CHECK(igpu_default_env("gfx1151", true).empty());
-        unset("STRATA_IGPU_DEFAULTS");
-        put("STRATA_GFX1151_DEFAULTS", "0");   // back to the state this block found (the 026 checks below rely on it)
+        unset("SLENDER_IGPU_DEFAULTS");
+        put("SLENDER_GFX1151_DEFAULTS", "0");   // back to the state this block found (the 026 checks below rely on it)
     }
 #endif
     // 021-minipc: UMA mode is NOT a default (slower, resets not fixed): off with nothing asked; the logic below runs with on=true
     CHECK(!kIgpuUmaArenaDefaultOn);
     CHECK(!igpu_uma_arena_default("gfx1103", true, false));
     // 021-minipc: UMA mode (the expert arena stays unregistered) is chosen for the Radeon 780M only: gfx1103 + integrated + not Windows
-    unset("STRATA_UMA_REGISTER");
+    unset("SLENDER_UMA_REGISTER");
     CHECK(igpu_uma_arena_default("gfx1103", true, false, true));
     CHECK(igpu_uma_arena_default("gfx1103:sramecc-:xnack-", true, false, true));
     CHECK(!igpu_uma_arena_default("gfx1103", true, true, true));      // Windows: not measured
@@ -399,25 +399,25 @@ int main() {
     for (const char* g : {"gfx1150", "gfx1152", "gfx1103", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "", "gfx90a"})
         CHECK(!igpu_uma_arena_default(g, true, true));
     CHECK(!igpu_uma_arena_default(nullptr, true, true));
-    put("STRATA_UMA_REGISTER", "1");
+    put("SLENDER_UMA_REGISTER", "1");
     CHECK(!igpu_uma_arena_default("gfx1151", true, true));
-    unset("STRATA_UMA_REGISTER");
+    unset("SLENDER_UMA_REGISTER");
     CHECK(!igpu_uma_arena_default(nullptr, true, false, true));
-    put("STRATA_UMA_REGISTER", "1");
+    put("SLENDER_UMA_REGISTER", "1");
     CHECK(!igpu_uma_arena_default("gfx1103", true, false, true));     // the user registers the arena as before
-    unset("STRATA_UMA_REGISTER");
+    unset("SLENDER_UMA_REGISTER");
     // both platforms: no Windows guard on the iGPU set (the owner wants it there too; untested on Windows is only said in the log)
-    // ---- STRATA_DEFAULTS=026 (defaults_026.hpp): every 0.2.7 Qwen default gives v0.2.6's answer; an explicit variable is decided by the caller first
+    // ---- SLENDER_DEFAULTS=026 (defaults_026.hpp): every 0.2.7 Qwen default gives v0.2.6's answer; an explicit variable is decided by the caller first
     {
         const double GiB = 1073741824.0;
-        using namespace strata;
+        using namespace slender;
         CHECK(is_026_token("026") && is_026_token("0.2.6") && is_026_token("v0.2.6"));
         CHECK(!is_026_token(nullptr) && !is_026_token("") && !is_026_token("0") && !is_026_token("027"));
         // residency-biased routing: 0 with the master switch on or off (0.2.8: off by default on every card, 026 or not)
         CHECK(route_prior_default(false, false, 12.0 * GiB, false) == 0.0f);
         CHECK(route_prior_default(false, false, 12.0 * GiB, true) == 0.0f);
         CHECK(route_prior_default(false, false, 8.0 * GiB, true) == 0.0f);
-        // an explicit STRATA_ROUTE_PRIOR=1.5 wins over 026 as well
+        // an explicit SLENDER_ROUTE_PRIOR=1.5 wins over 026 as well
         CHECK(route_prior_resolve("1.5", false, false, 12.0 * GiB, true) == 1.5f);
         // the wide HC up read: on for a 12.0 card on CUDA, off under 026, off in HIP, off on sm_86 / sm_121
         CHECK(gr_up_wide_default(false, 12, 0));
@@ -431,15 +431,15 @@ int main() {
               !mmvq_il_89_default(false, 120) && !mmvq_il_89_default(false, 75) && !mmvq_il_89_default(false, 70) &&
               !mmvq_il_89_default(false, 60) && !mmvq_il_89_default(false, 0));
         CHECK(!mmvq_il_89_default(true, 89));
-        CHECK(!mmvq_il_89_default(false, 89, true));                       // STRATA_DEFAULTS=026
+        CHECK(!mmvq_il_89_default(false, 89, true));                       // SLENDER_DEFAULTS=026
         CHECK(mmvq_il_89_resolve(nullptr, false, 89, false));              // unset: the rule
         CHECK(!mmvq_il_89_resolve(nullptr, false, 89, true));              // unset + 026: off
         CHECK(!mmvq_il_89_resolve(nullptr, false, 86, false));             // another card: off
-        CHECK(!mmvq_il_89_resolve("0", false, 89, false));                 // STRATA_MMVQ_IL_89=0 turns it off
+        CHECK(!mmvq_il_89_resolve("0", false, 89, false));                 // SLENDER_MMVQ_IL_89=0 turns it off
         CHECK(mmvq_il_89_resolve("1", false, 89, true));                   // an explicit =1 wins over the master switch
         CHECK(mmvq_il_89_resolve("1", false, 86, false));                  // (the tables are only looked up for cc 89 anyway)
         CHECK(mmvq_il_89_resolve("", false, 89, false) && !mmvq_il_89_resolve("", false, 89, true));   // empty text: the rule
-        // #3779: the two sm_80-only defaults (wide dequant, MMVQ-IL sm_80 tables): on unless STRATA_DEFAULTS=026; "1" and "0" win
+        // #3779: the two sm_80-only defaults (wide dequant, MMVQ-IL sm_80 tables): on unless SLENDER_DEFAULTS=026; "1" and "0" win
         CHECK(sm80_default_on(nullptr, false) && !sm80_default_on(nullptr, true));
         CHECK(!sm80_default_on("0", false) && sm80_default_on("1", true));
         CHECK(sm80_default_on("", false) && !sm80_default_on("", true));
@@ -451,23 +451,23 @@ int main() {
         CHECK(!prompt_attn_imma_default(false, 120, true));
         // the gfx12 decode switches: the arch table is v0.2.6's five prompt switches under 026, twelve otherwise; gfx1151 and the others do not move
         {
-            const auto t26 = strata::core::arch_default_env("gfx1201", true);
-            const auto t27 = strata::core::arch_default_env("gfx1201", false);
+            const auto t26 = slender::core::arch_default_env("gfx1201", true);
+            const auto t27 = slender::core::arch_default_env("gfx1201", false);
             auto has = [](const std::vector<std::pair<std::string, std::string>>& t, const char* k) {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
             CHECK(t26.size() == 5 && t27.size() == 12);
-            CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
-            CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC"));
-            CHECK(has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC"));
-            CHECK(has(t27, "STRATA_SMALL_UNR") && has(t27, "STRATA_GR_Q32_G") && has(t27, "STRATA_GR_Q8_PFS"));   // AMD-Q: bitwise load-ordering switches
-            CHECK(!has(t26, "STRATA_SMALL_UNR") && !has(t26, "STRATA_GR_Q32_G") && !has(t26, "STRATA_GR_Q8_PFS"));
-            CHECK(strata::core::arch_default_env("gfx1200", true).size() == 5);
-            CHECK(strata::core::arch_default_env("gfx1151", true) == strata::core::arch_default_env("gfx1151", false));
-            CHECK(strata::core::arch_default_env("gfx1100", true).empty() && strata::core::arch_default_env("gfx1100", false).empty());
+            CHECK(has(t26, "SLENDER_GDN_HEAD") && has(t26, "SLENDER_CVEC_FUSE"));
+            CHECK(!has(t26, "SLENDER_ATTN_LANECELL") && !has(t26, "SLENDER_ATTN_MERGE_V2") && !has(t26, "SLENDER_TSUM") && !has(t26, "SLENDER_EXPDEC"));
+            CHECK(has(t27, "SLENDER_ATTN_LANECELL") && has(t27, "SLENDER_ATTN_MERGE_V2") && has(t27, "SLENDER_TSUM") && has(t27, "SLENDER_EXPDEC"));
+            CHECK(has(t27, "SLENDER_SMALL_UNR") && has(t27, "SLENDER_GR_Q32_G") && has(t27, "SLENDER_GR_Q8_PFS"));   // AMD-Q: bitwise load-ordering switches
+            CHECK(!has(t26, "SLENDER_SMALL_UNR") && !has(t26, "SLENDER_GR_Q32_G") && !has(t26, "SLENDER_GR_Q8_PFS"));
+            CHECK(slender::core::arch_default_env("gfx1200", true).size() == 5);
+            CHECK(slender::core::arch_default_env("gfx1151", true) == slender::core::arch_default_env("gfx1151", false));
+            CHECK(slender::core::arch_default_env("gfx1100", true).empty() && slender::core::arch_default_env("gfx1100", false).empty());
         }
-        // the decode miss split start value: 0.15 on gfx12 native packs, 0.55 under 026 or STRATA_PCIE_FRAC_DEFAULT=old; the others do not move
+        // the decode miss split start value: 0.15 on gfx12 native packs, 0.55 under 026 or SLENDER_PCIE_FRAC_DEFAULT=old; the others do not move
         CHECK(pcie_start_frac(false, true, true, false, false) == 0.15);
         CHECK(pcie_start_frac(false, true, true, false, true) == 0.55);
         CHECK(pcie_start_frac(false, true, true, true, false) == 0.55);
@@ -481,8 +481,8 @@ int main() {
     // ---- 0.2.7 CUDA defaults (sm120_series.hpp): which cards get which, and which never do
     {
         const double GiB = 1073741824.0;
-        using namespace strata;
-        // residency-biased routing (owner decision of 2026-10-29, #4402): OFF by default on every card, the 0.2.6 / STRATA_ROUTE_PRIOR=0 answer.
+        using namespace slender;
+        // residency-biased routing (owner decision of 2026-10-29, #4402): OFF by default on every card, the 0.2.6 / SLENDER_ROUTE_PRIOR=0 answer.
         // 0.2.7 gave 1.5 to a discrete CUDA card of 13 GiB or less; the same cards are listed so the table says where the default went.
         const double cards[] = {0.0, 4.0 * GiB, 8.0 * GiB, 11.9 * GiB, 12.0 * GiB, 13.0 * GiB, 13.5 * GiB, 15.7 * GiB, 24.0 * GiB, 31.4 * GiB, 48.0 * GiB, 72.0 * GiB};
         for (const double bytes : cards)
@@ -490,16 +490,16 @@ int main() {
                 for (const bool integrated : {false, true})
                     for (const bool v026 : {false, true}) {
                         CHECK(route_prior_default(hip, integrated, bytes, v026) == 0.0f);
-                        CHECK(route_prior_resolve(nullptr, hip, integrated, bytes, v026) == 0.0f);   // nothing set: off, = STRATA_ROUTE_PRIOR=0
+                        CHECK(route_prior_resolve(nullptr, hip, integrated, bytes, v026) == 0.0f);   // nothing set: off, = SLENDER_ROUTE_PRIOR=0
                         CHECK(route_prior_resolve(nullptr, hip, integrated, bytes, v026) == route_prior_resolve("0", hip, integrated, bytes, v026));
                     }
         CHECK(route_prior_default(false, false, 11.9 * GiB) == 0.0f);       // RTX 3060 / 5070 12 GB: was 1.5 in 0.2.7
         CHECK(route_prior_default(false, false, 13.0 * GiB) == 0.0f);       // the old boundary
         // the explicit opt-in still works: any set value wins on every card (the Expert-settings row writes 1.5)
-        CHECK(strata::kRoutePriorSmallCard == 1.5f);                          // the one place the opt-in value lives
+        CHECK(slender::kRoutePriorSmallCard == 1.5f);                          // the one place the opt-in value lives
         CHECK(route_prior_resolve("1.5", false, false, 12.0 * GiB) == 1.5f);
-        CHECK(route_prior_resolve("1.5", false, false, 12.0 * GiB) == strata::kRoutePriorSmallCard);
-        CHECK(route_prior_resolve("1.5", false, false, 8.0 * GiB, true) == 1.5f);   // also under STRATA_DEFAULTS=026
+        CHECK(route_prior_resolve("1.5", false, false, 12.0 * GiB) == slender::kRoutePriorSmallCard);
+        CHECK(route_prior_resolve("1.5", false, false, 8.0 * GiB, true) == 1.5f);   // also under SLENDER_DEFAULTS=026
         CHECK(route_prior_resolve("1.5", false, false, 72.0 * GiB) == 1.5f);        // and on a card the 0.2.7 default never touched
         CHECK(route_prior_resolve("1.5", true, false, 12.0 * GiB) == 1.5f);         // the variable is the user's own on any build
         CHECK(route_prior_resolve("2.0", false, false, 12.0 * GiB) == 2.0f);
@@ -521,19 +521,19 @@ int main() {
         CHECK(!gr_v3_default(false, 6, 0, false, 16.0 * GiB));              // P100
     }
     {
-        using namespace strata;
+        using namespace slender;
         // the prompt attention on int8 tensor cores: every CUDA card from sm_80 on, not Turing / Volta / Pascal, not HIP
         CHECK(prompt_attn_imma_default(false, 120));                        // RTX PRO 5000 / RTX 50: measured +1.6-1.8%
         CHECK(prompt_attn_imma_default(false, 86));                         // 2x RTX A4000 / RTX 3060: measured +1.1-1.3%
         CHECK(prompt_attn_imma_default(false, 80));
         CHECK(prompt_attn_imma_default(false, 89));
-        CHECK(!prompt_attn_imma_default(false, 75));                        // Turing (also a forced STRATA_QSA_WARP=1 card)
+        CHECK(!prompt_attn_imma_default(false, 75));                        // Turing (also a forced SLENDER_QSA_WARP=1 card)
         CHECK(!prompt_attn_imma_default(false, 70));                        // Volta
         CHECK(!prompt_attn_imma_default(false, 60));                        // Pascal (P100)
         CHECK(!prompt_attn_imma_default(true, 120));                        // HIP
     }
     {
-        using namespace strata;
+        using namespace slender;
         // the small-card prompt path: one CUDA card, a native pack, a default prompt chunk below 8,192 tokens
         auto sc = [](long long chunk, bool hip = false, int stages = 1, bool native = true, bool v026 = false, bool fe = false, bool le = false) {
             return small_card_prompt_path(chunk, hip, stages, native, v026, fe, le);
@@ -551,14 +551,14 @@ int main() {
         CHECK(!sc(2048, false, 4).any());
         CHECK(sc(2048, false, 0).any());                                    // (stages 0 = not counted: one card)
         CHECK(!sc(2048, false, 1, false).any());                            // a non-native (Q2_0) pack: not measured
-        CHECK(!sc(2048, false, 1, true, true).any());                       // STRATA_DEFAULTS=026
-        CHECK(!sc(2048, false, 1, true, false, true).any());                // STRATA_PF_FUSED named by the user (either value): the user's path
-        CHECK(sc(2048, false, 1, true, false, false, true).fused_off);      // STRATA_PREFILL_LAYER_MAJOR named: the walk is theirs ...
+        CHECK(!sc(2048, false, 1, true, true).any());                       // SLENDER_DEFAULTS=026
+        CHECK(!sc(2048, false, 1, true, false, true).any());                // SLENDER_PF_FUSED named by the user (either value): the user's path
+        CHECK(sc(2048, false, 1, true, false, false, true).fused_off);      // SLENDER_PREFILL_LAYER_MAJOR named: the walk is theirs ...
         CHECK(!sc(2048, false, 1, true, false, false, true).layer_major);   // ... the expert path still follows the rule
         CHECK(!sc(2048, false, 1, true, false, true, true).any());          // both named: nothing changes
     }
     {
-        using namespace strata;
+        using namespace slender;
         // the layer-major prompt walk (#3976): off by default on every build (owner's yes 2026-11-02: a layer split reads 32K 37-55% sooner chunk-major on
         // 2x A6000, 8K level); it was on for a CUDA layer split
         CHECK(!prefill_layer_major_default(false, 2));                      // 2x RTX A4000 / A6000 (was on)
@@ -566,12 +566,12 @@ int main() {
         CHECK(!prefill_layer_major_default(false, 1));                      // one GPU: opt-in only
         CHECK(!prefill_layer_major_default(false, 0));
         CHECK(!prefill_layer_major_default(true, 2));                       // HIP builds
-        CHECK(!prefill_layer_major_default(false, 2, true));                // STRATA_DEFAULTS=026
+        CHECK(!prefill_layer_major_default(false, 2, true));                // SLENDER_DEFAULTS=026
         CHECK(!prefill_layer_major_default(true, 1, true));
         // the variable wins in both directions, whatever the rule says
         CHECK(!prefill_layer_major_resolve("0", false, 2));                 // the off switch
         CHECK(prefill_layer_major_resolve("1", false, 1));                  // the opt-in of the first ports: one GPU too
-        CHECK(prefill_layer_major_resolve("1", false, 2, true));            // explicit beats STRATA_DEFAULTS=026
+        CHECK(prefill_layer_major_resolve("1", false, 2, true));            // explicit beats SLENDER_DEFAULTS=026
         CHECK(!prefill_layer_major_resolve("0", false, 2, false));
         CHECK(!prefill_layer_major_resolve("0", true, 2));
         CHECK(prefill_layer_major_resolve("2", false, 1));                  // any non-zero number is on
@@ -580,15 +580,15 @@ int main() {
         CHECK(!prefill_layer_major_resolve(nullptr, false, 2));             // unset on a layer split: chunk-major
         CHECK(!prefill_layer_major_resolve("", false, 2));                  // (empty text is unset)
         CHECK(prefill_layer_major_resolve("1", false, 2));                  // by hand it still turns it on on a split
-        CHECK(prefill_layer_major_resolve("1", false, 4, true));            // and beats STRATA_DEFAULTS=026
+        CHECK(prefill_layer_major_resolve("1", false, 4, true));            // and beats SLENDER_DEFAULTS=026
         CHECK(!prefill_layer_major_resolve("0", false, 3));
         CHECK(!prefill_layer_major_resolve(nullptr, false, 1));
         CHECK(!prefill_layer_major_resolve(nullptr, false, 2, true));
         CHECK(!prefill_layer_major_resolve(nullptr, true, 2));
     }
-    {   // STRATA_PLE_BATCH: on everywhere but an engine built with CUDA 12.8 on a compute capability 12.0 card (issues #220, #224)
-        using strata::ple_batch_default;
-        using strata::ple_batch_resolve;
+    {   // SLENDER_PLE_BATCH: on everywhere but an engine built with CUDA 12.8 on a compute capability 12.0 card (issues #220, #224)
+        using slender::ple_batch_default;
+        using slender::ple_batch_resolve;
         const int rt128 = 12080, rt129 = 12090, rt130 = 13000, rt132 = 13020, rt127 = 12070;
         // the one case that is off: CUDA 12.8 build, cc 12.0
         CHECK(!ple_batch_default(rt128, false, 12, 0));
@@ -619,7 +619,7 @@ int main() {
         CHECK(ple_batch_resolve(nullptr, rt128, false, 8, 6));
     }
     {   // the spill gate: only a discrete GPU may have its start moved off VRAM (draft layer dropped, head on the host, loan of 16, KV window below 20480)
-        using strata::spill_allowed;
+        using slender::spill_allowed;
         CHECK(spill_allowed(false, false));     // CUDA / HIP discrete
         CHECK(!spill_allowed(true, false));     // Metal: one pool, "free VRAM" is the OS's available RAM
         CHECK(!spill_allowed(false, true));     // an integrated GPU (Strix Halo gfx1151, APUs): the same

@@ -18,10 +18,10 @@
 #include <unistd.h>
 #endif
 
-#include "strata/platform/memory.hpp"
+#include "slender/platform/memory.hpp"
 #include "g4_tier.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 namespace {
 constexpr size_t kAlign = 256;
@@ -91,7 +91,7 @@ size_t g4_effective_vram_free(size_t* out_tot, bool* out_dxgi_clamped) {
     if (out_dxgi_clamped) *out_dxgi_clamped = false;
 #if defined(_WIN32)
     static const bool wddm_budget_on = [] {
-        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        const char* v = std::getenv("SLENDER_WDDM_BUDGET");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (wddm_budget_on) {
@@ -100,14 +100,14 @@ size_t g4_effective_vram_free(size_t* out_tot, bool* out_dxgi_clamped) {
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             uint64_t budget = 0, usage = 0;
             std::string why;
-            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why)) {
+            if (slender::platform::gpu_local_memory_budget(prop.luid, budget, usage, why)) {
                 const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
                 static bool said_dxgi = false;
                 if (!said_dxgi) {
                     said_dxgi = true;
                     std::fprintf(stderr,
                                  "slenderengine: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used (%lld MiB headroom; "
-                                 "STRATA_WDDM_BUDGET=0 opts out)\n",
+                                 "SLENDER_WDDM_BUDGET=0 opts out)\n",
                                  (long long) (budget >> 20), (long long) (usage >> 20),
                                  (long long) (dxgi_headroom >> 20));
                 }
@@ -369,7 +369,7 @@ bool G4Tier::borrow_slru_arena(void*& ptr, size_t& bytes, void* compute_stream, 
     ptr = nullptr;
     bytes = 0;
     static const bool lend_on = [] {
-        const char* v = std::getenv("STRATA_G4_SLRU_LEND");
+        const char* v = std::getenv("SLENDER_G4_SLRU_LEND");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (!lend_on || !on_ || slru_borrowed_ || slru_arena_ == nullptr || slru_bytes_ == 0) return false;
@@ -718,4 +718,4 @@ std::string G4Tier::line() const {
     return b;
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

@@ -23,7 +23,7 @@
 #include "owned.hpp"
 #include "pf_ring_plan.hpp"
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 #endif
 
 #ifndef FNX_ZERO_DEV
@@ -266,13 +266,13 @@ template <typename T> T* ppalloc(size_t n) {
 }
 #elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
 template <typename T> T* ppalloc(size_t n) {
-    void* p = strata::kernels::strata_cuda_peer_alloc(n * sizeof(T));
+    void* p = slender::kernels::slender_cuda_peer_alloc(n * sizeof(T));
     if (!p) throw std::runtime_error("prefill: CUDA peer device allocation of " + std::to_string(n * sizeof(T) >> 10) + " KiB failed");
     pf_card_bytes += n * sizeof(T);
     const int d = current_card();
     own([d, p] {
         cudaSetDevice(d);
-        strata::kernels::strata_cuda_peer_free(p);
+        slender::kernels::slender_cuda_peer_free(p);
     });
     return (T*) p;
 }

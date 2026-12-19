@@ -1,11 +1,11 @@
-// src/prefill/moe_nvfp4_tc_test.cpp - Parity & throughput test for strata::prefill::nvfp4_tc.
+// src/prefill/moe_nvfp4_tc_test.cpp - Parity & throughput test for slender::prefill::nvfp4_tc.
 //
 // Verifies Qwen4-35B-A3B (N=2048, FF=512) and Qwen3.8-Flash-Next (N=2560, FF=640) NVFP4 grouped MoE prefill
 // against both an exact CPU FP32 reference (rel RMS < 2e-2) and an FP16-quantized CPU reference (rel RMS <= 5e-4
 // on the sm_80+/sm_86/sm_89 FP16-inner-acc path), testing pre-grouped weighted scatter-add, pre-grouped per-row,
 // un-grouped device-planned, and prefill.cpp's batched `run_batch_dm` paths, plus printing achieved TFLOPS / ms.
 
-#include "strata/prefill/moe_nvfp4_tc.hpp"
+#include "slender/prefill/moe_nvfp4_tc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -165,7 +165,7 @@ double rel_rms(const std::vector<float>& got, const std::vector<float>& ref) {
 }
 
 bool test_geometry(int n_embd, int n_ff, int n_experts, int n_tokens, int top_k, bool check_f16_tight) {
-    namespace tc = strata::prefill::nvfp4_tc;
+    namespace tc = slender::prefill::nvfp4_tc;
     if (!tc::supported(n_embd, n_ff, 40, 40)) {
         std::fprintf(stderr, "FAIL: supported(%d, %d, 40, 40) returned false\n", n_embd, n_ff);
         return false;
@@ -442,7 +442,7 @@ bool test_geometry(int n_embd, int n_ff, int n_experts, int n_tokens, int top_k,
 }
 
 void bench_geometry(int n_embd, int n_ff, int n_experts, int n_tokens, int top_k) {
-    namespace tc = strata::prefill::nvfp4_tc;
+    namespace tc = slender::prefill::nvfp4_tc;
     const uint64_t gu_row = (uint64_t) (n_embd / 64) * 36u;
     const uint64_t d_row = (uint64_t) (n_ff / 64) * 36u;
     const uint64_t up_off = (uint64_t) n_ff * gu_row;
@@ -527,9 +527,9 @@ void bench_geometry(int n_embd, int n_ff, int n_experts, int n_tokens, int top_k
 }  // namespace
 
 int main() {
-    namespace tc = strata::prefill::nvfp4_tc;
+    namespace tc = slender::prefill::nvfp4_tc;
     if (!tc::available()) {
-        std::printf("moe_nvfp4_tc_test: CUDA sm_80+ unavailable or disabled (STRATA_PF_NVFP4_TC=0); skipping.\n");
+        std::printf("moe_nvfp4_tc_test: CUDA sm_80+ unavailable or disabled (SLENDER_PF_NVFP4_TC=0); skipping.\n");
         return 77;
     }
 

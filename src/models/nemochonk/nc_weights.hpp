@@ -7,9 +7,9 @@
 #include <string>
 
 #include "nc_config.hpp"
-#include "strata/artifact/safetensors_reader.hpp"
+#include "slender/artifact/safetensors_reader.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 enum class WeightScope : uint8_t { Skip, Global, Block };
 
@@ -79,4 +79,4 @@ private:
     std::map<std::string, std::unique_ptr<SafetensorsFile>> shards_;
 };
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

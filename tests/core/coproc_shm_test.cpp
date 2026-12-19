@@ -1,7 +1,7 @@
 // tests/core/coproc_shm_test.cpp - Standalone unit test for the lock-free POSIX SHM
 // cold-expert co-processor doorbell protocol (CoprocShm + CoprocClient).
-#include "strata/core/coproc_client.hpp"
-#include "strata/core/coproc_shm.hpp"
+#include "slender/core/coproc_client.hpp"
+#include "slender/core/coproc_shm.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -20,18 +20,18 @@
 #endif
 
 // Stub minimal ExpertCache methods needed by CoprocClient::open without linking CUDA/HIP.
-namespace strata::core {
+namespace slender::core {
 void VmmRange::release() {}
 ExpertCache::~ExpertCache() = default;
 int32_t ExpertCache::slot_of(int64_t, int64_t) const { return kNotResident; }
-}  // namespace strata::core
+}  // namespace slender::core
 
 int main() {
 #if defined(_WIN32)
     std::printf("coproc_shm_test: skipped on Windows\n");
     return 0;
 #else
-    using namespace strata::core;
+    using namespace slender::core;
 
     const std::string shm_name = "slender_coproc_unit_" + std::to_string((long long) ::getpid());
     const std::string norm = coproc_normalize_shm_name(shm_name);

@@ -4,7 +4,7 @@
 //
 // Packs the 28 main MoE blocks (512 routed experts each, w1/w1_scale/w2/w2_scale in MXFP4 codes/scales) from the
 // safetensors index/shards into the exact 47,915,728,896-byte (44.625 GiB, 4K-aligned) bank the engine reads through
-// `STRATA_NC_BANK`. The shards are mmapped by `NemochonkCheckpoint`; each tensor is written straight from its mapped
+// `SLENDER_NC_BANK`. The shards are mmapped by `NemochonkCheckpoint`; each tensor is written straight from its mapped
 // bytes, so host RAM stays low (no full-shard or full-bank buffer is allocated). If the output file already exists with
 // the exact expected size, packing is skipped unless `--force` is given.
 #include <chrono>
@@ -20,13 +20,13 @@
 #include "models/nemochonk/nc_expert_bank.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 
-using strata::nemochonk::BlockDesc;
-using strata::nemochonk::NemochonkCheckpoint;
-using strata::nemochonk::NemochonkConfig;
-using strata::nemochonk::kExpertsPerBlock;
-using strata::nemochonk::kMoEBlockBytes;
-using strata::nemochonk::kNumMoEBlocks;
-using strata::nemochonk::kPackedBankBytes;
+using slender::nemochonk::BlockDesc;
+using slender::nemochonk::NemochonkCheckpoint;
+using slender::nemochonk::NemochonkConfig;
+using slender::nemochonk::kExpertsPerBlock;
+using slender::nemochonk::kMoEBlockBytes;
+using slender::nemochonk::kNumMoEBlocks;
+using slender::nemochonk::kPackedBankBytes;
 
 namespace {
 
@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         const uint64_t existing = (uint64_t) std::filesystem::file_size(out_path, ec);
         if (!ec && existing == kPackedBankBytes) {
             std::string err;
-            if (!strata::nemochonk::validate_expert_bank_size(existing, kNumMoEBlocks, err)) {
+            if (!slender::nemochonk::validate_expert_bank_size(existing, kNumMoEBlocks, err)) {
                 std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
                 return 1;
             }
@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     NemochonkConfig cfg;
     std::string err;
     const std::string params_path = (std::filesystem::path(model_dir) / "params.json").string();
-    if (!strata::nemochonk::load_nemochonk_params(params_path, cfg, err)) {
+    if (!slender::nemochonk::load_nemochonk_params(params_path, cfg, err)) {
         std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
         return 1;
     }
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
     std::printf("nc_pack_bank: model  %s\n", model_dir.c_str());
     std::printf("nc_pack_bank: output %s\n", out_path.c_str());
     std::printf("nc_pack_bank: geometry: %d MoE blocks x %d experts, expert record %llu B, expected bank %llu B (%.3f GiB)\n",
-                kNumMoEBlocks, kExpertsPerBlock, (unsigned long long) strata::nemochonk::kExpertRecordBytes,
+                kNumMoEBlocks, kExpertsPerBlock, (unsigned long long) slender::nemochonk::kExpertRecordBytes,
                 (unsigned long long) kPackedBankBytes, (double) kPackedBankBytes / (1024.0 * 1024.0 * 1024.0));
     std::fflush(stdout);
 
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     };
 
-    if (!strata::nemochonk::pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, err, on_block)) {
+    if (!slender::nemochonk::pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, err, on_block)) {
         std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
         std::error_code rm_ec;
         std::filesystem::remove(out_path, rm_ec);
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nc_pack_bank: FAIL: cannot stat output %s: %s\n", out_path.c_str(), ec.message().c_str());
         return 1;
     }
-    if (!strata::nemochonk::validate_expert_bank_size(actual, kNumMoEBlocks, err)) {
+    if (!slender::nemochonk::validate_expert_bank_size(actual, kNumMoEBlocks, err)) {
         std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
         return 1;
     }

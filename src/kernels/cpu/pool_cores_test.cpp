@@ -1,14 +1,14 @@
 // pool_cores_test: where the CPU pool's workers are placed, and --pool-cores (experimental, off by default).
 // Builds real pools (no model, no GPU).  The default placement must be what detect_cpu_topology() says (one logical
 // processor per physical core, the host's core left out); a list given to set_pool_cores() must be taken as it is.
-#include "strata/kernels/cpu/pool.hpp"
+#include "slender/kernels/cpu/pool.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
 
-namespace cpu = strata::kernels::cpu;
+namespace cpu = slender::kernels::cpu;
 
 static int g_fail = 0;
 

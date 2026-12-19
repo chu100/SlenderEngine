@@ -1,13 +1,13 @@
 // src/split/tools/exl3_parity_test.cu - Standalone 0-ULP Hadamard-128 EXL3 TP2/TP4/EP slicer parity test.
 //
 // Reads real forged EXL3 expert blobs from a v8 pack (experts.bin + native_experts.txt + expert_quants.bin),
-// slices them via fnx::slice_exl3_blob into TP2 (2 x 256) and TP4 (4 x 128), runs strata::kernels::exl3_expert_grouped_mixed
-// (T=1 SIMT and T=7 verify) and strata::kernels::exl3_prefill_experts (C=128 BM=32 and C=512 BM=64),
+// slices them via fnx::slice_exl3_blob into TP2 (2 x 256) and TP4 (4 x 128), runs slender::kernels::exl3_expert_grouped_mixed
+// (T=1 SIMT and T=7 verify) and slender::kernels::exl3_prefill_experts (C=128 BM=32 and C=512 BM=64),
 // and verifies that summing the sliced FP32 outputs matches unsplit FF=512 within max_rel < 2e-5.
 #include "exl3_pack.hpp"
-#include "strata/kernels/exl3_common.hpp"
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/exl3_common.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -26,17 +26,17 @@
 
 namespace {
 
-using strata::kernels::Exl3ExpertHeader;
-using strata::kernels::Exl3PrefillBatch;
-using strata::kernels::exl3_bpw_x2;
-using strata::kernels::exl3_expert_blob_bytes;
-using strata::kernels::exl3_expert_grouped_mixed;
-using strata::kernels::exl3_parse_type_name;
-using strata::kernels::exl3_prefill_experts;
-using strata::kernels::exl3_prefill_group;
-using strata::kernels::exl3_prefill_group_bytes;
-using strata::kernels::is_exl3_type;
-using strata::kernels::native_expert_scratch_bytes;
+using slender::kernels::Exl3ExpertHeader;
+using slender::kernels::Exl3PrefillBatch;
+using slender::kernels::exl3_bpw_x2;
+using slender::kernels::exl3_expert_blob_bytes;
+using slender::kernels::exl3_expert_grouped_mixed;
+using slender::kernels::exl3_parse_type_name;
+using slender::kernels::exl3_prefill_experts;
+using slender::kernels::exl3_prefill_group;
+using slender::kernels::exl3_prefill_group_bytes;
+using slender::kernels::is_exl3_type;
+using slender::kernels::native_expert_scratch_bytes;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {

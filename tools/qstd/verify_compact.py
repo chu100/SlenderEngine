@@ -2,7 +2,7 @@
 Real reference rows (a full dump left from the harness check), candidates made by perturbing them: Gaussian noise on all
 logits at several sizes (the realistic case), and noise on ranks past 1024 only (the case the compact form sees least).
 usage: python tools/qstd/verify_compact.py DUMP VOCAB_JSON [n_rows]
-  DUMP: a file written with STRATA_LOGITS_DUMP=<file> (records {magic, T, n_vocab, record, pos} + rows)
+  DUMP: a file written with SLENDER_LOGITS_DUMP=<file> (records {magic, T, n_vocab, record, pos} + rows)
 """
 import sys
 

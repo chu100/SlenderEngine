@@ -8,8 +8,8 @@
 #include "peer_probe.hpp"
 #include "split_lora.hpp"
 #include "split_pdl.cuh"
-#include "strata/kernels/lora.hpp"
-#include "strata/platform/gpu_numa.hpp"
+#include "slender/kernels/lora.hpp"
+#include "slender/platform/gpu_numa.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,10 +31,10 @@
 #include "hip/rccl.h"
 #elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
 #include "hip/peer_policy.hpp"
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 #endif
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
-#include "strata/kernels/q80_screen.hpp"
+#include "slender/kernels/q80_screen.hpp"
 #endif
 #if !FNX_HIP && !FNX_27B
 #define FNX_SPLIT_WHT_RUN_IMPL
@@ -1123,7 +1123,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
         const PeerDecision pd = peer_decide(env_raw("FNX_PEER"), true,
-                                            [&](std::string& why) { return strata::kernels::strata_cuda_peer_enable_and_probe(devs, why); });
+                                            [&](std::string& why) { return slender::kernels::slender_cuda_peer_enable_and_probe(devs, why); });
         if (!pd.line.empty()) std::fprintf(stderr, "slenderengine: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
@@ -1133,23 +1133,23 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         pf_peer_ = peer_on && env_int("FNX_PF_PEER", 1) != 0;
         if (pf_peer_) std::fprintf(stderr, "slenderengine: peer push (CUDA PLX P2P): the prompt chunk sums are pushed into the peers' device memory\n");
         if (NCARD == 4 && peer_on) {
-            is_2x2_pix_ = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix_peer_, pxb_peer_);
+            is_2x2_pix_ = slender::kernels::slender_cuda_peer_detect_2x2_pix(devs, pix_peer_, pxb_peer_);
         }
     }
     auto try_pxalloc = [&](size_t bytes) -> void* {
-        void* p = strata::kernels::strata_cuda_peer_alloc(bytes);
+        void* p = slender::kernels::slender_cuda_peer_alloc(bytes);
         if (!p) return nullptr;
         const int d = current_card();
         own([d, p] {
             cudaSetDevice(d);
-            strata::kernels::strata_cuda_peer_free(p);
+            slender::kernels::slender_cuda_peer_free(p);
         });
         return p;
     };
 #else
     if (const char* p = env_raw("FNX_PEER"); p != nullptr && std::strcmp(p, "0") != 0)
         std::fprintf(stderr, "slenderengine: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
-                             "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
+                             "(use slender::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
     recover_ssm_ = env_int("FNX_RECOVER_SSM", FNX_QWEN4 ? 1 : 0) != 0;
     const bool recover_skip_snap = recover_ssm_ && env_int("FNX_RECOVER_SSM_NO_SNAP", (FNX_QWEN4 && (lanes <= 1 || ragged_batch_on())) ? 1 : 0) != 0;
@@ -1242,8 +1242,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ple_val = dalloc<float>((size_t) MAXT * N);
         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
-        if (w.head_screen != nullptr && strata::kernels::q80_screen_supported(N)) {
-            const size_t scr_b = strata::kernels::q80_screen_topk_scratch_bytes((int64_t) (w.v1 - w.v0), 8);
+        if (w.head_screen != nullptr && slender::kernels::q80_screen_supported(N)) {
+            const size_t scr_b = slender::kernels::q80_screen_topk_scratch_bytes((int64_t) (w.v1 - w.v0), 8);
             if (scr_b > 0) b->head_screen_scr = dalloc<uint8_t>(scr_b);
         }
 #endif
@@ -1331,7 +1331,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
-        const int card_numa = strata::platform::gpu_numa_node(c);
+        const int card_numa = slender::platform::gpu_numa_node(c);
         b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT), card_numa);
         b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT), card_numa);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
@@ -1506,9 +1506,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if FNX_NCARD == 3 && !FNX_HIP
     if (!peer_on && !cb_[0]->ring.f32 && env_int("FNX_HIER_NUMA", 1) != 0) {
         int nd[3] = {
-            strata::platform::gpu_numa_node(0),
-            strata::platform::gpu_numa_node(1),
-            strata::platform::gpu_numa_node(2),
+            slender::platform::gpu_numa_node(0),
+            slender::platform::gpu_numa_node(1),
+            slender::platform::gpu_numa_node(2),
         };
         if (nd[0] >= 0 && nd[1] >= 0 && nd[2] >= 0) {
             int root = -1, leader = -1, leaf = -1;
@@ -2729,7 +2729,7 @@ bool mg11_can_fuse_attn(const Model& m, const SplitLoraSet* lora, int l, int T, 
     if (!base_ok || T < mg11_ring_fuse_dense_mint() || T > mg11_ring_fuse_dense_maxt()) return false;
     for (int c = 0; c < NCARD; ++c) {
         const LayerW& L = m.cards[c].L[l];
-        const strata::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
+        const slender::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
         if (!is_attn(l)) {
             if (!L.ssm_out.s.q || L.ssm_out.n_out != N || (ll && ll->ssm_out)) return false;
         } else {
@@ -2751,7 +2751,7 @@ bool mg11_can_fuse_ffn(const Model& m, const SplitLoraSet* lora, int l, int T, b
         const CardW& w = m.cards[c];
         const LayerW& L = w.L[l];
         const int ffs = w.ff1 - w.ff0;
-        const strata::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
+        const slender::core::LoraLayer* ll = lora ? lora->card(c).layer(l) : nullptr;
         if (ll && ll->moe.down) return false;
         const bool sh_lora = (ll != nullptr && ll->shexp.any());
         const bool sh_in = !sh_lora &&
@@ -2773,7 +2773,7 @@ bool mg11_can_fuse_ffn(const Model& m, const SplitLoraSet* lora, int l, int T, b
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, int layer_idx) {
-    const strata::core::LoraLayer* ll = (lora_ && layer_idx >= 0 && layer_idx < NL) ? lora_->card(b.ring.card).layer(layer_idx) : nullptr;
+    const slender::core::LoraLayer* ll = (lora_ && layer_idx >= 0 && layer_idx < NL) ? lora_->card(b.ring.card).layer(layer_idx) : nullptr;
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are);
     // dense-attention layers (e.g. Qwen4 built-in blk.40 MTP without QSA indexer) skip it cleanly.
     const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
@@ -2781,8 +2781,8 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         if (ll && (ll->idx_q || ll->idx_k)) {
             if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
             else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-            if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
-            if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+            if (ll->idx_q) slender::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+            if (ll->idx_k) slender::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
 #if !FNX_HIP && FNX_ARCH >= 80
             qsa_decode_fast(nullptr, nullptr, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
                             b.qsa_ncells, max_ctx_ / 4, qsa_ring_rows(), ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
@@ -2813,9 +2813,9 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wv, b.xq, b.v, b, T);
     }
     if (ll) {
-        if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
-        if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
-        if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+        if (ll->attn_q) slender::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+        if (ll->attn_k) slender::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+        if (ll->attn_v) slender::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
     }
     const bool want_f32_att = (ll && ll->attn_output != nullptr);
     if (qsa_kv_hshard()) {
@@ -2840,7 +2840,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     {
         dense(L.wo, b.xq, b.bo_a, b, T);
         if (ll && ll->attn_output) {
-            strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+            slender::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
         }
     }
 }
@@ -2851,7 +2851,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int layer_idx) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     const int lyr = layer_idx;
-    const strata::core::LoraLayer* ll = (lora_ && lyr >= 0 && lyr < NL) ? lora_->card(b.ring.card).layer(lyr) : nullptr;
+    const slender::core::LoraLayer* ll = (lora_ && lyr >= 0 && lyr < NL) ? lora_->card(b.ring.card).layer(lyr) : nullptr;
     const bool sh_lora = (ll != nullptr && ll->shexp.any());
     const bool moe_lora = (ll != nullptr && ll->moe.any());
     const bool router_lora = (ll != nullptr && ll->router != nullptr);
@@ -2879,13 +2879,13 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (sh_lora) {
         // Shared-expert LoRA runs on b.st so b.lora_h and b.lora_y32 never race across streams.
         q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st);
-        if (ll->shexp.gate) strata::kernels::lora_add_f32(b.mixed, *ll->shexp.gate, b.sh_gu, T, b.lora_h, N, 2 * ffs, b.st);
-        if (ll->shexp.up) strata::kernels::lora_add_f32(b.mixed, *ll->shexp.up, b.sh_gu + ffs, T, b.lora_h, N, 2 * ffs, b.st);
+        if (ll->shexp.gate) slender::kernels::lora_add_f32(b.mixed, *ll->shexp.gate, b.sh_gu, T, b.lora_h, N, 2 * ffs, b.st);
+        if (ll->shexp.up) slender::kernels::lora_add_f32(b.mixed, *ll->shexp.up, b.sh_gu + ffs, T, b.lora_h, N, 2 * ffs, b.st);
         swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st);
         q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st);
         if (ll->shexp.down) {
             swiglu_stacked_f32(b.sh_gu, b.lora_y32, ffs, T, b.st);
-            strata::kernels::lora_add_f32(b.lora_y32, *ll->shexp.down, b.part + (size_t) P * N, T, b.lora_h, ffs, N, b.st);
+            slender::kernels::lora_add_f32(b.lora_y32, *ll->shexp.down, b.part + (size_t) P * N, T, b.lora_h, ffs, N, b.st);
         }
     } else if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
@@ -2908,11 +2908,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
                      lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16);
     }
     if (router_lora) {
-        strata::kernels::lora_add_f32(b.mixed, *ll->router, b.logits, T, b.lora_h, N, NEXP + 1, b.st);
+        slender::kernels::lora_add_f32(b.mixed, *ll->router, b.logits, T, b.lora_h, N, NEXP + 1, b.st);
         route_from_logits(b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
     }
     if (ll && ll->shexp_gate_inp) {
-        strata::kernels::lora_add_f32(b.mixed, *ll->shexp_gate_inp, b.logits + NEXP, T, b.lora_h, N, NEXP + 1, b.st);
+        slender::kernels::lora_add_f32(b.mixed, *ll->shexp_gate_inp, b.logits + NEXP, T, b.lora_h, N, NEXP + 1, b.st);
     }
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
@@ -3064,10 +3064,10 @@ void Engine::enqueue(int T, bool dumps) {
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
                 if (!dumps && ple_p2p::post_decode_on(cb_)) {
                     ple_p2p::ple_post_decode(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
@@ -3098,7 +3098,7 @@ void Engine::enqueue(int T, bool dumps) {
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
-            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+            const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows on Flash-Next, < 8192 on Qwen4)
@@ -3114,10 +3114,10 @@ void Engine::enqueue(int T, bool dumps) {
                 }
                 if (ll) {
                     const int rs_qkvz = ch + nv * HS;
-                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
-                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->attn_qkv) slender::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) slender::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
                 }
                 float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
                 if (recover_ssm_ && T > 1) {
@@ -3141,7 +3141,7 @@ void Engine::enqueue(int T, bool dumps) {
                 {
                     dense(L.ssm_out, b.xq, b.bo_a, b, T);
                     if (ll && ll->ssm_out) {
-                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                        slender::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
                     }
                 }
             } else {
@@ -3226,7 +3226,7 @@ void Engine::enqueue(int T, bool dumps) {
         {
             dense(w.out, b.xq, b.head_logits, b, T);
             if (lora_ && lora_->card(c).output_weight) {
-                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+                slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
             }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
@@ -3282,10 +3282,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
                 if (ple_p2p::post_decode_on(cb_)) {
                     for (int r = 0; r < T; ++r)
@@ -3318,7 +3318,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                         b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             }
-            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+            const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
@@ -3329,10 +3329,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 }
                 if (ll) {
                     const int rs_qkvz = ch + nv * HS;
-                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
-                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->attn_qkv) slender::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) slender::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
                 }
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
@@ -3346,7 +3346,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 {
                     dense(L.ssm_out, b.xq, b.bo_a, b, T);
                     if (ll && ll->ssm_out) {
-                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                        slender::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
                     }
                 }
             } else {
@@ -3355,8 +3355,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                     if (ll) {
-                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
-                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_q) slender::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) slender::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
                     }
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
@@ -3371,9 +3371,9 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     dense(L.wv, b.xq, b.v, b, T);
                 }
                 if (ll) {
-                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
-                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
-                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+                    if (ll->attn_q) slender::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) slender::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) slender::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = (b.pg.hshard == 1) ? w.nq : (b.pg.hshard == 2 ? (NQH / NKVH) : NQH);
@@ -3426,7 +3426,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 {
                     dense(L.wo, b.xq, b.bo_a, b, T);
                     if (ll && ll->attn_output) {
-                        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                        slender::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
                     }
                 }
             }
@@ -3489,7 +3489,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         {
             dense(w.out, b.xq, b.head_logits, b, T);
             if (lora_ && lora_->card(c).output_weight) {
-                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+                slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
             }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
@@ -3546,10 +3546,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
                 if (ple_p2p::post_decode_on(cb_)) {
                     for (int i = 0; i < nl; ++i) {
@@ -3588,7 +3588,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
-            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+            const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
@@ -3599,10 +3599,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 }
                 if (ll) {
                     const int rs_qkvz = ch + nv * HS;
-                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
-                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->attn_qkv) slender::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) slender::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
                 }
                 float** rec = b.lane_gdn[(size_t) T];
                 float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
@@ -3622,7 +3622,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 {
                     dense(L.ssm_out, b.xq, b.bo_a, b, T);
                     if (ll && ll->ssm_out) {
-                        strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                        slender::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
                     }
                 }
             } else {
@@ -3631,8 +3631,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                     if (ll) {
-                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
-                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_q) slender::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) slender::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
                     }
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
@@ -3647,9 +3647,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     dense(L.wv, b.xq, b.v, b, T);
                 }
                 if (ll) {
-                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
-                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
-                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+                    if (ll->attn_q) slender::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) slender::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) slender::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = (b.pg.hshard == 1) ? w.nq : (b.pg.hshard == 2 ? (NQH / NKVH) : NQH);
@@ -3703,7 +3703,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 {
                     dense(L.wo, b.xq, b.bo_a, b, T);
                     if (ll && ll->attn_output) {
-                        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                        slender::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
                     }
                 }
             }
@@ -3770,7 +3770,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         {
             dense(w.out, b.xq, b.head_logits, b, T);
             if (lora_ && lora_->card(c).output_weight) {
-                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+                slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
             }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
@@ -4511,10 +4511,10 @@ void Engine::enqueue_rows_ragged(int T) {
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 if (lora_ && lora_->card(c).ple_key)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
                 if (lora_ && lora_->card(c).ple_value)
-                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
+                    slender::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
                 float* gated = b.ple_key + (size_t) MAXT * D;
                 float* normd = gated + (size_t) T * D;
                 k_ple_gate_ragged<<<dim3(HC, T), 1024, 0, b.st>>>(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query,
@@ -4527,7 +4527,7 @@ void Engine::enqueue_rows_ragged(int T) {
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
-            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+            const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!attn_layer) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
@@ -4538,10 +4538,10 @@ void Engine::enqueue_rows_ragged(int T) {
                 }
                 if (ll) {
                     const int rs_qkvz = ch + nv * HS;
-                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
-                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
-                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->attn_qkv) slender::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) slender::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) slender::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
                 }
                 float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
                 float* rc = nullptr;
@@ -4558,7 +4558,7 @@ void Engine::enqueue_rows_ragged(int T) {
                                        rc, rk, rd, b.snap[l], b.hsnap[l], w.nk, nv, w.vmap, eps, y32, desc, rec_idx, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
                 if (ll && ll->ssm_out) {
-                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                    slender::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
                 }
             } else {
                 const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
@@ -4566,8 +4566,8 @@ void Engine::enqueue_rows_ragged(int T) {
                     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                     if (ll) {
-                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
-                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_q) slender::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) slender::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
                     }
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
@@ -4582,9 +4582,9 @@ void Engine::enqueue_rows_ragged(int T) {
                     dense(L.wv, b.xq, b.v, b, T);
                 }
                 if (ll) {
-                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
-                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
-                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+                    if (ll->attn_q) slender::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) slender::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) slender::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
                 }
                 const int mp = max_ctx_ / 4;
                 if (use_qsa) {
@@ -4643,7 +4643,7 @@ void Engine::enqueue_rows_ragged(int T) {
                 }
                 dense(L.wo, b.xq, b.bo_a, b, T);
                 if (ll && ll->attn_output) {
-                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                    slender::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
                 }
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -4675,7 +4675,7 @@ void Engine::enqueue_rows_ragged(int T) {
         } else {
             dense(w.out, b.xq, b.head_logits, b, T);
             if (lora_ && lora_->card(c).output_weight) {
-                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+                slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
             }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
@@ -4985,9 +4985,9 @@ void Engine::df2_attach(df2::Bridge& br) {
             const int def_k = (NCARD == 2) ? 192 : 128;
             int k_val = def_k;
             if (const char* ek = env_raw("FNX_DF2_SHARD_K"); ek && ek[0]) k_val = (int) env_int("FNX_DF2_SHARD_K", def_k);
-            else if (const char* sk = std::getenv("STRATA_DF2_SCREEN_K"); sk && sk[0]) k_val = std::atoi(sk);
-            st->k_cand = (std::max)(strata::kernels::kQ80ScreenMinCand,
-                                    (std::min)(strata::kernels::kQ80ScreenMaxCand, k_val));
+            else if (const char* sk = std::getenv("SLENDER_DF2_SCREEN_K"); sk && sk[0]) k_val = std::atoi(sk);
+            st->k_cand = (std::max)(slender::kernels::kQ80ScreenMinCand,
+                                    (std::min)(slender::kernels::kQ80ScreenMaxCand, k_val));
             for (int c = 0; c < NCARD; ++c) {
                 st->devs[c] = cb_[c]->dev;
                 st->screen[c] = m_.cards[c].head_screen;
@@ -5005,13 +5005,13 @@ void Engine::df2_attach(df2::Bridge& br) {
             st->cand_tok.resize((size_t) n_lanes, nullptr);
             st->done_flag.resize((size_t) n_lanes, nullptr);
             st->seq0.resize((size_t) n_lanes, nullptr);
-            const size_t scr0_bytes = strata::kernels::q80_screen_topk_scratch_bytes(st->n_rows[0], 8);
+            const size_t scr0_bytes = slender::kernels::q80_screen_topk_scratch_bytes(st->n_rows[0], 8);
             for (int li = 0; li < n_lanes; ++li) {
                 st->lane_st[(size_t) li] = static_cast<cudaStream_t>(br.stream(li));
                 st->scr0[(size_t) li] = (li == 0) ? st->scr[0] : (void*) dalloc<uint8_t>(scr0_bytes);
-                st->cand_val[(size_t) li] = (float*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(float));
-                st->cand_tok[(size_t) li] = (int32_t*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(int32_t));
-                st->done_flag[(size_t) li] = (unsigned*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * 32u * sizeof(unsigned));
+                st->cand_val[(size_t) li] = (float*) slender::kernels::slender_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(float));
+                st->cand_tok[(size_t) li] = (int32_t*) slender::kernels::slender_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(int32_t));
+                st->done_flag[(size_t) li] = (unsigned*) slender::kernels::slender_cuda_peer_alloc((size_t) NCARD * 32u * sizeof(unsigned));
                 st->seq0[(size_t) li] = dalloc<unsigned>(1);
                 if (!st->cand_val[(size_t) li] || !st->cand_tok[(size_t) li] || !st->done_flag[(size_t) li])
                     throw std::runtime_error("df2_attach: failed to allocate Card 0 P2P staging for sharded DFlash2 head");
@@ -5025,8 +5025,8 @@ void Engine::df2_attach(df2::Bridge& br) {
                 st->local_tok[c].resize((size_t) n_lanes, nullptr);
                 st->graph[c].resize((size_t) n_lanes, nullptr);
                 for (int li = 0; li < n_lanes; ++li) {
-                    st->xq_peer[c][(size_t) li] = (uint8_t*) strata::kernels::strata_cuda_peer_alloc((size_t) df2::kDrafts * q8_1_bytes(N));
-                    st->go_flag[c][(size_t) li] = (unsigned*) strata::kernels::strata_cuda_peer_alloc(32u * sizeof(unsigned));
+                    st->xq_peer[c][(size_t) li] = (uint8_t*) slender::kernels::slender_cuda_peer_alloc((size_t) df2::kDrafts * q8_1_bytes(N));
+                    st->go_flag[c][(size_t) li] = (unsigned*) slender::kernels::slender_cuda_peer_alloc(32u * sizeof(unsigned));
                     st->seq_r[c][(size_t) li] = dalloc<unsigned>(1);
                     st->local_val[c][(size_t) li] = dalloc<float>((size_t) DF2_SHARD_CARD_STRIDE);
                     st->local_tok[c][(size_t) li] = dalloc<int32_t>((size_t) DF2_SHARD_CARD_STRIDE);
@@ -5039,17 +5039,17 @@ void Engine::df2_attach(df2::Bridge& br) {
             own([st] {
                 cudaSetDevice(st->devs[0]);
                 for (int li = 0; li < st->n_lanes; ++li) {
-                    if (st->cand_val[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->cand_val[(size_t) li]);
-                    if (st->cand_tok[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->cand_tok[(size_t) li]);
-                    if (st->done_flag[(size_t) li]) strata::kernels::strata_cuda_peer_free(st->done_flag[(size_t) li]);
+                    if (st->cand_val[(size_t) li]) slender::kernels::slender_cuda_peer_free(st->cand_val[(size_t) li]);
+                    if (st->cand_tok[(size_t) li]) slender::kernels::slender_cuda_peer_free(st->cand_tok[(size_t) li]);
+                    if (st->done_flag[(size_t) li]) slender::kernels::slender_cuda_peer_free(st->done_flag[(size_t) li]);
                 }
                 for (int c = 1; c < NCARD; ++c) {
                     cudaSetDevice(st->devs[c]);
                     if (st->st[c]) cudaStreamSynchronize(st->st[c]);
                     for (int li = 0; li < st->n_lanes; ++li) {
                         if (st->graph[c][(size_t) li]) cudaGraphExecDestroy(st->graph[c][(size_t) li]);
-                        if (st->xq_peer[c][(size_t) li]) strata::kernels::strata_cuda_peer_free(st->xq_peer[c][(size_t) li]);
-                        if (st->go_flag[c][(size_t) li]) strata::kernels::strata_cuda_peer_free(st->go_flag[c][(size_t) li]);
+                        if (st->xq_peer[c][(size_t) li]) slender::kernels::slender_cuda_peer_free(st->xq_peer[c][(size_t) li]);
+                        if (st->go_flag[c][(size_t) li]) slender::kernels::slender_cuda_peer_free(st->go_flag[c][(size_t) li]);
                     }
                     if (st->st[c]) cudaStreamDestroy(st->st[c]);
                 }
@@ -5068,7 +5068,7 @@ void Engine::df2_attach(df2::Bridge& br) {
                         const fnx_pdl::ScopeGuard pdl_g(fnx_pdl::pdl_supported());
                         ck(cudaStreamBeginCapture(st->st[c], cudaStreamCaptureModeThreadLocal), "df2 remote capture begin");
                         k_df2_shard_wait_go<<<1, 32, 0, st->st[c]>>>(st->go_flag[c][(size_t) li], st->seq_r[c][(size_t) li], st->err[c]);
-                        strata::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c][(size_t) li], N,
+                        slender::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c][(size_t) li], N,
                                                          st->n_rows[c], nc, DF2_SHARD_TOPK, st->k_cand, st->v0[c],
                                                          st->scr[c], st->local_val[c][(size_t) li], st->local_tok[c][(size_t) li], st->st[c]);
                         fnx_pdl::launch_pdl(k_df2_shard_push_res, dim3(1), dim3(128), 0, st->st[c],
@@ -5106,7 +5106,7 @@ void Engine::df2_attach(df2::Bridge& br) {
                 const int nbytes = (int) ((size_t) ncols * q8_1_bytes(N));
                 fnx_pdl::launch_pdl(k_df2_shard_bcast_doorbell, dim3(1), dim3(256), 0, cs,
                                     static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0[(size_t) li]);
-                strata::kernels::q8s_screen_topk(st->screen[0], st->wq_s[0], st->wd_s[0], x_q8_1, N, st->n_rows[0],
+                slender::kernels::q8s_screen_topk(st->screen[0], st->wq_s[0], st->wd_s[0], x_q8_1, N, st->n_rows[0],
                                                  ncols, topk, st->k_cand, st->v0[0], st->scr0[(size_t) li],
                                                  st->cand_val[(size_t) li], st->cand_tok[(size_t) li], cs);
                 const unsigned merge_threads = (unsigned) ((std::min)(ncols, 8) * 64);
@@ -5667,8 +5667,8 @@ P2pArgmaxHostOut* split_fast_ensure(const Engine* eng, const std::vector<CardBuf
     ck(cudaSetDevice(st->devs[0]), "set");
     const size_t rows_bytes = (size_t) 2 * NCARD * MAXT * sizeof(P2pArgmaxRow);
     const size_t flags_bytes = (size_t) 2 * NCARD * 32u * sizeof(unsigned);
-    st->peer_rows = (P2pArgmaxRow*) strata::kernels::strata_cuda_peer_alloc(rows_bytes);
-    st->peer_flags = (unsigned*) strata::kernels::strata_cuda_peer_alloc(flags_bytes);
+    st->peer_rows = (P2pArgmaxRow*) slender::kernels::slender_cuda_peer_alloc(rows_bytes);
+    st->peer_flags = (unsigned*) slender::kernels::slender_cuda_peer_alloc(flags_bytes);
     if (st->peer_rows && st->peer_flags) {
         ck(cudaMemset(st->peer_rows, 0, rows_bytes), "p2p argmax rows zero");
         ck(cudaMemset(st->peer_flags, 0, flags_bytes), "p2p argmax flags zero");
@@ -5694,8 +5694,8 @@ P2pArgmaxHostOut* split_fast_ensure(const Engine* eng, const std::vector<CardBuf
         ck(cudaSetDevice(st->devs[0]), "set");
         st->peer_ok = true;
     } else {
-        if (st->peer_rows) { strata::kernels::strata_cuda_peer_free(st->peer_rows); st->peer_rows = nullptr; }
-        if (st->peer_flags) { strata::kernels::strata_cuda_peer_free(st->peer_flags); st->peer_flags = nullptr; }
+        if (st->peer_rows) { slender::kernels::slender_cuda_peer_free(st->peer_rows); st->peer_rows = nullptr; }
+        if (st->peer_flags) { slender::kernels::slender_cuda_peer_free(st->peer_flags); st->peer_flags = nullptr; }
         st->peer_ok = false;
     }
     g_fast_map[eng] = st;
@@ -6006,8 +6006,8 @@ void split_fast_destroy(const Engine* eng) {
         if (st->d_in_pack[c]) cudaFree(st->d_in_pack[c]);
     }
     cudaSetDevice(st->devs[0]);
-    if (st->peer_rows) strata::kernels::strata_cuda_peer_free(st->peer_rows);
-    if (st->peer_flags) strata::kernels::strata_cuda_peer_free(st->peer_flags);
+    if (st->peer_rows) slender::kernels::slender_cuda_peer_free(st->peer_rows);
+    if (st->peer_flags) slender::kernels::slender_cuda_peer_free(st->peer_flags);
     if (st->host_out) cudaFreeHost(st->host_out);
     if (st->h_while_go) cudaFreeHost(st->h_while_go);
     if (st->h_in_pack) cudaFreeHost(st->h_in_pack);

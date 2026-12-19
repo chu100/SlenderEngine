@@ -21,31 +21,31 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include <cuda_runtime.h>
-#include "strata/kernels/native_moe.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "slender/kernels/native_moe.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/verify_kernels.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-// GATED (S26 STRATA_LFUSE): `shared` is the shared expert's unscaled output and sg its raw gate logit per token;
+// GATED (S26 SLENDER_LFUSE): `shared` is the shared expert's unscaled output and sg its raw gate logit per token;
 // the row is scaled here as shared_expert_multi did (native_scalar_sigmoid_multi_kernel's expression, then one
 // rounded multiply = scale_rows_kernel's `out *= g`), then added as before
 template<bool ZADD = false, bool GATED = false>
 __global__ void combine(const float* parts_, const float* weights_,
                         const float* shared_, float* output_,
                         int64_t n_embd, int k, const float* sg_ = nullptr) {
-    const float* STRATA_PDL_RESTRICT parts = parts_;
-    const float* STRATA_PDL_RESTRICT weights = weights_;
-    const float* STRATA_PDL_RESTRICT shared = shared_;
-    float* STRATA_PDL_RESTRICT output = output_;
-    const float* STRATA_PDL_RESTRICT sg = sg_;
+    const float* SLENDER_PDL_RESTRICT parts = parts_;
+    const float* SLENDER_PDL_RESTRICT weights = weights_;
+    const float* SLENDER_PDL_RESTRICT shared = shared_;
+    float* SLENDER_PDL_RESTRICT output = output_;
+    const float* SLENDER_PDL_RESTRICT sg = sg_;
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -99,11 +99,11 @@ template<int K_TOP, bool GATED = false>
 __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
                                const float4* shared4_, float4* output4_,
                                int64_t n4, const float* sg_ = nullptr) {
-    const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
-    const float* STRATA_PDL_RESTRICT weights = weights_;
-    const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
-    float4* STRATA_PDL_RESTRICT output4 = output4_;
-    const float* STRATA_PDL_RESTRICT sg = sg_;
+    const float4* SLENDER_PDL_RESTRICT parts4 = parts4_;
+    const float* SLENDER_PDL_RESTRICT weights = weights_;
+    const float4* SLENDER_PDL_RESTRICT shared4 = shared4_;
+    float4* SLENDER_PDL_RESTRICT output4 = output4_;
+    const float* SLENDER_PDL_RESTRICT sg = sg_;
     const int64_t tk = blockIdx.y;
     parts4 += tk * K_TOP * n4;
     weights += tk * K_TOP;
@@ -157,14 +157,14 @@ __global__ void combine_k_vec4_hits(const float4* parts4_, const float4* hits4_,
                                     const int32_t* dst_, const int32_t* count_,
                                     const float* weights_, const float4* shared4_,
                                     float4* output4_, int64_t n4, const float* sg_ = nullptr) {
-    const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
-    const float4* STRATA_PDL_RESTRICT hits4 = hits4_;
-    const int32_t* STRATA_PDL_RESTRICT dst = dst_;
-    const int32_t* STRATA_PDL_RESTRICT count = count_;
-    const float* STRATA_PDL_RESTRICT weights = weights_;
-    const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
-    float4* STRATA_PDL_RESTRICT output4 = output4_;
-    const float* STRATA_PDL_RESTRICT sg = sg_;
+    const float4* SLENDER_PDL_RESTRICT parts4 = parts4_;
+    const float4* SLENDER_PDL_RESTRICT hits4 = hits4_;
+    const int32_t* SLENDER_PDL_RESTRICT dst = dst_;
+    const int32_t* SLENDER_PDL_RESTRICT count = count_;
+    const float* SLENDER_PDL_RESTRICT weights = weights_;
+    const float4* SLENDER_PDL_RESTRICT shared4 = shared4_;
+    float4* SLENDER_PDL_RESTRICT output4 = output4_;
+    const float* SLENDER_PDL_RESTRICT sg = sg_;
     const int64_t tk = blockIdx.y;
     __shared__ int hit_mask;
     if (threadIdx.x == 0) hit_mask = 0;
@@ -225,7 +225,7 @@ __global__ void combine_k_vec4_hits(const float4* parts4_, const float4* hits4_,
 }
 __device__ __forceinline__ unsigned long long moe_now_ns() {
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     t = wall_clock64() * 40ull;
 #elif defined(__HIPCC__)
     t = wall_clock64() * 10ull;
@@ -247,13 +247,13 @@ __global__ void combine_k_vec4_hits_mapped(const float4* mapped4_, const float4*
                                            volatile unsigned long long* t_in_ = nullptr,
                                            const volatile uint32_t* skip_ = nullptr) {
     const float4* mapped4 = mapped4_;
-    const float4* STRATA_PDL_RESTRICT hits4 = hits4_;
-    const int32_t* STRATA_PDL_RESTRICT dst = dst_;
-    const int32_t* STRATA_PDL_RESTRICT count = count_;
-    const float* STRATA_PDL_RESTRICT weights = weights_;
-    const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
-    float4* STRATA_PDL_RESTRICT output4 = output4_;
-    const float* STRATA_PDL_RESTRICT sg = sg_;
+    const float4* SLENDER_PDL_RESTRICT hits4 = hits4_;
+    const int32_t* SLENDER_PDL_RESTRICT dst = dst_;
+    const int32_t* SLENDER_PDL_RESTRICT count = count_;
+    const float* SLENDER_PDL_RESTRICT weights = weights_;
+    const float4* SLENDER_PDL_RESTRICT shared4 = shared4_;
+    float4* SLENDER_PDL_RESTRICT output4 = output4_;
+    const float* SLENDER_PDL_RESTRICT sg = sg_;
     const int64_t tk = blockIdx.y;
     __shared__ int hit_mask;
     if (threadIdx.x == 0) hit_mask = 0;
@@ -288,11 +288,11 @@ __global__ void combine_k_vec4_hits_mapped(const float4* mapped4_, const float4*
                 do {
                     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(wv) : "l"(wait_flag_) : "memory");
                     if (wv >= wait_val) break;
-                    strata_spin_pause();
+                    slender_spin_pause();
                 } while (true);
 #else
                 const volatile uint32_t* wf = wait_flag_;
-                while (*wf < wait_val) strata_spin_pause();
+                while (*wf < wait_val) slender_spin_pause();
 #endif
                 __threadfence_system();
             }
@@ -362,7 +362,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 constexpr int kCombineVec4Threads =
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     32;   // 1 wave32 per CTA -> 16 CTAs at N=2048 (saturates all 14 RX 6600M CUs instead of 4/14!)
 #else
     128;

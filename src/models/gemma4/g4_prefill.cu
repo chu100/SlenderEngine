@@ -14,12 +14,12 @@
 #include <string>
 #include <vector>
 
-#include "strata/prefill/gemm.hpp"
-#include "strata/prefill/moe_mmq.hpp"
+#include "slender/prefill/gemm.hpp"
+#include "slender/prefill/moe_mmq.hpp"
 
 #include "g4_prefill_attn.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 namespace {
 
@@ -45,8 +45,8 @@ inline size_t row_bytes_ggml(int type, int cols) {
     case 13:          return (size_t) (cols / 256) * 176u;  // Q5_K
     case gpu::T_Q6_K: return (size_t) (cols / 256) * 210u;  // Q6_K
     default:
-        if (strata::prefill::mmq::built()) {
-            return strata::prefill::mmq::matrix_bytes(type, 1, cols);
+        if (slender::prefill::mmq::built()) {
+            return slender::prefill::mmq::matrix_bytes(type, 1, cols);
         }
         return 0;
     }
@@ -792,13 +792,13 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
     size_t pc_mmq = 0;
     if (any_mmq) {
         L.c_xq = pc_mmq;
-        pc_mmq += align_up(strata::prefill::mmq::q8_bytes((int64_t) n_pairs, N));
+        pc_mmq += align_up(slender::prefill::mmq::q8_bytes((int64_t) n_pairs, N));
         L.c_grp_gu = pc_mmq;
         pc_mmq += align_up((size_t) kMmqGroup * max_gu_bytes + kMmqTail);
         L.c_grp_d = pc_mmq;
         pc_mmq += align_up((size_t) kMmqGroup * max_d_bytes + kMmqTail);
         L.c_hq = pc_mmq;
-        pc_mmq += align_up(strata::prefill::mmq::q8_bytes((int64_t) L.group_cap, FE));
+        pc_mmq += align_up(slender::prefill::mmq::q8_bytes((int64_t) L.group_cap, FE));
         const size_t gu_buf_bytes = align_up((size_t) L.group_cap * (size_t) (2 * FE) * sizeof(float));
         const size_t h_buf_bytes = align_up((size_t) L.group_cap * (size_t) FE * sizeof(float));
         const size_t dm_buf_bytes = align_up((size_t) L.group_cap * (size_t) N * sizeof(float));
@@ -901,9 +901,9 @@ void G4PrefillWorkspace::release() {
 }
 
 bool G4PrefillWorkspace::warm_handles(void* compute_stream, void* copy_stream, std::string& err) {
-    // Warm K-quant MMQ library (strata_kq, when STRATA_MMQ_KQ=1) before G4Tier sizes its VRAM arena.
-    if (strata::prefill::mmq::built()) {
-        (void) strata::prefill::mmq::supported(12);   // GGML_TYPE_Q4_K
+    // Warm K-quant MMQ library (slender_kq, when SLENDER_MMQ_KQ=1) before G4Tier sizes its VRAM arena.
+    if (slender::prefill::mmq::built()) {
+        (void) slender::prefill::mmq::supported(12);   // GGML_TYPE_Q4_K
     }
     return ensure_handles(compute_stream, copy_stream, nullptr, 0, nullptr, 0, false, err);
 }
@@ -918,7 +918,7 @@ bool G4PrefillWorkspace::ensure_handles(void* compute_stream, void* copy_stream,
                                         bool need_mmq, std::string& err) {
     if (!gemm_ || gemm_stream_ != compute_stream) {
         delete gemm_;
-        gemm_ = new strata::prefill::Gemm();
+        gemm_ = new slender::prefill::Gemm();
         gemm_stream_ = compute_stream;
         if (!gemm_->init_external(compute_stream, dequant_scratch, dequant_elems, cublas_ws, ws_bytes, err)) {
             delete gemm_;
@@ -931,7 +931,7 @@ bool G4PrefillWorkspace::ensure_handles(void* compute_stream, void* copy_stream,
     }
 
     if (need_mmq && !mmq_ctx_) {
-        mmq_ctx_ = new strata::prefill::mmq::Context();
+        mmq_ctx_ = new slender::prefill::mmq::Context();
     }
 
     if (!copy_stream && !own_copy_stream_) {
@@ -1100,9 +1100,9 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         max_gu_bytes = (std::max)(max_gu_bytes, gub);
         max_d_bytes = (std::max)(max_d_bytes, db);
 
-        const bool ok_mmq = strata::prefill::mmq::built() &&
-                            strata::prefill::mmq::fits(gt, 2 * FE) &&
-                            strata::prefill::mmq::fits(dt, N) &&
+        const bool ok_mmq = slender::prefill::mmq::built() &&
+                            slender::prefill::mmq::fits(gt, 2 * FE) &&
+                            slender::prefill::mmq::fits(dt, N) &&
                             gub > 0 && db > 0;
         layer_mmq[(size_t) l] = ok_mmq;
         any_mmq = any_mmq || ok_mmq;
@@ -1136,11 +1136,11 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
 
     const bool fused_keqv = [&]() {
         if (mv.hd_full != 512) return false;
-        const char* ev = std::getenv("STRATA_G4_PREFILL_KEQV_FUSED");
+        const char* ev = std::getenv("SLENDER_G4_PREFILL_KEQV_FUSED");
         return !(ev && ev[0] == '0' && ev[1] == '\0');
     }();
     int max_chunk_cap = 8192;
-    if (const char* ev = std::getenv("STRATA_G4_PREFILL_MAX_CHUNK"); ev && *ev) {
+    if (const char* ev = std::getenv("SLENDER_G4_PREFILL_MAX_CHUNK"); ev && *ev) {
         const int v = std::atoi(ev);
         if (v >= 16) max_chunk_cap = v;
     }
@@ -1278,7 +1278,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     last_copy_stream_ = cp;
 
     if (any_mmq) {
-        strata::prefill::mmq::iota(d_ident, (int64_t) L.group_cap, cs);
+        slender::prefill::mmq::iota(d_ident, (int64_t) L.group_cap, cs);
     }
 
     // 4. Precompute static per-layer resident-first expert permutation & upload `d_inv_order`.
@@ -1591,7 +1591,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             const size_t down_off = layer_down_off[(size_t) l];
 
             if (use_mmq) {
-                strata::prefill::mmq::quantize_scatter(d_he, d_slot, d_src_tok, c_xq, gu_type, N, N, T, K, cs);
+                slender::prefill::mmq::quantize_scatter(d_he, d_slot, d_src_tok, c_xq, gu_type, N, N, T, K, cs);
             } else {
                 k_gather_rows_f16<<<(unsigned) n_pairs, 256, 0, cs>>>(d_he, d_src_tok, c_xs16, n_pairs, N);
             }
@@ -1720,7 +1720,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
 
                     k_iota_sub<<<(unsigned) ((nr + 255) / 256), 256, 0, cs>>>(d_gu_ids + r0, nr);
 
-                    strata::prefill::mmq::Product gu;
+                    slender::prefill::mmq::Product gu;
                     gu.w = c_grp_gu + (size_t) sb.a * gu_bytes;
                     gu.type = gu_type;
                     gu.w_rows = 2 * FE;
@@ -1739,9 +1739,9 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     const size_t geglu_n = (size_t) nr * (size_t) FE;
                     k_batch_geglu_f32<<<(unsigned) ((geglu_n + 255u) / 256u), 256, 0, cs>>>(
                         c_gu, c_h, nr, FE);
-                    strata::prefill::mmq::quantize(c_h, nullptr, c_hq, d_type, FE, FE, nr, cs);
+                    slender::prefill::mmq::quantize(c_h, nullptr, c_hq, d_type, FE, FE, nr, cs);
 
-                    strata::prefill::mmq::Product dn;
+                    slender::prefill::mmq::Product dn;
                     dn.w = c_grp_d + (size_t) sb.a * d_bytes;
                     dn.type = d_type;
                     dn.w_rows = N;
@@ -1763,13 +1763,13 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             };
 
             // Helper: gather a group of `cnt` device expert blobs into `c_grp_gu` / `c_grp_d` with zeroed tail.
-            auto gather_group = [&](const strata::prefill::mmq::GatherGroup& gg) {
-                if (!strata::prefill::mmq::gather_native_group(
+            auto gather_group = [&](const slender::prefill::mmq::GatherGroup& gg) {
+                if (!slender::prefill::mmq::gather_native_group(
                         gg, gu_bytes / 2u, gu_bytes / 2u, down_off, d_bytes,
                         c_grp_gu, gu_bytes, c_grp_d, d_bytes, cs, 0, nullptr, kMmqTail)) {
                     for (int q = gg.first; q < gg.n; ++q) {
                         const uint8_t* b = gg.blob[q];
-                        strata::prefill::mmq::gather_native(
+                        slender::prefill::mmq::gather_native(
                             b, b + gu_bytes / 2u, gu_bytes / 2u, b + down_off, d_bytes,
                             c_grp_gu + (size_t) q * gu_bytes, c_grp_d + (size_t) q * d_bytes, cs,
                             nullptr, nullptr, (q + 1 == gg.n) ? kMmqTail : 0u);
@@ -1803,7 +1803,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 for (int g = 0; g < n_res_grps; ++g) {
                     const int g0 = g * kMmqGroup;
                     const int g1 = (std::min)(n_act_res, g0 + kMmqGroup);
-                    strata::prefill::mmq::GatherGroup gg;
+                    slender::prefill::mmq::GatherGroup gg;
                     gg.first = 0;
                     gg.n = g1 - g0;
                     for (int q = 0; q < gg.n; ++q) {
@@ -1841,7 +1841,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 }
 
                 if (use_mmq) {
-                    strata::prefill::mmq::GatherGroup gg;
+                    slender::prefill::mmq::GatherGroup gg;
                     gg.first = 0;
                     gg.n = cnt;
                     for (int q = 0; q < cnt; ++q) {
@@ -1902,4 +1902,4 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     return true;
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

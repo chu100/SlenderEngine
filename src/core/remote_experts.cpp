@@ -1,14 +1,14 @@
-#include "strata/core/remote_experts.hpp"
-#include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
-#include "strata/core/remote_expert_opt.hpp"
+#include "slender/core/remote_experts.hpp"
+#include "slender/core/device.hpp"   // primary_device() (SLENDER_PRIMARY_DEVICE)
+#include "slender/core/remote_expert_opt.hpp"
 
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/window_limits.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/hadamard.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_expert_grouped.hpp"
+#include "slender/kernels/window_limits.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,11 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::core {
+namespace slender::core {
 namespace {
-constexpr int64_t kDefaultH = strata::kernels::cpu::H;
-constexpr int64_t kDefaultFF = strata::kernels::cpu::FF;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 16;   // a window's rows x up to top-16
+constexpr int64_t kDefaultH = slender::kernels::cpu::H;
+constexpr int64_t kDefaultFF = slender::kernels::cpu::FF;
+constexpr int64_t CAP = slender::kernels::kWindowMaxT * 16;   // a window's rows x up to top-16
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -30,7 +30,7 @@ struct RemoteMeta {
     int32_t dst[CAP];
     int32_t tok[CAP];
     int32_t count;
-    int32_t tier_count[strata::kernels::cpu::kMaxExpertTiers];
+    int32_t tier_count[slender::kernels::cpu::kMaxExpertTiers];
 };
 
 struct DeviceScope {
@@ -79,14 +79,14 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     }
     if (device == primary_device()) {   // the primary may be any visible ordinal; the helper cannot be it
         err = "CUDA" + std::to_string(device) + " experts: the helper cannot be the primary device "
-                                                 "(STRATA_PRIMARY_DEVICE)";
+                                                 "(SLENDER_PRIMARY_DEVICE)";
         return false;
     }
     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
-    // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    const char* spin = std::getenv("STRATA_REMOTE_SPIN");
+    // before the device's context exists, so first thing; SLENDER_REMOTE_SPIN=0 keeps the driver's default.
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_GPU_METAL)
+    const char* spin = std::getenv("SLENDER_REMOTE_SPIN");
     if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
 #endif
@@ -152,7 +152,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!scope.ok) { err = scope.error(device); return false; }
     device_ = device;
     n_expert_ = experts;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     size_t free_bytes = 0, total_bytes = 0;
     if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory", err, device)) { close(); return false; }
     uint64_t needed = 0;
@@ -222,8 +222,8 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     max_ff_ = max_ff;
     last_embd_ = max_embd;
     const size_t scratch = std::max<size_t>(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
-        strata::kernels::native_expert_scratch_bytes(CAP, max_ff_));
+        (size_t) slender::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
+        slender::kernels::native_expert_scratch_bytes(CAP, max_ff_));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
@@ -236,22 +236,22 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (size_t) (max_embd_ / 32) * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
-        (!strata::kernels::cpu::hadamard_spec().any() ||
+        (!slender::kernels::cpu::hadamard_spec().any() ||
          check(cudaMalloc((void**) &d_xr_, (size_t) CAP * (size_t) max_embd_ * sizeof(float)), "rotated input", err, device));
     if (!allocated) { close(); return false; }
     if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
         close();
         return false;
     }
-    if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
+    if (slender::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
         const int64_t h_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : max_embd_;
         const int64_t ff_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0 ? lay.fmt[0].n_ff : max_ff_;
-        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
-        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
+        d_sx_ = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
+        d_sh_ = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
     }
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
-    // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
-    const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
+    // directly - two copies fewer per layer, each of which is a PCIe round trip.  SLENDER_REMOTE_ZEROCOPY=0 copies.
+    const char* zc = std::getenv("SLENDER_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
                  cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
                  cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
@@ -288,7 +288,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k <= 0 || k > 32 || layer < 0 ||
+    if (n <= 0 || n > CAP || n_tok > slender::kernels::kWindowMaxT || k <= 0 || k > 32 || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
@@ -308,7 +308,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         }
         return true;
     }
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     const int64_t embd = (lay.native && (size_t) layer < lay.fmt.size() && lay.fmt[(size_t) layer].n_embd > 0)
                              ? lay.fmt[(size_t) layer].n_embd
                              : kDefaultH;
@@ -321,15 +321,15 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         all_exl3_l = (nt > 0);
         for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
             const auto& tf = lay.tier_format(layer, ti);
-            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
-                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
-                !strata::kernels::is_exl3_type(tf.d_type)) {
+            if (!slender::kernels::is_exl3_type(tf.gu_type) ||
+                !slender::kernels::is_exl3_type(tf.eff_up_type()) ||
+                !slender::kernels::is_exl3_type(tf.d_type)) {
                 all_exl3_l = false;
                 break;
             }
-            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
-            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
-            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+            const int bg = slender::kernels::exl3_bpw_x2(tf.gu_type);
+            const int bu = slender::kernels::exl3_bpw_x2(tf.eff_up_type());
+            const int bd = slender::kernels::exl3_bpw_x2(tf.d_type);
             if (ti == 0) {
                 bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
             } else {
@@ -340,8 +340,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         }
     }
     const bool partition_by_tier = mixed_layer && !all_exl3_l;
-    int tier_g0[strata::kernels::cpu::kMaxExpertTiers] = {};
-    int tier_gn[strata::kernels::cpu::kMaxExpertTiers] = {};
+    int tier_g0[slender::kernels::cpu::kMaxExpertTiers] = {};
+    int tier_gn[slender::kernels::cpu::kMaxExpertTiers] = {};
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     const int pass_cnt = partition_by_tier ? nt : 1;
     for (int pass = 0; pass < pass_cnt; ++pass) {
@@ -388,7 +388,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
     meta->count = (int32_t) group_id_.size();
-    for (int ti = 0; ti < strata::kernels::cpu::kMaxExpertTiers; ++ti) meta->tier_count[ti] = tier_gn[ti];
+    for (int ti = 0; ti < slender::kernels::cpu::kMaxExpertTiers; ++ti) meta->tier_count[ti] = tier_gn[ti];
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
     DeviceScope scope(device_);
@@ -408,7 +408,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         const float* xe = stage_x_vram ? d_x_ : z_x_;
         if (all_exl3_l) {
             const auto& f0 = lay.tier_format(layer, 0);
-            strata::kernels::exl3_expert_grouped_mixed(
+            slender::kernels::exl3_expert_grouped_mixed(
                 f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
                 d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                 groups_, (int64_t) dst_.size(), xe, d_scratch_, out_dev, s);
@@ -418,21 +418,21 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             for (int ti = 0; ti < nt; ++ti) {
                 if (tier_gn[ti] <= 0) continue;
                 const auto& tf = lay.tier_format(layer, ti);
-                const bool tier_exl3 = strata::kernels::is_exl3_type(tf.gu_type) &&
-                                       strata::kernels::is_exl3_type(tf.eff_up_type()) &&
-                                       strata::kernels::is_exl3_type(tf.d_type);
+                const bool tier_exl3 = slender::kernels::is_exl3_type(tf.gu_type) &&
+                                       slender::kernels::is_exl3_type(tf.eff_up_type()) &&
+                                       slender::kernels::is_exl3_type(tf.d_type);
                 if (!tier_exl3 && !q8_ready) {
                     const float* xq_in = xe;
                     if (f0.had_gu) {
-                        strata::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, f0.had_block, d_sx_, s);
+                        slender::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, f0.had_block, d_sx_, s);
                         xq_in = d_xr_;
                     }
-                    strata::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
+                    slender::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
                     q8_ready = true;
                 }
-                auto L = strata::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                auto L = slender::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
                 if (tf.had_d) { L.had_block = tf.had_block; L.d_signs = d_sh_; }
-                strata::kernels::native_expert_grouped(L, d_ptr_ + tier_g0[ti], d_start_ + tier_g0[ti],
+                slender::kernels::native_expert_grouped(L, d_ptr_ + tier_g0[ti], d_start_ + tier_g0[ti],
                                                        &dm->tier_count[ti], d_dst_, d_tok_,
                                                        tier_gn[ti], (int64_t) dst_.size(), d_q8_, d_scratch_, out_dev, s, 0, xe);
             }
@@ -440,18 +440,18 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             const auto& fmt = lay.fmt[(size_t) layer];
             const float* xq_in = xe;
             if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
-                strata::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, fmt.had_block, d_sx_, s);
+                slender::kernels::hadamard_rows(xe, d_xr_, n_tok, embd, fmt.had_block, d_sx_, s);
                 xq_in = d_xr_;
             }
-            strata::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
-            auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.eff_up_type(), fmt.d_type, fmt.n_embd, fmt.n_ff);
+            slender::kernels::quantize_q8_1_rows(xq_in, n_tok, embd, d_q8_, s);
+            auto L = slender::kernels::native_expert_layout(fmt.gu_type, fmt.eff_up_type(), fmt.d_type, fmt.n_embd, fmt.n_ff);
             if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
-            strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+            slender::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                    groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, out_dev, s, 0, xe);
         }
     } else {
-        strata::kernels::quantize_q8_0_scaled(stage_x_vram ? d_x_ : z_x_, d_q8_, d_scales_, n_tok * embd, s);
-        strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+        slender::kernels::quantize_q8_0_scaled(stage_x_vram ? d_x_ : z_x_, d_q8_, d_scales_, n_tok * embd, s);
+        slender::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, out_dev, s,
                                                (int) n_tok);
     }
@@ -474,11 +474,11 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     // Spin on the stream like PeerExperts::finish instead of the blocking sync: the layer waits for this helper
     // on the CPU pool's critical path, and a blocking sync's wake-up costs more than the helper's small batch
     // takes - on HIP especially, where the CUDA branch's cudaInitDevice(ScheduleSpin) does not exist and the
-    // device keeps its default policy.  STRATA_REMOTE_SPIN=0 keeps the blocking sync (the same switch the CUDA
+    // device keeps its default policy.  SLENDER_REMOTE_SPIN=0 keeps the blocking sync (the same switch the CUDA
     // branch reads).
-#if defined(STRATA_USE_HIP)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
+#if defined(SLENDER_USE_HIP)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
     static const bool spin = [] {
-        const char* v = std::getenv("STRATA_REMOTE_SPIN");
+        const char* v = std::getenv("SLENDER_REMOTE_SPIN");
         return !(v != nullptr && v[0] == '0');
     }();
     if (spin) {
@@ -504,7 +504,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);
     if (device_ < 0 || read_stream_ == nullptr || n == 0) return true;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     std::lock_guard<std::mutex> lock(read_mu_);
@@ -542,7 +542,7 @@ bool RemotePrefillSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst)
             const bool ok = h->copy_cached_blobs(&l, &e, &d, 1, &got, err);
             if (got) {
                 helper_blobs_.fetch_add(1, std::memory_order_relaxed);
-                helper_bytes_.fetch_add(strata::kernels::cpu::expert_layout().blob_bytes(layer),
+                helper_bytes_.fetch_add(slender::kernels::cpu::expert_layout().blob_bytes(layer),
                                         std::memory_order_relaxed);
                 return true;
             }
@@ -573,7 +573,7 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
     // One stream batch per helper, so several hits pay one wait; the misses go to the file source in one
     // call, which keeps its own batched-read merging for them.
     uint64_t blobs = 0, bytes = 0;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     for (size_t k = 0; k < helpers_.size(); ++k) {
         hl.clear(); he.clear(); hd.clear(); idx.clear();
         for (size_t i = 0; i < n; ++i)
@@ -607,4 +607,4 @@ void RemotePrefillSource::warn(const std::string& err) {
     std::fprintf(stderr, "prefill: a helper cache read failed (%s); the file source fills that blob instead\n",
                  err.c_str());
 }
-} // namespace strata::core
+} // namespace slender::core

@@ -1,9 +1,9 @@
 // src/kernels/cuda/qsa_prompt_attn_nvfp4.cu - Phase 2 dedicated multi-arch NVFP4 fast prompt attention.
 //
-// Compiled in static library `strata_qsa_nvfp4_tc` (with `120 -> 120a` arch upgrade matching `strata_moe_nvfp4_tc`).
+// Compiled in static library `slender_qsa_nvfp4_tc` (with `120 -> 120a` arch upgrade matching `slender_moe_nvfp4_tc`).
 // Three architecture paths cleanly guarded in one translation unit (0 B register spills STACK:0 LOCAL:0 on sm_86,
 // sm_89, sm_120, sm_120a):
-//   - Path A (Blackwell sm_120a, STRATA_HAS_SM120A_FP4 == 1):
+//   - Path A (Blackwell sm_120a, SLENDER_HAS_SM120A_FP4 == 1):
 //       * Q @ K^T: native block-scaled FP4 MMA
 //         `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
 //         directly on cp.async-staged `Nvfp4KvRow` (4-term NVFP4 Q -> < 3.5e-4 max-abs, zero K repacking, CH=64).
@@ -21,10 +21,10 @@
 //       * Fast 2-part INT8 IMMA (`split2` 16-bit exact: `m16n8k16` QK matching 16-elem micro-blocks + `m16n8k32` PV
 //         with zero V-rescaling), cooperative 8x-deduped 1-PRMT `e2m1x4_to_i8x2_4` decode directly on `Nvfp4KvRow`.
 
-#include "strata/kernels/qsa_prompt_attn_nvfp4.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/qsa_prompt_attn_nvfp4.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -40,12 +40,12 @@
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
      defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-#define STRATA_HAS_SM120A_FP4 1
+#define SLENDER_HAS_SM120A_FP4 1
 #else
-#define STRATA_HAS_SM120A_FP4 0
+#define SLENDER_HAS_SM120A_FP4 0
 #endif
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int HD = 256;
@@ -109,7 +109,7 @@ __device__ __forceinline__ __half2 ue4m3x2_to_f16x2_dev(uint8_t s0, uint8_t s1) 
 }
 #endif
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 __device__ __forceinline__ uint8_t f32_to_ue4m3_dev(float x) {
     if (!(x > 0.0f)) return 0;
     if (x >= 448.0f) return 0x7Eu;
@@ -156,7 +156,7 @@ __device__ __forceinline__ void mma_f16_k16_f32acc(float* c, const uint32_t* a, 
 
 // 0-ULP 1-PRMT E2M1x2 (adjacent nibbles in byte u8) -> IEEE FP16x2.
 __device__ __forceinline__ uint32_t e2m1x2_to_f16x2_bits(uint32_t u8) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     uint32_t h2_bits;
     asm("{ .reg .b8 t, z; mov.b16 {t, z}, %1; cvt.rn.f16x2.e2m1x2 %0, t; }"
         : "=r"(h2_bits) : "h"((unsigned short) u8));
@@ -172,7 +172,7 @@ __device__ __forceinline__ uint32_t e2m1x2_to_f16x2_bits(uint32_t u8) {
 // Path A helpers: Blackwell sm_120a native block-scaled FP4 MMA (`mxf4nvf4.scale_vec::4X.m16n8k64`)
 // ---------------------------------------------------------------------------------------------------------------
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 __device__ __forceinline__ void mma_fp4_k64(float* c, const uint32_t* a, uint32_t b0, uint32_t b1,
                                             uint32_t sfa, uint32_t sfb) {
     constexpr unsigned short kId = 0;
@@ -243,7 +243,7 @@ __device__ __forceinline__ void quant_64f_nvfp4_terms(float* lo, float* hi, floa
         }
     }
 }
-#endif  // STRATA_HAS_SM120A_FP4
+#endif  // SLENDER_HAS_SM120A_FP4
 
 // ---------------------------------------------------------------------------------------------------------------
 // Path B helpers: Ada sm_89+ TensorBridge FP8 MMA (`m16n8k32.row.col.f32.e4m3.e4m3.f32`)
@@ -605,7 +605,7 @@ __global__ void __launch_bounds__(THREADS_8Q, 1) prompt_attn_nvfp4_fp4_8q_kernel
     const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
     float* __restrict__ attn, int cap, int n_q,
     const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16, bool dense_fast) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     constexpr int G = 8;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     SmemFp4_8Q& S = *reinterpret_cast<SmemFp4_8Q*>(smem_raw);
@@ -925,7 +925,7 @@ __global__ void __launch_bounds__(THREADS_1Q, 2) prompt_attn_nvfp4_fp4_1q_kernel
     const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
     float* __restrict__ attn, int cap,
     const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16, bool dense_fast) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     extern __shared__ __align__(16) unsigned char smem_raw[];
     SmemFp4_1Q& S = *reinterpret_cast<SmemFp4_1Q*>(smem_raw);
     uint16_t (*const p16)[CH_FP4 + 8] = reinterpret_cast<uint16_t (*)[CH_FP4 + 8]>(&S.s[0][0]);
@@ -2686,7 +2686,7 @@ __device__ __forceinline__ void split3_s256(float x, int& d2, int& d1, int& d0) 
 }
 #endif  // __CUDA_ARCH__ >= 800
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 __device__ __forceinline__ void quant_8f_radix9_e2m1(const float x[8], float sd, uint32_t out_w[WHEEL_FP4_Q_TERMS]) {
     const float raw_inv = sd > 0.0f ? ((float) kRadix9Half / sd) : 0.0f;
     const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
@@ -2707,7 +2707,7 @@ __device__ __forceinline__ void quant_8f_radix9_e2m1(const float x[8], float sd,
         }
     }
 }
-#endif  // STRATA_HAS_SM120A_FP4
+#endif  // SLENDER_HAS_SM120A_FP4
 
 template <int G>
 struct SmemWheelFp4_1Q {
@@ -2734,7 +2734,7 @@ __global__ void __launch_bounds__(THREADS_1Q, G == 8 ? 3 : 2) prompt_attn_nvfp4_
     const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
     float* __restrict__ attn, int cap,
     const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16, bool dense_fast) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     constexpr int N_HT = (G + 7) / 8;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     SmemWheelFp4_1Q<G>& S = *reinterpret_cast<SmemWheelFp4_1Q<G>*>(smem_raw);
@@ -3452,7 +3452,7 @@ constexpr int32_t kRadix9Half5 = 29524;   // (9^5 - 1) / 2
 constexpr int WHEEL_FP4_1Q_TERMS = 6;     // 6-term balanced radix-9: 9^6 = 531,441 levels (19.02-bit -> ~2.6e-6 vs FP64, matches 7-term!)
 constexpr int32_t kRadix9Half6 = 265720;  // (9^6 - 1) / 2
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 template <int TERMS, int32_t HALF_MAX>
 __device__ __forceinline__ void quant_8f_radix9_e2m1_n(const float x[8], float sd, uint32_t out_w[TERMS]) {
     const float raw_inv = sd > 0.0f ? ((float) HALF_MAX / sd) : 0.0f;
@@ -3482,7 +3482,7 @@ __device__ __forceinline__ void quant_8f_radix9_e2m1_5(const float x[8], float s
 __device__ __forceinline__ void quant_8f_radix9_e2m1_6(const float x[8], float sd, uint32_t out_w[WHEEL_FP4_1Q_TERMS]) {
     quant_8f_radix9_e2m1_n<WHEEL_FP4_1Q_TERMS, kRadix9Half6>(x, sd, out_w);
 }
-#endif  // STRATA_HAS_SM120A_FP4
+#endif  // SLENDER_HAS_SM120A_FP4
 
 // 2-term signed radix-256 decomposition of X in [-32512, +32512] into exact signed int8 bytes (d1, d0).
 __device__ __forceinline__ void split2_s256(float x, int& d1, int& d0) {
@@ -3754,7 +3754,7 @@ __global__ void __launch_bounds__(THREADS_1Q, 3) prompt_attn_nvfp4_wheel_fp4_2q_
     float* __restrict__ attn, int cap, int n_q,
     const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16, bool dense_fast,
     int s_lo, int s_hi, float* __restrict__ stripe_acc, float2* __restrict__ stripe_ml) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     constexpr int G = 8;
     constexpr int N_HT = 2;
     const int pair = (int) blockIdx.x;
@@ -4630,7 +4630,7 @@ __global__ void __launch_bounds__(THREADS_1Q, G == 8 ? 3 : 2) prompt_attn_nvfp4_
     float* __restrict__ attn, int cap,
     const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16, bool dense_fast,
     int s_lo, int s_hi, float* __restrict__ stripe_acc, float2* __restrict__ stripe_ml) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     constexpr int N_HT = (G + 7) / 8;
     const int qi = (int) blockIdx.x;
     const int kvh = STRIPED ? kvh_arg : (int) blockIdx.y;
@@ -5455,7 +5455,7 @@ __global__ void __launch_bounds__(THREADS_1Q, 3) prompt_attn_nvfp4_wheel_imma_1q
 
 __global__ void nvfp4_pf_cap_probe_kernel(int* out) {
     int caps = 0;
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     caps |= 1;  // native sm_120a FP4 MMA
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -5497,7 +5497,7 @@ int device_cc(int dev) {
         (void) cudaGetLastError();
         return 0;
     }
-    const int cc = 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr);
+    const int cc = 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr);
     cached[dev].store(cc, std::memory_order_release);
     return cc;
 }
@@ -5528,7 +5528,7 @@ bool fast_pf_enabled() {
 
 bool dense_fast_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_DENSE_FAST");
+        const char* v = std::getenv("SLENDER_QSA_DENSE_FAST");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -5536,7 +5536,7 @@ bool dense_fast_enabled() {
 
 bool union_8q_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_UNION_8Q");
+        const char* v = std::getenv("SLENDER_QSA_UNION_8Q");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -5569,7 +5569,7 @@ bool nvfp4_2q_enabled() {
 
 bool nvfp4_l2_stripe_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_NVFP4_L2_STRIPE");
+        const char* v = std::getenv("SLENDER_QSA_NVFP4_L2_STRIPE");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;  // NVFP4 (288 B/cell) fits 32-48 MiB L2; opt-in only!
     }();
     return on;
@@ -6052,4 +6052,4 @@ bool qsa_prompt_attn_nvfp4_fast(const float* q, const QsaAttnPools& pools, const
                 : dispatch_g<12, false>(chosen, q, pools, ids, steps, cap, s, attn, n_q, dev, st, nullptr, nullptr, 0);
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

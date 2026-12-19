@@ -10,7 +10,7 @@
 
 #include <cuda_runtime.h>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 namespace {
 
 bool check_cuda(const char* what, std::string& err) {
@@ -651,4 +651,4 @@ bool nc_mxfp4_linear(const float* x, const uint8_t* codes, const uint8_t* scales
     return check_cuda("mxfp4_linear", err);
 }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

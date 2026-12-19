@@ -1,5 +1,5 @@
 // src/core/shared_kv_pool.cpp - Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool + KVLEDGER.
-#include "strata/core/shared_kv_pool.hpp"
+#include "slender/core/shared_kv_pool.hpp"
 
 #include <cuda_runtime.h>
 
@@ -9,7 +9,7 @@
 #include <limits>
 #include <sstream>
 
-namespace strata::core {
+namespace slender::core {
 namespace {
 
 constexpr uint64_t kSlabAlign = 256;
@@ -961,4 +961,4 @@ void SharedKvPool::log_kv_ledger(std::FILE* out, const KvLedgerOverrides* overri
     std::fflush(out);
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

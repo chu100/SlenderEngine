@@ -111,7 +111,7 @@ class Qwen4Split(unittest.TestCase):
             d = Path(td)
             (d / f"slenderengine{suf}").write_bytes(b"")
             (d / f"slenderengine-split-qwen4-2{suf}").write_bytes(b"")
-            (d / f"strata-split-qwen4-4{suf}").write_bytes(b"")
+            (d / f"slender-split-qwen4-4{suf}").write_bytes(b"")
             ple = d / "ple-qwen4.gguf"
             ple.write_bytes(b"GGUF")
 
@@ -148,7 +148,7 @@ class Qwen4Split(unittest.TestCase):
             d_legacy = d / "legacy_split"
             d_legacy.mkdir()
             (d_legacy / f"slenderengine-split-qwen4-2{suf}").write_bytes(b"")
-            (d_legacy / f"strata-split-qwen4-4{suf}").write_bytes(b"")
+            (d_legacy / f"slender-split-qwen4-4{suf}").write_bytes(b"")
 
             argv2_leg, kind2_leg = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 2}, bin_dir=d_legacy)
             self.assertEqual(kind2_leg, "sfnx")
@@ -157,11 +157,11 @@ class Qwen4Split(unittest.TestCase):
 
             argv4_leg, kind4_leg = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4}, bin_dir=d_legacy)
             self.assertEqual(kind4_leg, "sfnx")
-            self.assertEqual(argv4_leg[0], str(d_legacy / f"strata-split-qwen4-4{suf}"))
+            self.assertEqual(argv4_leg[0], str(d_legacy / f"slender-split-qwen4-4{suf}"))
             self.assertNotIn("--tp", argv4_leg)
 
     def test_cuda_peer_module_lives_outside_src_split_and_links_only_to_qwen4(self):
-        hdr = ROOT / "include" / "strata" / "kernels" / "split_cuda_peer.hpp"
+        hdr = ROOT / "include" / "slender" / "kernels" / "split_cuda_peer.hpp"
         src = ROOT / "src" / "kernels" / "cuda" / "split_cuda_peer.cu"
         self.assertTrue(hdr.is_file())
         self.assertTrue(src.is_file())
@@ -170,12 +170,12 @@ class Qwen4Split(unittest.TestCase):
         self.assertIn("cudaDeviceEnablePeerAccess", src_text)
         self.assertNotIn("cudaMemcpyPeer", src_text)   # kernel stores + system fence only
         cmake = (ROOT / "src" / "split" / "CMakeLists.txt").read_text(encoding="utf-8")
-        fnx_block = cmake[:cmake.index("if(STRATA_SPLIT_QWEN4")]
-        qwen4_block = cmake[cmake.index("if(STRATA_SPLIT_QWEN4"):]
-        self.assertNotIn("strata_split_cuda_peer", fnx_block)
+        fnx_block = cmake[:cmake.index("if(SLENDER_SPLIT_QWEN4")]
+        qwen4_block = cmake[cmake.index("if(SLENDER_SPLIT_QWEN4"):]
+        self.assertNotIn("slender_split_cuda_peer", fnx_block)
         self.assertNotIn("FNX_CUDA_PEER", fnx_block)
         self.assertNotIn("FNX_QWEN4", fnx_block)
-        self.assertIn("strata_split_cuda_peer", qwen4_block)
+        self.assertIn("slender_split_cuda_peer", qwen4_block)
         self.assertIn("slenderengine-split-qwen4-${_n}", qwen4_block)
         self.assertIn("FNX_CUDA_PEER=1", qwen4_block)
         self.assertIn("FNX_QWEN4=1", qwen4_block)

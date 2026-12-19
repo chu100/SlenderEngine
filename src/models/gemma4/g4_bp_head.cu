@@ -14,7 +14,7 @@
 #include "g4_bp_head.hpp"
 #include "g4_fast.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define BPCK(x)                                                                                                      \
     do {                                                                                                             \
@@ -756,7 +756,7 @@ void bp422_get_stats(const G4BpHeadScratch& sc, unsigned long long* out_scored,
     BPCK(cudaMemcpy(&h_hdr, hdr, sizeof(BpHdr), cudaMemcpyDeviceToHost));
     if (out_scored) *out_scored = h_hdr.total_scored;
     if (out_survivors) *out_survivors = h_hdr.total_surv;
-    const char* dbg = std::getenv("STRATA_G4_STATS");
+    const char* dbg = std::getenv("SLENDER_G4_STATS");
     if (dbg && dbg[0] != '\0' && std::atoi(dbg) != 0) {
         uint32_t u = h_hdr.best_lb4_u[0];
         u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
@@ -767,4 +767,4 @@ void bp422_get_stats(const G4BpHeadScratch& sc, unsigned long long* out_scored,
     }
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

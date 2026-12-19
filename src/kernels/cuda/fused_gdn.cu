@@ -1,10 +1,10 @@
-// src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
-#include "strata/kernels/fused_gdn.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/gdn_bf16_ops.cuh"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/core/geometry.hpp"
+// src/kernels/cuda/fused_gdn.cu - see include/slender/kernels/fused_gdn.hpp.
+#include "slender/kernels/fused_gdn.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/gdn_bf16_ops.cuh"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/core/geometry.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,11 +12,11 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int S = 128;          // state size (rows = cols = 128)
-static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
+static_assert(S == slender::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
 
@@ -672,9 +672,9 @@ __global__ void gdn_qkv_z_q8s_kernel(const int8_t* __restrict__ q_qkv, const uin
     __shared__ int2 sq[USE_SMEM ? NC : 1][USE_SMEM ? NB * 4 : 1];
     __shared__ float sd[USE_SMEM ? NC : 1][USE_SMEM ? NB : 1];
 
-    const GdnQ81Block* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT qkv_out = qkv_out_;
-    float* STRATA_PDL_RESTRICT z_out = z_out_;
+    const GdnQ81Block* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT qkv_out = qkv_out_;
+    float* SLENDER_PDL_RESTRICT z_out = z_out_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -787,8 +787,8 @@ __global__ void gdn_qkv_z_q8s_kernel(const int8_t* __restrict__ q_qkv, const uin
                     const int v0b = odd ? bz : bx;
                     const int v1b = odd ? bw : by;
                     const float d0b = __half2float(__ushort_as_half(d0b_u));
-                    int sa = STRATA_DP4A(v0a, u0a, 0); sa = STRATA_DP4A(v1a, u1a, sa);
-                    int sb = STRATA_DP4A(v0b, u0b, 0); sb = STRATA_DP4A(v1b, u1b, sb);
+                    int sa = SLENDER_DP4A(v0a, u0a, 0); sa = SLENDER_DP4A(v1a, u1a, sa);
+                    int sb = SLENDER_DP4A(v0b, u0b, 0); sb = SLENDER_DP4A(v1b, u1b, sb);
                     if (vb0 == 0) {
                         sv[0][0] += d0a * d8a * float(sa);
                         sv[1][0] += d0b * d8b * float(sb);
@@ -812,8 +812,8 @@ __global__ void gdn_qkv_z_q8s_kernel(const int8_t* __restrict__ q_qkv, const uin
                     const int v0b = odd ? bz : bx;
                     const int v1b = odd ? bw : by;
                     const float d0b = __half2float(__ushort_as_half(d1b_u));
-                    int sa = STRATA_DP4A(v0a, u0a, 0); sa = STRATA_DP4A(v1a, u1a, sa);
-                    int sb = STRATA_DP4A(v0b, u0b, 0); sb = STRATA_DP4A(v1b, u1b, sb);
+                    int sa = SLENDER_DP4A(v0a, u0a, 0); sa = SLENDER_DP4A(v1a, u1a, sa);
+                    int sb = SLENDER_DP4A(v0b, u0b, 0); sb = SLENDER_DP4A(v1b, u1b, sb);
                     if (vb0 == 0) {
                         sv[0][1] += d0a * d8a * float(sa);
                         sv[1][1] += d0b * d8b * float(sb);
@@ -893,12 +893,12 @@ __global__ void gdn_qkv_z_q8s_kernel(const int8_t* __restrict__ q_qkv, const uin
                         for (int c = 0; c < NC; ++c) {
                             const int2 qv = sq[c][sidx];
                             const float dv = sd[c][kbx];
-                            int sumi0 = STRATA_DP4A(w0.x, qv.x, 0);
-                            sumi0 = STRATA_DP4A(w0.y, qv.y, sumi0);
+                            int sumi0 = SLENDER_DP4A(w0.x, qv.x, 0);
+                            sumi0 = SLENDER_DP4A(w0.y, qv.y, sumi0);
                             sv[0][c] += dw0 * dv * float(sumi0);
                             if constexpr (R == 2) {
-                                int sumi1 = STRATA_DP4A(w1.x, qv.x, 0);
-                                sumi1 = STRATA_DP4A(w1.y, qv.y, sumi1);
+                                int sumi1 = SLENDER_DP4A(w1.x, qv.x, 0);
+                                sumi1 = SLENDER_DP4A(w1.y, qv.y, sumi1);
                                 sv[1][c] += dw1 * dv * float(sumi1);
                             }
                         }
@@ -953,9 +953,9 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
     __shared__ int2 sq[USE_SMEM ? NC : 1][USE_SMEM ? NB * 4 : 1];
     __shared__ float sd[USE_SMEM ? NC : 1][USE_SMEM ? NB : 1];
 
-    const GdnQ81Block* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT qkv_out = qkv_out_;
-    float* STRATA_PDL_RESTRICT z_out = z_out_;
+    const GdnQ81Block* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT qkv_out = qkv_out_;
+    float* SLENDER_PDL_RESTRICT z_out = z_out_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1058,12 +1058,12 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                         for (int c = 0; c < NC; ++c) {
                             const int2 qv = sq[c][sidx];
                             const float dv = sd[c][kbx];
-                            int sumi0 = STRATA_DP4A(v0_0, qv.x, 0);
-                            sumi0 = STRATA_DP4A(v1_0, qv.y, sumi0);
+                            int sumi0 = SLENDER_DP4A(v0_0, qv.x, 0);
+                            sumi0 = SLENDER_DP4A(v1_0, qv.y, sumi0);
                             sv[0][c] += d0_0 * dv * float(sumi0);
                             if constexpr (R == 2) {
-                                int sumi1 = STRATA_DP4A(v0_1, qv.x, 0);
-                                sumi1 = STRATA_DP4A(v1_1, qv.y, sumi1);
+                                int sumi1 = SLENDER_DP4A(v0_1, qv.x, 0);
+                                sumi1 = SLENDER_DP4A(v1_1, qv.y, sumi1);
                                 sv[1][c] += d0_1 * dv * float(sumi1);
                             }
                         }
@@ -1073,12 +1073,12 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                         const int2 qv = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
                         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
                         const float dv = __low2float(*reinterpret_cast<const half2*>(&dsb));
-                        int sumi0 = STRATA_DP4A(v0_0, qv.x, 0);
-                        sumi0 = STRATA_DP4A(v1_0, qv.y, sumi0);
+                        int sumi0 = SLENDER_DP4A(v0_0, qv.x, 0);
+                        sumi0 = SLENDER_DP4A(v1_0, qv.y, sumi0);
                         sv[0][0] += d0_0 * dv * float(sumi0);
                         if constexpr (R == 2) {
-                            int sumi1 = STRATA_DP4A(v0_1, qv.x, 0);
-                            sumi1 = STRATA_DP4A(v1_1, qv.y, sumi1);
+                            int sumi1 = SLENDER_DP4A(v0_1, qv.x, 0);
+                            sumi1 = SLENDER_DP4A(v1_1, qv.y, sumi1);
                             sv[1][0] += d0_1 * dv * float(sumi1);
                         }
                     }
@@ -1122,7 +1122,7 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
 
 bool gdn_q80_coalesced_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q80_COALESCED");
+        const char* v = std::getenv("SLENDER_Q80_COALESCED");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     return on;
@@ -1195,8 +1195,8 @@ __global__ void gdn_qkv_z_q8_0_kernel(const GdnQ80Block* __restrict__ w_qkv,
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
                         const int2 qv = sq[c][sidx];
-                        int sumi = STRATA_DP4A(v0, qv.x, 0);
-                        sumi = STRATA_DP4A(v1, qv.y, sumi);
+                        int sumi = SLENDER_DP4A(v0, qv.x, 0);
+                        sumi = SLENDER_DP4A(v1, qv.y, sumi);
                         sv[c] += d0 * sd[c][kbx] * float(sumi);
                     }
                 }
@@ -1563,4 +1563,4 @@ void fused_gdn_qkv_z_q8_0(const void* w_qkv, const void* w_z, const void* x_q8_1
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

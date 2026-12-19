@@ -1,7 +1,7 @@
-﻿# Which Model? (Legacy Upstream Strata Catalog Reference)
+﻿# Which Model? (Legacy Upstream Slender Catalog Reference)
 
 > [!IMPORTANT]
-> **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config setup (`python3 tools/slender_setup.py`), async Web UI / API serving (`python -m server -m <model.gguf> --port 8080`), unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows), native **`--kv nvfp4`** (`-45%` KV VRAM vs `int8`), and in-process `libstrata_vision` (0 MiB VRAM at rest).
+> **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config setup (`python3 tools/slender_setup.py`), async Web UI / API serving (`python -m server -m <model.gguf> --port 8080`), unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows), native **`--kv nvfp4`** (`-45%` KV VRAM vs `int8`), and in-process `libslender_vision` (0 MiB VRAM at rest).
 > - **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`, including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) now work out of the box on both single-GPU (`python3 tools/iq_pack.py --gguf <file> --out <dir> --compat-bf16`, preserving 100% zero-copy GGUF expert streaming) and multi-GPU TP (`--tp 2/4/auto`).
 > - **Compact GPU PLE `Q5_0` + Direct I/O & Gemma 4 Speed Pack:** GPU-side compact PLE dequantization covers `IQ4_NL`, `Q8_0`, and `Q5_0` across both Direct I/O (`--ple-io direct`) and `mmap`; Gemma 4 26B-A4B enables `--mtp-q4` (`SLENDER_G4_MTP_Q4` auto-ON on `<= 16 GiB`, `-47.1%` MTP VRAM), `NQ=4` shared-KV global attention, and `ADAPT_FETCH=2` 3-way decode overlap.
 > - **Current model catalog & CLI flags:** See **[MODELS_QUICKREF.md](MODELS_QUICKREF.md)** and **[README.md](../README.md#supported-models)**.
@@ -9,7 +9,7 @@
 > - **Current verified benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)**.
 > - **In-process vision:** See **[VISION.md](VISION.md)**.
 >
-> The sections below remain only as legacy memory-sizing reference for upstream Strata's **DeepSeek V4.1-Flash** and **Qwen3.8-Flash-Next** packs (older 0.1.x speed tables have been removed).
+> The sections below remain only as legacy memory-sizing reference for upstream Slender's **DeepSeek V4.1-Flash** and **Qwen3.8-Flash-Next** packs (older 0.1.x speed tables have been removed).
 
 > **On this page:** [Pick by memory](#pick-by-memory) ·
 > [DeepSeek V4.1-Flash](#deepseek-v41-flash) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ·
@@ -39,7 +39,7 @@ If RAM is short, setup can read experts from the SSD instead ([below](#will-it-f
 
 ## DeepSeek V4.1-Flash
 
-DeepSeek V4.1-Flash-1017 was supported in upstream Strata via a separate DeepSeek engine component (not part of SlenderEngine's unified `slenderengine` binary).
+DeepSeek V4.1-Flash-1017 was supported in upstream Slender via a separate DeepSeek engine component (not part of SlenderEngine's unified `slenderengine` binary).
 
 | Set (ISTA-DAS) | Download | Quality against the original model |
 | --- | ---: | --- |
@@ -71,13 +71,13 @@ RTX 40 cards are covered by the engine packages since 0.2.7 (sm_89 code); we hav
 **What you need:** a graphics card with 12 GB or more, 46 GB of RAM at least (64 GB is the tested comfortable size),
 an NVMe SSD, and the disk space above. Setup warns when disk or RAM is short and does not stop you.
 
-*(Upstream Strata DeepSeek V4.1-Flash reference — SlenderEngine's supported model families are listed in [MODELS_QUICKREF.md](MODELS_QUICKREF.md).)*
+*(Upstream Slender DeepSeek V4.1-Flash reference — SlenderEngine's supported model families are listed in [MODELS_QUICKREF.md](MODELS_QUICKREF.md).)*
 
 `--model-path DIR` starts from files you already have. The context is 8192 tokens (8K), the size it was checked at.
 
 **Speed: Faster or Full quality.** Faster uses 5 of the model's 6 experts per word, a small quality change that is usually not noticeable. Full quality uses all 6.
 
-**Measured on:** ISTA-DAS 2.00 bpw, Strata 0.2.4 (before the Speed choice).
+**Measured on:** ISTA-DAS 2.00 bpw, Slender 0.2.4 (before the Speed choice).
 
 | Hardware | Output | Prompt (8K) |
 | --- | ---: | ---: |
@@ -123,7 +123,7 @@ fetches the MTP draft layer (about 6 GB, 1 GB more with pictures).
 
 ### Pictures
 
-SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** via `--mmproj <path>` or automatic sibling `*mmproj*.gguf` discovery (disable with `--no-mmproj`) — no separate `strata-vision` executable or 2 GiB VRAM reserve is required. See **[VISION.md](VISION.md)**.
+SlenderEngine uses **in-process vision (`libslender_vision`, 0 MiB VRAM at rest)** via `--mmproj <path>` or automatic sibling `*mmproj*.gguf` discovery (disable with `--no-mmproj`) — no separate `slender-vision` executable or 2 GiB VRAM reserve is required. See **[VISION.md](VISION.md)**.
 
 ### Coder
 
@@ -202,8 +202,8 @@ python -m server -m models/Qwen3.8-Flash-Next-Gyro-S-00001-of-00002.gguf --port 
 
 | App name | `--model` | What it is | Download |
 | --- | --- | --- | ---: |
-| **NVFP4 (Strata's version)** | `NVFP4` | Strata's own conversion (GPTQ; the ready pack is sergqwer's strata-nvfp4). Best quality of the three | 128 GB |
-| **NVFP4 (NVIDIA's version)** | `NVFP4-NVIDIA` | NVIDIA's own checkpoint (plain rounding), converted for Strata. Same size and speed as the first | 128 GB |
+| **NVFP4 (Slender's version)** | `NVFP4` | Slender's own conversion (GPTQ; the ready pack is sergqwer's slender-nvfp4). Best quality of the three | 128 GB |
+| **NVFP4 (NVIDIA's version)** | `NVFP4-NVIDIA` | NVIDIA's own checkpoint (plain rounding), converted for Slender. Same size and speed as the first | 128 GB |
 | **NVFP4 (NVIDIA, trained for FP4)** | `NVFP4-QAD` | NVIDIA's retrained model, slightly faster on short prompts | 102 GB (+110 GB of disk to prepare) |
 
 All three need about 80 GB of RAM to keep every expert in RAM, run on NVIDIA cards only and read pictures. RTX 50 cards
@@ -211,8 +211,8 @@ have FP4 tensor cores; other NVIDIA cards run NVFP4 at 8-bit precision. Details 
 
 **NVFP4-QAD** is NVIDIA's [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local),
 retrained for 4-bit experts (quantization-aware distillation). Setup downloads NVIDIA's files as they are (102 GB) and
-turns them into a Strata pack on your PC once (20 to 40 minutes, about 110 GB more disk while it runs; the 102 GB can be
-deleted afterwards). Strata does not redistribute NVIDIA's weights. Pictures use the original model's reader file, which
+turns them into a Slender pack on your PC once (20 to 40 minutes, about 110 GB more disk while it runs; the 102 GB can be
+deleted afterwards). Slender does not redistribute NVIDIA's weights. Pictures use the original model's reader file, which
 setup downloads with it. Licenses: NVIDIA Open Model Agreement and Qwen's Community License.
 More: [NVFP4.md](NVFP4.md#nvidias-fp4-local-checkpoint).
 
@@ -228,7 +228,7 @@ packing conversion and is not an installer menu option.
 ## Qwen3.6-35B-A3B
 
 A smaller model from the same maker: [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (35 billion
-parameters, 3 billion active per token, 256 experts, Apache 2.0). Strata runs
+parameters, 3 billion active per token, 256 experts, Apache 2.0). Slender runs
 [Unsloth's GGUFs with the MTP draft layer](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) on its own engine
 path, chosen by the file. It is in the app's model list and in setup (`--family qwen36`). It runs on NVIDIA and AMD
 cards; the Intel Arc engine and the Mac engine do not run it. It reads pictures and serves several requests at once.
@@ -263,5 +263,5 @@ python -m server -m models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --max-context 262144 
 
 ## Current Benchmarks
 
-Legacy upstream Strata 0.1.x Flash-Next speed tables previously listed here have been removed. For all current verified SlenderEngine measurements across all model families and GPU tiers, see **[BENCHMARKS.md](BENCHMARKS.md)**.
+Legacy upstream Slender 0.1.x Flash-Next speed tables previously listed here have been removed. For all current verified SlenderEngine measurements across all model families and GPU tiers, see **[BENCHMARKS.md](BENCHMARKS.md)**.
 

@@ -1,9 +1,9 @@
 // src/kernels/cpu/exl3_cpu_parity.cpp - Standalone CPU parity test & throughput microbenchmark
 // for Wave E3b Phase 2 (Native EXL3 CPU reference + AVX2/FMA/F16C decode kernels + native_expert).
-#include "strata/kernels/cpu/exl3_cpu.hpp"
-#include "strata/kernels/cpu/native_expert.hpp"
-#include "strata/kernels/cpu/pool.hpp"
-#include "strata/kernels/exl3_common.hpp"
+#include "slender/kernels/cpu/exl3_cpu.hpp"
+#include "slender/kernels/cpu/native_expert.hpp"
+#include "slender/kernels/cpu/pool.hpp"
+#include "slender/kernels/exl3_common.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,8 +20,8 @@
 
 namespace {
 
-using namespace strata::kernels;
-using namespace strata::kernels::cpu;
+using namespace slender::kernels;
+using namespace slender::kernels::cpu;
 
 struct GoldenCase {
     std::string name;
@@ -950,7 +950,7 @@ int main(int argc, char** argv) {
         }
 
         double worst_pool_rel = 0.0;
-        const char* ef_env = std::getenv("STRATA_EXL3_CPU_FUSED");
+        const char* ef_env = std::getenv("SLENDER_EXL3_CPU_FUSED");
         const bool expect_exact_m9 = (ef_env == nullptr || ef_env[0] == '\0' || std::atoi(ef_env) != 0);
         for (int nb : {1, 2, 3, 4}) {
             std::vector<std::vector<float>> inv_nt1(static_cast<size_t>(nb));

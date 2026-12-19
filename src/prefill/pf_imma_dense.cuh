@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace strata::prefill::imma_dense {
+namespace slender::prefill::imma_dense {
 
 constexpr int kBK = 64;
 constexpr float kInv256 = 1.0f / 256.0f;
@@ -1429,6 +1429,6 @@ inline bool device_supports_imma(int dev = -1) {
     return ok;
 }
 
-}  // namespace strata::prefill::imma_dense
+}  // namespace slender::prefill::imma_dense
 
 #endif  // !defined(__HIPCC__)

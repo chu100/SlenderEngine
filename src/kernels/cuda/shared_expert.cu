@@ -18,22 +18,22 @@
 // The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
-#include "strata/kernels/shared_expert.hpp"
-#include "strata/kernels/fuse_decode.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_gemv_q8.hpp"
-#include "strata/kernels/s_gemv.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "slender/kernels/shared_expert.hpp"
+#include "slender/kernels/fuse_decode.hpp"
+#include "slender/kernels/bf16_gemv.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_gemv_q8.hpp"
+#include "slender/kernels/s_gemv.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/verify_kernels.hpp"
 #include "exl3_sh9.cuh"
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-#include "strata/kernels/q8_1_finite.hpp"
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
+#include "slender/kernels/q8_1_finite.hpp"
 #endif
-#if defined(STRATA_HAVE_LORA)
-#include "strata/kernels/lora.hpp"
+#if defined(SLENDER_HAVE_LORA)
+#include "slender/kernels/lora.hpp"
 #endif
 
 #include <cuda_fp16.h>
@@ -47,7 +47,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int THREADS = 128;
@@ -213,13 +213,13 @@ void launch_sigmoid_scale_rows(float* out, const float* g, int n_embd, int n_tok
 
 bool fused_swiglu_q81_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+        const char* v = std::getenv("SLENDER_FUSED_SWIGLU_Q81");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }
 
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
 namespace detail_hip_sh_inline {
 
 struct HipShQ80Block {
@@ -240,9 +240,9 @@ static_assert(sizeof(HipShQ81Block) == 36, "HipShQ81Block must be 36 bytes");
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_SH_DPP 1
+#define SLENDER_HIP_SH_DPP 1
 #else
-#define STRATA_HIP_SH_DPP 0
+#define SLENDER_HIP_SH_DPP 0
 #endif
 
 __device__ __forceinline__ int sh_hip_dp4a(int a, int b, int c) {
@@ -262,7 +262,7 @@ __device__ __forceinline__ int sh_hip_dp4a(int a, int b, int c) {
 
 template <int O>
 __device__ __forceinline__ float sh_dpp_xor_f32(float v) {
-#if STRATA_HIP_SH_DPP
+#if SLENDER_HIP_SH_DPP
     const int bits = __float_as_int(v);
     int out = 0;
     if constexpr (O == 1) {
@@ -283,7 +283,7 @@ __device__ __forceinline__ float sh_dpp_xor_f32(float v) {
 }
 
 __device__ __forceinline__ uint32_t sh_dpp_quad0_u32(uint32_t bits) {
-#if STRATA_HIP_SH_DPP
+#if SLENDER_HIP_SH_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
 #else
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -292,7 +292,7 @@ __device__ __forceinline__ uint32_t sh_dpp_quad0_u32(uint32_t bits) {
 }
 
 __device__ __forceinline__ uint32_t sh_dpp_row_shl1_u32(uint32_t bits) {
-#if STRATA_HIP_SH_DPP
+#if SLENDER_HIP_SH_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
 #else
     return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
@@ -686,7 +686,7 @@ hip_sh_q8_0_down_kernel(const uint8_t* __restrict__ w_down,
 
 inline bool hip_sh_inline_env_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_HIP_SH_INLINE");
+        const char* v = std::getenv("SLENDER_HIP_SH_INLINE");
         return v == nullptr || v[0] != '0';
     }();
     return on;
@@ -747,28 +747,28 @@ inline bool launch_hip_shared_expert_q8_0_inline(int n_tok, const float* x_f32, 
 }
 
 }  // namespace detail_hip_sh_inline
-#endif  // defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#endif  // defined(__HIPCC__) || defined(SLENDER_USE_HIP)
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse
-#if defined(STRATA_HAVE_LORA)
-                         , const strata::core::SharedExpertLora* lora, float* lora_h
+#if defined(SLENDER_HAVE_LORA)
+                         , const slender::core::SharedExpertLora* lora, float* lora_h
 #endif
 ) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
+    // the activation's q8_1: the caller's (SLENDER_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     const bool has_any_lora = (lora != nullptr && (lora->gate != nullptr || lora->up != nullptr || lora->down != nullptr));
 #else
     const bool has_any_lora = false;
 #endif
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     bool hip_sh_done = false;
     if (!has_any_lora && nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && fused_swiglu_q81_enabled()) {
         hip_sh_done = detail_hip_sh_inline::launch_hip_shared_expert_q8_0_inline(
@@ -782,7 +782,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
-    // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
+    // S26 SLENDER_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // W5-C: native_mmvq_pair also fuses single-token Q8_0/Q4_0 gate+up into one coalesced warp-per-row launch, and
     // native_mmvq/native_mmvq_il hit the coalesced 0-dead-warp Q8_0 & Q4_0 kernels across gate/up and down (512->2048).
     if (!((pair || n_tok == 1) && nw.gate_type == nw.up_type &&
@@ -796,7 +796,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         else
             native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     const bool has_down_lora = (lora != nullptr && lora->down != nullptr);
     if (lora != nullptr) {
         if (lora->gate != nullptr)
@@ -818,7 +818,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     else
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     if (has_down_lora) {
         lora_add_f32(gate, *lora->down, out, n_tok, lora_h, (int) n_ff, (int) n_embd, stream);
     }
@@ -829,7 +829,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool batch = [] { const char* v = std::getenv("SLENDER_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
@@ -867,8 +867,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native, float* raw_gate_out
-#if defined(STRATA_HAVE_LORA)
-                   , const strata::core::SharedExpertLora* lora, float* lora_h
+#if defined(SLENDER_HAVE_LORA)
+                   , const slender::core::SharedExpertLora* lora, float* lora_h
 #endif
 ) {
     if (n_embd <= 0 || n_ff <= 0) return;
@@ -877,7 +877,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
     const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
     const bool native_projection = native_gate || native_up || native_down;
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     const bool has_gu_lora = (lora != nullptr && (lora->gate != nullptr || lora->up != nullptr));
     const bool has_down_lora = (lora != nullptr && lora->down != nullptr);
     if (has_gu_lora && !x_f32)
@@ -929,8 +929,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     const unsigned g_ff = (unsigned) ((n_ff + THREADS - 1) / THREADS);
     const unsigned g_embd = (unsigned) ((n_embd + THREADS - 1) / THREADS);
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
-        if (strata::kernels::fuse_decode()) {
+#if defined(SLENDER_EXPERIMENTAL_SM60)
+        if (slender::kernels::fuse_decode()) {
     // V100 (experimental sm_70 build): gate and up projections, then silu(gate) * up - ONE kernel when both
     // projections are S-family (`s_gemv_pair_silu`: one read of x, SwiGLU in the epilogue, `up` never
     // materialised).  The pair kernel is bit-exact vs the three-kernel sequence (shared row math, shared
@@ -957,7 +957,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
         else
             gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
         if (has_gu_lora) {
             if (lora->gate != nullptr)
                 lora_add_f32(x_f32, *lora->gate, gate, 1, lora_h, (int) n_embd, (int) n_ff, stream);
@@ -1021,7 +1021,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else {
         gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
     }
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     if (has_down_lora) {
         lora_add_f32(gate, *lora->down, out, 1, lora_h, (int) n_ff, (int) n_embd, stream);
     }
@@ -1031,7 +1031,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         {
     // gate and up projections, then silu(gate) * up in place in `gate`
     const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     bool hip_sh_done = false;
     if (!has_gu_lora && !has_down_lora && native_gate && native_up && native_down &&
         native->gate_type == 8 && native->up_type == 8 && native->down_type == 8 && fused_swiglu_q81_enabled()) {
@@ -1065,7 +1065,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
         }
     }
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     if (has_gu_lora) {
         if (lora->gate != nullptr)
             lora_add_f32(x_f32, *lora->gate, gate, 1, lora_h, (int) n_embd, (int) n_ff, stream);
@@ -1109,7 +1109,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             quantize_q8_0(gate, h_q8_0, n_ff, stream);
             gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
         }
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
         if (has_down_lora) {
             lora_add_f32(gate, *lora->down, out, 1, lora_h, (int) n_ff, (int) n_embd, stream);
         }
@@ -1174,7 +1174,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
 
 bool aux_stream_overlap_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_AUX_STREAM_OVERLAP");
+        const char* v = std::getenv("SLENDER_AUX_STREAM_OVERLAP");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -1344,8 +1344,8 @@ bool shared_expert_launch_aux(const uint8_t* x_q8_0, const uint8_t* x_q8k, const
                               const uint16_t* gate_inp_bf16, float* scratch, float* out, int64_t n_embd,
                               int64_t n_ff, int tpr, void* main_stream, AuxStreamOverlap& aux,
                               const float* x_f32, const NativeSharedWeights* native, float* raw_gate_out
-#if defined(STRATA_HAVE_LORA)
-                              , const strata::core::SharedExpertLora* lora, float* lora_h
+#if defined(SLENDER_HAVE_LORA)
+                              , const slender::core::SharedExpertLora* lora, float* lora_h
 #endif
 ) {
     const bool forked = aux.begin_fork(main_stream);
@@ -1354,7 +1354,7 @@ bool shared_expert_launch_aux(const uint8_t* x_q8_0, const uint8_t* x_q8k, const
         shared_expert(x_q8_0, x_q8k, x_bf16, gate_form, gate_codes, gate_scales, gate_off, up_form, up_codes,
                       up_scales, up_off, down_form, down_codes, down_scales, down_off, gate_inp_bf16, scratch,
                       out, n_embd, n_ff, tpr, target, x_f32, native, raw_gate_out
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
                       , lora, lora_h
 #endif
         );
@@ -1371,8 +1371,8 @@ bool shared_expert_multi_launch_aux(int n_tok, const float* x, const uint16_t* x
                                     float* gate, float* up, float* g, float* out, int64_t n_embd,
                                     int64_t n_ff, void* main_stream, AuxStreamOverlap& aux,
                                     const void* x_q8_1_ready, int lfuse
-#if defined(STRATA_HAVE_LORA)
-                                    , const strata::core::SharedExpertLora* lora, float* lora_h
+#if defined(SLENDER_HAVE_LORA)
+                                    , const slender::core::SharedExpertLora* lora, float* lora_h
 #endif
 ) {
     const bool forked = aux.begin_fork(main_stream);
@@ -1380,7 +1380,7 @@ bool shared_expert_multi_launch_aux(int n_tok, const float* x, const uint16_t* x
     try {
         shared_expert_multi(n_tok, x, x_bf16, nw, gate_inp_bf16, gate, up, g, out, n_embd, n_ff, target,
                             x_q8_1_ready, lfuse
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
                             , lora, lora_h
 #endif
         );
@@ -1433,7 +1433,7 @@ bool in_proj_ba_launch_aux(void* main_stream, AuxStreamOverlap& aux,
 }
 
 bool shared_expert_q8_0_inline_supported() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -1453,7 +1453,7 @@ bool shared_expert_q8_0_inline_supported() {
 bool shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1,
                                const void* w_gate, const void* w_up, const void* w_down,
                                void* sh_hq, float* sh_out, void* stream) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)
     if (!shared_expert_q8_0_inline_supported()) return false;
     return detail_sh_inline::launch_shared_expert_q8_0_inline(n_tok, x_f32, x_q8_1, w_gate, w_up, w_down,
                                                               sh_hq, sh_out, stream);
@@ -1463,4 +1463,4 @@ bool shared_expert_q8_0_inline(int n_tok, const float* x_f32, const void* x_q8_1
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

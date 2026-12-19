@@ -23,23 +23,23 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/dense_i8_tc.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/dispatch_stats.hpp"
-#include "strata/core/defaults_026.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/dense_i8_tc.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/q8_1_finite.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/core/sm75_series.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/dispatch_stats.hpp"
+#include "slender/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
-#elif !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/hip_dense_gemv.hpp"
+#elif !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/hip_dense_gemv.hpp"
 #endif
-#include "strata/kernels/pdl.hpp"
+#include "slender/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -56,7 +56,7 @@
 #include <cstdio>
 #include <vector>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int QK = 256;
@@ -167,8 +167,8 @@ __device__ __forceinline__ float warp_max(float x) {
 
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
-    const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    Q81Block* STRATA_PDL_RESTRICT y = y_;
+    const float* SLENDER_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
+    Q81Block* SLENDER_PDL_RESTRICT y = y_;
     pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
     pdl_wait();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
@@ -186,9 +186,9 @@ __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* gate_,
                                                    const float* up_,
                                                    Q81Block* y_, int n_in) {
-    const float* STRATA_PDL_RESTRICT gate = gate_;
-    const float* STRATA_PDL_RESTRICT up = up_;
-    Q81Block* STRATA_PDL_RESTRICT y = y_;
+    const float* SLENDER_PDL_RESTRICT gate = gate_;
+    const float* SLENDER_PDL_RESTRICT up = up_;
+    Q81Block* SLENDER_PDL_RESTRICT y = y_;
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     pdl_wait();
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
@@ -218,8 +218,8 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
-        const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
-        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
+        const int dot1 = SLENDER_DP4A(v0i, u[2 * i], SLENDER_DP4A(v1i, u[2 * i + 1], 0));
+        const int dot2 = SLENDER_DP4A(0x01010101, u[2 * i], SLENDER_DP4A(0x01010101, u[2 * i + 1], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -327,8 +327,8 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
         const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
         const int qx = __byte_perm(qe, qo, 0x5140);
         const int qy = __byte_perm(qe, qo, 0x7362);
-        sumi = STRATA_DP4A(u, qx, sumi);
-        sumi = STRATA_DP4A(v, qy, sumi);
+        sumi = SLENDER_DP4A(u, qx, sumi);
+        sumi = SLENDER_DP4A(v, qy, sumi);
     }
     const float d8 = __low2float(chunk->ds);
     return d2 * d8 * sumi;
@@ -388,8 +388,8 @@ __device__ __forceinline__ float q2_k_q8_dot_impl(int v, const int* __restrict__
         const int dl = sc & 0x0f;
         const int ml = sc >> 4;
         const int vi = (v >> (2 * i)) & 0x03030303;
-        const int dot1 = STRATA_DP4A(vi, u[i], 0);
-        const int dot2 = STRATA_DP4A(0x01010101, u[i], 0);
+        const int dot1 = SLENDER_DP4A(vi, u[i], 0);
+        const int dot2 = SLENDER_DP4A(0x01010101, u[i], 0);
         sumf_d += d8[i] * (dot1 * dl);
         sumf_m += d8[i] * (dot2 * ml);
     }
@@ -477,7 +477,7 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (2 * i)) & 0x03030303;
         const int vih = ((vh >> i) << 2) & 0x04040404;
         const int vi = __vsubss4(vil, vih);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf += d8[i] * (SLENDER_DP4A(vi, u[i], 0) * sc);
     }
     return d3 * sumf;
 }
@@ -545,7 +545,7 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 };
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
@@ -582,8 +582,8 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
         const int2 v = iq4_table_lookup(aux_q4);
         const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
         const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
-        sumi = STRATA_DP4A(v.x, u0, sumi);
-        sumi = STRATA_DP4A(v.y, u1, sumi);
+        sumi = SLENDER_DP4A(v.x, u0, sumi);
+        sumi = SLENDER_DP4A(v.y, u1, sumi);
     }
     const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
@@ -642,8 +642,8 @@ __device__ __forceinline__ float q4_q8_dot_impl(
     for (int i = 0; i < 2; ++i) {
         const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
-        const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
-        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
+        const int dot1 = SLENDER_DP4A(v1i, u[2 * i + 1], SLENDER_DP4A(v0i, u[2 * i], 0));
+        const int dot2 = SLENDER_DP4A(0x01010101, u[2 * i + 1], SLENDER_DP4A(0x01010101, u[2 * i], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -740,7 +740,7 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf += d8[i] * (SLENDER_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
 }
@@ -757,7 +757,7 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf += d8[i] * (SLENDER_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
 }
@@ -799,7 +799,7 @@ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __res
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = sub32_bytes(vil | vih);
-        sumf += d8[i] * i2f_small(STRATA_DP4A(vi, u[i], 0) * scs[i] + kI2fMagic);
+        sumf += d8[i] * i2f_small(SLENDER_DP4A(vi, u[i], 0) * scs[i] + kI2fMagic);
     }
     return d * sumf;
 }
@@ -872,8 +872,8 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
         const int v = load_int_b2(w->qs, iqs + i);
         const int vi0 = (v >> 0) & 0x0f0f0f0f;
         const int vi1 = (v >> 4) & 0x0f0f0f0f;
-        sumi = STRATA_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
-        sumi = STRATA_DP4A(vi1, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+        sumi = SLENDER_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+        sumi = SLENDER_DP4A(vi1, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
@@ -892,13 +892,13 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
         vi0 |= (vh << 11) & 0x00001000;
         vi0 |= (vh << 18) & 0x00100000;
         vi0 |= (vh << 25) & 0x10000000;
-        sumi = STRATA_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+        sumi = SLENDER_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
         int vi1 = (vl >> 4) & 0x0f0f0f0f;
         vi1 |= (vh >> 12) & 0x00000010;
         vi1 |= (vh >> 5) & 0x00001000;
         vi1 |= (vh << 2) & 0x00100000;
         vi1 |= (vh << 9) & 0x10000000;
-        sumi = STRATA_DP4A(vi1, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+        sumi = SLENDER_DP4A(vi1, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
@@ -912,7 +912,7 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
     for (int i = 0; i < 2; ++i) {
         const int v = load_int_b2(w->qs, iqs + i);
         const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-        sumi = STRATA_DP4A(v, u, sumi);
+        sumi = SLENDER_DP4A(v, u, sumi);
     }
     const float d0 = w->d;
     const float d1 = __low2float(x->ds);
@@ -926,8 +926,8 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
-        sumi = STRATA_DP4A(v.x, q8[i], sumi);
-        sumi = STRATA_DP4A(v.y, q8[i + 4], sumi);
+        sumi = SLENDER_DP4A(v.x, q8[i], sumi);
+        sumi = SLENDER_DP4A(v.y, q8[i + 4], sumi);
     }
     const float d = __half2float(w->d) * __low2float(x->ds);
     return d * sumi;
@@ -981,10 +981,10 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
 // column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
 // Columns one launch takes: 8, the 0.2.7 limit, or 16 where windows are wide (window_limits.hpp: the cases 9..16 are
-// compiled only then, so an engine built with STRATA_WINDOW_MAX_T=8 has exactly the kernels it had).  A window has one
+// compiled only then, so an engine built with SLENDER_WINDOW_MAX_T=8 has exactly the kernels it had).  A window has one
 // column per row.  The wide launches read every weight once for all their columns; running 16 columns as two 8-column
 // passes (native_mmvq below does it for more than MAX_NCOLS) reads the dense weights twice and measured slower than 8 rows.
-constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 16 ? 16 : (STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
+constexpr int MAX_NCOLS = SLENDER_VERIFY_MAX_T > 16 ? 16 : (SLENDER_VERIFY_MAX_T > 8 ? SLENDER_VERIFY_MAX_T : 8);
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -1097,8 +1097,8 @@ struct Q20Traits {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            sumi = STRATA_DP4A(q8[j * 2], r.qx[j], sumi);
-            sumi = STRATA_DP4A(q8[j * 2 + 1], r.qy[j], sumi);
+            sumi = SLENDER_DP4A(q8[j * 2], r.qx[j], sumi);
+            sumi = SLENDER_DP4A(q8[j * 2 + 1], r.qy[j], sumi);
         }
         const float d8 = __low2float(chunk->ds);
         return r.d2 * d8 * sumi;
@@ -1205,8 +1205,8 @@ struct IQ4XSTraits {
         for (int j = 0; j < 4; ++j) {
             const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
             const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
-            sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
-            sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
+            sumi = SLENDER_DP4A(r.v[j].x, u0, sumi);
+            sumi = SLENDER_DP4A(r.v[j].y, u1, sumi);
         }
         sumi *= r.ls - 32;
         const float d = r.dw * __low2float(x[iqs / 4].ds);
@@ -1214,7 +1214,7 @@ struct IQ4XSTraits {
     }
 };
 // The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
-// and `apply` runs the exact same STRATA_DP4A and scale arithmetic per activation column as `small_q8_dot`.
+// and `apply` runs the exact same SLENDER_DP4A and scale arithmetic per activation column as `small_q8_dot`.
 template<typename Weight, int Qi>
 struct SmallTraits;
 
@@ -1240,8 +1240,8 @@ struct SmallTraits<Q40Block, 4> {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
-            sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+            sumi = SLENDER_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+            sumi = SLENDER_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
         return r.d * (sumi * ds.x - 4 * ds.y);
@@ -1281,8 +1281,8 @@ struct SmallTraits<Q50Block, 4> {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
-            sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+            sumi = SLENDER_DP4A(r.vi0[i], reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+            sumi = SLENDER_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
         return r.d * (sumi * ds.x - 8 * ds.y);
@@ -1308,7 +1308,7 @@ struct SmallTraits<Q80Block, 8> {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-            sumi = STRATA_DP4A(r.v[i], u, sumi);
+            sumi = SLENDER_DP4A(r.v[i], u, sumi);
         }
         const float d1 = __low2float(x->ds);
         return r.d0 * d1 * float(sumi);
@@ -1333,8 +1333,8 @@ struct SmallTraits<IQ4NLBlock, 4> {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            sumi = STRATA_DP4A(r.v[i].x, q8[i], sumi);
-            sumi = STRATA_DP4A(r.v[i].y, q8[i + 4], sumi);
+            sumi = SLENDER_DP4A(r.v[i].x, q8[i], sumi);
+            sumi = SLENDER_DP4A(r.v[i].y, q8[i + 4], sumi);
         }
         const float d = r.dw * __low2float(x->ds);
         return d * sumi;
@@ -1346,26 +1346,26 @@ struct SmallTraits<IQ4NLBlock, 4> {
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
-// B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
+// B6 SLENDER_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("SLENDER_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
 
-// S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
+// S26 SLENDER_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_TSUM"); return v && v[0] == '1'; }();
     return on;
 }
 
-// S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
+// S26 SLENDER_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
 template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
+    float* SLENDER_PDL_RESTRICT y = y_;
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     int bxi = int(blockIdx.x);
@@ -1457,11 +1457,11 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
-// STRATA_MMVQ_WIDE_COLS (default ON = 1): single-pass ncols = 9..16 kernels (0-ULP bit-exact, 0-spill),
+// SLENDER_MMVQ_WIDE_COLS (default ON = 1): single-pass ncols = 9..16 kernels (0-ULP bit-exact, 0-spill),
 // eliminating the 2x dense weight re-read on T = 9..16 batch windows (C=8 +MTP). Set =0 to revert to 8-col chunking.
 bool mmvq_wide_cols_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MMVQ_WIDE_COLS");
+        const char* v = std::getenv("SLENDER_MMVQ_WIDE_COLS");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1474,8 +1474,8 @@ template<typename F, int MAX_NC>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void native_mmvq_multi_wide_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                               int n_in, int n_out, int ncols) {
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     constexpr int BPI = F::BPI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = int(blockIdx.x);
@@ -1538,8 +1538,8 @@ __global__ void native_mmvq_multi_wide_kernel(const typename F::Block* __restric
 //     51-68% -> 76-78%, q 2560->12288 74-80% -> 85-86%); 6144->2560 is slower there (79% -> 55-59%) and keeps two rows.
 //   sm_80+/sm_86 (RTX A4000 / 3090): every n_out >= 2048 (+1-4% at 2-4 columns, 6144->2560 at 6 columns 70% -> 76%).
 //   sm_89 / sm_120 (Ada / Blackwell): every shape the one-row kernel exists for (n_in / 32 >= BPI) by default unless
-//     STRATA_Q80_ROWS1=0, giving higher SM fill on smaller Q8_0 GDN/QSA/shared-expert projections (n_out < 2048).
-// STRATA_Q80_ROWS1=1 forces one-row Q8_0 on any device; STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two.
+//     SLENDER_Q80_ROWS1=0, giving higher SM fill on smaller Q8_0 GDN/QSA/shared-expert projections (n_out < 2048).
+// SLENDER_Q80_ROWS1=1 forces one-row Q8_0 on any device; SLENDER_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two.
 int dev_class() {   // 1 = gfx12, 2 = sm_80+ (non-89/120), 3 = sm_89 / sm_120, 0 = the rest; per device
     static int cls[64];   // 0 unknown, else class + 1
     int dev = 0;
@@ -1548,13 +1548,13 @@ int dev_class() {   // 1 = gfx12, 2 = sm_80+ (non-89/120), 3 = sm_89 / sm_120, 0
         int c = 0;
 #if defined(__HIPCC__)
         cudaDeviceProp p;
-        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && slender::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
 #else
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            major = strata::cc_major_of(major);
-            minor = strata::cc_minor_of(minor);
+            major = slender::cc_major_of(major);
+            minor = slender::cc_minor_of(minor);
             if ((major == 8 && minor == 9) || (major == 12 && minor == 0)) c = 3;
             else if (major >= 8) c = 2;
         }
@@ -1571,22 +1571,22 @@ bool q8_0_rows1(int n_in, int n_out) {
         return false;
     } else {
         static const int env = [] {
-            const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+            const char* v = std::getenv("SLENDER_NO_MMVQ_ROWS2");
             return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
         }();
         if (env == 0) return false;
         static const int q80_env = [] {
-            const char* v = std::getenv("STRATA_Q80_ROWS1");
+            const char* v = std::getenv("SLENDER_Q80_ROWS1");
             return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0);
         }();
         if (q80_env == 1) return true;
         const int c = dev_class();
-        if (c == 3) return q80_env != 0;   // sm_89 and sm_120: default ON unless STRATA_Q80_ROWS1=0
+        if (c == 3) return q80_env != 0;   // sm_89 and sm_120: default ON unless SLENDER_Q80_ROWS1=0
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048);
     }
 }
 
-// ---- B6 STRATA_B6_MMVQ_ROWS (lab, opt-in): the exact multi-column layout with each column's activation fragment
+// ---- B6 SLENDER_B6_MMVQ_ROWS (lab, opt-in): the exact multi-column layout with each column's activation fragment
 // loaded ONCE per weight block and reused across ROWS rows of the block (the default kernel reloads it for every row
 // it applies it to, and the K-quant scales once per column).  A thread keeps the same blocks (kbx = tid / T, stride
 // BPI with WARPS warps), each (row, column) sum adds the same per-block values in the same order, and the cross-warp
@@ -1624,7 +1624,7 @@ template<> struct B6X<Q6KTraits> {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
             const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
+            sumf += x.d8[i] * (SLENDER_DP4A(vi, x.u[i], 0) * w.sc[i]);
         }
         return w.d * sumf;
     }
@@ -1674,8 +1674,8 @@ template<> struct B6X<IQ4XSTraits> {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            sumi = STRATA_DP4A(w.v[j].x, x.u0[j], sumi);
-            sumi = STRATA_DP4A(w.v[j].y, x.u1[j], sumi);
+            sumi = SLENDER_DP4A(w.v[j].x, x.u0[j], sumi);
+            sumi = SLENDER_DP4A(w.v[j].y, x.u1[j], sumi);
         }
         sumi *= w.ls - 32;
         const float d = w.dw * x.dx;
@@ -1688,8 +1688,8 @@ __launch_bounds__(WARPS * WARP, 1)
 __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_,
                                     float* y_, int n_in, int n_out) {
     using XB = B6X<F>;
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / F::DIV;
@@ -1782,7 +1782,7 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
+    if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // SLENDER_B6_MMVQ_ROWS
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
@@ -1795,9 +1795,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
     // #783 PR-h (stuchapin909): two rows per block for every K, not only small K - each row keeps its own partial sums and
-    // reduction, so a row's result does not depend on its neighbour; STRATA_NO_MMVQ_ROWS2=1 keeps one row for large K
+    // reduction, so a row's result does not depend on its neighbour; SLENDER_NO_MMVQ_ROWS2=1 keeps one row for large K
     static const bool rows1 = [] {
-        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
+        const char* v = std::getenv("SLENDER_NO_MMVQ_ROWS2");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
@@ -1877,8 +1877,8 @@ struct IlIQ4XS {
             int sumi = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                sumi = STRATA_DP4A(r.v[j].x, u0[j][c], sumi);
-                sumi = STRATA_DP4A(r.v[j].y, u1[j][c], sumi);
+                sumi = SLENDER_DP4A(r.v[j].x, u0[j][c], sumi);
+                sumi = SLENDER_DP4A(r.v[j].y, u1[j][c], sumi);
             }
             sumi *= r.ls - 32;
             const float d = r.dw * d8[c];
@@ -1942,8 +1942,8 @@ struct IlIQ4XS {
                 int sumi = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    sumi = STRATA_DP4A(r.v[j].x, u0[j][c], sumi);
-                    sumi = STRATA_DP4A(r.v[j].y, u1[j][c], sumi);
+                    sumi = SLENDER_DP4A(r.v[j].x, u0[j][c], sumi);
+                    sumi = SLENDER_DP4A(r.v[j].y, u1[j][c], sumi);
                 }
                 const float fsumi = i2f_small(sumi + kI2fMagic) * fls;
                 const float d = r.dw * d8[c];
@@ -2011,8 +2011,8 @@ struct IlQ4K {
                 for (int i = 0; i < 2; ++i) {
                     const int v0i = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
                     const int v1i = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
-                    const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1][c], STRATA_DP4A(v0i, u[2 * i][c], 0));
-                    const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1][c], STRATA_DP4A(0x01010101, u[2 * i][c], 0));
+                    const int dot1 = SLENDER_DP4A(v1i, u[2 * i + 1][c], SLENDER_DP4A(v0i, u[2 * i][c], 0));
+                    const int dot2 = SLENDER_DP4A(0x01010101, u[2 * i + 1][c], SLENDER_DP4A(0x01010101, u[2 * i][c], 0));
                     sumf_d += d8[i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
                     sumf_m += d8[i][c] * i2f_small(dot2 * m[i] + kI2fMagic);
                 }
@@ -2106,8 +2106,8 @@ struct IlQ5K {
                     const int vh1i = ((r.vh[1] >> i) << 4) & 0x10101010;
                     const int v0i = vl0i | vh0i;
                     const int v1i = vl1i | vh1i;
-                    const int dot1 = STRATA_DP4A(v0i, u[2 * i][c], STRATA_DP4A(v1i, u[2 * i + 1][c], 0));
-                    const int dot2 = STRATA_DP4A(0x01010101, u[2 * i][c], STRATA_DP4A(0x01010101, u[2 * i + 1][c], 0));
+                    const int dot1 = SLENDER_DP4A(v0i, u[2 * i][c], SLENDER_DP4A(v1i, u[2 * i + 1][c], 0));
+                    const int dot2 = SLENDER_DP4A(0x01010101, u[2 * i][c], SLENDER_DP4A(0x01010101, u[2 * i + 1][c], 0));
                     sumf_d += d8[i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
                     sumf_m += d8[i][c] * i2f_small(dot2 * m[i] + kI2fMagic);
                 }
@@ -2171,7 +2171,7 @@ struct IlQ3K {
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (SLENDER_DP4A(vi[i], u[i][c], 0) * sc[i]);
             out[c] = r.d * sumf;
         }
     }
@@ -2247,7 +2247,7 @@ struct IlQ6K {
 // the remaining 4/8 words, then ONLY 2 __shfl_sync instructions assemble exact (v0, v1, d0) with ZERO LDG.U16s!
 bool q80_coalesced_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q80_COALESCED");
+        const char* v = std::getenv("SLENDER_Q80_COALESCED");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     return on;
@@ -2255,9 +2255,9 @@ bool q80_coalesced_on() {
 
 bool il_q40_on() {
     static const bool on = [] {
-        const char* no = std::getenv("STRATA_NO_MMVQ_IL_Q40");
+        const char* no = std::getenv("SLENDER_NO_MMVQ_IL_Q40");
         if (no != nullptr && no[0] != '\0' && no[0] != '0') return false;
-        const char* v = std::getenv("STRATA_MMVQ_IL_Q40");
+        const char* v = std::getenv("SLENDER_MMVQ_IL_Q40");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     return on;
@@ -2531,8 +2531,8 @@ struct IlQ80 {
         x.dat(db, d8);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            int sumi = STRATA_DP4A(v0, u0[c], 0);
-            sumi = STRATA_DP4A(v1, u1[c], sumi);
+            int sumi = SLENDER_DP4A(v0, u0[c], 0);
+            sumi = SLENDER_DP4A(v1, u1[c], sumi);
             const float fsumi = FAST ? i2f_small(sumi + kI2fMagic) : float(sumi);
             out[c] = d0 * d8[c] * fsumi;
         }
@@ -2546,8 +2546,8 @@ struct IlQ80 {
         x.dat(x.dbase(kby), d8);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            int sumi = STRATA_DP4A(r.v[0], u0[c], 0);
-            sumi = STRATA_DP4A(r.v[1], u1[c], sumi);
+            int sumi = SLENDER_DP4A(r.v[0], u0[c], 0);
+            sumi = SLENDER_DP4A(r.v[1], u1[c], sumi);
             out[c] = r.d0 * d8[c] * float(sumi);
         }
     }
@@ -2563,11 +2563,11 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                                         const int* xq_il_, const float* xd_il_, float* y_,
                                         int n_in, int n_out,
                                         const Q80Block* __restrict__ w2 = nullptr, float* y2_ = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
-    const int* STRATA_PDL_RESTRICT xq_il = xq_il_;
-    const float* STRATA_PDL_RESTRICT xd_il = xd_il_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    float* STRATA_PDL_RESTRICT y2 = y2_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
+    const int* SLENDER_PDL_RESTRICT xq_il = xq_il_;
+    const float* SLENDER_PDL_RESTRICT xd_il = xd_il_;
+    float* SLENDER_PDL_RESTRICT y = y_;
+    float* SLENDER_PDL_RESTRICT y2 = y2_;
     constexpr int SUB = 8;
     constexpr int CP = NC <= 2 ? 2 : NC <= 4 ? 4 : 8;
     const int lane = int(threadIdx.x) & 31;
@@ -2678,8 +2678,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                 q80_warp_decode_chunk_cs8(raw0[i], lane, v0, v1, d0);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    int sumi = STRATA_DP4A(v0, u0[c], 0);
-                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                    int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                    sumi = SLENDER_DP4A(v1, u1[c], sumi);
                     out[i][c] = d0 * d8[c] * float(sumi);
                 }
             }
@@ -2691,8 +2691,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                 q80_warp_decode_chunk_cs8(raw1[i], lane, v0, v1, d0);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    int sumi = STRATA_DP4A(v0, u0[c], 0);
-                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                    int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                    sumi = SLENDER_DP4A(v1, u1[c], sumi);
                     const float p1 = __fmul_rn(d0 * d8[c], float(sumi));
                     out[i][c] = __fadd_rn(out[i][c], p1);
                 }
@@ -2736,8 +2736,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                             q80_warp_decode_chunk_cs8(cur[i], lane, v0, v1, d0);
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
-                                int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                 sv[v][i][c] += d0 * d8[c] * float(sumi);
                             }
                         }
@@ -2768,8 +2768,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                                 q80_warp_decode_chunk_cs8(cur[i], lane, v0, v1, d0);
 #pragma unroll
                                 for (int c = 0; c < NC; ++c) {
-                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                    sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                     sv[v][i][c] += d0 * d8[c] * float(sumi);
                                 }
                             }
@@ -2799,8 +2799,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                                 q80_warp_decode_chunk(raw, lane, v0, v1, d0);
 #pragma unroll
                                 for (int c = 0; c < NC; ++c) {
-                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                    sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                     sv[v][i][c] += d0 * d8[c] * float(sumi);
                                 }
                             }
@@ -2816,8 +2816,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                                 const float d0 = __half2float(__ushort_as_half(uint16_t(ldg_nc_u16(&blk->d))));
 #pragma unroll
                                 for (int c = 0; c < NC; ++c) {
-                                    int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                    sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                    int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                    sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                     sv[v][i][c] += d0 * d8[c] * float(sumi);
                                 }
                             }
@@ -2879,8 +2879,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                             q80_warp_decode_chunk(cur[i], lane, v0, v1, d0);
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
-                                int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                 sv[i][c] += d0 * d8[c] * float(sumi);
                             }
                         }
@@ -2896,8 +2896,8 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
                             const float d0 = __half2float(__ushort_as_half(uint16_t(ldg_nc_u16(&blk->d))));
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
-                                int sumi = STRATA_DP4A(v0, u0[c], 0);
-                                sumi = STRATA_DP4A(v1, u1[c], sumi);
+                                int sumi = SLENDER_DP4A(v0, u0[c], 0);
+                                sumi = SLENDER_DP4A(v1, u1[c], sumi);
                                 sv[i][c] += d0 * d8[c] * float(sumi);
                             }
                         }
@@ -2955,7 +2955,7 @@ __device__ __forceinline__ F q8s_pick3(int s, F a, F b, F c) {
 template <int NC, int R, bool SEG>
 __launch_bounds__(4 * WARP, (NC == 1 && R == 1) ? 6 : ((NC <= 2 || R == 1) ? 4 : 2))
 __global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81Block* xq8_) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int sub = lane >> 2;
@@ -3044,10 +3044,10 @@ __global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81B
                         const float d0b = __half2float(__ushort_as_half(wd1[r]));
 #pragma unroll
                         for (int t = 0; t < NC; ++t) {
-                            int sa = STRATA_DP4A(v0a, u0a[t], 0);
-                            sa = STRATA_DP4A(v1a, u1a[t], sa);
-                            int sb = STRATA_DP4A(v0b, u0b[t], 0);
-                            sb = STRATA_DP4A(v1b, u1b[t], sb);
+                            int sa = SLENDER_DP4A(v0a, u0a[t], 0);
+                            sa = SLENDER_DP4A(v1a, u1a[t], sa);
+                            int sb = SLENDER_DP4A(v0b, u0b[t], 0);
+                            sb = SLENDER_DP4A(v1b, u1b[t], sb);
                             if (vb0 == 0) {
                                 sv[0][r][t] += d0a * d8a[t] * float(sa);
                                 sv[1][r][t] += d0b * d8b[t] * float(sb);
@@ -3106,8 +3106,8 @@ __global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81B
                                 const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(dr[r] + kbx, l2_ef)));
 #pragma unroll
                                 for (int t = 0; t < NC; ++t) {
-                                    int sumi = STRATA_DP4A(qv.x, u0[t], 0);
-                                    sumi = STRATA_DP4A(qv.y, u1[t], sumi);
+                                    int sumi = SLENDER_DP4A(qv.x, u0[t], 0);
+                                    sumi = SLENDER_DP4A(qv.y, u1[t], sumi);
                                     sv[v][r][t] += d0 * d8[t] * float(sumi);
                                 }
                             }
@@ -3155,8 +3155,8 @@ __global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81B
                                     const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
                                     const int* qa = reinterpret_cast<const int*>(xb->qs);
                                     const float d8 = __low2float(__ldg(&xb->ds));
-                                    int sumi = STRATA_DP4A(qv.x, __ldg(qa + iqs), 0);
-                                    sumi = STRATA_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
+                                    int sumi = SLENDER_DP4A(qv.x, __ldg(qa + iqs), 0);
+                                    sumi = SLENDER_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
                                     sv[r][t] += d0 * d8 * float(sumi);
                                 }
                             }
@@ -3177,8 +3177,8 @@ __global__ void k_q8s_wpr1_kernel(const Q8Segs g, int rows, int cols, const Q81B
                                 const float d0 = __half2float(__ushort_as_half(q8s_ldg_evict_u16(dr[r] + kbx, l2_ef)));
 #pragma unroll
                                 for (int t = 0; t < NC; ++t) {
-                                    int sumi = STRATA_DP4A(qv.x, u0[t], 0);
-                                    sumi = STRATA_DP4A(qv.y, u1[t], sumi);
+                                    int sumi = SLENDER_DP4A(qv.x, u0[t], 0);
+                                    sumi = SLENDER_DP4A(qv.y, u1[t], sumi);
                                     sv[r][t] += d0 * d8[t] * float(sumi);
                                 }
                             }
@@ -3227,8 +3227,8 @@ __global__ void k_q8s_wpr_split_kernel(const int8_t* __restrict__ qs, const uint
                                        const Q81Block* xq8_, float* y_, int cols, int rows) {
     static_assert(WPR == 2 || WPR == 4, "k_q8s_wpr_split_kernel expects WPR in {2, 4}");
     constexpr int RPC = 4 / WPR;
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     // WPR=2: warp 1 writes sv[2], sv[3] (2 slots/row); WPR=4: warps 1..3 write sv[1..3] (3 slots/row).
     constexpr int SLOTS = (WPR == 2) ? 2 : 3;
     __shared__ float smem_sv[RPC][SLOTS][NC][WARP];
@@ -3296,15 +3296,15 @@ __global__ void k_q8s_wpr_split_kernel(const int8_t* __restrict__ qs, const uint
                 const Q81Block* xba = xq8 + std::size_t(t) * nb + (k0 + sub);
                 const int* qa = reinterpret_cast<const int*>(xba->qs);
                 const float d8a = __low2float(__ldg(&xba->ds));
-                int sa = STRATA_DP4A(v0a, __ldg(qa + iqs), 0);
-                sa = STRATA_DP4A(v1a, __ldg(qa + iqs + 1), sa);
+                int sa = SLENDER_DP4A(v0a, __ldg(qa + iqs), 0);
+                sa = SLENDER_DP4A(v1a, __ldg(qa + iqs + 1), sa);
                 sv0[t] += d0a * d8a * float(sa);
 
                 const Q81Block* xbb = xba + 8;
                 const int* qb = reinterpret_cast<const int*>(xbb->qs);
                 const float d8b = __low2float(__ldg(&xbb->ds));
-                int sb = STRATA_DP4A(v0b, __ldg(qb + iqs), 0);
-                sb = STRATA_DP4A(v1b, __ldg(qb + iqs + 1), sb);
+                int sb = SLENDER_DP4A(v0b, __ldg(qb + iqs), 0);
+                sb = SLENDER_DP4A(v1b, __ldg(qb + iqs + 1), sb);
                 sv1[t] += d0b * d8b * float(sb);
             }
             if (k0 + 32 < nb) { cur_q = nxt_q; cur_d0 = nxt_d0; cur_d1 = nxt_d1; }
@@ -3361,8 +3361,8 @@ __global__ void k_q8s_wpr_split_kernel(const int8_t* __restrict__ qs, const uint
                 const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
                 const int* qa = reinterpret_cast<const int*>(xb->qs);
                 const float d8 = __low2float(__ldg(&xb->ds));
-                int sumi = STRATA_DP4A(cur_q.x, __ldg(qa + iqs), 0);
-                sumi = STRATA_DP4A(cur_q.y, __ldg(qa + iqs + 1), sumi);
+                int sumi = SLENDER_DP4A(cur_q.x, __ldg(qa + iqs), 0);
+                sumi = SLENDER_DP4A(cur_q.y, __ldg(qa + iqs + 1), sumi);
                 sv[t] += d0 * d8 * float(sumi);
             }
             if (k0 + 32 < nb) { cur_q = nxt_q; cur_d = nxt_d; }
@@ -3393,7 +3393,7 @@ __global__ void k_q8s_wpr_split_kernel(const int8_t* __restrict__ qs, const uint
 template <int MAX_NC, bool SEG>
 __launch_bounds__(4 * WARP, 3)
 __global__ void k_q8s_wide_kernel(const Q8Segs g, int rows, int cols, const Q81Block* xq8_, int nc) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int sub = lane >> 2;
@@ -3428,8 +3428,8 @@ __global__ void k_q8s_wide_kernel(const Q8Segs g, int rows, int cols, const Q81B
                         const Q81Block* xb = xq8 + std::size_t(t) * nb + kbx;
                         const int* qa = reinterpret_cast<const int*>(xb->qs);
                         const float d8 = __low2float(__ldg(&xb->ds));
-                        int sumi = STRATA_DP4A(qv.x, __ldg(qa + iqs), 0);
-                        sumi = STRATA_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
+                        int sumi = SLENDER_DP4A(qv.x, __ldg(qa + iqs), 0);
+                        sumi = SLENDER_DP4A(qv.y, __ldg(qa + iqs + 1), sumi);
                         sv[t] += d0 * d8 * float(sumi);
                     }
                 }
@@ -3460,9 +3460,9 @@ __global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const
                                             const Q81Block* xq8_, float* y_, int n_in, int n_out,
                                             const int8_t* __restrict__ qs2 = nullptr,
                                             const half* __restrict__ dpl2 = nullptr, float* y2_ = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    float* STRATA_PDL_RESTRICT y2 = y2_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
+    float* SLENDER_PDL_RESTRICT y = y_;
+    float* SLENDER_PDL_RESTRICT y2 = y2_;
     constexpr int SUB = 8;
     const int lane = int(threadIdx.x) & 31;
     const int sub = lane >> 2;
@@ -3553,10 +3553,10 @@ __global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const
                         const float d0b = __half2float(__ushort_as_half(wd1[i]));
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
-                            int sa = STRATA_DP4A(v0a, u0a[c], 0);
-                            sa = STRATA_DP4A(v1a, u1a[c], sa);
-                            int sb = STRATA_DP4A(v0b, u0b[c], 0);
-                            sb = STRATA_DP4A(v1b, u1b[c], sb);
+                            int sa = SLENDER_DP4A(v0a, u0a[c], 0);
+                            sa = SLENDER_DP4A(v1a, u1a[c], sa);
+                            int sb = SLENDER_DP4A(v0b, u0b[c], 0);
+                            sb = SLENDER_DP4A(v1b, u1b[c], sb);
                             if (vb0 == 0) {
                                 sv[0][i][c] += d0a * d8a[c] * float(sa);
                                 sv[1][i][c] += d0b * d8b[c] * float(sb);
@@ -3615,8 +3615,8 @@ __global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const
                                 const float d0 = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx))));
 #pragma unroll
                                 for (int c = 0; c < NC; ++c) {
-                                    int sumi = STRATA_DP4A(int(qv.x), u0[c], 0);
-                                    sumi = STRATA_DP4A(int(qv.y), u1[c], sumi);
+                                    int sumi = SLENDER_DP4A(int(qv.x), u0[c], 0);
+                                    sumi = SLENDER_DP4A(int(qv.y), u1[c], sumi);
                                     sv[v][i][c] += d0 * d8[c] * float(sumi);
                                 }
                             }
@@ -3666,8 +3666,8 @@ __global__ void native_q8_0_soa_warp_kernel(const int8_t* __restrict__ qs, const
                             const float d0 = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint16_t*>(d_row[i] + kbx))));
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
-                                int sumi = STRATA_DP4A(int(qv.x), u0[c], 0);
-                                sumi = STRATA_DP4A(int(qv.y), u1[c], sumi);
+                                int sumi = SLENDER_DP4A(int(qv.x), u0[c], 0);
+                                sumi = SLENDER_DP4A(int(qv.y), u1[c], sumi);
                                 sv[i][c] += d0 * d8[c] * float(sumi);
                             }
                         }
@@ -3705,9 +3705,9 @@ __launch_bounds__(4 * WARP, 4)
 __global__ void native_q8_0_warp_wide_kernel(const Q80Block* __restrict__ w, const Q81Block* xq8_,
                                              float* y_, int n_in, int n_out, int nc,
                                              const Q80Block* __restrict__ w2 = nullptr, float* y2_ = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    float* STRATA_PDL_RESTRICT y2 = y2_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
+    float* SLENDER_PDL_RESTRICT y = y_;
+    float* SLENDER_PDL_RESTRICT y2 = y2_;
     constexpr int SUB = 8;
     const int lane = int(threadIdx.x) & 31;
     const int sub = lane >> 2;
@@ -3738,8 +3738,8 @@ __global__ void native_q8_0_warp_wide_kernel(const Q80Block* __restrict__ w, con
                 if (c < nc) {
                     const Q81Block* xb = xq8 + std::size_t(c) * bpr + sub;
                     const int* q8 = reinterpret_cast<const int*>(xb->qs);
-                    int sumi = STRATA_DP4A(v0, __ldg(q8 + iqs), 0);
-                    sumi = STRATA_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
+                    int sumi = SLENDER_DP4A(v0, __ldg(q8 + iqs), 0);
+                    sumi = SLENDER_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
                     out[c] = d0 * __low2float(__ldg(&xb->ds)) * float(sumi);
                 }
             }
@@ -3749,8 +3749,8 @@ __global__ void native_q8_0_warp_wide_kernel(const Q80Block* __restrict__ w, con
                 if (c < nc) {
                     const Q81Block* xb = xq8 + std::size_t(c) * bpr + (8 + sub);
                     const int* q8 = reinterpret_cast<const int*>(xb->qs);
-                    int sumi = STRATA_DP4A(v0, __ldg(q8 + iqs), 0);
-                    sumi = STRATA_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
+                    int sumi = SLENDER_DP4A(v0, __ldg(q8 + iqs), 0);
+                    sumi = SLENDER_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
                     const float p1 = __fmul_rn(d0 * __low2float(__ldg(&xb->ds)), float(sumi));
                     out[c] = __fadd_rn(out[c], p1);
                 }
@@ -3791,8 +3791,8 @@ __global__ void native_q8_0_warp_wide_kernel(const Q80Block* __restrict__ w, con
                             if (c < nc) {
                                 const Q81Block* xb = xq8 + std::size_t(c) * bpr + kbx;
                                 const int* q8 = reinterpret_cast<const int*>(xb->qs);
-                                int sumi = STRATA_DP4A(v0, __ldg(q8 + iqs), 0);
-                                sumi = STRATA_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
+                                int sumi = SLENDER_DP4A(v0, __ldg(q8 + iqs), 0);
+                                sumi = SLENDER_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
                                 sv[c] += d0 * __low2float(__ldg(&xb->ds)) * float(sumi);
                             }
                         }
@@ -3806,8 +3806,8 @@ __global__ void native_q8_0_warp_wide_kernel(const Q80Block* __restrict__ w, con
                             if (c < nc) {
                                 const Q81Block* xb = xq8 + std::size_t(c) * bpr + kbx;
                                 const int* q8 = reinterpret_cast<const int*>(xb->qs);
-                                int sumi = STRATA_DP4A(v0, __ldg(q8 + iqs), 0);
-                                sumi = STRATA_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
+                                int sumi = SLENDER_DP4A(v0, __ldg(q8 + iqs), 0);
+                                sumi = SLENDER_DP4A(v1, __ldg(q8 + iqs + 1), sumi);
                                 sv[c] += d0 * __low2float(__ldg(&xb->ds)) * float(sumi);
                             }
                         }
@@ -3841,10 +3841,10 @@ __launch_bounds__(4 * WARP, (NC <= 4 || R == 1) ? 4 : 2)
 __global__ void native_q4_0_warp_kernel(const Q40Block* __restrict__ w, const Q81Block* xq8_,
                                         const int* xq_il_, float* y_, int n_in, int n_out,
                                         const Q40Block* __restrict__ w2 = nullptr, float* y2_ = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT xq8 = xq8_;
-    const int* STRATA_PDL_RESTRICT xq_il = xq_il_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    float* STRATA_PDL_RESTRICT y2 = y2_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq8 = xq8_;
+    const int* SLENDER_PDL_RESTRICT xq_il = xq_il_;
+    float* SLENDER_PDL_RESTRICT y = y_;
+    float* SLENDER_PDL_RESTRICT y2 = y2_;
     constexpr int SUB = 16;
     constexpr int CP = NC <= 2 ? 2 : NC <= 4 ? 4 : 8;
     const int lane = int(threadIdx.x) & 31;
@@ -3961,10 +3961,10 @@ __global__ void native_q4_0_warp_kernel(const Q40Block* __restrict__ w, const Q8
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
                             int sumi = 0;
-                            sumi = STRATA_DP4A(vi0[0], u00[c], sumi);
-                            sumi = STRATA_DP4A(vi1[0], u10[c], sumi);
-                            sumi = STRATA_DP4A(vi0[1], u01[c], sumi);
-                            sumi = STRATA_DP4A(vi1[1], u11[c], sumi);
+                            sumi = SLENDER_DP4A(vi0[0], u00[c], sumi);
+                            sumi = SLENDER_DP4A(vi1[0], u10[c], sumi);
+                            sumi = SLENDER_DP4A(vi0[1], u01[c], sumi);
+                            sumi = SLENDER_DP4A(vi1[1], u11[c], sumi);
                             sv[i][c] += d0 * (sumi * ds[c].x - 4 * ds[c].y);
                         }
                     }
@@ -3985,10 +3985,10 @@ __global__ void native_q4_0_warp_kernel(const Q40Block* __restrict__ w, const Q8
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
                             int sumi = 0;
-                            sumi = STRATA_DP4A(vi00, u00[c], sumi);
-                            sumi = STRATA_DP4A(vi10, u10[c], sumi);
-                            sumi = STRATA_DP4A(vi01, u01[c], sumi);
-                            sumi = STRATA_DP4A(vi11, u11[c], sumi);
+                            sumi = SLENDER_DP4A(vi00, u00[c], sumi);
+                            sumi = SLENDER_DP4A(vi10, u10[c], sumi);
+                            sumi = SLENDER_DP4A(vi01, u01[c], sumi);
+                            sumi = SLENDER_DP4A(vi11, u11[c], sumi);
                             sv[i][c] += d0 * (sumi * ds[c].x - 4 * ds[c].y);
                         }
                     }
@@ -4109,9 +4109,9 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
                                          const float* xd_, float* y_, int n_in, int n_out) {
     using F = typename I::F;
     using WR = typename I::WR;
-    const int* STRATA_PDL_RESTRICT xq = xq_;
-    const float* STRATA_PDL_RESTRICT xd = xd_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const int* SLENDER_PDL_RESTRICT xq = xq_;
+    const float* SLENDER_PDL_RESTRICT xd = xd_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
     const int lane = int(threadIdx.x) & (WARP - 1);
     const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
@@ -4228,7 +4228,7 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
     if ((int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5)) * R >= n_out) pdl_trigger();
 }
 
-// NOUT < NC (BW-NEXT, STRATA_IL_PAD): the kernel of NC columns computes a column that is not wanted and stores only the first NOUT; each column's value is
+// NOUT < NC (BW-NEXT, SLENDER_IL_PAD): the kernel of NC columns computes a column that is not wanted and stores only the first NOUT; each column's value is
 // its own sum, so the stored ones are bitwise those of the NOUT-column kernel.  5 columns of IQ4_XS run as 6 (the 5-column instantiation is 15-40% slower).
 template <typename I, int NC, int R, int NOUT = NC>
 __launch_bounds__(4 * WARP, (NC >= 7 && R >= 2) ? 2 : 1)
@@ -4238,9 +4238,9 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
     const int lane = int(threadIdx.x) & (WARP - 1);
     pdl_wait();
-    const int* STRATA_PDL_RESTRICT xq = xq_;
-    const float* STRATA_PDL_RESTRICT xd = xd_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const int* SLENDER_PDL_RESTRICT xq = xq_;
+    const float* SLENDER_PDL_RESTRICT xd = xd_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     const int bpr = n_in / F::DIV;
     const int kqs = F::kqs(lane);
@@ -4337,17 +4337,17 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     if ((int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5)) * R >= n_out) pdl_trigger();
 }
 
-int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
+int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: SLENDER_MMVQ_IL_PF
 int il_pf_env() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_MMVQ_IL_PF");
+        const char* v = std::getenv("SLENDER_MMVQ_IL_PF");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
     }();
     return env;
 }
 int il_cc();
 int il_pf_table(int type, int ncols, int n_out);   // pf << 4 | rows, 0 = today's kernel and table
-// the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that
+// the variant of one launch (g_il_pf, else SLENDER_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that
 // variant for every type and shape, unset: T=1 prefetch table on sm_89/sm_120), and with the table its rows a warp (0: the rows table's)
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = 0;
@@ -4356,7 +4356,7 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     if (env == 0) return 0;
     if (env > 1) return env;
     if (env < 0) {
-        if (ncols != 1 || strata::qwen_defaults_026()) return 0;
+        if (ncols != 1 || slender::qwen_defaults_026()) return 0;
         const int cc = il_cc();
         if (cc != 89 && cc != 120 && cc != 121 && cc != 1201) return 0;
     }
@@ -4410,9 +4410,9 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
     launch_pdl(native_mmvq_il_kernel<I, NC, R, NOUT>, dim3(blocks), dim3(4 * WARP), 0, s, w, xq, xd, y, n_in, n_out);
 }
 
-// STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
+// SLENDER_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
 int il_pad() {
-    static const int v = [] { const char* e = std::getenv("STRATA_IL_PAD"); return e != nullptr ? std::atoi(e) : 1; }();
+    static const int v = [] { const char* e = std::getenv("SLENDER_IL_PAD"); return e != nullptr ? std::atoi(e) : 1; }();
     return v;
 }
 
@@ -4428,13 +4428,13 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
     const int* xq = I::PM ? parts.pm : parts.bm;
     const float* xd = parts.d;
     switch (ncols) {
-#define STRATA_IL_CASE(N) case N: launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
-        STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
-#undef STRATA_IL_CASE
+#define SLENDER_IL_CASE(N) case N: launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
+        SLENDER_IL_CASE(2) SLENDER_IL_CASE(3) SLENDER_IL_CASE(4)
+#undef SLENDER_IL_CASE
         // 147-verify: 5..8 columns (the cp = 8 copy) at 1 or 2 rows a warp; launch_il_rows maps 4 rows to 2 there
-#define STRATA_IL_CASE(N) case N: if constexpr (R <= 2) launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
-        STRATA_IL_CASE(6) STRATA_IL_CASE(7) STRATA_IL_CASE(8)
-#undef STRATA_IL_CASE
+#define SLENDER_IL_CASE(N) case N: if constexpr (R <= 2) launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
+        SLENDER_IL_CASE(6) SLENDER_IL_CASE(7) SLENDER_IL_CASE(8)
+#undef SLENDER_IL_CASE
     case 5:
         if constexpr (R <= 2) {
             if constexpr (std::is_same_v<I, IlIQ4XS>) {
@@ -4466,10 +4466,10 @@ void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int 
 // quantizer, a fused norm): the same bytes, one int of a block a thread.
 __global__ void native_q8_1_interleave_kernel(const Q81Block* y_, int* bm_, int* pm_,
                                               float* dl_, int nb, int n_total, int cp) {
-    const Q81Block* STRATA_PDL_RESTRICT y = y_;
-    int* STRATA_PDL_RESTRICT bm = bm_;
-    int* STRATA_PDL_RESTRICT pm = pm_;
-    float* STRATA_PDL_RESTRICT dl = dl_;
+    const Q81Block* SLENDER_PDL_RESTRICT y = y_;
+    int* SLENDER_PDL_RESTRICT bm = bm_;
+    int* SLENDER_PDL_RESTRICT pm = pm_;
+    float* SLENDER_PDL_RESTRICT dl = dl_;
     const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
     const int c = i / (nb * 8), r = i - c * nb * 8, b = r / 8, p = r % 8;
     pdl_wait();
@@ -4487,11 +4487,11 @@ __global__ void native_q8_1_interleave_kernel(const Q81Block* y_, int* bm_, int*
 __global__ void native_quantize_q8_1_il_kernel(const float* x_, Q81Block* y_,
                                                int* bm_, int* pm_, float* dl_,
                                                int n_in, int n_total, int cp) {
-    const float* STRATA_PDL_RESTRICT x = x_;
-    Q81Block* STRATA_PDL_RESTRICT y = y_;
-    int* STRATA_PDL_RESTRICT bm = bm_;
-    int* STRATA_PDL_RESTRICT pm = pm_;
-    float* STRATA_PDL_RESTRICT dl = dl_;
+    const float* SLENDER_PDL_RESTRICT x = x_;
+    Q81Block* SLENDER_PDL_RESTRICT y = y_;
+    int* SLENDER_PDL_RESTRICT bm = bm_;
+    int* SLENDER_PDL_RESTRICT pm = pm_;
+    float* SLENDER_PDL_RESTRICT dl = dl_;
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     const int lane = int(threadIdx.x) & 31;
     const int nb = n_in / Q8K, c = i / n_in, b = (i - c * n_in) / Q8K, pp = lane >> 2;
@@ -4554,13 +4554,13 @@ void launch_check() {
 }
 
 
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
 // ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the
 // 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T), and a 64-lane
 // butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout: on gfx906 a block per
 // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
-// column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
-bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+// column's sums do not depend on how many columns (verify tokens) ride along.  SLENDER_MMVQ_WAVE=0: the CUDA layout.
+bool g_wave_off = std::getenv("SLENDER_MMVQ_WAVE") && std::string(std::getenv("SLENDER_MMVQ_WAVE")) == "0";
 template<typename F, int NCOLS, int R>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
@@ -4615,12 +4615,12 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
         case 6: wave_launch_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: wave_launch_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if SLENDER_VERIFY_MAX_T > 8
         case 9: wave_launch_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 10: wave_launch_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 11: wave_launch_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 12: wave_launch_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if SLENDER_VERIFY_MAX_T > 12
         case 13: wave_launch_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 14: wave_launch_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 15: wave_launch_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
@@ -4630,10 +4630,10 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
         default: throw std::invalid_argument("native MMVQ (wave) requires 1 <= ncols <= MAX_NCOLS");
     }
 }
-#define STRATA_WAVE_MMVQ(...) \
+#define SLENDER_WAVE_MMVQ(...) \
     if (!g_wave_off) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
 #else
-#define STRATA_WAVE_MMVQ(...)
+#define SLENDER_WAVE_MMVQ(...)
 #endif
 
 template<typename Weight, int Qi>
@@ -4645,7 +4645,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+    SLENDER_WAVE_MMVQ(SmallTraits<Weight, Qi>)
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -4678,16 +4678,16 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-// STRATA_Q8_SM60=1 (opt-in, written for Pascal GP100): every Q8_0 dense matrix and the head get the packed planes
+// SLENDER_Q8_SM60=1 (opt-in, written for Pascal GP100): every Q8_0 dense matrix and the head get the packed planes
 // below and run q8sm60::kernel on them (q8_sm60.cuh) instead of the exact kernels.
 bool q8_sm60_on() {
 #if defined(__HIPCC__)
     return false;   // a CUDA kernel for one NVIDIA chip: HIP builds never compile it
 #else
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_SM60");
+        const char* v = std::getenv("SLENDER_Q8_SM60");
         const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "strata q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (STRATA_Q8_SM60=1)\n");
+        if (yes) std::fprintf(stderr, "slender q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (SLENDER_Q8_SM60=1)\n");
         return yes;
     }();
     return on;
@@ -4697,7 +4697,7 @@ bool q8_sm60_on() {
 #include "q8_sm60.cuh"
 #endif
 
-// ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
+// ============================ SLENDER_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
 // A lossless load-time repack of a Q8_0 matrix: the SAME int8 values in a qs plane (row-major, n_in bytes per row)
 // followed by the SAME fp16 scales in a d plane (row-major, n_in / 32 per row) - no requantization, same bytes.
@@ -4711,9 +4711,9 @@ bool q8_sm60_on() {
 // 6144/10240/12288 +10-12% per call (engine trace: -10.7% on those calls). 6144 -> 2560 (one workgroup per row)
 // was +2-4% standalone but -3% in the engine, and rows < 2048 lose: neither is packed.
 #if defined(__HIPCC__)
-#define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
+#define SLENDER_Q8P_LOAD(p) __builtin_nontemporal_load(p)
 #else
-#define STRATA_Q8P_LOAD(p) __ldcs(p)
+#define SLENDER_Q8P_LOAD(p) __ldcs(p)
 #endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
@@ -4733,16 +4733,16 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
         for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
             const std::size_t block = std::size_t(row) * nb + kbx;
             const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
-            const int v0 = STRATA_Q8P_LOAD(p);
-            const int v1 = STRATA_Q8P_LOAD(p + 1);
+            const int v0 = SLENDER_Q8P_LOAD(p);
+            const int v1 = SLENDER_Q8P_LOAD(p + 1);
             const float d0 = dpl[block];
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * nb + kbx;
                 const int* u = reinterpret_cast<const int*>(xb->qs);
                 int sumi = 0;
-                sumi = STRATA_DP4A(v0, u[kqs], sumi);
-                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+                sumi = SLENDER_DP4A(v0, u[kqs], sumi);
+                sumi = SLENDER_DP4A(v1, u[kqs + 1], sumi);
                 const float d1 = __low2float(xb->ds);
                 tmp[j] += d0 * d1 * float(sumi);
             }
@@ -4752,7 +4752,7 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
             for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
         }
         __syncthreads();
-        if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
+        if (TS && threadIdx.y == 0) {   // S26 SLENDER_TSUM=1: one transposed butterfly, bitwise the same sums
             constexpr int P = s26ts::pow2_ceil(NCOLS);
             float v[P];
 #pragma unroll
@@ -4893,12 +4893,12 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q8_packed_launch<6>(found->second, x, y, s); break;
         case 7: q8_packed_launch<7>(found->second, x, y, s); break;
         case 8: q8_packed_launch<8>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if SLENDER_VERIFY_MAX_T > 8
         case 9: q8_packed_launch<9>(found->second, x, y, s); break;
         case 10: q8_packed_launch<10>(found->second, x, y, s); break;
         case 11: q8_packed_launch<11>(found->second, x, y, s); break;
         case 12: q8_packed_launch<12>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if SLENDER_VERIFY_MAX_T > 12
         case 13: q8_packed_launch<13>(found->second, x, y, s); break;
         case 14: q8_packed_launch<14>(found->second, x, y, s); break;
         case 15: q8_packed_launch<15>(found->second, x, y, s); break;
@@ -4912,7 +4912,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 }
 
 
-// ============================ STRATA_Q6_PACKED=1: the packed Q6_K head layout (opt-in) ============================
+// ============================ SLENDER_Q6_PACKED=1: the packed Q6_K head layout (opt-in) ============================
 //
 // The output heads (the main head, 248320 rows, and the MTP draft head's row subset) are Q6_K matrices of 2560-wide
 // rows: 10 blocks of 210 bytes each, so every int load is 2-byte aligned and a row is 2100 bytes. The packed copy
@@ -4920,11 +4920,11 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 // two words are aligned dword loads (non-temporal). Thread ownership (block tid / 32 + 4 i, word tid % 32), the
 // q6_q8_dot_impl expression, the per-thread order and the reduction are those of native_q6_k_mmvq_kernel<false> /
 // native_mmvq_multi_kernel<Q6KTraits, NC, 4, 1>: every output is bitwise equal. Persistent workgroups.
-int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTEST=2)
+int g_q6p_grid_override = 0;   // the self-test's grid sweep (SLENDER_Q6P_SELFTEST=2)
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
     static const int grid = [] {
-        const char* v = std::getenv("STRATA_Q6P_GRID");
+        const char* v = std::getenv("SLENDER_Q6P_GRID");
         const int g = v ? std::atoi(v) : 0;
         return g > 0 ? g : 640;
     }();
@@ -4951,8 +4951,8 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
         float tmp[NCOLS] = {};
         for (int kbx = tid / 32; kbx < nb; kbx += WARPS * WARP / 32) {
             const std::size_t block = std::size_t(row) * nb + kbx;
-            const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
-            const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+            const int vl = SLENDER_Q8P_LOAD(ql + block * 32 + iqs);
+            const int vh = SLENDER_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
             const int8_t* scales = sc + block * 16 + scale_offset;
             const float d = dpl[block];
             const int kby = kbx * 8;
@@ -4974,7 +4974,7 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
             for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
         }
         __syncthreads();
-        if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
+        if (TS && threadIdx.y == 0) {   // S26 SLENDER_TSUM=1: one transposed butterfly, bitwise the same sums
             constexpr int P = s26ts::pow2_ceil(NCOLS);
             float v[P];
 #pragma unroll
@@ -5040,12 +5040,12 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q6_packed_launch<6>(found->second, x, y, s); break;
         case 7: q6_packed_launch<7>(found->second, x, y, s); break;
         case 8: q6_packed_launch<8>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if SLENDER_VERIFY_MAX_T > 8
         case 9: q6_packed_launch<9>(found->second, x, y, s); break;
         case 10: q6_packed_launch<10>(found->second, x, y, s); break;
         case 11: q6_packed_launch<11>(found->second, x, y, s); break;
         case 12: q6_packed_launch<12>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if SLENDER_VERIFY_MAX_T > 12
         case 13: q6_packed_launch<13>(found->second, x, y, s); break;
         case 14: q6_packed_launch<14>(found->second, x, y, s); break;
         case 15: q6_packed_launch<15>(found->second, x, y, s); break;
@@ -5061,7 +5061,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 
 bool native_q8_0_packed_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q8_PACKED");
+        const char* v = std::getenv("SLENDER_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
     return enabled || q8_sm60_on();
@@ -5101,7 +5101,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
     void* packed = nullptr;
     if (cudaMalloc(&packed, bytes) != cudaSuccess) {
         cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: no VRAM for the packed %s (%.0f MiB); it keeps the GGUF layout\n", what,
+        std::fprintf(stderr, "slender q8 sm60: no VRAM for the packed %s (%.0f MiB); it keeps the GGUF layout\n", what,
                      double(bytes) / 1048576.0);
         return false;
     }
@@ -5111,13 +5111,13 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
     if (cudaDeviceSynchronize() != cudaSuccess) {
         cudaGetLastError();
         cudaFree(packed);
-        std::fprintf(stderr, "strata q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
+        std::fprintf(stderr, "slender q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
         return false;
     }
     q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
     q8_sm60_owned()[weights] = packed;
     if (!quiet)
-        std::fprintf(stderr, "strata q8 sm60: packed %s (%d x %d, %.0f MiB more VRAM)\n", what, n_out, n_in,
+        std::fprintf(stderr, "slender q8 sm60: packed %s (%d x %d, %.0f MiB more VRAM)\n", what, n_out, n_in,
                      double(bytes) / 1048576.0);
     return true;
 #endif
@@ -5157,22 +5157,22 @@ void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registr
 
 bool native_q8s_inplace_enabled() {
 #if defined(__HIPCC__)
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     return hip_dense_gemv_q8s_enabled();
 #endif
 #else
     static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q8S_INPLACE");
+        const char* v = std::getenv("SLENDER_Q8S_INPLACE");
         if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
-        const char* leg = std::getenv("STRATA_Q8_SOA_INPLACE");
+        const char* leg = std::getenv("SLENDER_Q8_SOA_INPLACE");
         if (leg != nullptr && leg[0] != '\0') return std::atoi(leg) != 0;
         if (native_q8_0_packed_enabled()) return false;
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(maj) >= 8) {
+            slender::cc_major_of(maj) >= 8) {
             return true;
         }
         (void) cudaGetLastError();
@@ -5198,7 +5198,7 @@ bool native_q8_0_soa_lookup(const void* weights, Q8SoaView& out) {
 
 bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
                                        void* scratch, std::size_t scratch_bytes, void* stream) {
-#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && defined(SLENDER_HIP_GFX906)
     (void) weights; (void) n_in; (void) n_out; (void) scratch; (void) scratch_bytes; (void) stream;
     return false;
 #else
@@ -5227,7 +5227,7 @@ bool native_q8_0_soa_pack_in_place_gpu(void* weights, int n_in, int n_out,
 }
 
 bool native_q8_0_soa_pack_in_place(void* weights, int n_in, int n_out) {
-#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && defined(SLENDER_HIP_GFX906)
     (void) weights; (void) n_in; (void) n_out;
     return false;
 #else
@@ -5269,7 +5269,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     std::vector<uint8_t> blocks(bytes), planes(bytes);
     if (cudaMemcpy(blocks.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: reading the %s failed; it keeps the GGUF layout\n", what);
+        std::fprintf(stderr, "slender q8 sm60: reading the %s failed; it keeps the GGUF layout\n", what);
         return false;
     }
     native_q8_0_pack_host(blocks.data(), planes.data(), n_in, n_out);
@@ -5278,7 +5278,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
         // a partial write leaves neither layout: put the blocks back
         const bool restored = cudaMemcpy(weights, blocks.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
         cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: writing the packed %s failed; %s\n", what,
+        std::fprintf(stderr, "slender q8 sm60: writing the packed %s failed; %s\n", what,
                      restored ? "it keeps the GGUF layout" : "its GGUF blocks could not be restored either");
         return false;
     }
@@ -5290,7 +5290,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
 
 bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q6_PACKED");
+        const char* v = std::getenv("SLENDER_Q6_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
     return enabled;
@@ -5325,10 +5325,10 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
                                              reinterpret_cast<const int*>(base + o_qh),
                                              reinterpret_cast<const int8_t*>(base + o_sc),
                                              reinterpret_cast<const half*>(base + o_d), n_in, n_out};
-    std::fprintf(stderr, "slenderengine: STRATA_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
+    std::fprintf(stderr, "slenderengine: SLENDER_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
                  total / 1048576.0);
-    // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
-    if (const char* v = std::getenv("STRATA_Q6P_SELFTEST"); v && (v[0] == '1' || v[0] == '2')) {
+    // SLENDER_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
+    if (const char* v = std::getenv("SLENDER_Q6P_SELFTEST"); v && (v[0] == '1' || v[0] == '2')) {
         cudaStream_t s = nullptr;
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
         const int nq = n_in / Q8K;
@@ -5461,13 +5461,13 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (ncols >= 1 && ncols <= 8 &&
         hip_dense_gemv_q5k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
         return;
     }
 #endif
-    STRATA_WAVE_MMVQ(Q5KTraits)
+    SLENDER_WAVE_MMVQ(Q5KTraits)
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5507,7 +5507,7 @@ namespace {
 // an RTX 2080 Ti).  Here lane l runs the chunks of the exact kernel's threads l, 32+l, 64+l and 96+l in their loop
 // order, adds the four sums as warp 0 adds the other warps' partials, then the same warp_sum: every output is bit for
 // bit native_q2_0_mmvq_kernel's (one column) and launch_multi's exact layout (two to four).  80 -> 31 us at three
-// columns, 37 -> 25 us at one.  STRATA_Q2_WARP=0 keeps the old kernels; =1 takes this one on any CUDA card.
+// columns, 37 -> 25 us at one.  SLENDER_Q2_WARP=0 keeps the old kernels; =1 takes this one on any CUDA card.
 constexpr int kQ20WarpRows = 4;
 template <int NCOLS>
 __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20Block* __restrict__ w,
@@ -5552,7 +5552,7 @@ __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20B
 }
 bool q2_0_warp_rows_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    static const int env = [] { const char* v = std::getenv("SLENDER_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -5561,7 +5561,7 @@ bool q2_0_warp_rows_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        on[dev] = ok && slender::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with SLENDER_SM75_PERF=1
     }
     return on[dev] > 0;
 }
@@ -5575,7 +5575,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q20Traits)
+    SLENDER_WAVE_MMVQ(Q20Traits)
 #if !defined(__HIPCC__)
     // one column always (bitwise the single-column kernel); two to four only where the exact layout is the one in use
     if (ncols <= 4 && (ncols == 1 || g_multi_exact) && q2_0_warp_rows_on()) {
@@ -5634,7 +5634,7 @@ void native_q2_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q2KTraits)
+    SLENDER_WAVE_MMVQ(Q2KTraits)
     if (ncols > 1) {
         launch_multi<Q2KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5662,7 +5662,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q3KTraits)
+    SLENDER_WAVE_MMVQ(Q3KTraits)
     if (ncols > 1) {
         launch_multi<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5702,7 +5702,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(IQ4XSTraits)
+    SLENDER_WAVE_MMVQ(IQ4XSTraits)
     if (ncols > 1) {
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5742,13 +5742,13 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (ncols >= 1 && ncols <= 8 &&
         hip_dense_gemv_q4k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
         return;
     }
 #endif
-    STRATA_WAVE_MMVQ(Q4KTraits)
+    SLENDER_WAVE_MMVQ(Q4KTraits)
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5782,20 +5782,20 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
+    if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // SLENDER_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (ncols >= 1 && ncols <= 8 &&
         hip_dense_gemv_q6k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
         return;
     }
 #endif
-    STRATA_WAVE_MMVQ(Q6KTraits)
+    SLENDER_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -5891,7 +5891,7 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
                           int n_in, int ncols, void* stream) {
 #if defined(__HIPCC__)
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) segs; (void) n_segs; (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
     return false;
 #else
@@ -5971,7 +5971,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         if (reg.empty() || (!reg.count(w1) && !reg.count(w2))) {
             const DenseQ8Seg segs[2] = {{w1, y1, n_out}, {w2, y2, n_out}};
             if (dense_i8_tc_q8_multi(segs, 2, x_q8_1, n_in, ncols, stream)) {
-                strata::dispatch::kernel(strata::dispatch::kDense, 31, ggml_type, n_in, n_out * 2, ncols);
+                slender::dispatch::kernel(slender::dispatch::kDense, 31, ggml_type, n_in, n_out * 2, ncols);
                 return true;
             }
         }
@@ -6013,7 +6013,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         launch_check();
         return true;
     }
-#elif !defined(STRATA_HIP_GFX906)
+#elif !defined(SLENDER_HIP_GFX906)
     if (ggml_type == 8 && ncols <= 16 &&
         hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
         return true;
@@ -6059,13 +6059,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (ncols >= 1 && ncols <= 16 &&
         hip_dense_gemv_q8_0(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
     }
 #endif
-    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // SLENDER_Q8_PACKED=1 tensors
 #if !defined(__HIPCC__)
     if (g_multi_exact && q80_coalesced_on()) {
         validate_shape(n_in, ncols, 32);
@@ -6169,7 +6169,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
     // Clean-room MIT coalesced INT8 Tensor Core decode path (sm_80+: Ampere/Ada/Hopper/Blackwell):
-    // Evaluates T >= min_t (default 3; SLENDER_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
+    // Evaluates T >= min_t (default 3; SLENDER_DENSE_I8_TC=0 disables; SLENDER_DENSE_I8_TC_MIN_T overrides)
     // up to T=64 in a single coalesced cp.async.cg / smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
@@ -6177,7 +6177,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             (ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
             (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0);
         if (!is_packed && dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
-            strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
+            slender::dispatch::kernel(slender::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
         }
     }
@@ -6195,7 +6195,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         }
         return;
     }
-    strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
+    slender::dispatch::kernel(slender::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 3: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -6273,10 +6273,10 @@ constexpr IlRows kIlRowsShared[] = {   // sm_86 + sm_120, and the fallback for e
     { 2, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_0
 };
 // Per-architecture tables (P10).  A card whose compute capability (major * 10 + minor) is listed here uses its own table;
-// every other sm_80+ card uses kIlRowsShared.  sm_89 (Ada) has an opt-in table (kIlRows_89, below; STRATA_MMVQ_IL_89=1).  To add one, run
+// every other sm_80+ card uses kIlRowsShared.  sm_89 (Ada) has an opt-in table (kIlRows_89, below; SLENDER_MMVQ_IL_89=1).  To add one, run
 // `mmvq_il_parity --bench --emit-table` on the card (docs/MMVQ_IL_TABLE.md), paste the printed block as a
 // `constexpr IlRows kIlRows_<cc>[]` and add {<cc>, kIlRows_<cc>, sizeof(kIlRows_<cc>) / sizeof(IlRows)} below.  Each choice
-// is bitwise the same output, so a table is only speed.  Without a rebuild: STRATA_MMVQ_IL_ROWS (see il_env_rows).
+// is bitwise the same output, so a table is only speed.  Without a rebuild: SLENDER_MMVQ_IL_ROWS (see il_env_rows).
 // Volta (sm_70): read off mmvq_il_parity --bench on a V100-SXM2-32GB (two runs, mean), the same rule - per cell the
 // rows count whose every measured shape takes at least 3% off native_mmvq's time (e.g. the Q5_K head at 3 columns
 // 1094 -> 821 us, Q6_K 12288 rows 68.9 -> 47.9 us), else 0; unmeasured classes take a neighbour's value (PR 1401)
@@ -6287,7 +6287,7 @@ constexpr IlRows kIlRows_70[] = {
     {14, {{0, 1, 1, 1, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 4, 2}}},   // Q6_K
 };
 // Pascal (sm_60), read off mmvq_il_parity --bench --emit-table on a Tesla P100-PCIE-16GB (three runs, identical
-// tables), the same 3% rule.  Pascal has no dp4a (strata_dp4a: four vmad), so the kernels are compute-bound and more rows a
+// tables), the same 3% rule.  Pascal has no dp4a (slender_dp4a: four vmad), so the kernels are compute-bound and more rows a
 // warp (weights and activations reused across rows) win 15-35% on the large shapes.  Bitwise equal to native_mmvq.
 constexpr IlRows kIlRows_60[] = {
     {23, {{0, 4, 4, 4, 4}, {2, 4, 2, 4, 4}, {1, 1, 1, 1, 1}}},   // IQ4_XS
@@ -6364,7 +6364,7 @@ constexpr IlRows kIlRows_80[] = {
 };
 // sm_80 P1/P2: the hoisted-load / exact-integer kernel variant and its rows a warp per cell, pf << 4 | rows
 // (0x32 = variant 3 at 2 rows a warp; 0 = today's kernel with kIlRows_80), read off mmvq_il_parity --bench --emit-table
-// --pf 0,3,4 on the CMP 170HX with the same 3% rule against native_mmvq; STRATA_MMVQ_IL_PF=1 takes it.  Every variant is
+// --pf 0,3,4 on the CMP 170HX with the same 3% rule against native_mmvq; SLENDER_MMVQ_IL_PF=1 takes it.  Every variant is
 // bitwise native_mmvq (the tool checks every case, T 1-8, rows 1/2/4, each variant).
 struct IlPf { int type; uint8_t v[3][5]; };
 struct IlPf58 { int type; uint8_t v[4][5]; };
@@ -6392,7 +6392,7 @@ constexpr IlRows kIlRows_75[] = {
 // 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
 // choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
 // Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
-// kernels at 5+ columns.  STRATA_MMVQ_IL_WIDE=0 turns the 5-8 column path off.
+// kernels at 5+ columns.  SLENDER_MMVQ_IL_WIDE=0 turns the 5-8 column path off.
 struct IlRows58 { int type; uint8_t r[4][5]; };
 constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_rows)
     {23, {{0, 4, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 4, 2, 4, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
@@ -6442,7 +6442,7 @@ constexpr Il58Arch kIl58Arch[] = {
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},  // a 12.0 card with 80+ SMs (il_cc)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels
-// (STRATA_MMVQ_IL_T1=0 or STRATA_MMVQ_IL1=0 turns this off).  Bitwise equal to native_mmvq.
+// (SLENDER_MMVQ_IL_T1=0 or SLENDER_MMVQ_IL1=0 turns this off).  Bitwise equal to native_mmvq.
 struct Il1Rows { int type; uint8_t r[5]; };
 constexpr Il1Rows kIl1Rows_86[] = {
     {23, {0, 1, 1, 1, 2}},   // IQ4_XS
@@ -6518,30 +6518,30 @@ bool il_env_on(const char* name) {
 }
 bool il_disabled() {
     static const bool off = [] {
-        const char* v = std::getenv("STRATA_NO_MMVQ_IL");
+        const char* v = std::getenv("SLENDER_NO_MMVQ_IL");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return off;
 }
 bool il_t1_on() {
-    static const bool on = il_env_on("STRATA_MMVQ_IL_T1") && il_env_on("STRATA_MMVQ_IL1");
+    static const bool on = il_env_on("SLENDER_MMVQ_IL_T1") && il_env_on("SLENDER_MMVQ_IL1");
     return on;
 }
-bool il_q3k_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_Q3K"); return on; }
+bool il_q3k_on() { static const bool on = il_env_on("SLENDER_MMVQ_IL_Q3K"); return on; }
 bool il_q8_on() {
     static const bool on = [] {
-        const char* no = std::getenv("STRATA_NO_MMVQ_IL_Q8");
+        const char* no = std::getenv("SLENDER_NO_MMVQ_IL_Q8");
         if (no != nullptr && no[0] != '\0' && no[0] != '0') return false;
-        return il_env_on("STRATA_MMVQ_IL_Q8");
+        return il_env_on("SLENDER_MMVQ_IL_Q8");
     }();
     return on;
 }
 // #3453: sm_89's own tables (kIlRows_89 / kIl1Rows_89) are ON by default on compute capability 8.9 only (owner decision, 0.2.7; no sm_89 card
-// has run mmvq_il_parity or an end-to-end A/B for us, the reporter tests and reports back).  STRATA_MMVQ_IL_89=0 gives an Ada card what it
-// answered before (the shared table, no one-column row) and so does STRATA_DEFAULTS=026; STRATA_MMVQ_IL_89=1 wins over that master switch
+// has run mmvq_il_parity or an end-to-end A/B for us, the reporter tests and reports back).  SLENDER_MMVQ_IL_89=0 gives an Ada card what it
+// answered before (the shared table, no one-column row) and so does SLENDER_DEFAULTS=026; SLENDER_MMVQ_IL_89=1 wins over that master switch
 // (sm120_series.hpp mmvq_il_89_resolve).  Cached once; the lookup runs on the host once a launch.
 bool il_89_opt_in() {
-    static const bool on = strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
+    static const bool on = slender::mmvq_il_89_resolve(std::getenv("SLENDER_MMVQ_IL_89"), false, 89, slender::qwen_defaults_026());
     return on;
 }
 struct IlArch { int cc; const IlRows* t; size_t n; };
@@ -6563,13 +6563,13 @@ constexpr IlArch kIlArch[] = {
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  12.0 cards with 80+ SMs (il_cc's 1201) take it
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
 };
-// STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
+// SLENDER_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
 struct IlEnvRow { int type, ncols; uint8_t r[5]; };
 const std::vector<IlEnvRow>& il_env_rows() {
     static const std::vector<IlEnvRow> v = [] {
         std::vector<IlEnvRow> out;
-        const char* e = std::getenv("STRATA_MMVQ_IL_ROWS");
+        const char* e = std::getenv("SLENDER_MMVQ_IL_ROWS");
         if (!e) return out;
         std::string str(e);
         size_t pos = 0;
@@ -6583,9 +6583,9 @@ const std::vector<IlEnvRow>& il_env_rows() {
                 bool ok = true;
                 for (int i = 0; i < 5; ++i) { ok = ok && (r[i] == 0 || r[i] == 1 || r[i] == 2 || r[i] == 4); x.r[i] = (uint8_t) r[i]; }
                 if (ok) out.push_back(x);
-                else std::fprintf(stderr, "slenderengine: STRATA_MMVQ_IL_ROWS: rows must be 0/1/2/4 - entry ignored\n");
+                else std::fprintf(stderr, "slenderengine: SLENDER_MMVQ_IL_ROWS: rows must be 0/1/2/4 - entry ignored\n");
             } else {
-                std::fprintf(stderr, "slenderengine: STRATA_MMVQ_IL_ROWS: cannot read '%s' (type:ncols:r0,r1,r2,r3,r4) - ignored\n",
+                std::fprintf(stderr, "slenderengine: SLENDER_MMVQ_IL_ROWS: cannot read '%s' (type:ncols:r0,r1,r2,r3,r4) - ignored\n",
                              str.substr(pos, end - pos).c_str());
             }
             pos = end + 1;
@@ -6601,7 +6601,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table (or cc >= 90 fallback)
-        static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
+        static const bool wide = il_env_on("SLENDER_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
         if (type == 8 && !il_q8_on()) return 0;
@@ -6620,7 +6620,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     }
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols) return e.r[cls];
-    if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 / STRATA_MMVQ_IL1=0 turns it off
+    if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); SLENDER_MMVQ_IL_T1=0 / SLENDER_MMVQ_IL1=0 turns it off
         if (!il_t1_on()) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
         if (type == 8 && !il_q8_on()) return 0;
@@ -6638,12 +6638,12 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         }
         return 0;
     }
-    if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
-    if (type == 8 && !il_q8_on()) return 0;     // STRATA_NO_MMVQ_IL_Q8=1: Q8_0 keeps native_mmvq's kernels
-    if (type == 2 && !il_q40_on()) return 0;    // STRATA_MMVQ_IL_Q40=0: Q4_0 keeps native_mmvq's kernels
+    if (type == 11 && !il_q3k_on()) return 0;   // SLENDER_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
+    if (type == 8 && !il_q8_on()) return 0;     // SLENDER_NO_MMVQ_IL_Q8=1: Q8_0 keeps native_mmvq's kernels
+    if (type == 2 && !il_q40_on()) return 0;    // SLENDER_MMVQ_IL_Q40=0: Q4_0 keeps native_mmvq's kernels
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
-    static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");   // 147-verify: =0 gives a 12.0 card the shared table again
+    static const bool own120 = il_env_on("SLENDER_MMVQ_IL_120");   // 147-verify: =0 gives a 12.0 card the shared table again
     bool matched = false;
     for (const IlArch& a : kIlArch)
         if (a.cc == cc && a.t != nullptr) {
@@ -6667,14 +6667,14 @@ int il_cc() {
         int maj = 0, mnr = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
-        cc[dev] = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(mnr);
+        cc[dev] = slender::cc_major_of(maj) * 10 + slender::cc_minor_of(mnr);
         // 147-verify: a 12.0 card with 80+ SMs (RTX PRO 5000 / 6000, RTX 5080 / 5090) answers 1201 (kIlRows_120);
         // a smaller one (RTX 5060 Ti 36 SMs / RTX 5070 48 SMs) answers 120 (kIlRows_120s)
         int sms = 0;
         if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 1201;
-        // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
-        if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
+        // SLENDER_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
+        if (cc[dev] == 80 && !slender::sm80_default_on(std::getenv("SLENDER_MMVQ_IL_SM80"), slender::qwen_defaults_026())) cc[dev] = 81;   // =0 or SLENDER_DEFAULTS=026
         cudaGetLastError();
     }
     return cc[dev];
@@ -6727,17 +6727,17 @@ void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
 
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
-// above; Turing keeps native_mmvq's kernels unless STRATA_SM75_PERF=1 (kIlRows_75)
-// Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
-bool sm70_opt_in() { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
+// above; Turing keeps native_mmvq's kernels unless SLENDER_SM75_PERF=1 (kIlRows_75)
+// Volta (PR 1401): opt-in with SLENDER_SM70_TABLE=1 until the author confirms on a V100 with the final code
+bool sm70_opt_in() { const char* v = std::getenv("SLENDER_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
 // Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
-// kIlRows_60.  STRATA_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
-// STRATA_SM75_IL=0 / 1 forces the table off / on; unset it follows STRATA_SM75_PERF=1 (Turing only)
-bool sm75_il_on(int major, int minor) { return strata::sm75_switch("STRATA_SM75_IL", major, minor); }
-bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+// kIlRows_60.  SLENDER_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
+// SLENDER_SM75_IL=0 / 1 forces the table off / on; unset it follows SLENDER_SM75_PERF=1 (Turing only)
+bool sm75_il_on(int major, int minor) { return slender::sm75_switch("SLENDER_SM75_IL", major, minor); }
+bool sm60_table_on() { const char* v = std::getenv("SLENDER_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
-// native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
-bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+// native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  SLENDER_SM61_TABLE=0 keeps native_mmvq's kernels.
+bool sm61_table_on() { const char* v = std::getenv("SLENDER_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 bool il_arch_ok() {
     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
     int dev = 0;
@@ -6747,7 +6747,7 @@ bool il_arch_ok() {
         int minor = 0;
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
-        const int emaj = strata::cc_major_of(major), emin = strata::cc_minor_of(minor);
+        const int emaj = slender::cc_major_of(major), emin = slender::cc_minor_of(minor);
         ok[dev] = (got &&
                    (emaj >= 8 || (emaj == 7 && emin == 0 && sm70_opt_in()) || (emaj == 7 && emin == 5 && sm75_il_on(major, minor)) ||
                     (emaj == 6 && emin == 0 && sm60_table_on()) || (emaj == 6 && emin == 1 && sm61_table_on()))) ? 1 : -1;
@@ -6777,7 +6777,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         return;
     }
     const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
-    strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
+    slender::dispatch::kernel(slender::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     validate_shape(n_in, ncols, (ggml_type == 8 || ggml_type == 2) ? Q8K : QK);
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;   // one column: the plain blocks, no interleaved copy
@@ -6824,4 +6824,4 @@ void native_mmvq_il_tune(int) {}
 void native_mmvq_il_pf(int) {}
 #endif  // !__HIPCC__
 
-} // namespace strata::kernels
+} // namespace slender::kernels

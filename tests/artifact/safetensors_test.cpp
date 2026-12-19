@@ -20,8 +20,8 @@
 #include <string>
 #include <vector>
 
-#include "strata/artifact/json.hpp"
-#include "strata/artifact/safetensors_reader.hpp"
+#include "slender/artifact/json.hpp"
+#include "slender/artifact/safetensors_reader.hpp"
 
 namespace {
 
@@ -72,7 +72,7 @@ bool throws_with(const char* what_must_appear, const std::function<void()>& fn) 
 }
 
 void test_json() {
-    using namespace strata::json;
+    using namespace slender::json;
     {
         const Value v = parse(R"({"a": 1, "b": [1.5, -2e3, "x\n\"y\""], "c": {"d": true, "e": null}, "f": false})",
                               strlen(R"({"a": 1, "b": [1.5, -2e3, "x\n\"y\""], "c": {"d": true, "e": null}, "f": false})"));
@@ -128,15 +128,15 @@ void test_st_valid() {
                                R"("e4": {"dtype": "F8_E4M3", "shape": [64], "data_offsets": [36, 100]},)"
                                R"("u8": {"dtype": "U8", "shape": [8], "data_offsets": [100, 108]}})";
     const std::string path = write_file("valid", header, payload);
-    strata::SafetensorsFile f(path);
+    slender::SafetensorsFile f(path);
     checkf(f.tensors().size() == 4, "st: four tensors");
     checkf(f.metadata().count("format") && f.metadata().at("format") == "pt", "st: metadata read");
-    const strata::StTensor* bf = f.find("bf");
-    checkf(bf && bf->dtype == strata::StDtype::BF16 && bf->ne0() == 3 && bf->rows() == 4 && bf->elements() == 12,
+    const slender::StTensor* bf = f.find("bf");
+    checkf(bf && bf->dtype == slender::StDtype::BF16 && bf->ne0() == 3 && bf->rows() == 4 && bf->elements() == 12,
            "st: bf is [4, 3] BF16, ne0 3, 4 rows");
     checkf(bf && bf->itemsize() == 2 && bf->bytes == 24, "st: bf is 24 bytes of 2-byte values");
     checkf(bf && f.data(*bf)[0] == payload[0] && f.data(*bf)[23] == payload[23], "st: bf's bytes are the file's");
-    const strata::StTensor* f3 = f.find("f3");
+    const slender::StTensor* f3 = f.find("f3");
     checkf(f3 && f3->shape.size() == 1 && f3->ne0() == 3 && f3->rows() == 1, "st: a rank-1 tensor has one row");
     checkf(f.find("u8") && f.find("u8")->bytes == 8, "st: u8 is 8 bytes");
     checkf(f.find("nope") == nullptr, "st: an absent name is null");
@@ -147,20 +147,20 @@ void test_st_rank3() {
     // an expert matrix: [expert, out, in], the shape a ModelOpt checkpoint stores
     std::vector<uint8_t> payload(2 * 4 * 8, 0x11);   // U8 [2, 4, 8]
     const std::string header = R"({"w": {"dtype": "U8", "shape": [2, 4, 8], "data_offsets": [0, 64]}})";
-    strata::SafetensorsFile f(write_file("rank3", header, payload));
-    const strata::StTensor* w = f.find("w");
+    slender::SafetensorsFile f(write_file("rank3", header, payload));
+    const slender::StTensor* w = f.find("w");
     checkf(w && w->ne0() == 8 && w->rows() == 8, "st: [2, 4, 8] reads as ne0 8 and 8 rows");
 }
 
 void test_st_refusals() {
-    auto no_file = [] { strata::SafetensorsFile f(temp_path("does_not_exist_12345")); };
+    auto no_file = [] { slender::SafetensorsFile f(temp_path("does_not_exist_12345")); };
     checkf(throws_with("safetensors:", no_file), "st: a missing file is refused");
 
     const std::vector<uint8_t> p8(8, 0);
     auto bad = [&](const char* name, const std::string& header, const std::vector<uint8_t>& payload,
                    const char* needle) {
         checkf(throws_with(needle, [&] {
-                   strata::SafetensorsFile f(write_file(name, header, payload));
+                   slender::SafetensorsFile f(write_file(name, header, payload));
                }),
                "st: %s is refused naming '%s'", name, needle);
     };
@@ -175,12 +175,12 @@ void test_st_refusals() {
             "scalar_i16",
             R"({"s": {"dtype": "I32", "shape": [], "data_offsets": [0, 4]}, "t": {"dtype": "I16", "shape": [2], "data_offsets": [0, 4]}})",
             p4);
-        strata::SafetensorsFile sf(path);
+        slender::SafetensorsFile sf(path);
         const auto* ts = sf.find("s");
         const auto* tt = sf.find("t");
         checkf(ts != nullptr && ts->is_scalar() && ts->elements() == 1 && ts->nbytes() == 4,
                "st: 0-D scalar tensor (empty shape) is accepted");
-        checkf(tt != nullptr && tt->dtype == strata::StDtype::I16 && tt->elements() == 2 && tt->nbytes() == 4,
+        checkf(tt != nullptr && tt->dtype == slender::StDtype::I16 && tt->elements() == 2 && tt->nbytes() == 4,
                "st: I16 dtype is accepted");
     }
     bad("neg", R"({"a": {"dtype": "U8", "shape": [1], "data_offsets": [-4, 1]}})", std::vector<uint8_t>(1), "data_offsets");
@@ -199,7 +199,7 @@ void test_st_refusals() {
                                      std::string(72, ' ');
             f.write(body.data(), (std::streamsize) body.size());
         }
-        checkf(throws_with("header length", [&] { strata::SafetensorsFile s(path); }),
+        checkf(throws_with("header length", [&] { slender::SafetensorsFile s(path); }),
                "st: a header length past the file is refused");
     }
     // a duplicate tensor (the JSON reader refuses duplicate keys first, which is the same refusal at an earlier layer)

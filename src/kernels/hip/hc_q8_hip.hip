@@ -9,12 +9,12 @@
 //      then runs software-pipelined whole-row coalesced Q8_0 bursts + sdot4/sudot4 + exact FP32 residual update
 //      R_out + zero-atomic in-register fused block_q8_1 output tail.
 
-#include "strata/kernels/hip_hc_q8.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#define STRATA_Q81_FASTMATH_DIV 1
-#include "strata/kernels/q8_1_finite.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "slender/kernels/hip_hc_q8.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#define SLENDER_Q81_FASTMATH_DIV 1
+#include "slender/kernels/q8_1_finite.hpp"
+#include "slender/kernels/verify_kernels.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -27,7 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kHC = 4;
@@ -1334,7 +1334,7 @@ static bool device_hc_q8_supported(int dev) {
 }  // namespace
 
 bool hip_hc_q8_enabled() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     const char* e = std::getenv("SLENDER_HIP_NATIVE_HC");
@@ -1351,7 +1351,7 @@ bool hip_hc_q8_enabled() {
 bool hip_hc_q8_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                           unsigned long long* stamp_buf, int stamp_i0, bool& wrote_q8_out) {
     wrote_q8_out = false;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) a; (void) n_tok; (void) scratch; (void) stream; (void) stamp_buf; (void) stamp_i0;
     return false;
 #else
@@ -1442,7 +1442,7 @@ bool hip_hc_q8_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void*
         }
     }
 
-    // Legacy AoS Q8_0 fallback (for STRATA_Q8S_INPLACE=0 or non-repacked weights).
+    // Legacy AoS Q8_0 fallback (for SLENDER_Q8S_INPLACE=0 or non-repacked weights).
     if (native_q8_0_soa_lookup(a[0].q8_down, vd) || native_q8_0_soa_lookup(a[0].q8_up, vu)) {
         return false;
     }
@@ -1461,4 +1461,4 @@ bool hip_hc_q8_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void*
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

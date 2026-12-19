@@ -10,11 +10,11 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(STRATA_Q36_CPU_POOL)
-#include "strata/kernels/cpu/native_expert.hpp"
+#if defined(SLENDER_Q36_CPU_POOL)
+#include "slender/kernels/cpu/native_expert.hpp"
 #endif
 
-namespace strata::memory {
+namespace slender::memory {
 
     struct Hy {
         std::vector<int> slot_of, exp_in_slot;   // exp_in_slot: by slot id (-1: empty); ids past the main slots are extra
@@ -22,16 +22,16 @@ namespace strata::memory {
         std::vector<int> xslots;   // the extra slot ids: VRAM in the prompt's staging buffers (see place_xslots)
         int n_main = 0;
         std::vector<double> score;   // routing counts, halved at each rebalance
-        std::vector<double> cum;     // decode routing counts, never halved (STRATA_Q36_SLOT_SAVE)
+        std::vector<double> cum;     // decode routing counts, never halved (SLENDER_Q36_SLOT_SAVE)
         int32_t* slot_of_d = nullptr;
-        // V-TIER (STRATA_Q36_TIER_GIB): pinned host copies of non-resident experts, tier_n slots `stride` apart
+        // V-TIER (SLENDER_Q36_TIER_GIB): pinned host copies of non-resident experts, tier_n slots `stride` apart
         uint8_t* tier = nullptr;
         int tier_n = 0;
         std::vector<int> tier_of, tier_exp, tier_free;   // expert -> tier slot (-1), slot -> expert (-1), free slots
         std::vector<char> tier_pend;                     // expert: a fill into the tier is under way
-#if defined(STRATA_Q36_CPU_POOL)
-        strata::kernels::cpu::NativeFmt fmt;
+#if defined(SLENDER_Q36_CPU_POOL)
+        slender::kernels::cpu::NativeFmt fmt;
 #endif
     };
 
-}  // namespace strata::memory
+}  // namespace slender::memory

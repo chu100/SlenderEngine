@@ -26,10 +26,10 @@
 
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/tc_sm75.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/tc_sm75.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define G4PF_CK(x)                                                                                                     \
     do {                                                                                                               \
@@ -933,7 +933,7 @@ __global__ void k_prefill_attn_fa2_sm75(const Fa2Args) {}
 
 #endif
 
-// Portable SIMT fallback for GTX 16xx (sm_75 without Tensor Cores), < sm_75, or STRATA_NO_TC=1 (zero MMA, ~2 KiB SMEM).
+// Portable SIMT fallback for GTX 16xx (sm_75 without Tensor Cores), < sm_75, or SLENDER_NO_TC=1 (zero MMA, ~2 KiB SMEM).
 template <int HD, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 __global__ void __launch_bounds__(128) k_prefill_attn_fa2_simt(const Fa2Args a) {
     constexpr int kElems = HD / 128;   // 2 for HD=256, 4 for HD=512
@@ -1452,7 +1452,7 @@ __global__ void k_prefill_attn_fa2(const Fa2Args) {}
 
 // Per-device FA2 path: 3 = sm_80+ double-buffered cp.async+m16n8k16, 2 = sm_75 single-buffered m16n8k8 x2, 1 = portable SIMT.
 int fa2_arch_tier(int dev, size_t sm80_smem) {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return 1;   // the portable SIMT path: both tensor-core tiers are NVIDIA assembly
 #endif
     static int tier_cc[64] = {};   // 0 unknown, 1 SIMT, 2 sm_75 TC, 3 sm_80+ TC
@@ -1463,19 +1463,19 @@ int fa2_arch_tier(int dev, size_t sm80_smem) {
         int smem = 49152;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            const int maj = strata::cc_major_of(prop.major);
-            const int minr = strata::cc_minor_of(prop.minor);
+            const int maj = slender::cc_major_of(prop.major);
+            const int minr = slender::cc_minor_of(prop.minor);
             const int cc = maj * 10 + minr;
             int raw_smem = 0;
             if (cudaDeviceGetAttribute(&raw_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && raw_smem > 0) {
-                smem = strata::smem_optin_of(raw_smem);
+                smem = slender::smem_optin_of(raw_smem);
             } else {
                 (void) cudaGetLastError();
-                smem = strata::smem_optin_of(49152);
+                smem = slender::smem_optin_of(49152);
             }
-            if (!strata::core::tc_disabled_by_env()) {
+            if (!slender::core::tc_disabled_by_env()) {
                 if (maj >= 8) t = 3;
-                else if (cc == 75 && !strata::core::is_turing_non_tc_name(prop.name)) t = 2;
+                else if (cc == 75 && !slender::core::is_turing_non_tc_name(prop.name)) t = 2;
             }
         } else {
             (void) cudaGetLastError();
@@ -1739,4 +1739,4 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
     }
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

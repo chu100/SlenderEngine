@@ -7,9 +7,9 @@
 
 #include "nc_config.hpp"
 #include "nc_weights.hpp"
-#include "strata/platform/direct_file.hpp"
+#include "slender/platform/direct_file.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 inline constexpr uint64_t kExpertW1CodesBytes = 4096ull * 384ull;     // 1,572,864
 inline constexpr uint64_t kExpertW1ScalesBytes = 4096ull * 24ull;     // 98,304
@@ -68,7 +68,7 @@ public:
     bool read_at(uint64_t offset, uint64_t length, uint8_t* dst, std::string& err);
 
 private:
-    strata::platform::DirectFile file_;
+    slender::platform::DirectFile file_;
     uint64_t size_ = 0;
     uint64_t records_ = 0;
     bool open_ = false;
@@ -84,4 +84,4 @@ bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConf
 /// Opens `<checkpoint_dir>`'s params.json + index/shards and packs all 28 main MoE blocks.
 bool pack_expert_bank(const std::string& checkpoint_dir, const std::string& out_path, std::string& err);
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

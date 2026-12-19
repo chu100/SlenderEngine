@@ -7,7 +7,7 @@
 //   - 100% warp-register bit-shuffle forward repack and divergence-free inverse unpack (ZERO SMEM, ZERO atomics).
 //   - Per-(device, stream) lazy scratch for incremental refills & safe async D2H eviction unpack (zero races).
 //   - Universal Ampere+ (sm_80 / sm_86 / sm_89 / sm_120) & MSVC 14.44 clean.
-#include "strata/kernels/exl3_la.hpp"
+#include "slender/kernels/exl3_la.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,9 +19,9 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::kernels {
+namespace slender::kernels {
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)
 namespace {
 
 __device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
@@ -951,11 +951,11 @@ bool acquire_d2h_scratch(int dev, cudaStream_t s, size_t need_bytes, uint8_t*& o
 }
 
 }  // namespace
-#endif  // !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#endif  // !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)
 
 bool exl3_la_repack_matrix_gpu(const uint16_t* src_v8_dev, uint16_t* dst_la_dev,
                                int K, int N, int bpw_x2, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) src_v8_dev; (void) dst_la_dev; (void) K; (void) N; (void) bpw_x2; (void) stream;
     return false;
 #else
@@ -973,7 +973,7 @@ bool exl3_la_repack_matrix_gpu(const uint16_t* src_v8_dev, uint16_t* dst_la_dev,
 
 bool exl3_la_unpack_matrix_gpu(const uint16_t* src_la_dev, uint16_t* dst_v8_dev,
                                int K, int N, int bpw_x2, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) src_la_dev; (void) dst_v8_dev; (void) K; (void) N; (void) bpw_x2; (void) stream;
     return false;
 #else
@@ -996,7 +996,7 @@ bool exl3_la_repack_blob_inplace_gpu(uint8_t* blob_dev, size_t blob_bytes, void*
 
 bool exl3_la_repack_blobs_inplace_gpu(uint8_t* const* blobs_dev, const size_t* blob_bytes,
                                       size_t count, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) blobs_dev; (void) blob_bytes; (void) count; (void) stream;
     return false;
 #else
@@ -1036,7 +1036,7 @@ bool exl3_la_repack_blobs_inplace_gpu(uint8_t* const* blobs_dev, const size_t* b
 
 bool exl3_la_repack_cache_slots_gpu(uint8_t* base_dev, const uint64_t* slot_offsets,
                                     int64_t uniform_stride, int64_t n_slots, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) base_dev; (void) slot_offsets; (void) uniform_stride; (void) n_slots; (void) stream;
     return false;
 #else
@@ -1107,7 +1107,7 @@ bool exl3_la_repack_cache_slots_gpu(uint8_t* base_dev, const uint64_t* slot_offs
 
 bool exl3_la_unpack_blob_to_dev_gpu(const uint8_t* src_dev, uint8_t* dst_dev,
                                     size_t blob_bytes, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) src_dev; (void) dst_dev; (void) blob_bytes; (void) stream;
     return false;
 #else
@@ -1120,7 +1120,7 @@ bool exl3_la_unpack_blob_to_dev_gpu(const uint8_t* src_dev, uint8_t* dst_dev,
 
 bool exl3_la_d2h_unpack_blobs_gpu(void* const* host_dst, const void* const* dev_src,
                                   const size_t* bytes, size_t count, void* stream) noexcept {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     (void) host_dst; (void) dev_src; (void) bytes; (void) count; (void) stream;
     return false;
 #else
@@ -1147,4 +1147,4 @@ bool exl3_la_d2h_unpack_blobs_gpu(void* const* host_dst, const void* const* dev_
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

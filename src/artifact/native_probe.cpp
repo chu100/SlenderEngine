@@ -1,14 +1,14 @@
 // src/artifact/native_probe.cpp - the native checkpoint directory probe declared in native_probe.hpp.
-#include "strata/artifact/native_probe.hpp"
+#include "slender/artifact/native_probe.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 
-#include "strata/artifact/json.hpp"
+#include "slender/artifact/json.hpp"
 
-namespace strata::artifact {
+namespace slender::artifact {
 
 bool is_directory_path(const std::string& path) {
     std::error_code ec;
@@ -25,7 +25,7 @@ std::string probe_native_arch(const std::string& path) {
     if (!file) return {};
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     try {
-        const strata::json::Value root = strata::json::parse(text.data(), text.size(), "params.json");
+        const slender::json::Value root = slender::json::parse(text.data(), text.size(), "params.json");
         if (root.get("hybrid_layer_pattern") != nullptr && root.get("gdp") != nullptr) return "nemochonk";
     } catch (const std::exception&) {
         // a malformed params.json is not a native family this probe knows
@@ -33,4 +33,4 @@ std::string probe_native_arch(const std::string& path) {
     return {};
 }
 
-}  // namespace strata::artifact
+}  // namespace slender::artifact

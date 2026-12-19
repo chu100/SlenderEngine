@@ -33,7 +33,7 @@ from server.chat import (
 )
 from server.engine import AsyncEngineSupervisor
 from server.parsers import OutputParser
-from tools.strata_tokenizer import TekkenTokenizer, open_tokenizer
+from tools.slender_tokenizer import TekkenTokenizer, open_tokenizer
 
 MODEL_REPO_DIR = "models--mistralai--NemoChonk-Nano-95B-A7B-Preview"
 

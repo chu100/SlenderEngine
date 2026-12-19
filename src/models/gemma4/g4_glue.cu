@@ -18,7 +18,7 @@
 
 #include "g4_kernels.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define G4CK(x)                                                                                                        \
     do {                                                                                                               \
@@ -349,4 +349,4 @@ __global__ void k_row_bp422(const uint8_t* __restrict__ w, int n_in, int n_out, 
     out[i] = __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

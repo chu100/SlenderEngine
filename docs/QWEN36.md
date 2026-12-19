@@ -3,9 +3,9 @@
 This page covers running [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (35B MoE, 3B active, 256 experts, top-8) on SlenderEngine (`qwen35moe`).
 
 > [!NOTE]
-> - **12 GB VRAM / 262K Context Guide:** See **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb)** (`--kv q8_0 --kv-ram` / `SLENDER_Q36_KV_RAM=1`).
-> - **Current Benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** (legacy Strata 0.1.45 tables have been removed).
-> - **Environment variables:** Canonical prefix is `SLENDER_*` (`slenderengine --help-env`); legacy `STRATA_*` aliases remain accepted.
+> - **12 GB VRAM / 262K Context Guide:** See **[models/QWEN36-12GB.md](models/QWEN36-12GB.md)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb)** (`--kv q8_0 --kv-ram` / `SLENDER_Q36_KV_RAM=1`).
+> - **Current Benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)** and **[models/QWEN36-12GB.md](models/QWEN36-12GB.md)** (legacy Slender 0.1.45 tables have been removed).
+> - **Environment variables:** Canonical prefix is `SLENDER_*` (`slenderengine --help-env`); legacy `SLENDER_*` aliases remain accepted.
 
 ## Quick Start
 
@@ -21,12 +21,12 @@ slenderengine --serve -m models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
 
 ## Pictures
 
-- For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses built-in **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** via `--mmproj` / automatic sibling `*mmproj*.gguf` discovery — see [VISION.md](VISION.md).
+- For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses built-in **in-process vision (`libslender_vision`, 0 MiB VRAM at rest)** via `--mmproj` / automatic sibling `*mmproj*.gguf` discovery — see [VISION.md](VISION.md).
 - On **Qwen3.6-35B-A3B**, the engine accepts pre-encoded `SVE1` embeddings (`--vision --emb <file>` / `GENI`) and places them at `<|image_pad|>` spans with interleaved 2-D M-RoPE (rotary sections 11 / 11 / 10). Pictures work with batching, MTP drafts, and the conversation prefix cache.
 
 ## Several requests at once
 
-`"parallel": N` in the model's config (`strata-qwen36-<size>.json`) or `--parallel N` makes the engine keep N
+`"parallel": N` in the model's config (`slender-qwen36-<size>.json`) or `--parallel N` makes the engine keep N
 conversations open (`--batch N`, up to 8) and decode them together. Every window carries one token of each
 conversation, so the dense weights, the head and every routed expert that conversations share are read once for all of
 them. The server speaks the same engine protocol as for Flash-Next ([BATCHING.md](BATCHING.md)).
@@ -89,7 +89,7 @@ Every change on the decode path gives the old kernels' bits. `SLENDER_Q36_VERIFY
 kernel beside each new one on the real activations and compares them bit for bit. `SLENDER_Q36_OLD_KERNELS=1` switches
 the new kernels off. Gate/up for Q4_K experts uses the V2K kernels (`SLENDER_EXPERT_V2K`, the default on gfx12).
 
-For current verified Qwen3.6-35B-A3B benchmarks, see **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)**.
+For current verified Qwen3.6-35B-A3B benchmarks, see **[BENCHMARKS.md](BENCHMARKS.md)** and **[models/QWEN36-12GB.md](models/QWEN36-12GB.md)**.
 
 ## Limits
 
@@ -120,4 +120,4 @@ the box's GPU lock.
 
 ## Current Benchmarks
 
-Legacy upstream Strata 0.1.45 Qwen3.6 tables previously listed here have been removed. See **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** for current verified SlenderEngine measurements.
+Legacy upstream Slender 0.1.45 Qwen3.6 tables previously listed here have been removed. See **[BENCHMARKS.md](BENCHMARKS.md)** and **[models/QWEN36-12GB.md](models/QWEN36-12GB.md)** for current verified SlenderEngine measurements.

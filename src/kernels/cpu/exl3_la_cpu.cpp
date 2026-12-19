@@ -2,12 +2,12 @@
 // for the 0-extra-byte lane-aligned EXL3 super-tile layout (`EXL3-LA`).
 //
 // Portable C++20 (Linux GCC/Clang, Windows MSVC 14.44, aarch64). Zero SIMD dependency.
-#include "strata/kernels/exl3_la.hpp"
+#include "slender/kernels/exl3_la.hpp"
 
 #include <cstring>
 #include <vector>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 inline uint64_t extract_v8_lane_payload(const uint32_t* tile_u32, int lane, int bpw_x2) noexcept {
@@ -270,4 +270,4 @@ uint16_t exl3_la_extract_state_cpu(const uint32_t* mat_la_u32, int K, int N,
     return static_cast<uint16_t>(res & 0xFFFFu);
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

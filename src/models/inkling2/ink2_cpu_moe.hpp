@@ -22,7 +22,7 @@
 // code keeps 32 lanes as four 8-wide accumulators precisely so the reduction tree is the GPU's (`reduce32`).
 //
 // **Threading.**  Thread 0 owns the doorbell and is also a compute thread; the rest of the pool parks on a condition
-// variable and the request's three phases are delimited by barriers.  `STRATA_INK2_CPU_THREADS` overrides the width.
+// variable and the request's three phases are delimited by barriers.  `SLENDER_INK2_CPU_THREADS` overrides the width.
 #pragma once
 
 #include <atomic>
@@ -38,7 +38,7 @@
 
 #include "ink2_kernels.hpp"
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 /// The most tokens one doorbell request carries (M = 1..8, matching DSpark's kVerifyMax = 8).
 constexpr int kCpuMoeCols = 8;
@@ -156,7 +156,7 @@ private:
 
     std::atomic<uint64_t> requests_{0};
     std::atomic<uint64_t> micros_{0};
-    // STRATA_INK2_CPU_LOG=1: the request's phase split (a tuning diagnostic, leader-only timestamps)
+    // SLENDER_INK2_CPU_LOG=1: the request's phase split (a tuning diagnostic, leader-only timestamps)
     std::chrono::steady_clock::time_point ph_t0_{}, ph_t_{};
     uint64_t ph_us_[3] = {0, 0, 0};
 
@@ -165,4 +165,4 @@ private:
     std::vector<float> act_;     ///< [kCpuMoeCols * TOPK][NFF] the Situ output
 };
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

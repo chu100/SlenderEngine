@@ -8,10 +8,10 @@
 #include "models/nemochonk/nc_forward.hpp"
 #include "models/nemochonk/nc_pager.hpp"
 #include "models/nemochonk/nc_weights.hpp"
-#include "strata/artifact/native_probe.hpp"
-#include "strata/models/nemochonk.hpp"
-#include "strata/platform/direct_file.hpp"
-#include "strata/runtime/registry.hpp"
+#include "slender/artifact/native_probe.hpp"
+#include "slender/models/nemochonk.hpp"
+#include "slender/platform/direct_file.hpp"
+#include "slender/runtime/registry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -33,15 +33,15 @@
 
 namespace {
 
-using strata::nemochonk::BlockDesc;
-using strata::nemochonk::FfnKind;
-using strata::nemochonk::MixerKind;
-using strata::nemochonk::NcExpertLayout;
-using strata::nemochonk::NcExpertPager;
-using strata::nemochonk::NcOpenOptions;
-using strata::nemochonk::NemochonkConfig;
-using strata::nemochonk::WeightScope;
-using strata::nemochonk::WeightTarget;
+using slender::nemochonk::BlockDesc;
+using slender::nemochonk::FfnKind;
+using slender::nemochonk::MixerKind;
+using slender::nemochonk::NcExpertLayout;
+using slender::nemochonk::NcExpertPager;
+using slender::nemochonk::NcOpenOptions;
+using slender::nemochonk::NemochonkConfig;
+using slender::nemochonk::WeightScope;
+using slender::nemochonk::WeightTarget;
 
 int checks = 0;
 
@@ -113,7 +113,7 @@ bool parse_cli(const std::vector<std::string>& args, NcOpenOptions& opts, std::s
     ptrs.reserve(args.size());
     for (const std::string& s : args) ptrs.push_back(const_cast<char*>(s.c_str()));
     err.clear();
-    return strata::nemochonk::nc_parse_args((int) ptrs.size(), ptrs.data(), opts, err);
+    return slender::nemochonk::nc_parse_args((int) ptrs.size(), ptrs.data(), opts, err);
 }
 
 void test_config(const std::filesystem::path& work) {
@@ -121,7 +121,7 @@ void test_config(const std::filesystem::path& work) {
         "{\"hybrid_layer_pattern\":\"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-\",\"gdp\":{}}";
     NemochonkConfig cfg;
     std::string err;
-    check(strata::nemochonk::parse_nemochonk_params(minimal, cfg, err), "minimal params.json parses");
+    check(slender::nemochonk::parse_nemochonk_params(minimal, cfg, err), "minimal params.json parses");
     check(cfg.blocks.size() == 40, "minimal pattern yields 40 blocks");
     check(cfg.n_gdp_blocks == 32 && cfg.n_sparse_blocks == 8 && cfg.n_dense_blocks == 4 && cfg.n_moe_blocks == 28 &&
               cfg.n_mixer_only == 8,
@@ -129,7 +129,7 @@ void test_config(const std::filesystem::path& work) {
 
     NemochonkConfig real;
     const std::filesystem::path params = work / "params.json";
-    check(strata::nemochonk::load_nemochonk_params(params.string(), real, err), "real params.json parses");
+    check(slender::nemochonk::load_nemochonk_params(params.string(), real, err), "real params.json parses");
     check(real.blocks.size() == 40, "real pattern yields 40 blocks");
     check(real.n_gdp_blocks == 32 && real.n_sparse_blocks == 8 && real.n_dense_blocks == 4 && real.n_moe_blocks == 28 &&
               real.n_mixer_only == 8,
@@ -181,24 +181,24 @@ void test_config(const std::filesystem::path& work) {
 }
 
 void test_weight_map(const NemochonkConfig& cfg) {
-    WeightTarget t = strata::nemochonk::map_weight_name(cfg, "layers.1.ffn.ffn.w1.weight");
+    WeightTarget t = slender::nemochonk::map_weight_name(cfg, "layers.1.ffn.ffn.w1.weight");
     check(t.scope == WeightScope::Block && t.block == 0 && t.key == "ffn.ffn.w1.weight",
           "dense FFN maps to block 0");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.1.ffn.ffn.w2.qscale_weight");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.1.ffn.ffn.w2.qscale_weight");
     check(t.scope == WeightScope::Block && t.block == 0 && t.key == "ffn.ffn.w2.qscale_weight",
           "dense qscale maps to block 0");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.7.experts.0.w1.weight");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.7.experts.0.w1.weight");
     check(t.scope == WeightScope::Block && t.block == 4 && t.key == "experts.0.w1.weight",
           "MoE expert tensor maps to block 4");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.5.attention.indexer.wq_b.weight");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.5.attention.indexer.wq_b.weight");
     check(t.scope == WeightScope::Block && t.block == 3 && t.key == "attention.indexer.wq_b.weight",
           "sparse indexer tensor maps to block 3");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.5.attention.wo.qscale_weight");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.5.attention.wo.qscale_weight");
     check(t.scope == WeightScope::Block && t.block == 3 && t.key == "attention.wo.qscale_weight",
           "sparse attention qscale maps to block 3");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.12.attention.wq.weight");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.12.attention.wq.weight");
     check(t.scope == WeightScope::Block && t.block == 7, "sparse block 7 maps from sublayer 12");
-    t = strata::nemochonk::map_weight_name(cfg, "layers.64.experts.0.w2.weight_scale");
+    t = slender::nemochonk::map_weight_name(cfg, "layers.64.experts.0.w2.weight_scale");
     check(t.scope == WeightScope::Block && t.block == 36, "block 36 MoE maps from sublayer 64");
 
     const char* skipped[] = {"vision_encoder.ln_pre.weight",
@@ -209,16 +209,16 @@ void test_weight_map(const NemochonkConfig& cfg) {
                              "mtp_linear.weight",
                              "mtp_norm.weight"};
     for (const char* name : skipped) {
-        check(strata::nemochonk::map_weight_name(cfg, name).scope == WeightScope::Skip, "vision/MTP tensor is skipped");
-        check(strata::nemochonk::is_skipped_weight_name(name), "skip predicate agrees");
+        check(slender::nemochonk::map_weight_name(cfg, name).scope == WeightScope::Skip, "vision/MTP tensor is skipped");
+        check(slender::nemochonk::is_skipped_weight_name(name), "skip predicate agrees");
     }
     const char* globals[] = {"tok_embeddings.weight", "norm.weight", "output.weight",
                              "wide_residual_readout.read_logit"};
     for (const char* name : globals) {
-        t = strata::nemochonk::map_weight_name(cfg, name);
+        t = slender::nemochonk::map_weight_name(cfg, name);
         check(t.scope == WeightScope::Global && t.block == -1 && t.key == name, "global tensor stays global");
     }
-    check(strata::nemochonk::map_weight_name(cfg, "mystery.weight").scope == WeightScope::Skip,
+    check(slender::nemochonk::map_weight_name(cfg, "mystery.weight").scope == WeightScope::Skip,
           "an unknown tensor name is skipped");
 }
 
@@ -229,69 +229,69 @@ void test_mxfp4() {
     for (int j = 0; j < 8; ++j) packed[j] = (uint8_t) ((2 * j) | ((2 * j + 1) << 4));
     uint8_t scales[1] = {127};
     float out[32];
-    strata::nemochonk::decode_mxfp4_row(packed, scales, 32, out);
+    slender::nemochonk::decode_mxfp4_row(packed, scales, 32, out);
     for (int i = 0; i < 16; ++i) {
         check(out[i] == kExpected[i], "all 16 E2M1 codes decode");
-        check(out[i] == strata::nemochonk::e2m1_to_float((uint8_t) i), "single E2M1 decoder agrees");
+        check(out[i] == slender::nemochonk::e2m1_to_float((uint8_t) i), "single E2M1 decoder agrees");
     }
     check(std::signbit(out[8]), "negative zero code stays negative zero");
 
     uint8_t adjacent[16] = {0};
     adjacent[0] = 0x74;   // low nibble 4 -> 2.0, high nibble 7 -> 6.0
-    strata::nemochonk::decode_mxfp4_row(adjacent, scales, 32, out);
+    slender::nemochonk::decode_mxfp4_row(adjacent, scales, 32, out);
     check(out[0] == 2.0f && out[1] == 6.0f, "low nibble is even K, high nibble is odd K");
 
     uint8_t negative[16] = {0};
     negative[0] = 0x98;   // low code 8 (-0), high code 9 (-0.5)
-    strata::nemochonk::decode_mxfp4_row(negative, scales, 32, out);
+    slender::nemochonk::decode_mxfp4_row(negative, scales, 32, out);
     check(std::signbit(out[0]) && out[1] == -0.5f, "negative adjacent-pair codes");
 
-    check(near(strata::nemochonk::e8m0_to_float(127), 1.0f), "E8M0 127 = 1");
-    check(near(strata::nemochonk::e8m0_to_float(128), 2.0f), "E8M0 128 = 2");
-    check(near(strata::nemochonk::e8m0_to_float(126), 0.5f), "E8M0 126 = 0.5");
-    check(near(strata::nemochonk::e8m0_to_float(0), std::ldexp(1.0f, -127)), "E8M0 0 = 2^-127");
-    check(near(strata::nemochonk::e8m0_to_float(254), std::ldexp(1.0f, 127)), "E8M0 254 = 2^127");
-    check(std::isinf(strata::nemochonk::e8m0_to_float(255)), "E8M0 255 bit pattern is Inf");
+    check(near(slender::nemochonk::e8m0_to_float(127), 1.0f), "E8M0 127 = 1");
+    check(near(slender::nemochonk::e8m0_to_float(128), 2.0f), "E8M0 128 = 2");
+    check(near(slender::nemochonk::e8m0_to_float(126), 0.5f), "E8M0 126 = 0.5");
+    check(near(slender::nemochonk::e8m0_to_float(0), std::ldexp(1.0f, -127)), "E8M0 0 = 2^-127");
+    check(near(slender::nemochonk::e8m0_to_float(254), std::ldexp(1.0f, 127)), "E8M0 254 = 2^127");
+    check(std::isinf(slender::nemochonk::e8m0_to_float(255)), "E8M0 255 bit pattern is Inf");
 
     uint8_t two_blocks[32];
     std::memset(two_blocks, 0x11, sizeof(two_blocks));
     uint8_t two_scales[2] = {127, 128};
     float out64[64];
-    strata::nemochonk::decode_mxfp4_row(two_blocks, two_scales, 64, out64);
+    slender::nemochonk::decode_mxfp4_row(two_blocks, two_scales, 64, out64);
     check(near(out64[0], 0.5f) && near(out64[31], 0.5f) && near(out64[32], 1.0f) && near(out64[63], 1.0f),
           "one E8M0 scale per 32-value block");
 }
 
 void test_mxfp8() {
     uint8_t e8 = 0;
-    check(strata::nemochonk::mxfp8_scale_to_e8m0(1.0f, e8) && e8 == 127, "scale 1.0 -> E8M0 127");
-    check(strata::nemochonk::mxfp8_scale_to_e8m0(2.0f, e8) && e8 == 128, "scale 2.0 -> E8M0 128");
-    check(strata::nemochonk::mxfp8_scale_to_e8m0(0.5f, e8) && e8 == 126, "scale 0.5 -> E8M0 126");
-    check(strata::nemochonk::mxfp8_scale_to_e8m0(4.0f, e8) && e8 == 129, "scale 4.0 -> E8M0 129");
-    check(!strata::nemochonk::mxfp8_scale_to_e8m0(1.5f, e8), "non-power-of-two scale is refused");
-    check(!strata::nemochonk::mxfp8_scale_to_e8m0(0.0f, e8) && !strata::nemochonk::mxfp8_scale_to_e8m0(-1.0f, e8) &&
-              !strata::nemochonk::mxfp8_scale_to_e8m0(std::numeric_limits<float>::infinity(), e8),
+    check(slender::nemochonk::mxfp8_scale_to_e8m0(1.0f, e8) && e8 == 127, "scale 1.0 -> E8M0 127");
+    check(slender::nemochonk::mxfp8_scale_to_e8m0(2.0f, e8) && e8 == 128, "scale 2.0 -> E8M0 128");
+    check(slender::nemochonk::mxfp8_scale_to_e8m0(0.5f, e8) && e8 == 126, "scale 0.5 -> E8M0 126");
+    check(slender::nemochonk::mxfp8_scale_to_e8m0(4.0f, e8) && e8 == 129, "scale 4.0 -> E8M0 129");
+    check(!slender::nemochonk::mxfp8_scale_to_e8m0(1.5f, e8), "non-power-of-two scale is refused");
+    check(!slender::nemochonk::mxfp8_scale_to_e8m0(0.0f, e8) && !slender::nemochonk::mxfp8_scale_to_e8m0(-1.0f, e8) &&
+              !slender::nemochonk::mxfp8_scale_to_e8m0(std::numeric_limits<float>::infinity(), e8),
           "zero/negative/infinite scales are refused");
 
-    check(near(strata::nemochonk::e4m3fn_to_float(0x38), 1.0f), "E4M3FN 0x38 = 1.0");
-    check(near(strata::nemochonk::e4m3fn_to_float(0x3C), 1.5f), "E4M3FN 0x3C = 1.5");
-    check(near(strata::nemochonk::e4m3fn_to_float(0x7E), 448.0f), "E4M3FN 0x7E = 448");
-    check(near(strata::nemochonk::e4m3fn_to_float(0xFE), -448.0f), "E4M3FN 0xFE = -448");
-    check(near(strata::nemochonk::e4m3fn_to_float(0x01), std::ldexp(1.0f, -9)), "E4M3FN subnormal 0x01");
-    check(near(strata::nemochonk::e4m3fn_to_float(0x08), std::ldexp(1.0f, -6)), "E4M3FN minimum normal 0x08");
-    check(std::isnan(strata::nemochonk::e4m3fn_to_float(0x7F)), "E4M3FN 0x7F is NaN");
+    check(near(slender::nemochonk::e4m3fn_to_float(0x38), 1.0f), "E4M3FN 0x38 = 1.0");
+    check(near(slender::nemochonk::e4m3fn_to_float(0x3C), 1.5f), "E4M3FN 0x3C = 1.5");
+    check(near(slender::nemochonk::e4m3fn_to_float(0x7E), 448.0f), "E4M3FN 0x7E = 448");
+    check(near(slender::nemochonk::e4m3fn_to_float(0xFE), -448.0f), "E4M3FN 0xFE = -448");
+    check(near(slender::nemochonk::e4m3fn_to_float(0x01), std::ldexp(1.0f, -9)), "E4M3FN subnormal 0x01");
+    check(near(slender::nemochonk::e4m3fn_to_float(0x08), std::ldexp(1.0f, -6)), "E4M3FN minimum normal 0x08");
+    check(std::isnan(slender::nemochonk::e4m3fn_to_float(0x7F)), "E4M3FN 0x7F is NaN");
 
-    check(strata::nemochonk::float_to_e4m3fn(1.0f) == 0x38, "FP32 1.0 -> E4M3FN 0x38");
-    check(strata::nemochonk::float_to_e4m3fn(-1.0f) == 0xB8, "FP32 -1.0 -> E4M3FN 0xB8");
-    check(strata::nemochonk::float_to_e4m3fn(1.5f) == 0x3C, "FP32 1.5 -> E4M3FN 0x3C");
-    check(strata::nemochonk::float_to_e4m3fn(448.0f) == 0x7E, "FP32 448 -> E4M3FN max");
-    check(strata::nemochonk::float_to_e4m3fn(500.0f) == 0x7E, "FP32 above 448 saturates");
-    check(strata::nemochonk::float_to_e4m3fn(-500.0f) == 0xFE, "FP32 below -448 saturates");
-    check(strata::nemochonk::float_to_e4m3fn(std::ldexp(1.0f, -9)) == 0x01, "minimum E4M3FN subnormal");
-    check(strata::nemochonk::float_to_e4m3fn(1.0625f) == 0x38, "tie 1.0625 rounds to even 1.0");
-    check(strata::nemochonk::float_to_e4m3fn(1.1875f) == 0x3A, "tie 1.1875 rounds to even 1.25");
-    check(strata::nemochonk::float_to_e4m3fn(std::ldexp(1.0f, -10)) == 0x00, "tie to zero rounds to even zero");
-    check(strata::nemochonk::float_to_e4m3fn(std::ldexp(2.5f, -9)) == 0x02, "subnormal tie rounds to even");
+    check(slender::nemochonk::float_to_e4m3fn(1.0f) == 0x38, "FP32 1.0 -> E4M3FN 0x38");
+    check(slender::nemochonk::float_to_e4m3fn(-1.0f) == 0xB8, "FP32 -1.0 -> E4M3FN 0xB8");
+    check(slender::nemochonk::float_to_e4m3fn(1.5f) == 0x3C, "FP32 1.5 -> E4M3FN 0x3C");
+    check(slender::nemochonk::float_to_e4m3fn(448.0f) == 0x7E, "FP32 448 -> E4M3FN max");
+    check(slender::nemochonk::float_to_e4m3fn(500.0f) == 0x7E, "FP32 above 448 saturates");
+    check(slender::nemochonk::float_to_e4m3fn(-500.0f) == 0xFE, "FP32 below -448 saturates");
+    check(slender::nemochonk::float_to_e4m3fn(std::ldexp(1.0f, -9)) == 0x01, "minimum E4M3FN subnormal");
+    check(slender::nemochonk::float_to_e4m3fn(1.0625f) == 0x38, "tie 1.0625 rounds to even 1.0");
+    check(slender::nemochonk::float_to_e4m3fn(1.1875f) == 0x3A, "tie 1.1875 rounds to even 1.25");
+    check(slender::nemochonk::float_to_e4m3fn(std::ldexp(1.0f, -10)) == 0x00, "tie to zero rounds to even zero");
+    check(slender::nemochonk::float_to_e4m3fn(std::ldexp(2.5f, -9)) == 0x02, "subnormal tie rounds to even");
 
     // A 2x64 linear: two 1x32 scale blocks per row.
     const int rows = 2, cols = 64, blocks = cols / 32;
@@ -323,7 +323,7 @@ void test_mxfp8() {
     std::vector<uint8_t> out_fp8((size_t) rows * cols, 0);
     std::vector<uint8_t> out_e8((size_t) rows * blocks, 0);
     std::string err;
-    check(strata::nemochonk::convert_bf16_qscale_to_mxfp8(w.data(), qscale.data(), rows, cols, out_fp8.data(),
+    check(slender::nemochonk::convert_bf16_qscale_to_mxfp8(w.data(), qscale.data(), rows, cols, out_fp8.data(),
                                                            out_e8.data(), err),
           "BF16+qscale converts to MXFP8");
     check(out_e8[0] == 127 && out_e8[1] == 126 && out_e8[2] == 128 && out_e8[3] == 127,
@@ -338,45 +338,45 @@ void test_mxfp8() {
 
     std::vector<float> bad_scale(qscale);
     bad_scale[0] = 1.5f;
-    check(!strata::nemochonk::convert_bf16_qscale_to_mxfp8(w.data(), bad_scale.data(), rows, cols, out_fp8.data(),
+    check(!slender::nemochonk::convert_bf16_qscale_to_mxfp8(w.data(), bad_scale.data(), rows, cols, out_fp8.data(),
                                                            out_e8.data(), err),
           "a non-power-of-two qscale fails the conversion");
 }
 
 void test_expert_bank(const std::filesystem::path& work) {
-    static_assert(strata::nemochonk::kExpertRecordBytes == 3342336ull, "record size");
-    static_assert(strata::nemochonk::kExpertRecordBytes == 816ull * 4096ull, "816 pages per record");
-    static_assert(strata::nemochonk::kExpertW1CodesBytes == 1572864ull, "w1 codes bytes");
-    static_assert(strata::nemochonk::kExpertW1ScalesBytes == 98304ull, "w1 scales bytes");
-    static_assert(strata::nemochonk::kExpertW2CodesBytes == 1572864ull, "w2 codes bytes");
-    static_assert(strata::nemochonk::kExpertW2ScalesBytes == 98304ull, "w2 scales bytes");
-    static_assert(strata::nemochonk::kMoEBlockBytes == 1711276032ull, "per-block bank bytes");
-    static_assert(strata::nemochonk::kPackedBankBytes == 47915728896ull, "28-block bank bytes");
-    static_assert(strata::nemochonk::kExpertRecordBytes % 4096ull == 0 &&
-                      strata::nemochonk::kMoEBlockBytes % 4096ull == 0,
+    static_assert(slender::nemochonk::kExpertRecordBytes == 3342336ull, "record size");
+    static_assert(slender::nemochonk::kExpertRecordBytes == 816ull * 4096ull, "816 pages per record");
+    static_assert(slender::nemochonk::kExpertW1CodesBytes == 1572864ull, "w1 codes bytes");
+    static_assert(slender::nemochonk::kExpertW1ScalesBytes == 98304ull, "w1 scales bytes");
+    static_assert(slender::nemochonk::kExpertW2CodesBytes == 1572864ull, "w2 codes bytes");
+    static_assert(slender::nemochonk::kExpertW2ScalesBytes == 98304ull, "w2 scales bytes");
+    static_assert(slender::nemochonk::kMoEBlockBytes == 1711276032ull, "per-block bank bytes");
+    static_assert(slender::nemochonk::kPackedBankBytes == 47915728896ull, "28-block bank bytes");
+    static_assert(slender::nemochonk::kExpertRecordBytes % 4096ull == 0 &&
+                      slender::nemochonk::kMoEBlockBytes % 4096ull == 0,
                   "bank records are 4K-aligned");
-    const auto parts = strata::nemochonk::expert_record_parts();
+    const auto parts = slender::nemochonk::expert_record_parts();
     check(parts.w1_codes == 0 && parts.w1_scales == 1572864 && parts.w2_codes == 1671168 &&
               parts.w2_scales == 3244032 && parts.total == 3342336,
           "expert record field offsets");
-    check(strata::nemochonk::expert_record_offset(0, 0) == 0, "first expert offset is zero");
-    check(strata::nemochonk::expert_record_offset(0, 1) == 3342336, "expert record stride");
-    check(strata::nemochonk::expert_record_offset(1, 0) == 512ull * 3342336ull, "MoE block stride");
-    check(strata::nemochonk::expert_record_offset(27, 511) + 3342336ull == strata::nemochonk::kPackedBankBytes,
+    check(slender::nemochonk::expert_record_offset(0, 0) == 0, "first expert offset is zero");
+    check(slender::nemochonk::expert_record_offset(0, 1) == 3342336, "expert record stride");
+    check(slender::nemochonk::expert_record_offset(1, 0) == 512ull * 3342336ull, "MoE block stride");
+    check(slender::nemochonk::expert_record_offset(27, 511) + 3342336ull == slender::nemochonk::kPackedBankBytes,
           "last expert ends at the bank end");
     bool threw = false;
     try {
-        (void) strata::nemochonk::expert_record_offset(28, 0);
+        (void) slender::nemochonk::expert_record_offset(28, 0);
     } catch (const std::out_of_range&) {
         threw = true;
     }
     check(threw, "out-of-range MoE ordinal is rejected");
     std::string err;
-    check(strata::nemochonk::validate_expert_bank_size(strata::nemochonk::kPackedBankBytes, 28, err),
+    check(slender::nemochonk::validate_expert_bank_size(slender::nemochonk::kPackedBankBytes, 28, err),
           "full 28-block bank size validates");
-    check(strata::nemochonk::validate_expert_bank_size(strata::nemochonk::kMoEBlockBytes, 1, err),
+    check(slender::nemochonk::validate_expert_bank_size(slender::nemochonk::kMoEBlockBytes, 1, err),
           "one-block bank size validates");
-    check(!strata::nemochonk::validate_expert_bank_size(strata::nemochonk::kPackedBankBytes - 4096, 28, err),
+    check(!slender::nemochonk::validate_expert_bank_size(slender::nemochonk::kPackedBankBytes - 4096, 28, err),
           "a short bank is rejected");
 
     const std::filesystem::path bank_path = work / "nc_unit_bank_tmp.bin";
@@ -388,30 +388,30 @@ void test_expert_bank(const std::filesystem::path& work) {
         std::vector<char> first(4096, (char) 0x25);
         std::vector<char> last(4096, (char) 0x5A);
         out.write(first.data(), (std::streamsize) first.size());
-        out.seekp((std::streamoff) (strata::nemochonk::kExpertRecordBytes - 4096));
+        out.seekp((std::streamoff) (slender::nemochonk::kExpertRecordBytes - 4096));
         out.write(last.data(), (std::streamsize) last.size());
         check((bool) out, "tiny bank file writes");
     }
-    strata::nemochonk::ExpertBank bank;
+    slender::nemochonk::ExpertBank bank;
     check(bank.open_records(bank_path.string(), 1, err), "ExpertBank opens a one-record fixture");
-    check(bank.is_open() && bank.size() == strata::nemochonk::kExpertRecordBytes && bank.records() == 1,
+    check(bank.is_open() && bank.size() == slender::nemochonk::kExpertRecordBytes && bank.records() == 1,
           "ExpertBank reports its fixture size");
-    uint8_t* buf = (uint8_t*) strata::platform::DirectFile::alloc_aligned((size_t) strata::nemochonk::kExpertRecordBytes);
+    uint8_t* buf = (uint8_t*) slender::platform::DirectFile::alloc_aligned((size_t) slender::nemochonk::kExpertRecordBytes);
     check(buf != nullptr, "aligned read buffer allocated");
-    std::memset(buf, 0, (size_t) strata::nemochonk::kExpertRecordBytes);
+    std::memset(buf, 0, (size_t) slender::nemochonk::kExpertRecordBytes);
     check(bank.read_record(0, buf, err), "DirectFile round-trip reads the expert record");
     bool first_ok = true, last_ok = true, middle_zero = true;
     for (size_t i = 0; i < 4096; ++i) {
         if (buf[i] != 0x25) first_ok = false;
-        if (buf[strata::nemochonk::kExpertRecordBytes - 4096 + i] != 0x5A) last_ok = false;
+        if (buf[slender::nemochonk::kExpertRecordBytes - 4096 + i] != 0x5A) last_ok = false;
     }
-    for (size_t i = 4096; i < strata::nemochonk::kExpertRecordBytes - 4096; ++i)
+    for (size_t i = 4096; i < slender::nemochonk::kExpertRecordBytes - 4096; ++i)
         if (buf[i] != 0) middle_zero = false;
     check(first_ok && last_ok && middle_zero, "DirectFile read returns the exact 4K-aligned record bytes");
     check(!bank.read_record(1, buf, err), "an out-of-range record is rejected");
     check(bank.read_at(0, 4096, buf, err), "an aligned DirectFile sub-range read works");
     check(!bank.read_at(0, 100, buf, err), "a non-4K range is rejected");
-    strata::platform::DirectFile::free_aligned(buf);
+    slender::platform::DirectFile::free_aligned(buf);
     bank.close();
     std::filesystem::remove(bank_path, ec);
 }
@@ -423,7 +423,7 @@ void test_parse_args() {
     {
         NcOpenOptions opts;
         std::string err;
-        check(strata::nemochonk::nc_parse_args(0, nullptr, opts, err),
+        check(slender::nemochonk::nc_parse_args(0, nullptr, opts, err),
               "nc_parse_args accepts argc 0 with a null argv (OpenRequest{0, nullptr})");
         check(err.empty() && opts.model_dir.empty() && opts.bank_path.empty() && opts.bank_path2.empty() &&
                   opts.max_context == 0 && opts.ram_cache_gib < 0.0 && opts.host_embed == -1 && opts.vram_slots == 0,
@@ -600,7 +600,7 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
     cfg.num_experts = 2;
     cfg.expert_hidden_dim = 256;
     cfg.expert_latent_dim = 512;
-    const NcExpertLayout layout = strata::nemochonk::make_expert_layout(cfg);
+    const NcExpertLayout layout = slender::nemochonk::make_expert_layout(cfg);
     check(layout.num_experts == 2 && layout.hidden == 256 && layout.latent == 512, "synthetic dual-SSD layout fields");
     check(layout.record_bytes == 139264, "synthetic dual-SSD layout has 139264-byte records");
     check(layout.record_bytes % 4096 == 0 && layout.w1_codes_bytes == 65536 && layout.w1_scales_bytes == 4096 &&
@@ -732,7 +732,7 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
         pager.close();
     }
 
-    // 5) Missing second bank: open must fail loudly (never silently ignore it), naming --ssd2 / STRATA_NC_BANK2, the
+    // 5) Missing second bank: open must fail loudly (never silently ignore it), naming --ssd2 / SLENDER_NC_BANK2, the
     // exact path2 and the expected bytes, while preserving the DirectFile reason.
     {
         std::filesystem::remove(bank2_missing, ec);
@@ -742,8 +742,8 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
               "missing second bank fails open (never silently ignored)");
         const std::string p2 = bank2_missing.string();
         check(e.find(p2) != std::string::npos, "missing bank2 error names the exact path2");
-        check(e.find("--ssd2") != std::string::npos && e.find("STRATA_NC_BANK2") != std::string::npos,
-              "missing bank2 error names --ssd2 / STRATA_NC_BANK2");
+        check(e.find("--ssd2") != std::string::npos && e.find("SLENDER_NC_BANK2") != std::string::npos,
+              "missing bank2 error names --ssd2 / SLENDER_NC_BANK2");
         check(e.find(std::to_string(expected)) != std::string::npos, "missing bank2 error names the expected bytes");
         check(e.find("DirectFile: cannot open ") != std::string::npos,
               "missing bank2 error preserves the DirectFile 'cannot open' reason");
@@ -766,8 +766,8 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
               "wrong-size second bank fails open");
         const std::string p2 = bank2_short.string();
         check(e.find(p2) != std::string::npos, "wrong-size bank2 error names the exact path2");
-        check(e.find("--ssd2") != std::string::npos && e.find("STRATA_NC_BANK2") != std::string::npos,
-              "wrong-size bank2 error names --ssd2 / STRATA_NC_BANK2");
+        check(e.find("--ssd2") != std::string::npos && e.find("SLENDER_NC_BANK2") != std::string::npos,
+              "wrong-size bank2 error names --ssd2 / SLENDER_NC_BANK2");
         check(e.find("size mismatch") != std::string::npos, "wrong-size bank2 error says size mismatch");
         check(e.find("expected " + std::to_string(expected)) != std::string::npos,
               "wrong-size bank2 error names the expected bytes");
@@ -818,7 +818,7 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
 //                 Linux:   "DirectFile: cannot open <path>: <strerror> (errno <n>)"
 //   unaligned     "DirectFile: unaligned request (offset <off>, length <len>, buffer <hex>, alignment <align>; ...)"
 void test_direct_file_errors(const std::filesystem::path& work) {
-    using strata::platform::DirectFile;
+    using slender::platform::DirectFile;
     std::error_code ec;
 
     // (c) Missing file: exact path, "cannot open", an OS reason marker, and more than just path + prefix.
@@ -904,23 +904,23 @@ void test_probe(const std::filesystem::path& work) {
         "{\"hybrid_layer_pattern\":\"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-\",\"gdp\":{}}";
     write_text(nemochonk_dir / "params.json", minimal);
     write_text(other_dir / "params.json", "{\"dim\": 1}");
-    check(strata::artifact::is_directory_path(nemochonk_dir.string()), "directory probe sees a directory");
-    check(!strata::artifact::is_directory_path((nemochonk_dir / "params.json").string()), "file is not a directory");
-    check(strata::artifact::probe_native_arch(nemochonk_dir.string()) == "nemochonk",
+    check(slender::artifact::is_directory_path(nemochonk_dir.string()), "directory probe sees a directory");
+    check(!slender::artifact::is_directory_path((nemochonk_dir / "params.json").string()), "file is not a directory");
+    check(slender::artifact::probe_native_arch(nemochonk_dir.string()) == "nemochonk",
           "params.json with hybrid_layer_pattern+gdp probes as nemochonk");
-    check(strata::artifact::probe_native_arch(empty_dir.string()).empty(), "empty directory probes empty");
-    check(strata::artifact::probe_native_arch(other_dir.string()).empty(), "non-Mistral params.json probes empty");
-    check(strata::artifact::probe_native_arch((nemochonk_dir / "params.json").string()).empty(),
+    check(slender::artifact::probe_native_arch(empty_dir.string()).empty(), "empty directory probes empty");
+    check(slender::artifact::probe_native_arch(other_dir.string()).empty(), "non-Mistral params.json probes empty");
+    check(slender::artifact::probe_native_arch((nemochonk_dir / "params.json").string()).empty(),
           "a file path probes empty");
-    check(strata::artifact::probe_native_arch((work / "does_not_exist_nc").string()).empty(),
+    check(slender::artifact::probe_native_arch((work / "does_not_exist_nc").string()).empty(),
           "a missing path probes empty");
     for (const auto& dir : {nemochonk_dir, empty_dir, other_dir}) std::filesystem::remove_all(dir);
 }
 
 void test_registry_and_stub() {
-    using namespace strata::runtime;
+    using namespace slender::runtime;
     clear_backends();
-    register_backend({{"nemochonk", "NemoChonk-Nano-95B-A7B-Preview"}, &strata::models::nemochonk_open});
+    register_backend({{"nemochonk", "NemoChonk-Nano-95B-A7B-Preview"}, &slender::models::nemochonk_open});
     const BackendEntry* entry = find_backend("nemochonk");
     check(entry != nullptr, "find_backend(\"nemochonk\") finds the registered family");
     check(find_backend("") == nullptr, "an empty architecture still never matches");
@@ -941,7 +941,7 @@ int main(int argc, char** argv) {
     check(!work.empty(), "found nemochonk-work (params.json + index.json) from the test executable");
     NemochonkConfig cfg;
     std::string err;
-    check(strata::nemochonk::load_nemochonk_params((work / "params.json").string(), cfg, err), "load params for mapping");
+    check(slender::nemochonk::load_nemochonk_params((work / "params.json").string(), cfg, err), "load params for mapping");
     test_config(work);
     test_weight_map(cfg);
     test_mxfp4();

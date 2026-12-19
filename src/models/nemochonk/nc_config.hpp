@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 /// One decoder block: a mixer sublayer plus an optional FFN sublayer immediately after it.
 enum class MixerKind : uint8_t { Gdp, SparseMqa };
@@ -86,4 +86,4 @@ bool parse_nemochonk_params(const std::string& json_text, NemochonkConfig& out, 
 /// Reads a params.json file from disk and parses it.
 bool load_nemochonk_params(const std::string& path, NemochonkConfig& out, std::string& err);
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

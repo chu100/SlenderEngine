@@ -13,12 +13,12 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include "g4_fast.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define FCK(x)                                                                                                         \
     do {                                                                                                               \
@@ -1061,33 +1061,33 @@ void fp32_gemm_small_pair_geglu(int type, const void* w0, const void* w1, size_t
 size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 
 void act_q8(const float* x, void* xq, int n, void* stream) {
-    strata::kernels::quantize_q8_1_rows(x, 1, n, xq, stream);
+    slender::kernels::quantize_q8_1_rows(x, 1, n, xq, stream);
     FCK(cudaGetLastError());
 }
 
 void act_q8_rows(const float* x, int n_rows, int n_cols, void* xq, void* stream) {
-    strata::kernels::quantize_q8_1_rows(x, n_rows, n_cols, xq, stream);
+    slender::kernels::quantize_q8_1_rows(x, n_rows, n_cols, xq, stream);
     FCK(cudaGetLastError());
 }
 
 void mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, void* stream) {
-    strata::kernels::iq_mmvq(type, w, xq, y, n_in, n_out, 1, stream);
+    slender::kernels::iq_mmvq(type, w, xq, y, n_in, n_out, 1, stream);
     FCK(cudaGetLastError());
 }
 
 
 size_t experts_scratch_bytes(int n_sel, int n_ff) {
-    return strata::kernels::native_expert_scratch_bytes(n_sel, n_ff);
+    return slender::kernels::native_expert_scratch_bytes(n_sel, n_ff);
 }
 
 void experts_grouped(const void* const* ptrs, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                      const int32_t* ent_tok, int n_sel, int n_ff, int n_embd, int gu_type, int d_type, const void* xq,
                      void* scratch, float* out, void* stream) {
-    strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(gu_type, d_type, n_embd, n_ff);
+    slender::kernels::NativeExpertLayout L = slender::kernels::native_expert_layout(gu_type, d_type, n_embd, n_ff);
     L.act = 1;   // GeGLU, ggml's tanh GELU: Gemma 4's activation
     // The kernel owns its intermediate: `scratch` carries the gate/up floats, the GeGLU's `h` and the q8_1 image `hq`
     // that the down rows read (iq_kernels.cu:6310-6314).  The input is only `x_q8_1`.
-    strata::kernels::native_expert_grouped(L, (const unsigned long long*) ptrs, grp_start, n_groups, ent_dst, ent_tok,
+    slender::kernels::native_expert_grouped(L, (const unsigned long long*) ptrs, grp_start, n_groups, ent_dst, ent_tok,
                                            n_sel, n_sel, xq, scratch, out, stream, n_sel);
     FCK(cudaGetLastError());
 }
@@ -3165,4 +3165,4 @@ void post_moe_combine_hybrid(const float* x1, const float* dy, const float* ey, 
     FCK(cudaGetLastError());
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

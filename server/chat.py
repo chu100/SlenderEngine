@@ -16,7 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.strata_tokenizer import TEKKEN_FILENAME, PromptEncoder, TekkenTokenizer, Tokenizer  # noqa: E402
+from tools.slender_tokenizer import TEKKEN_FILENAME, PromptEncoder, TekkenTokenizer, Tokenizer  # noqa: E402
 from .presets import _normalize_config_arch, peek_gguf  # noqa: E402
 
 BILLING_HEADER = "x-anthropic-billing-header:"

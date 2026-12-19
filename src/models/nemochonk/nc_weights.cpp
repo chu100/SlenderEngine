@@ -12,9 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "strata/artifact/json.hpp"
+#include "slender/artifact/json.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 namespace {
 
 bool starts_with(const std::string& s, const char* prefix) {
@@ -211,15 +211,15 @@ bool NemochonkCheckpoint::open_index(const std::string& index_path, std::string&
             return false;
         }
         const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        const strata::json::Value root = strata::json::parse(text.data(), text.size(), "safetensors index");
-        const strata::json::Value* weight_map = root.get("weight_map");
+        const slender::json::Value root = slender::json::parse(text.data(), text.size(), "safetensors index");
+        const slender::json::Value* weight_map = root.get("weight_map");
         if (weight_map == nullptr || !weight_map->is_obj()) {
             err = "NemoChonk checkpoint: index weight_map is missing or not an object";
             return false;
         }
         std::map<std::string, std::string> map;
         std::vector<std::string> shard_names;
-        for (const strata::json::Member& member : weight_map->object) {
+        for (const slender::json::Member& member : weight_map->object) {
             if (!member.second.is_str() || member.second.string.empty()) {
                 err = "NemoChonk checkpoint: index weight_map entry for " + member.first + " is not a shard name";
                 return false;
@@ -267,4 +267,4 @@ const uint8_t* NemochonkCheckpoint::tensor_bytes(const std::string& name, const 
     return shard->second->data(*tensor);
 }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

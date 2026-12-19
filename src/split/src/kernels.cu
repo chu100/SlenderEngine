@@ -33,9 +33,9 @@
 #undef __shfl_sync
 #undef __shfl_up_sync
 #undef __shfl_xor_sync
-#define __shfl_xor_sync(...) (::strata::hip_compat::shfl_xor_sync(__VA_ARGS__))
-#define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
-#define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
+#define __shfl_xor_sync(...) (::slender::hip_compat::shfl_xor_sync(__VA_ARGS__))
+#define __shfl_up_sync(...) (::slender::hip_compat::shfl_up_sync(__VA_ARGS__))
+#define __shfl_sync(...) (::slender::hip_compat::shfl_sync(__VA_ARGS__))
 #undef cudaFuncSetAttribute   // ggml's maps it to hipFuncSetAttribute(const void*, ...); the tree's template takes the kernel
 #endif
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)

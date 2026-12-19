@@ -1,7 +1,7 @@
-// src/split/src/split_lora.hpp - Zero-extra-comm TP-sharded GGUF LoRA adapter loader for strata-split.
+// src/split/src/split_lora.hpp - Zero-extra-comm TP-sharded GGUF LoRA adapter loader for slender-split.
 //
 // Loads and stacks M >= 1 canonical llama.cpp GGUF LoRA adapters (2D dense + 3D MoE) using fnx::Gguf
-// (OpenMode::SingleFile) and strata::core::LoraTensor / LoraMoeTensor / LoraLayer POD views, sharding
+// (OpenMode::SingleFile) and slender::core::LoraTensor / LoraMoeTensor / LoraLayer POD views, sharding
 // every layer across all NCARD GPUs to match each card's Model::cards[c] geometry (including asymmetric
 // TP weights) into ONE contiguous device arena per card:
 //   - Replicated:     token_embd (host F16 copy added in Engine::embed_token), router (ffn_gate_inp),
@@ -24,7 +24,7 @@
 
 #include "kernels.hpp"
 #include "model.hpp"
-#include "strata/core/lora.hpp"
+#include "slender/core/lora.hpp"
 
 #include "fnx_ns.hpp"
 namespace FNX_NS {
@@ -34,18 +34,18 @@ struct CardLora {
     void* d_arena = nullptr;
     size_t vram_bytes = 0;
 
-    std::vector<strata::core::LoraLayer> layers;
+    std::vector<slender::core::LoraLayer> layers;
     std::vector<uint8_t> layer_active;
 
-    const strata::core::LoraTensor* output_weight = nullptr;
-    const strata::core::LoraTensor* ple_key = nullptr;
-    const strata::core::LoraTensor* ple_value = nullptr;
+    const slender::core::LoraTensor* output_weight = nullptr;
+    const slender::core::LoraTensor* ple_key = nullptr;
+    const slender::core::LoraTensor* ple_value = nullptr;
 
     // Stable storage for POD views pointed to by layers / output_weight / ple_*.
-    std::deque<strata::core::LoraTensor> dense_storage;
-    std::deque<strata::core::LoraMoeTensor> moe_storage;
+    std::deque<slender::core::LoraTensor> dense_storage;
+    std::deque<slender::core::LoraMoeTensor> moe_storage;
 
-    const strata::core::LoraLayer* layer(int l) const {
+    const slender::core::LoraLayer* layer(int l) const {
         if (l < 0 || static_cast<size_t>(l) >= layers.size() || !layer_active[static_cast<size_t>(l)])
             return nullptr;
         return &layers[static_cast<size_t>(l)];
@@ -131,11 +131,11 @@ private:
     bool has_output_ = false;
 };
 
-/// Convenience overload forwarding `strata::core::LoraMoeTensor` fields into `fnx::lora_moe_jobs_add`.
+/// Convenience overload forwarding `slender::core::LoraMoeTensor` fields into `fnx::lora_moe_jobs_add`.
 template <typename JobT>
 inline void lora_moe_jobs_add(const void* x, bool x_is_f16, bool apply_swiglu_from_gu,
                               const JobT* jobs, const int* njobs, int njobs_cap,
-                              const strata::core::LoraMoeTensor& lt,
+                              const slender::core::LoraMoeTensor& lt,
                               float* y, int ldx, int ldy, void* st) {
     lora_moe_jobs_add<JobT>(x, x_is_f16, apply_swiglu_from_gu,
                             jobs, njobs, njobs_cap,

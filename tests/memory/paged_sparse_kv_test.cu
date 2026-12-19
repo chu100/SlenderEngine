@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-using namespace strata::memory;
+using namespace slender::memory;
 
 namespace {
 

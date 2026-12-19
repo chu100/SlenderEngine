@@ -18,9 +18,9 @@
 #include <string>
 #include <vector>
 
-#include "strata/artifact/dequant.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/native_ckpt.hpp"
+#include "slender/artifact/dequant.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/native_ckpt.hpp"
 #include "models/inkling2/ink2_native_load_api.hpp"
 #include "models/inkling2/ink2_nvfp4.hpp"
 
@@ -46,24 +46,24 @@ void report(bool ok, const char* fmt, ...) {
 std::vector<float> row_f32(int type, const uint8_t* p, int64_t ne0, int64_t row) {
     std::vector<float> out((size_t) ne0);
     int el = 0, by = 0;
-    if (!strata::block_geometry((uint32_t) type, el, by)) {
+    if (!slender::block_geometry((uint32_t) type, el, by)) {
         std::fprintf(stderr, "row_f32: unsupported type %d\n", type);
         std::exit(2);
     }
     const size_t rb = (size_t) (ne0 / el) * (size_t) by;
     const uint8_t* rp = p + (size_t) row * rb;
     switch (type) {
-    case 0:  strata::dequantize_f32(rp, out.data(), (int) ne0); break;
-    case 1:  strata::dequantize_f16(rp, out.data(), (int) ne0); break;
-    case 30: strata::dequantize_bf16(rp, out.data(), (int) ne0); break;
-    case 6:  for (int64_t k = 0; k < ne0 / 32; ++k) strata::dequantize_q5_0(rp + k * 22, out.data() + k * 32); break;
-    case 8:  for (int64_t k = 0; k < ne0 / 32; ++k) strata::dequantize_q8_0(rp + k * 34, out.data() + k * 32); break;
-    case 12: for (int64_t k = 0; k < ne0 / 256; ++k) strata::dequantize_q4_K(rp + k * 144, out.data() + k * 256); break;
-    case 13: for (int64_t k = 0; k < ne0 / 256; ++k) strata::dequantize_q5_K(rp + k * 176, out.data() + k * 256); break;
-    case 14: for (int64_t k = 0; k < ne0 / 256; ++k) strata::dequantize_q6_K(rp + k * 210, out.data() + k * 256); break;
-    case 20: for (int64_t k = 0; k < ne0 / 32; ++k) strata::dequantize_iq4_nl(rp + k * 18, out.data() + k * 32); break;
-    case 23: for (int64_t k = 0; k < ne0 / 256; ++k) strata::dequantize_iq4_xs(rp + k * 136, out.data() + k * 256); break;
-    case 40: strata::ink2nvfp4::dequant_row(rp, (int) ne0, out.data()); break;
+    case 0:  slender::dequantize_f32(rp, out.data(), (int) ne0); break;
+    case 1:  slender::dequantize_f16(rp, out.data(), (int) ne0); break;
+    case 30: slender::dequantize_bf16(rp, out.data(), (int) ne0); break;
+    case 6:  for (int64_t k = 0; k < ne0 / 32; ++k) slender::dequantize_q5_0(rp + k * 22, out.data() + k * 32); break;
+    case 8:  for (int64_t k = 0; k < ne0 / 32; ++k) slender::dequantize_q8_0(rp + k * 34, out.data() + k * 32); break;
+    case 12: for (int64_t k = 0; k < ne0 / 256; ++k) slender::dequantize_q4_K(rp + k * 144, out.data() + k * 256); break;
+    case 13: for (int64_t k = 0; k < ne0 / 256; ++k) slender::dequantize_q5_K(rp + k * 176, out.data() + k * 256); break;
+    case 14: for (int64_t k = 0; k < ne0 / 256; ++k) slender::dequantize_q6_K(rp + k * 210, out.data() + k * 256); break;
+    case 20: for (int64_t k = 0; k < ne0 / 32; ++k) slender::dequantize_iq4_nl(rp + k * 18, out.data() + k * 32); break;
+    case 23: for (int64_t k = 0; k < ne0 / 256; ++k) slender::dequantize_iq4_xs(rp + k * 136, out.data() + k * 256); break;
+    case 40: slender::ink2nvfp4::dequant_row(rp, (int) ne0, out.data()); break;
     default:
         std::fprintf(stderr, "row_f32: type %d\n", type);
         std::exit(2);
@@ -108,12 +108,12 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1], gguf = argv[2];
     const bool dense_bf16 = argc > 3 && std::strcmp(argv[3], "--dense-bf16") == 0;
     std::string err;
-    std::shared_ptr<const strata::GgufModel> nat = strata::inkling2native::open(dir, dense_bf16, err);
+    std::shared_ptr<const slender::GgufModel> nat = slender::inkling2native::open(dir, dense_bf16, err);
     if (!nat) {
         std::fprintf(stderr, "the native checkpoint did not load: %s\n", err.c_str());
         return 1;
     }
-    strata::GgufModel ref = strata::GgufModel::open(gguf);
+    slender::GgufModel ref = slender::GgufModel::open(gguf);
     std::printf("native %s: %zu tensors, %zu MiB of dense payload; reference: %zu shards\n", dir.c_str(),
                 nat->meta().tensors().size(), (size_t) 0, ref.size());
 
@@ -134,8 +134,8 @@ int main(int argc, char** argv) {
                                  "loop_mlp_down.weight", "loop_mlp_gain.weight", "loop_mlp_forget.weight"}) {
             const std::string nm = b + name;
             size_t sn = 0, sr = 0;
-            const strata::TensorInfo* tn = nat->find(nm, &sn);
-            const strata::TensorInfo* tr = ref.find(nm, &sr);
+            const slender::TensorInfo* tn = nat->find(nm, &sn);
+            const slender::TensorInfo* tr = ref.find(nm, &sr);
             if (!tn || !tr) {
                 ++g_skipped;
                 continue;
@@ -175,8 +175,8 @@ int main(int argc, char** argv) {
     for (const char* nm : {"token_embd_norm.weight", "output_norm.weight", "output_res_query.weight",
                            "loop_res_query.weight", "loop_kv_res_query.weight"}) {
         size_t sn = 0, sr = 0;
-        const strata::TensorInfo* tn = nat->find(nm, &sn);
-        const strata::TensorInfo* tr = ref.find(nm, &sr);
+        const slender::TensorInfo* tn = nat->find(nm, &sn);
+        const slender::TensorInfo* tr = ref.find(nm, &sr);
         if (!tn || !tr) {
             ++g_skipped;
             continue;
@@ -189,15 +189,15 @@ int main(int argc, char** argv) {
     }
 
     // ---- the NVFP4 experts: the repack's own gate, 36-byte blocks compared byte for byte
-    const strata::ink2nvfp4::ExpertLayout L = strata::ink2nvfp4::expert_layout(2304, 1152);
+    const slender::ink2nvfp4::ExpertLayout L = slender::ink2nvfp4::expert_layout(2304, 1152);
     for (int l : {0, 6, 13, 19}) {
         size_t sn_gu = 0, sr_gu = 0, sn_dn = 0, sr_dn = 0;
         const std::string g = "blk." + std::to_string(l) + ".ffn_gate_up_exps.weight";
         const std::string d = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
-        const strata::TensorInfo* tng = nat->find(g, &sn_gu);
-        const strata::TensorInfo* trg = ref.find(g, &sr_gu);
-        const strata::TensorInfo* tnd = nat->find(d, &sn_dn);
-        const strata::TensorInfo* trd = ref.find(d, &sr_dn);
+        const slender::TensorInfo* tng = nat->find(g, &sn_gu);
+        const slender::TensorInfo* trg = ref.find(g, &sr_gu);
+        const slender::TensorInfo* tnd = nat->find(d, &sn_dn);
+        const slender::TensorInfo* trd = ref.find(d, &sr_dn);
         if (!tng || !trg || !tnd || !trd) {
             ++g_skipped;
             continue;
@@ -217,8 +217,8 @@ int main(int argc, char** argv) {
         // and the per-expert scales
         size_t sa = 0, sb = 0;
         const std::string gs = "blk." + std::to_string(l) + ".ffn_gate_up_exps.scale";
-        const strata::TensorInfo* tsn = nat->find(gs, &sa);
-        const strata::TensorInfo* tsr = ref.find(gs, &sb);
+        const slender::TensorInfo* tsn = nat->find(gs, &sa);
+        const slender::TensorInfo* tsr = ref.find(gs, &sb);
         if (tsn && tsr) {
             const bool same = std::memcmp(nat->shard(sa).tensor_data(*tsn), ref.shard(sb).tensor_data(*tsr), 512) == 0;
             report(same, "blk.%d ffn_gate_up_exps.scale: the 128 per-expert scales differ", l);
@@ -229,15 +229,15 @@ int main(int argc, char** argv) {
         size_t sn_gu = 0, sr_gu = 0, sn_sg = 0;
         const std::string g = "blk." + std::to_string(l) + ".ffn_gate_up_exps.weight";
         const std::string gs = "blk." + std::to_string(l) + ".ffn_gate_up_exps.scale";
-        const strata::TensorInfo* tng = nat->find(g, &sn_gu);
-        const strata::TensorInfo* trg = ref.find(g, &sr_gu);
-        const strata::TensorInfo* tsng = nat->find(gs, &sn_sg);
+        const slender::TensorInfo* tng = nat->find(g, &sn_gu);
+        const slender::TensorInfo* trg = ref.find(g, &sr_gu);
+        const slender::TensorInfo* tsng = nat->find(gs, &sn_sg);
         if (!tng || !trg || !tsng) { ++g_skipped; continue; }
         const uint8_t* png = nat->shard(sn_gu).tensor_data(*tng);
         const uint8_t* prg = ref.shard(sr_gu).tensor_data(*trg);
         const float* sgu = (const float*) nat->shard(sn_sg).tensor_data(*tsng);
         int elr = 0, byr = 0;
-        strata::block_geometry((uint32_t) trg->type, elr, byr);
+        slender::block_geometry((uint32_t) trg->type, elr, byr);
         const size_t ref_row_b = (size_t) (2304 / elr) * (size_t) byr;
         const size_t ref_slice = ref_row_b * (size_t) (2 * 1152);
         const size_t nat_slice = L.row_gu * (size_t) (2 * 1152);

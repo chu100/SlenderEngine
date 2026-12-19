@@ -1,7 +1,7 @@
 # Contributing
 
 SlenderEngine is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). A problem that is also in upstream
-Strata, or a change that would help every Strata user, belongs there first.
+Slender, or a change that would help every Slender user, belongs there first.
 
 **AI assistance is welcome. The contributor is responsible for understanding the change and supplying real evidence.**
 

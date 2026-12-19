@@ -32,14 +32,14 @@
 #include <string>
 #include <vector>
 
-namespace strata {
+namespace slender {
 class GgufModel;
 namespace inkling2native {
 class NativeSource;
 }
 }
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 /// Query available & total host physical RAM (Windows: GlobalMemoryStatusEx min(ullAvailPhys, ullAvailPageFile);
 /// Linux: /proc/meminfo MemAvailable/MemTotal). Returns false if unavailable.
@@ -79,9 +79,9 @@ public:
     /// Plan and allocate.  `gm` is the loaded file; `room` is the VRAM budget this module may use for experts and the
     /// staging buffers together (already net of the dense weights, the 48 slots' state, the workspace and the reserve).
     /// Returns false with `why` when neither pinned nor pageable host storage can be taken; the caller then runs host-only.
-    bool open(const strata::GgufModel& gm, size_t room, std::string& why);
+    bool open(const slender::GgufModel& gm, size_t room, std::string& why);
     /// Streaming native checkpoint overload: reads expert geometry from `ns` without materializing any expert bytes first.
-    bool open(const strata::inkling2native::NativeSource& ns, size_t room, std::string& why);
+    bool open(const slender::inkling2native::NativeSource& ns, size_t room, std::string& why);
     void close();
 
     /// The layers (indexed by physical layer 0..23).
@@ -207,4 +207,4 @@ struct Budget {
     int64_t experts_room() const { return free_vram - reserve - context - dense - state - workspace - staging; }
 };
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

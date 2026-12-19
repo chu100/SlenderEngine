@@ -40,7 +40,7 @@ def test_tp_argv_pack_kv_f16_and_single_gpu_flag_stripping(tmp_path: Path):
     exl3_dir = tmp_path / "pack_exl3_v42"
     exl3_dir.mkdir()
     (exl3_dir / "native_experts.txt").write_text(
-        "# strata native experts v8: layer gu_type d_type offset blob (n_expert 256)\n"
+        "# slender native experts v8: layer gu_type d_type offset blob (n_expert 256)\n"
         "0 244 244 0 1588480\n",
         encoding="utf-8",
     )
@@ -118,7 +118,7 @@ def test_tp_argv_pack_kv_f16_and_single_gpu_flag_stripping(tmp_path: Path):
     p_non_exl3 = mdir_gguf / "pack_q4"
     p_non_exl3.mkdir()
     (p_non_exl3 / "native_experts.txt").write_text(
-        "# strata native experts v3: Qwen4.gguf\n0 23 13 0 1835008 0 0 0\n",
+        "# slender native experts v3: Qwen4.gguf\n0 23 13 0 1835008 0 0 0\n",
         encoding="utf-8",
     )
     argv2_no_pack, _ = build_engine_argv({"model": str(m_gguf), "tp": 2})
@@ -131,7 +131,7 @@ def test_tp_argv_pack_kv_f16_and_single_gpu_flag_stripping(tmp_path: Path):
     p_exl3_sib = mdir_exl3 / "pack_exl3"
     p_exl3_sib.mkdir()
     (p_exl3_sib / "native_experts.txt").write_text(
-        "# strata native experts v8 (n_expert 256)\n0 244 244 0 1588480\n",
+        "# slender native experts v8 (n_expert 256)\n0 244 244 0 1588480\n",
         encoding="utf-8",
     )
     argv2_sib, _ = build_engine_argv({"model": str(m_exl3), "tp": 2})

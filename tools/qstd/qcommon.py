@@ -1,8 +1,8 @@
-"""Q-STD shared pieces (docs/fork/QUALITY.md): the local config, the launcher's settings read from the launcher itself,
+"""Q-STD shared pieces (docs/models/QUALITY.md): the local config, the launcher's settings read from the launcher itself,
 the engine's serve protocol, cache identities and what the engine's log says it did.
 
 Config: a JSON file named by --config or the QSTD_CONFIG environment variable (template: tools/qstd/qstd.example.json):
-  launcher      the .bat the daily server is started with (its `set "STRATA_X=..."` lines are the settings)
+  launcher      the .bat the daily server is started with (its `set "SLENDER_X=..."` lines are the settings)
   daily_config  the server config whose "args" / "exe" / "cwd" / "lib_dirs" the engine runs with
   sol_cases     the production-replay corpus (cases.json: id, stratum, domain, prompt_ids, continuation_ids, spans)
   bf16_dir      the BF16 reference set (reference/manifest.json, reference/*.f32, corpus/all-cases.json, vocab.json)
@@ -20,7 +20,7 @@ import time
 
 SCHEMA = "qstd-2"     # bump when what is stored or how it is scored changes: cached references then rebuild
 Q = 256               # scored positions of a production-replay case
-SAME_ENV = {"STRATA_IQ_MT_MIN": "1", "STRATA_PREFILL_CPU_SHARE": "0"}   # identical-output settings
+SAME_ENV = {"SLENDER_IQ_MT_MIN": "1", "SLENDER_PREFILL_CPU_SHARE": "0"}   # identical-output settings
 DROP_VALUE = {"--expert-cache", "--adapt-every", "--adapt-swaps", "--pcie-frac", "--prompt-cache", "--max-context", "--short-read",
               "--conversation-cache-mib", "--conversation-cache-min-free-mib"}
 DROP_FLAG = {"--serve", "--vision", "--session-save-reclaim"}
@@ -45,7 +45,7 @@ def load_config(path=None):
 
 
 def launcher_env(bat):
-    """The STRATA_* settings the launcher sets, in order, with %VAR% expanded from earlier lines (rem lines ignored)."""
+    """The SLENDER_* settings the launcher sets, in order, with %VAR% expanded from earlier lines (rem lines ignored)."""
     env, local = {}, {}
     for line in open(bat, encoding="utf-8", errors="replace"):
         s = line.strip()
@@ -58,7 +58,7 @@ def launcher_env(bat):
             continue
         k, v = m.group(1), re.sub(r"%(\w+)%", lambda x: local.get(x.group(1), env.get(x.group(1), x.group(0))), m.group(2))
         local[k] = v
-        if k.startswith("STRATA_") and not k.startswith("STRATA_LAUNCH_") or k == "PYTHONUTF8":
+        if k.startswith("SLENDER_") and not k.startswith("SLENDER_LAUNCH_") or k == "PYTHONUTF8":
             env[k] = v
     return env
 
@@ -87,8 +87,8 @@ def engine_args(cfg, exe, short_read, extra):
 
 
 def build(cfg, exe, env_extra, args_extra, short_read):
-    """The arm's full environment and arguments (STRATA_* variables inherited from this shell are not passed on)."""
-    base = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")}
+    """The arm's full environment and arguments (SLENDER_* variables inherited from this shell are not passed on)."""
+    base = {k: v for k, v in os.environ.items() if not k.startswith("SLENDER_")}
     env = {**base, **launcher_env(cfg["launcher"]), **SAME_ENV, **env_extra}
     env["PATH"] = os.pathsep.join(list(daily(cfg).get("lib_dirs") or []) + [env.get("PATH", "")])
     return engine_args(cfg, exe, short_read, args_extra), env
@@ -107,20 +107,20 @@ def sha_obj(o):
 
 
 def identity(cfg, exe, env_extra, args_extra, short_read, payload_sha, scorer):
-    """What makes a cached reference valid: engine binary, arguments, STRATA_* settings, server config, the cases' full payload,
+    """What makes a cached reference valid: engine binary, arguments, SLENDER_* settings, server config, the cases' full payload,
     the scorer contract (schema, TOPK, audit rule, sampler, vocabulary)."""
     args, env = build(cfg, exe, env_extra, args_extra, short_read)
-    return sha_obj({"exe": sha_file(exe), "args": args[1:], "env": {k: env[k] for k in sorted(env) if k.startswith("STRATA_")},
+    return sha_obj({"exe": sha_file(exe), "args": args[1:], "env": {k: env[k] for k in sorted(env) if k.startswith("SLENDER_")},
                     "cfg": sha_obj(daily(cfg)), "payload": payload_sha, "scorer": scorer})
 
 
 class Engine:
-    """One fresh engine in serve mode, driven over stdin (GEN 1 ids -> DONE / ERR), logits to STRATA_LOGITS_DUMP."""
+    """One fresh engine in serve mode, driven over stdin (GEN 1 ids -> DONE / ERR), logits to SLENDER_LOGITS_DUMP."""
 
     def __init__(self, cfg, exe, env_extra, args_extra, dump, errpath, short_read):
         self.args, env = build(cfg, exe, env_extra, args_extra, short_read)
-        env["STRATA_LOGITS_DUMP"] = str(dump)
-        self.env_used = {k: env[k] for k in sorted(env) if k.startswith("STRATA_") and k != "STRATA_LOGITS_DUMP"}
+        env["SLENDER_LOGITS_DUMP"] = str(dump)
+        self.env_used = {k: env[k] for k in sorted(env) if k.startswith("SLENDER_") and k != "SLENDER_LOGITS_DUMP"}
         self.errf = open(errpath, "w", encoding="utf-8", errors="replace")
         self.p = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errf, text=True,
                                   cwd=daily(cfg).get("cwd"), env=env, bufsize=1)
@@ -152,12 +152,12 @@ class Engine:
 
 
 def other_engine():
-    return "strata.exe" in subprocess.run(["tasklist", "/FI", "IMAGENAME eq strata.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+    return "slender.exe" in subprocess.run(["tasklist", "/FI", "IMAGENAME eq slender.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
 
 
 def log_facts(errtext):
     """What the engine actually did: slots and the auto budget, chunk plans, prompt reads, expert tiers, non-finite and fallback lines."""
-    reads = [(int(a), int(b), int(c)) for a, b, c in re.findall(r"strata serve: prompt (\d+) tokens = (\d+) reused \+ (\d+) read", errtext)]
+    reads = [(int(a), int(b), int(c)) for a, b, c in re.findall(r"slender serve: prompt (\d+) tokens = (\d+) reused \+ (\d+) read", errtext)]
     gpu_hits = [int(x) for x in re.findall(r"expert tiers: GPU (\d+) hits this request", errtext)]
     cold = [int(x) for x in re.findall(r"layers with a blob to read \((\d+) such experts", errtext)]
     return {"slots": (re.search(r"expert cache (\d+) slots", errtext) or [None, None])[1],

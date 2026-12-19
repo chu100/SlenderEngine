@@ -1,7 +1,7 @@
 // src/kernels/cuda/moe_sh9_q4.cuh - Universal sm_80+ Zero-Spill sh9_v2 (All-UD Quants, N=2048, FF=512, T<=8).
 //
 // MIT License
-// Copyright (c) 2026 Strata contributors
+// Copyright (c) 2026 Slender contributors
 //
 // Pillar S06 (`sh9_v2`):
 //   - Universal Ampere+ (sm_80/86/89/120), MSVC 14.44 clean, STACK:0 LOCAL:0 across ALL UD quant types:
@@ -19,7 +19,7 @@
 //         n_items == 16 (IQ2_*, IQ3_*, IQ4_XS, MXFP4).
 #pragma once
 
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__)
 
 namespace {
 
@@ -156,8 +156,8 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 4 : ((TG == 10 || TG == 11) ?
                   "native_gu_fused_sh9_kernel: supported configs are (512, LDS_NT) and (256, 1)");
     pdl_trigger();
     pdl_wait();
-    const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+    const block_q8_1* SLENDER_PDL_RESTRICT xq = xq_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
     const int ng = *n_groups;
     const int n_ctas = (int) gridDim.x;
     const int bid = (int) blockIdx.x;
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 4 : ((TG == 10 || TG == 11) ?
     constexpr int xb = 64;                 // 2048 / 32
     constexpr int hb = 16;                 //  512 / 32
     __shared__ float res[LNT][64];
-    STRATA_SHARED_ALIGN16_U32(sgrid_buf, Sh9GridTraits<TG>::kWords);
+    SLENDER_SHARED_ALIGN16_U32(sgrid_buf, Sh9GridTraits<TG>::kWords);
     extern __shared__ int sx_raw[];
     const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(sx_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -182,8 +182,8 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 4 : ((TG == 10 || TG == 11) ?
         const int t1 = t0 + base + (bid < rem ? 1 : 0);
         if (t0 >= t1) return;
 
-        const block_q8_0* STRATA_PDL_RESTRICT w_gate = reinterpret_cast<const block_q8_0*>(sh_gate_);
-        const block_q8_0* STRATA_PDL_RESTRICT w_up = reinterpret_cast<const block_q8_0*>(sh_up_);
+        const block_q8_0* SLENDER_PDL_RESTRICT w_gate = reinterpret_cast<const block_q8_0*>(sh_gate_);
+        const block_q8_0* SLENDER_PDL_RESTRICT w_up = reinterpret_cast<const block_q8_0*>(sh_up_);
         block_q8_1* __restrict__ sh_hq = sh_hq_;
         const uint64_t pol = iq_l2_ef_policy();
         const int kbx_base = lane >> 2;   // 0..7
@@ -316,9 +316,9 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 4 : ((TG == 10 || TG == 11) ?
     const int t1 = t0 + rbase + (rbid < rrem ? 1 : 0);
     if (t0 >= t1) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_tok = ent_tok_;
     block_q8_1* __restrict__ hq = hq_;
 
     constexpr bool kStageGrid = Sh9GridTraits<TG>::kHasGrid;
@@ -451,7 +451,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? (TD == 11 ? 3 : 4) : ((TD == 
                   "native_down_lds_sh9_kernel: supported configs are (512, LDS_NT) and (256, 1)");
     pdl_trigger();
     pdl_wait();
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
     const int ng = *n_groups;
     const int n_ctas = (int) gridDim.x;
     const int bid = (int) blockIdx.x;
@@ -462,7 +462,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? (TD == 11 ? 3 : 4) : ((TD == 
     constexpr int kWarps = NT / 32;                 // 16 (NT=512) or 8 (NT=256)
     constexpr int kPasses = kTileRows / (2 * kWarps); // 1 (NT=512) or 2 (NT=256)
     constexpr int hb = 16;                          // 512 / 32
-    STRATA_SHARED_ALIGN16_U32(sgrid_buf, Sh9GridTraits<TD>::kWords);
+    SLENDER_SHARED_ALIGN16_U32(sgrid_buf, Sh9GridTraits<TD>::kWords);
     extern __shared__ int sh_raw[];
     const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(sh_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -475,8 +475,8 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? (TD == 11 ? 3 : 4) : ((TD == 
         const int t1 = t0 + base + (bid < rem ? 1 : 0);
         if (t0 >= t1) return;
 
-        const block_q8_0* STRATA_PDL_RESTRICT w_down = reinterpret_cast<const block_q8_0*>(sh_down_);
-        const block_q8_1* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
+        const block_q8_0* SLENDER_PDL_RESTRICT w_down = reinterpret_cast<const block_q8_0*>(sh_down_);
+        const block_q8_1* SLENDER_PDL_RESTRICT sh_hq = sh_hq_;
         float* __restrict__ sh_out = sh_out_;
         const uint64_t pol = iq_l2_ef_policy();
         const int kbx0 = lane >> 2;       // 0..7
@@ -563,10 +563,10 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? (TD == 11 ? 3 : 4) : ((TD == 
     const int t1 = t0 + rbase + (rbid < rrem ? 1 : 0);
     if (t0 >= t1) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
-    const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_dst = ent_dst_;
+    const block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
     float* __restrict__ out = out_;
 
     constexpr bool kStageGrid = Sh9GridTraits<TD>::kHasGrid;
@@ -696,16 +696,16 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? (TD == 11 ? 3 : 4) : ((TD == 
 inline bool moe_sh9_type_ok(int ty) {
     return ty == 2 || ty == 3 || ty == 6 || ty == 7 || ty == 8 ||
            ty == 10 || ty == 11 || ty == 12 || ty == 13 ||
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
            ty == 14 ||
 #endif
            ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 || ty == 23 || ty == 39;
 }
 
-#ifdef STRATA_Q6K_EXPERTS
-#define STRATA_SH9_FMTS(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(39)
+#ifdef SLENDER_Q6K_EXPERTS
+#define SLENDER_SH9_FMTS(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(39)
 #else
-#define STRATA_SH9_FMTS(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(39)
+#define SLENDER_SH9_FMTS(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(39)
 #endif
 
 }  // namespace

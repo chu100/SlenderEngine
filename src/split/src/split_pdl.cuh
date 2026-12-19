@@ -1,6 +1,6 @@
 // src/split/src/split_pdl.cuh - Programmatic Dependent Launch (PDL) & multi-GPU fast-path hooks for src/split.
 //
-// Mirrors include/strata/kernels/pdl.hpp cleanly for CUDA sm_90+ (RTX 5060 Ti sm_120, Hopper/Blackwell).
+// Mirrors include/slender/kernels/pdl.hpp cleanly for CUDA sm_90+ (RTX 5060 Ti sm_120, Hopper/Blackwell).
 // On HIP, non-CUDA, or < sm_90 builds every device primitive compiles to a zero-cost no-op and every launch
 // falls through to an ordinary `kernel<<<...>>>` launch.
 //
@@ -24,7 +24,7 @@
 #include <vector>
 
 #if defined(FNX_DF2) && FNX_DF2 && !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP)
-#include "strata/kernels/pdl.hpp"
+#include "slender/kernels/pdl.hpp"
 #endif
 
 namespace fnx_pdl {
@@ -74,24 +74,24 @@ inline bool pdl_supported() {
 #endif
 }
 
-/// RAII guard enabling PDL scope for both `fnx_pdl` and `strata::kernels` (e.g. `q8s_screen_topk`).
+/// RAII guard enabling PDL scope for both `fnx_pdl` and `slender::kernels` (e.g. `q8s_screen_topk`).
 struct ScopeGuard {
     bool prev_split = false;
 #if defined(FNX_DF2) && FNX_DF2 && !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP)
-    bool prev_strata = false;
+    bool prev_slender = false;
 #endif
     explicit ScopeGuard(bool enable) {
         prev_split = pdl_scope();
         pdl_scope() = enable;
 #if defined(FNX_DF2) && FNX_DF2 && !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP)
-        prev_strata = strata::kernels::pdl_scope();
-        strata::kernels::pdl_scope() = enable && strata::kernels::pdl_supported();
+        prev_slender = slender::kernels::pdl_scope();
+        slender::kernels::pdl_scope() = enable && slender::kernels::pdl_supported();
 #endif
     }
     ~ScopeGuard() {
         pdl_scope() = prev_split;
 #if defined(FNX_DF2) && FNX_DF2 && !defined(__HIPCC__) && (!defined(FNX_HIP) || !FNX_HIP)
-        strata::kernels::pdl_scope() = prev_strata;
+        slender::kernels::pdl_scope() = prev_slender;
 #endif
     }
     ScopeGuard(const ScopeGuard&) = delete;

@@ -1,8 +1,8 @@
-// pin_budget_test: the pinned-memory headroom (include/strata/core/pin_budget.hpp) with the simulated ceiling.
+// pin_budget_test: the pinned-memory headroom (include/slender/core/pin_budget.hpp) with the simulated ceiling.
 // Needs a GPU for the pinned calls; without one it prints SKIP and passes.
-#include "strata/core/pin_budget.hpp"
-#include "strata/core/device.hpp"
-#include "strata/core/pinned.hpp"
+#include "slender/core/pin_budget.hpp"
+#include "slender/core/device.hpp"
+#include "slender/core/pinned.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +23,7 @@ static int g_fail = 0;
 #endif
 
 static void test_pin_reserve_windows_hip_math() {
-    using namespace strata::core::pin_detail;
+    using namespace slender::core::pin_detail;
     // Windows HIP default: 512 + 128 MiB (replaces old 0 MiB bug)
     {
         const auto p = resolve_pin_reserve_mib(/*is_windows=*/true, /*is_hip=*/true, false, 0, false);
@@ -58,7 +58,7 @@ static void test_pin_reserve_windows_hip_math() {
 }
 
 static void test_dxgi_current_usage_clamp_math() {
-    using strata::core::clamp_wddm_dxgi_free_bytes;
+    using slender::core::clamp_wddm_dxgi_free_bytes;
     constexpr uint64_t MiB = 1ull << 20;
     // Budget=0 -> hip_free unchanged
     CHECK(clamp_wddm_dxgi_free_bytes(6000 * MiB, 8192 * MiB, 0, 0) == 6000 * MiB);
@@ -76,7 +76,7 @@ static void test_dxgi_current_usage_clamp_math() {
 }
 
 static void test_win_hip_alias_3431_detection() {
-    using namespace strata::core;
+    using namespace slender::core;
     constexpr uint64_t gran = 64ull << 10;
     constexpr uint64_t MiB = 1ull << 20;
     constexpr uint64_t top = 0x00007FFFFFFEFFFFull;
@@ -191,9 +191,9 @@ int main() {
     test_win_hip_alias_3431_detection();
 
     // the singleton reads its environment on first use: set everything first
-    SETENV("STRATA_TEST_PIN_BUDGET_MIB", "100");
-    SETENV("STRATA_PIN_RESERVE_MIB", "32");   // soft 32 MiB, hard 64 MiB (a quarter of 32 is below the 64 MiB floor)
-    using namespace strata::core;
+    SETENV("SLENDER_TEST_PIN_BUDGET_MIB", "100");
+    SETENV("SLENDER_PIN_RESERVE_MIB", "32");   // soft 32 MiB, hard 64 MiB (a quarter of 32 is below the 64 MiB floor)
+    using namespace slender::core;
     if (cudaFree(0) != cudaSuccess) {
         std::printf(g_fail == 0 ? "pin_budget_test: OK (pure checks passed; GPU part SKIPPED)\n"
                                 : "pin_budget_test: %d FAILED\n", g_fail);

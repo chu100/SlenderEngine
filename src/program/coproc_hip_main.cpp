@@ -5,17 +5,17 @@
 // POSIX shared-memory doorbell ring, loads the top M cold experts NOT resident on the primary
 // straight into AMD GDDR6 VRAM, and executes native RDNA wave32 `moe_decode_kq_hip` kernels
 // (`native_expert_grouped`) overlapped concurrently with the primary GPU and DDR4 CPU pool.
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/gguf_split.hpp"
-#include "strata/core/coproc_shm.hpp"
-#include "strata/core/expert_cache.hpp"
-#include "strata/core/expert_source.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/hip_moe_decode.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/gguf_split.hpp"
+#include "slender/core/coproc_shm.hpp"
+#include "slender/core/expert_cache.hpp"
+#include "slender/core/expert_source.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/hadamard.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/hip_moe_decode.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -61,16 +61,16 @@ struct CoprocOpts {
 };
 
 struct CoprocMeta {
-    unsigned long long ptr[strata::core::kCoprocMaxJobs];
-    int32_t start[strata::core::kCoprocMaxJobs + 1];
-    int32_t dst[strata::core::kCoprocMaxJobs];
-    int32_t tok[strata::core::kCoprocMaxJobs];
+    unsigned long long ptr[slender::core::kCoprocMaxJobs];
+    int32_t start[slender::core::kCoprocMaxJobs + 1];
+    int32_t dst[slender::core::kCoprocMaxJobs];
+    int32_t tok[slender::core::kCoprocMaxJobs];
     int32_t count[4];
 };
 
 struct alignas(64) CoprocInputBuf {
     CoprocMeta meta;
-    alignas(64) float x[strata::core::kCoprocMaxT * strata::core::kCoprocMaxH];
+    alignas(64) float x[slender::core::kCoprocMaxT * slender::core::kCoprocMaxH];
 };
 
 bool ck_gpu(cudaError_t e, const char* what, std::string& err) {
@@ -95,7 +95,7 @@ void print_usage(const char* argv0) {
 }
 
 #if !defined(_WIN32)
-bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*& out_shm, int& out_fd,
+bool attach_or_create_shm(const std::string& norm_name, slender::core::CoprocShm*& out_shm, int& out_fd,
                           bool& out_created, int timeout_ms, std::string& err) {
     out_shm = nullptr;
     out_fd = -1;
@@ -104,7 +104,7 @@ bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*
     int fd = ::shm_open(norm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd >= 0) {
         out_created = true;
-        if (::ftruncate(fd, (off_t) sizeof(strata::core::CoprocShm)) != 0) {
+        if (::ftruncate(fd, (off_t) sizeof(slender::core::CoprocShm)) != 0) {
             err = "ftruncate(" + norm_name + ") failed: " + std::strerror(errno);
             ::close(fd);
             ::shm_unlink(norm_name.c_str());
@@ -118,7 +118,7 @@ bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*
         }
         const auto t0 = Clock::now();
         struct stat st{};
-        while (::fstat(fd, &st) == 0 && (size_t) st.st_size < sizeof(strata::core::CoprocShm)) {
+        while (::fstat(fd, &st) == 0 && (size_t) st.st_size < sizeof(slender::core::CoprocShm)) {
             if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count() >
                 std::min(timeout_ms, 5000)) {
                 err = "existing shared memory " + norm_name + " has wrong size (" +
@@ -133,7 +133,7 @@ bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*
         return false;
     }
 
-    void* p = ::mmap(nullptr, sizeof(strata::core::CoprocShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* p = ::mmap(nullptr, sizeof(slender::core::CoprocShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) {
         err = "mmap(" + norm_name + ") failed: " + std::strerror(errno);
         ::close(fd);
@@ -141,12 +141,12 @@ bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*
         return false;
     }
 
-    auto* shm = static_cast<strata::core::CoprocShm*>(p);
+    auto* shm = static_cast<slender::core::CoprocShm*>(p);
     if (out_created) {
-        std::memset(p, 0, sizeof(strata::core::CoprocShm));
-        for (int32_t i = 0; i < strata::core::kCoprocMaxTable; ++i) shm->slot_of[i] = strata::core::kNotResident;
-        shm->magic = strata::core::kCoprocMagic;
-        shm->version = strata::core::kCoprocVersion;
+        std::memset(p, 0, sizeof(slender::core::CoprocShm));
+        for (int32_t i = 0; i < slender::core::kCoprocMaxTable; ++i) shm->slot_of[i] = slender::core::kNotResident;
+        shm->magic = slender::core::kCoprocMagic;
+        shm->version = slender::core::kCoprocVersion;
         shm->init_done.store(1u, std::memory_order_release);
     } else {
         const auto t0 = Clock::now();
@@ -154,15 +154,15 @@ bool attach_or_create_shm(const std::string& norm_name, strata::core::CoprocShm*
             if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count() >
                 std::min(timeout_ms, 5000)) {
                 err = "timed out waiting for shared memory header init on " + norm_name;
-                ::munmap(p, sizeof(strata::core::CoprocShm));
+                ::munmap(p, sizeof(slender::core::CoprocShm));
                 ::close(fd);
                 return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (shm->magic != strata::core::kCoprocMagic || shm->version != strata::core::kCoprocVersion) {
+        if (shm->magic != slender::core::kCoprocMagic || shm->version != slender::core::kCoprocVersion) {
             err = "shared memory " + norm_name + " magic/version mismatch";
-            ::munmap(p, sizeof(strata::core::CoprocShm));
+            ::munmap(p, sizeof(slender::core::CoprocShm));
             ::close(fd);
             return false;
         }
@@ -260,8 +260,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "slenderengine-coproc-hip: device %d = %s, VRAM %.2f / %.2f GiB free, native RDNA MoE kernels %s\n",
                      o.device, dev_label.c_str(), (double) free0 / 1073741824.0, (double) total0 / 1073741824.0,
-#if defined(STRATA_USE_HIP)
-                     strata::kernels::hip_native_moe_enabled() ? "ON" : "OFF"
+#if defined(SLENDER_USE_HIP)
+                     slender::kernels::hip_native_moe_enabled() ? "ON" : "OFF"
 #else
                      "N/A"
 #endif
@@ -269,8 +269,8 @@ int main(int argc, char** argv) {
     }
 
     // 2. Attach to or create POSIX shared memory and wait for primary handshake.
-    const std::string norm_shm = strata::core::coproc_normalize_shm_name(o.shm_name);
-    strata::core::CoprocShm* shm = nullptr;
+    const std::string norm_shm = slender::core::coproc_normalize_shm_name(o.shm_name);
+    slender::core::CoprocShm* shm = nullptr;
     int shm_fd = -1;
     bool shm_created = false;
     if (!attach_or_create_shm(norm_shm, shm, shm_fd, shm_created, o.timeout_s * 1000, err)) {
@@ -283,7 +283,7 @@ int main(int argc, char** argv) {
         std::snprintf(shm->coproc_err, sizeof(shm->coproc_err), "%s", msg.c_str());
         shm->coproc_ready.store(2u, std::memory_order_release);
         shm->coproc_exited.store(1u, std::memory_order_release);
-        ::munmap(shm, sizeof(strata::core::CoprocShm));
+        ::munmap(shm, sizeof(slender::core::CoprocShm));
         ::close(shm_fd);
         return 1;
     };
@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
     while (shm->primary_ready.load(std::memory_order_acquire) == 0u) {
         if (g_stop_signal.load(std::memory_order_relaxed) || shm->shutdown.load(std::memory_order_acquire) != 0u) {
             shm->coproc_exited.store(1u, std::memory_order_release);
-            ::munmap(shm, sizeof(strata::core::CoprocShm));
+            ::munmap(shm, sizeof(slender::core::CoprocShm));
             ::close(shm_fd);
             if (shm_created) ::shm_unlink(norm_shm.c_str());
             return 0;
@@ -316,8 +316,8 @@ int main(int argc, char** argv) {
     const int64_t n_ranked = shm->n_ranked;
     const int64_t total_experts = n_layers * n_expert;
 
-    if (n_layers <= 0 || n_expert <= 0 || total_experts > strata::core::kCoprocMaxTable || n_embd <= 0 ||
-        n_embd > strata::core::kCoprocMaxH) {
+    if (n_layers <= 0 || n_expert <= 0 || total_experts > slender::core::kCoprocMaxTable || n_embd <= 0 ||
+        n_embd > slender::core::kCoprocMaxH) {
         return fail_and_exit("invalid model geometry from primary");
     }
 
@@ -328,21 +328,21 @@ int main(int argc, char** argv) {
     }
 
     // 3. Load expert layout & open FileExpertSource (reuses exact native layout + GGUF reader).
-    if (!strata::kernels::cpu::expert_layout_load(pack_path, n_layers, n_expert, err, n_embd, n_ff)) {
+    if (!slender::kernels::cpu::expert_layout_load(pack_path, n_layers, n_expert, err, n_embd, n_ff)) {
         return fail_and_exit("expert_layout_load(" + pack_path + "): " + err);
     }
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     if (!lay.native) {
         return fail_and_exit("only native GGUF/pack expert layouts are supported by coproc");
     }
     for (int64_t l = 0; l < n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!strata::kernels::native_expert_supported(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff)) {
+        if (!slender::kernels::native_expert_supported(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff)) {
             return fail_and_exit("layer " + std::to_string(l) + " expert types are not supported on HIP");
         }
     }
 
-    strata::core::FileExpertSource src;
+    slender::core::FileExpertSource src;
     if (!model_path.empty()) src.set_gguf(model_path);
     if (!src.open(pack_path, n_layers, n_expert, err)) {
         return fail_and_exit("FileExpertSource::open: " + err);
@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
     int64_t max_ff = n_ff;
     for (const auto& f : lay.fmt) max_ff = std::max<int64_t>(max_ff, f.n_ff);
     const size_t scratch_bytes =
-        strata::kernels::native_expert_scratch_bytes(strata::core::kCoprocMaxJobs, max_ff);
+        slender::kernels::native_expert_scratch_bytes(slender::core::kCoprocMaxJobs, max_ff);
 
     cudaStream_t stream = nullptr;
     CoprocInputBuf* h_in = nullptr;
@@ -401,13 +401,13 @@ int main(int argc, char** argv) {
     const bool alloc_ok =
         ck_gpu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream", err) &&
         ck_gpu(cudaHostAlloc((void**) &h_in, sizeof(CoprocInputBuf), host_flags), "h_in", err) &&
-        ck_gpu(cudaHostAlloc((void**) &h_out, (size_t) strata::core::kCoprocMaxJobs * (size_t) n_embd * sizeof(float),
+        ck_gpu(cudaHostAlloc((void**) &h_out, (size_t) slender::core::kCoprocMaxJobs * (size_t) n_embd * sizeof(float),
                              host_flags),
                "h_out", err) &&
         ck_gpu(cudaMalloc((void**) &d_in, sizeof(CoprocInputBuf)), "d_in", err) &&
-        ck_gpu(cudaMalloc((void**) &d_out, (size_t) strata::core::kCoprocMaxJobs * (size_t) n_embd * sizeof(float)),
+        ck_gpu(cudaMalloc((void**) &d_out, (size_t) slender::core::kCoprocMaxJobs * (size_t) n_embd * sizeof(float)),
                "d_out", err) &&
-        ck_gpu(cudaMalloc((void**) &d_q8, (size_t) strata::core::kCoprocMaxT * (size_t) (n_embd / 32) * 36u), "d_q8",
+        ck_gpu(cudaMalloc((void**) &d_q8, (size_t) slender::core::kCoprocMaxT * (size_t) (n_embd / 32) * 36u), "d_q8",
                err) &&
         ck_gpu(cudaMalloc(&d_scratch, scratch_bytes), "d_scratch", err);
     if (!alloc_ok) {
@@ -426,9 +426,9 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 
-    if (strata::kernels::cpu::hadamard_spec().any()) {
-        d_sx = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) n_embd), (int) n_embd);
-        d_sh = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) max_ff), (int) max_ff);
+    if (slender::kernels::cpu::hadamard_spec().any()) {
+        d_sx = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) n_embd), (int) n_embd);
+        d_sh = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) max_ff), (int) max_ff);
     }
 
     // 5. Select top M cold experts strictly disjoint from primary (`primary_has[l*E+e] == 0`).
@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
 
     // 6. Open ExpertCache on HIP device and pre-fill cold experts into GDDR6 VRAM.
     const auto fill_t0 = Clock::now();
-    strata::core::ExpertCache cache;
+    slender::core::ExpertCache cache;
     if (!cache.open_sized(sizes, n_layers, n_expert, err)) {
         free_runtime();
         return fail_and_exit("ExpertCache::open_sized: " + err);
@@ -490,8 +490,8 @@ int main(int argc, char** argv) {
         return fail_and_exit(err);
     }
 
-    std::vector<int32_t> slot_table((size_t) total_experts, strata::core::kNotResident);
-    std::vector<int32_t> slots(pick.size(), strata::core::kNotResident);
+    std::vector<int32_t> slot_table((size_t) total_experts, slender::core::kNotResident);
+    std::vector<int32_t> slots(pick.size(), slender::core::kNotResident);
     for (size_t i = 0; i < pick.size(); ++i) {
         slots[i] = cache.admit(pick[i].first, pick[i].second);
         if (slots[i] < 0) {
@@ -585,7 +585,7 @@ int main(int argc, char** argv) {
         const uint64_t seq = shm->req_seq.load(std::memory_order_acquire);
         if (seq == last_seq) {
             if (shm->shutdown.load(std::memory_order_acquire) != 0u) break;
-            strata::core::coproc_cpu_relax();
+            slender::core::coproc_cpu_relax();
             if (++idle_spins > 200000u) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
@@ -600,8 +600,8 @@ int main(int argc, char** argv) {
         const int32_t h_dim = shm->req_h_dim;
 
         bool ok = true;
-        if (layer < 0 || layer >= n_layers || n_tok <= 0 || n_tok > strata::core::kCoprocMaxT || n_jobs <= 0 ||
-            n_jobs > strata::core::kCoprocMaxJobs || h_dim != n_embd) {
+        if (layer < 0 || layer >= n_layers || n_tok <= 0 || n_tok > slender::core::kCoprocMaxT || n_jobs <= 0 ||
+            n_jobs > slender::core::kCoprocMaxJobs || h_dim != n_embd) {
             err = "invalid request bounds (layer=" + std::to_string(layer) + " n_tok=" + std::to_string(n_tok) +
                   " n_jobs=" + std::to_string(n_jobs) + " h_dim=" + std::to_string(h_dim) + ")";
             ok = false;
@@ -612,7 +612,7 @@ int main(int argc, char** argv) {
             // Group jobs by distinct expert so weights are read ONCE across all tokens in the verify window.
             CoprocMeta& m = h_in->meta;
             int32_t rows = 0;
-            uint8_t used_job[strata::core::kCoprocMaxJobs] = {};
+            uint8_t used_job[slender::core::kCoprocMaxJobs] = {};
             for (int32_t i = 0; i < n_jobs; ++i) {
                 if (used_job[i]) continue;
                 const int32_t exp = shm->jobs[i].expert;
@@ -673,15 +673,15 @@ int main(int argc, char** argv) {
                     const auto& f = lay.fmt[(size_t) layer];
                     const auto p1 = profile_stages ? Clock::now() : Clock::time_point{};
                     if (f.had_gu) {
-                        strata::kernels::hadamard_rows(x_in_dev, d_in->x, n_tok, h_dim, f.had_block, d_sx, stream);
+                        slender::kernels::hadamard_rows(x_in_dev, d_in->x, n_tok, h_dim, f.had_block, d_sx, stream);
                         x_in_dev = d_in->x;
                     }
-                    strata::kernels::quantize_q8_1_rows(x_in_dev, n_tok, h_dim, d_q8, stream);
+                    slender::kernels::quantize_q8_1_rows(x_in_dev, n_tok, h_dim, d_q8, stream);
                     if (profile_stages) {
                         (void) cudaStreamSynchronize(stream);
                         prof_quant_ms += std::chrono::duration<double, std::milli>(Clock::now() - p1).count();
                     }
-                    auto L = strata::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd,
+                    auto L = slender::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd,
                                                                    f.n_ff);
                     if (f.had_d) {
                         L.had_block = f.had_block;
@@ -690,7 +690,7 @@ int main(int argc, char** argv) {
                     const auto p2 = profile_stages ? Clock::now() : Clock::time_point{};
                     // On HIP, native_expert_grouped automatically invokes Wave 1-2 native RDNA wave32
                     // hip_moe_gu_swiglu_kq + hip_moe_down_kq for Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS!
-                    strata::kernels::native_expert_grouped(L, meta_dev->ptr, meta_dev->start, meta_dev->count,
+                    slender::kernels::native_expert_grouped(L, meta_dev->ptr, meta_dev->start, meta_dev->count,
                                                            meta_dev->dst, meta_dev->tok, groups, rows, d_q8, d_scratch,
                                                            out_dev, stream, groups);
                     if (profile_stages) {
@@ -710,7 +710,7 @@ int main(int argc, char** argv) {
                 if (ok) {
                     cudaError_t qe = cudaErrorNotReady;
                     while ((qe = cudaStreamQuery(stream)) == cudaErrorNotReady) {
-                        strata::core::coproc_cpu_relax();
+                        slender::core::coproc_cpu_relax();
                     }
                     ok = ck_gpu(qe, "stream sync", err);
                 }
@@ -759,7 +759,7 @@ int main(int argc, char** argv) {
     cache.close();
     free_runtime();
     shm->coproc_exited.store(1u, std::memory_order_release);
-    ::munmap(shm, sizeof(strata::core::CoprocShm));
+    ::munmap(shm, sizeof(slender::core::CoprocShm));
     ::close(shm_fd);
     return 0;
 #endif

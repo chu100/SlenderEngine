@@ -1,11 +1,11 @@
 // src/kernels/qsa_wht_decode_parity.cpp - Wave-1 Pillar L01:
 // Standalone 0-ULP parity suite + 50K/150K microbenchmark for WHT-128 INT8 Progressive Indexer
 // + 16-Subset Exact ReLU Cauchy-Schwarz Enclosure + 12 GB UVA FP32 Backing.
-#include "strata/kernels/native_qsa_indexer.hpp"
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_select.hpp"
-#include "strata/kernels/qsa_wht_indexer.hpp"
-#include "strata/kernels/rope_scaling.hpp"
+#include "slender/kernels/native_qsa_indexer.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_select.hpp"
+#include "slender/kernels/qsa_wht_indexer.hpp"
+#include "slender/kernels/rope_scaling.hpp"
 
 #include <cuda_runtime.h>
 
@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace k = strata::kernels;
+namespace k = slender::kernels;
 
 namespace {
 

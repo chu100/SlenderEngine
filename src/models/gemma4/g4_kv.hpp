@@ -24,7 +24,7 @@
 #include <cuda_fp8.h>
 #endif
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 enum class KvType : uint8_t { F32 = 0, F16 = 1, Fp8 = 2, Q8_0 = 3 };
 
@@ -115,4 +115,4 @@ __device__ __forceinline__ void kv_set(KvType t, void* base, size_t i, float x) 
 /// fp8 E4M3's largest finite value: the one thing a caller must keep a normed k/v under.
 inline constexpr float kFp8Max = 448.0f;
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

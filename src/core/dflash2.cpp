@@ -1,24 +1,24 @@
-// src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
-#include "strata/core/dflash2.hpp"
-#include "strata/core/emulate.hpp"
+// src/core/dflash2.cpp - see include/slender/core/dflash2.hpp.
+#include "slender/core/dflash2.hpp"
+#include "slender/core/emulate.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/json.hpp"
-#include "strata/artifact/safetensors_reader.hpp"
-#include "strata/core/native_head.hpp"
-#include "strata/core/on_device.hpp"
-#include "strata/core/weights.hpp"
-#include "strata/kernels/dflash2.hpp"
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/native_qsa.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/q80_bitplane_head.hpp"
-#include "strata/kernels/q80_screen.hpp"
-#include "strata/kernels/verify_kernels.hpp"
-#include "strata/platform/cpu_relax.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/platform/slender_env.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/json.hpp"
+#include "slender/artifact/safetensors_reader.hpp"
+#include "slender/core/native_head.hpp"
+#include "slender/core/on_device.hpp"
+#include "slender/core/weights.hpp"
+#include "slender/kernels/dflash2.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/native_qsa.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/q80_bitplane_head.hpp"
+#include "slender/kernels/q80_screen.hpp"
+#include "slender/kernels/verify_kernels.hpp"
+#include "slender/platform/cpu_relax.hpp"
+#include "slender/platform/memory.hpp"
+#include "slender/platform/slender_env.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +36,7 @@
 #include <sys/stat.h>
 #endif
 
-namespace strata::core {
+namespace slender::core {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -74,26 +74,26 @@ void free_host_copy(uint8_t*& ptr, bool& pinned) {
 
 bool keep_room_host_copy() {
     static const bool keep = [] {
-        if (const char* v = std::getenv("STRATA_KEEP_ROOM_HOST"); v != nullptr && v[0] != '\0')
+        if (const char* v = std::getenv("SLENDER_KEEP_ROOM_HOST"); v != nullptr && v[0] != '\0')
             return std::atoi(v) != 0;
-        const uint64_t ram = strata::platform::total_physical_memory();
+        const uint64_t ram = slender::platform::total_physical_memory();
         return !(ram > 0 && ram <= (36ull << 30));
     }();
     return keep;
 }
 
 bool df2_screen_env_allowed(int device, bool& forced) {
-    const char* env = std::getenv("STRATA_DF2_SCREEN");
+    const char* env = std::getenv("SLENDER_DF2_SCREEN");
     if (env != nullptr && env[0] == '0') { forced = false; return false; }
     forced = env != nullptr && env[0] == '1';
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906)
     return forced;
 #else
     if (!forced) {
         int cc_major = 0, cc_minor = 0;
         if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
             cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
-            strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) < 70) {
+            slender::cc_major_of(cc_major) * 10 + slender::cc_minor_of(cc_minor) < 70) {
             (void) cudaGetLastError();
             return false;
         }
@@ -104,7 +104,7 @@ bool df2_screen_env_allowed(int device, bool& forced) {
 
 int df2_screen_k_env() {
     int k = kernels::kQ80ScreenDefaultCand;
-    if (const char* ek = std::getenv("STRATA_DF2_SCREEN_K"); ek != nullptr && ek[0] != '\0') {
+    if (const char* ek = std::getenv("SLENDER_DF2_SCREEN_K"); ek != nullptr && ek[0] != '\0') {
         const int v = std::atoi(ek);
         k = (std::max)(kernels::kQ80ScreenMinCand, (std::min)(kernels::kQ80ScreenMaxCand, v));
     }
@@ -211,17 +211,17 @@ void quant_q8_0_rows(const float* w, int64_t rows, int64_t cols, uint8_t* out) {
     }
 }
 
-void widen_st_to_f32(const uint8_t* src, strata::StDtype dt, int64_t n, float* dst) {
-    if (dt == strata::StDtype::BF16) {
+void widen_st_to_f32(const uint8_t* src, slender::StDtype dt, int64_t n, float* dst) {
+    if (dt == slender::StDtype::BF16) {
         const auto* p = reinterpret_cast<const uint16_t*>(src);
         for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(p[i]);
-    } else if (dt == strata::StDtype::F16) {
+    } else if (dt == slender::StDtype::F16) {
         const auto* p = reinterpret_cast<const uint16_t*>(src);
         for (int64_t i = 0; i < n; ++i) dst[i] = f16_to_f32(p[i]);
-    } else if (dt == strata::StDtype::F32) {
+    } else if (dt == slender::StDtype::F32) {
         std::memcpy(dst, src, (size_t) n * 4u);
     } else {
-        throw std::runtime_error(std::string("dflash2: unsupported safetensors dtype ") + strata::st_dtype_name(dt));
+        throw std::runtime_error(std::string("dflash2: unsupported safetensors dtype ") + slender::st_dtype_name(dt));
     }
 }
 
@@ -330,7 +330,7 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     return true;
 }
 
-// STRATA_DF2_PROFILE=1 (measurement only): the round runs without its graph and an event follows every stage; the per-stage averages print at exit
+// SLENDER_DF2_PROFILE=1 (measurement only): the round runs without its graph and an event follows every stage; the per-stage averages print at exit
 struct Dflash2Drafter::Prof {
     std::vector<cudaEvent_t> ev;
     std::vector<std::string> name;
@@ -343,9 +343,9 @@ void Dflash2Drafter::prof_free() {
     prof_ = nullptr;
 }
 
-// STRATA_DF2_SKIP=attn,head,ctx,mlp,qkvo (measurement only): leaves those parts out of the round, so the graph's GPU time without them can be read
+// SLENDER_DF2_SKIP=attn,head,ctx,mlp,qkvo (measurement only): leaves those parts out of the round, so the graph's GPU time without them can be read
 static bool skip_part(const char* what) {
-    static const std::string list = [] { const char* e = std::getenv("STRATA_DF2_SKIP"); return std::string(e ? e : ""); }();
+    static const std::string list = [] { const char* e = std::getenv("SLENDER_DF2_SKIP"); return std::string(e ? e : ""); }();
     return !list.empty() && list.find(what) != std::string::npos;
 }
 
@@ -377,7 +377,7 @@ void Dflash2Drafter::prof_report() const {
     if (!prof_ || prof_->rounds == 0) return;
     double sum = 0;
     for (const auto& t : prof_->total) sum += t.second;
-    std::fprintf(stderr, "strata dflash2 profile (%lld rounds, ms per round, total %.3f):", (long long) prof_->rounds, sum / (double) prof_->rounds);
+    std::fprintf(stderr, "slender dflash2 profile (%lld rounds, ms per round, total %.3f):", (long long) prof_->rounds, sum / (double) prof_->rounds);
     for (const auto& t : prof_->total) std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second / (double) prof_->rounds);
     std::fputc(10, stderr);
 }
@@ -628,11 +628,11 @@ bool Dflash2Drafter::load_safetensors(const std::string& path, std::string& err)
     if (!cf) { err = "dflash2: cannot open " + cfg_path; return false; }
     const std::string cfg_text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
     try {
-        const strata::json::Value cfg = strata::json::parse(cfg_text.data(), cfg_text.size(), cfg_path.c_str());
-        const strata::json::Value* dc = cfg.get("dflash_config");
+        const slender::json::Value cfg = slender::json::parse(cfg_text.data(), cfg_text.size(), cfg_path.c_str());
+        const slender::json::Value* dc = cfg.get("dflash_config");
         if (!dc || !dc->is_obj()) { err = "dflash2: config.json lacks dflash_config"; return false; }
-        auto req_int = [&](const strata::json::Value& obj, const char* k, int& out) -> bool {
-            const strata::json::Value* v = obj.get(k);
+        auto req_int = [&](const slender::json::Value& obj, const char* k, int& out) -> bool {
+            const slender::json::Value* v = obj.get(k);
             int64_t iv = 0;
             if (!v || !v->integer(iv)) { err = std::string("dflash2: config.json lacks integer ") + k; return false; }
             out = (int) iv;
@@ -644,33 +644,33 @@ bool Dflash2Drafter::load_safetensors(const std::string& path, std::string& err)
             !req_int(cfg, "sliding_window", window_) || !req_int(*dc, "conv_group_size", group_) ||
             !req_int(*dc, "mask_token_id", mask_token_) || !req_int(*dc, "selector_rank", rank_))
             return false;
-        if (const strata::json::Value* v = cfg.get("vocab_size"); v && v->is_num()) vocab_ = (int64_t) v->number;
-        if (const strata::json::Value* v = cfg.get("rms_norm_eps"); v && v->is_num()) eps_ = (float) v->number;
-        if (const strata::json::Value* rp = cfg.get("rope_parameters"); rp && rp->is_obj()) {
-            if (const strata::json::Value* rt = rp->get("rope_theta"); rt && rt->is_num()) theta_ = (float) rt->number;
+        if (const slender::json::Value* v = cfg.get("vocab_size"); v && v->is_num()) vocab_ = (int64_t) v->number;
+        if (const slender::json::Value* v = cfg.get("rms_norm_eps"); v && v->is_num()) eps_ = (float) v->number;
+        if (const slender::json::Value* rp = cfg.get("rope_parameters"); rp && rp->is_obj()) {
+            if (const slender::json::Value* rt = rp->get("rope_theta"); rt && rt->is_num()) theta_ = (float) rt->number;
         }
-        if (const strata::json::Value* rt = cfg.get("rope_theta"); rt && rt->is_num()) theta_ = (float) rt->number;
-        if (const strata::json::Value* v = cfg.get("is_causal"); v && v->kind == strata::json::Kind::Bool) causal_ = v->boolean;
-        else if (const strata::json::Value* v2 = dc->get("is_causal"); v2 && v2->kind == strata::json::Kind::Bool) causal_ = v2->boolean;
-        if (const strata::json::Value* v = dc->get("selector_top_k"); v && v->is_num()) top_k_ = (int) v->number;
-        const strata::json::Value* tl = dc->get("target_layer_ids");
+        if (const slender::json::Value* rt = cfg.get("rope_theta"); rt && rt->is_num()) theta_ = (float) rt->number;
+        if (const slender::json::Value* v = cfg.get("is_causal"); v && v->kind == slender::json::Kind::Bool) causal_ = v->boolean;
+        else if (const slender::json::Value* v2 = dc->get("is_causal"); v2 && v2->kind == slender::json::Kind::Bool) causal_ = v2->boolean;
+        if (const slender::json::Value* v = dc->get("selector_top_k"); v && v->is_num()) top_k_ = (int) v->number;
+        const slender::json::Value* tl = dc->get("target_layer_ids");
         if (!tl || !tl->is_arr() || tl->array.empty()) { err = "dflash2: config.json lacks dflash_config.target_layer_ids"; return false; }
         taps_.clear();
-        for (const strata::json::Value& x : tl->array) {
+        for (const slender::json::Value& x : tl->array) {
             int64_t iv = 0;
             if (!x.integer(iv)) { err = "dflash2: non-integer target_layer_ids entry"; return false; }
             taps_.push_back((int) iv);
         }
 
-        strata::SafetensorsFile sf(st_path);
-        auto lookup = [&](const std::string& name) -> const strata::StTensor* {
+        slender::SafetensorsFile sf(st_path);
+        auto lookup = [&](const std::string& name) -> const slender::StTensor* {
             if (const auto* t = sf.find(name)) return t;
             return sf.find("model." + name);
         };
-        struct Item { std::string name; std::string kind; const strata::StTensor* st; };
+        struct Item { std::string name; std::string kind; const slender::StTensor* st; };
         std::vector<Item> items;
         auto want = [&](const std::string& name, const char* kind) -> bool {
-            const strata::StTensor* st = lookup(name);
+            const slender::StTensor* st = lookup(name);
             if (!st) { err = "dflash2: safetensors lacks " + name; return false; }
             items.push_back({name, kind, st});
             return true;
@@ -740,7 +740,7 @@ bool Dflash2Drafter::load_safetensors(const std::string& path, std::string& err)
                 fbuf.resize((size_t) elems);
                 widen_st_to_f32(src, it.st->dtype, elems, fbuf.data());
                 if (cudaMemcpy(blob_ + t.off, fbuf.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            } else if (it.st->dtype == strata::StDtype::BF16) {
+            } else if (it.st->dtype == slender::StDtype::BF16) {
                 if (cudaMemcpy(blob_ + t.off, src, t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: codebook upload failed"; return false; }
             } else {
                 fbuf.resize((size_t) elems);
@@ -759,10 +759,10 @@ bool Dflash2Drafter::load_safetensors(const std::string& path, std::string& err)
 
 bool Dflash2Drafter::load_gguf(const std::string& path, std::string& err) {
     try {
-        strata::GgufFile gf(path);
+        slender::GgufFile gf(path);
         std::string arch;
-        if (const auto* a = gf.get("general.architecture"); a && a->type == strata::MetaType::STRING) arch = a->s;
-        auto find_meta = [&](const std::string& suffix) -> const strata::MetaValue* {
+        if (const auto* a = gf.get("general.architecture"); a && a->type == slender::MetaType::STRING) arch = a->s;
+        auto find_meta = [&](const std::string& suffix) -> const slender::MetaValue* {
             if (!arch.empty()) {
                 if (const auto* v = gf.get(arch + ".dflash2." + suffix)) return v;
                 if (const auto* v = gf.get(arch + "." + suffix)) return v;
@@ -785,20 +785,20 @@ bool Dflash2Drafter::load_gguf(const std::string& path, std::string& err) {
         if (const auto* v = find_meta("vocab_size"); v && v->is_num()) vocab_ = (int64_t) v->num();
         if (const auto* v = find_meta("is_causal"); v && v->is_num()) causal_ = v->u != 0;
         else if (const auto* v2 = find_meta("causal"); v2 && v2->is_num()) causal_ = v2->u != 0;
-        if (const auto* v = find_meta("target_layers"); v && v->type == strata::MetaType::ARRAY) {
+        if (const auto* v = find_meta("target_layers"); v && v->type == slender::MetaType::ARRAY) {
             taps_.clear();
             for (const auto& item : v->items) taps_.push_back((int) item.num());
         }
 
-        auto lookup = [&](std::initializer_list<std::string> names) -> const strata::TensorInfo* {
+        auto lookup = [&](std::initializer_list<std::string> names) -> const slender::TensorInfo* {
             for (const std::string& n : names)
                 if (const auto* ti = gf.find(n)) return ti;
             return nullptr;
         };
-        struct Item { std::string canon; std::string target_dtype; const strata::TensorInfo* ti; };
+        struct Item { std::string canon; std::string target_dtype; const slender::TensorInfo* ti; };
         std::vector<Item> items;
         auto want = [&](const std::string& canon, std::initializer_list<std::string> alts, const char* kind) -> bool {
-            const strata::TensorInfo* ti = lookup(alts);
+            const slender::TensorInfo* ti = lookup(alts);
             if (!ti) { err = "dflash2: GGUF lacks " + canon; return false; }
             std::string dt = kind;
             if (dt == "mat") dt = (ti->type == 2) ? "q4_0" : "q8_0";
@@ -955,15 +955,15 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 
 bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
-    // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
+    // (CUDA by default; on HIP only with SLENDER_DF2_PRIO=1, where the engine's other streams keep the default priority)
     int prio_lo = 0, prio_hi = 0;
-#if defined(STRATA_USE_HIP)
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
+#if defined(SLENDER_USE_HIP)
+    static const bool hi_prio = [] { const char* e = std::getenv("SLENDER_DF2_PRIO"); return e && e[0] == '1'; }();
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
         hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
 #else
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
+    static const bool hi_prio = [] { const char* e = std::getenv("SLENDER_DF2_PRIO"); return !(e && e[0] == '0'); }();
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
         cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
@@ -984,8 +984,8 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     }
     for (int l = 0; l < 8; ++l)
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
-    if (const char* e = std::getenv("STRATA_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
-    if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && e[0] == '1') {
+    if (const char* e = std::getenv("SLENDER_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
+    if (const char* e = std::getenv("SLENDER_DF2_TIMING"); e && e[0] == '1') {
         timing_ = true;
         cudaEventCreate(&ev_a_);
         cudaEventCreate(&ev_b_);
@@ -1013,7 +1013,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, part_floats) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    const char* kv_f32_env = std::getenv("STRATA_DF2_KV_F32");
+    const char* kv_f32_env = std::getenv("SLENDER_DF2_KV_F32");
     kv_fp16_ = !(kv_f32_env != nullptr && kv_f32_env[0] == '1');
     const size_t kv_ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (kv_fp16_ ? sizeof(uint16_t) : sizeof(float));
     ok = ok && dev(&landing_, (size_t) kRows * (std::max)(taps_.size(), size_t(1)) * (size_t) N_);
@@ -1146,7 +1146,7 @@ void Dflash2Drafter::init_screen() {
     if (!forced) {
         size_t free_mem = 0, total_mem = 0;
         if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && free_mem < s_bytes + scr_bytes + (64ull << 20)) {
-            std::fprintf(stderr, "strata dflash2: skipping 2-bit head screen (needs %.1f MiB, %.1f MiB free; falling back to full Q8_0 head)\n",
+            std::fprintf(stderr, "slender dflash2: skipping 2-bit head screen (needs %.1f MiB, %.1f MiB free; falling back to full Q8_0 head)\n",
                          (double) (s_bytes + scr_bytes) / 1048576.0, (double) free_mem / 1048576.0);
             return;
         }
@@ -1157,7 +1157,7 @@ void Dflash2Drafter::init_screen() {
         if (sp) cudaFree(sp);
         if (scr) cudaFree(scr);
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata dflash2: 2-bit head screen OOM (%.1f MiB); falling back to full Q8_0 head\n",
+        std::fprintf(stderr, "slender dflash2: 2-bit head screen OOM (%.1f MiB); falling back to full Q8_0 head\n",
                      (double) (s_bytes + scr_bytes) / 1048576.0);
         return;
     }
@@ -1169,7 +1169,7 @@ void Dflash2Drafter::init_screen() {
             cudaFree(sp);
             cudaFree(scr);
             (void) cudaGetLastError();
-            std::fprintf(stderr, "strata dflash2: 2-bit head screen pack failed; falling back to full Q8_0 head\n");
+            std::fprintf(stderr, "slender dflash2: 2-bit head screen pack failed; falling back to full Q8_0 head\n");
             return;
         }
     } catch (const std::exception&) {
@@ -1245,7 +1245,7 @@ void Dflash2Drafter::set_external_head(ExternalHeadFn head_fn, std::function<voi
     ext_head_post_finish_ = std::move(post_finish);
 }
 
-#ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
+#ifndef SLENDER_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 namespace {
 
 bool df2_dynamic_vocab_on() {
@@ -1285,7 +1285,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
     };
     std::vector<int32_t> vocab;
-    // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
+    // SLENDER_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
     // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
     const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
     if (!vocab_file.empty() && !head_native) {
@@ -1398,7 +1398,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
     if (built_mapped_screen) {
         // Zero-copy mapped 2-bit screen built directly against target head `hw` (`head->weights()`).
-    } else if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+    } else if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("SLENDER_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
         dhead_ = const_cast<uint8_t*>(shared_.rows);
@@ -1452,32 +1452,32 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else {
-        // Full target head in place (no vocab subset, STRATA_DF2_HEAD=native, or already bit-plane repacked without subset gather).
+        // Full target head in place (no vocab subset, SLENDER_DF2_HEAD=native, or already bit-plane repacked without subset gather).
         vocab.clear();
         if (same_dev) screen_mapped_ = true;
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: N=%d L=%d NH=%d NKV=%d HD=%d%s%s, %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n",
+    std::fprintf(stderr, "slender dflash2: N=%d L=%d NH=%d NKV=%d HD=%d%s%s, %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n",
                  N_, L_, NH_, NKV_, HD_, causal_ ? " causal" : "", kv_fp16_ ? " kv-bf16" : " kv-f32", (long long) n_dvocab_,
                  built_mapped_screen ? 0.0 : (double) (n_dvocab_ * row_bytes) / 1048576.0,
                  built_mapped_screen ? ", zero-copy mapped 2-bit screen" : (dhead_shared_ ? ", the MTP drafter's copy, no second one" : ""),
                  (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     if (screen_ != nullptr) {
         if (built_mapped_screen) {
-            std::fprintf(stderr, "strata dflash2: 2-bit mapped Q8_0 draft screen active over %lld base + %lld dynamic OOV tokens (%.1f MiB proxy, K_cand=%d, 0-ULP exact rescore)\n",
+            std::fprintf(stderr, "slender dflash2: 2-bit mapped Q8_0 draft screen active over %lld base + %lld dynamic OOV tokens (%.1f MiB proxy, K_cand=%d, 0-ULP exact rescore)\n",
                          (long long) n_dvocab_base_, (long long) n_dvocab_cap_, (double) screen_bytes_ / 1048576.0, screen_k_);
         } else {
-            std::fprintf(stderr, "strata dflash2: 2-bit proxy head screener active (%.1f MiB proxy, K_cand=%d, 0-ULP exact Q8_0 rescore)\n",
+            std::fprintf(stderr, "slender dflash2: 2-bit proxy head screener active (%.1f MiB proxy, K_cand=%d, 0-ULP exact Q8_0 rescore)\n",
                          (double) screen_bytes_ / 1048576.0, screen_k_);
         }
     }
-    // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
+    // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; slender_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
-        std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
+        std::fprintf(stderr, "slender dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
     return true;
 }
 
-#endif  // STRATA_DF2_NO_BIND
+#endif  // SLENDER_DF2_NO_BIND
 void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc) {
     kernels::Df2Mat mats[3];
     int n = 0, n_in = 0;
@@ -1646,7 +1646,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 stamp("q80_screen_topk");
             } else {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
-                static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+                static const bool il_on = [] { const char* e = std::getenv("SLENDER_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
                 if (bp) {
                     q80_bp_mmvq_inplace(head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
                 } else if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -1685,13 +1685,13 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     const Df2PdlScope pdl_guard(kernels::pdl_supported());
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
-    // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
-#if defined(STRATA_USE_HIP)
+    // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (SLENDER_DF2_FORK=1 / 0 overrides)
+#if defined(SLENDER_USE_HIP)
     static const bool fork_default = false;
 #else
     static const bool fork_default = true;
 #endif
-    static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
+    static const bool fork_on = [] { const char* e = std::getenv("SLENDER_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
     bool ok = true;
     if (n == 0) {
         // Block-only graph used when commit_after() already ran context ingest overlapped with the target verify window.
@@ -1854,7 +1854,7 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     // Batched catch-up: when replaying > kRows deferred rows (e.g. after a ShadowSam / lookup streak),
     // stage up to CtxBatch::kB (64) contiguous rows in 1-2 H2D transfers so context() takes the batched path.
     static const bool batch_on = [] {
-        const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
+        const char* e = std::getenv("SLENDER_DF2_CTX_BATCH");
         return !(e != nullptr && e[0] == '0');
     }();
     float* stage_buf = landing_;
@@ -2045,7 +2045,7 @@ bool Dflash2Drafter::room_lend(std::string& err) {
             free_host_copy(h_blob_, h_blob_pinned_); err = "dflash2 room: the pack's copy to RAM failed"; return false;
         }
     }
-    if (room_head_ && dhead_room_base() != nullptr && h_dhead_ == nullptr) {   // STRATA_DF2_ROOM_HEAD: the owned draft head too, its copy once
+    if (room_head_ && dhead_room_base() != nullptr && h_dhead_ == nullptr) {   // SLENDER_DF2_ROOM_HEAD: the owned draft head too, its copy once
         if (!alloc_host_copy(dhead_bytes_, &h_dhead_, &h_dhead_pinned_)) { err = "dflash2 room: no RAM for the draft head's copy"; return false; }
         if (cudaMemcpy(h_dhead_, dhead_, dhead_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
             free_host_copy(h_dhead_, h_dhead_pinned_); err = "dflash2 room: the draft head's copy to RAM failed"; return false;
@@ -2092,7 +2092,7 @@ bool Dflash2Drafter::room_reclaim(std::string& err) {
     }
     if (!keep_room_host_copy()) {
         // On <= 36 GiB RAM hosts, release temporary pinned backup copies after restoring VRAM so they don't sit
-        // permanently pinned; the next room_lend() cleanly re-allocates if needed (STRATA_KEEP_ROOM_HOST=1 opts out).
+        // permanently pinned; the next room_lend() cleanly re-allocates if needed (SLENDER_KEEP_ROOM_HOST=1 opts out).
         (void) cudaStreamSynchronize(nullptr);
         free_host_copy(h_blob_, h_blob_pinned_);
         free_host_copy(h_dhead_, h_dhead_pinned_);
@@ -2167,10 +2167,10 @@ void Dflash2Drafter::init_ring_log() {
     for (int64_t& t : slot_pos_) t = -1;
     const char* off = slender::env_get("DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
-    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) {
+    if (const char* e = std::getenv("SLENDER_DF2_LOG_MIB"); e && e[0]) {
         stash_budget_ = (uint64_t) (std::max)(0, std::atoi(e)) << 20;
     } else {
-        const uint64_t ram = strata::platform::total_physical_memory();
+        const uint64_t ram = slender::platform::total_physical_memory();
         if (ram > 0 && ram <= (36ull << 30)) stash_budget_ = 64ull << 20;
     }
     if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
@@ -2178,7 +2178,7 @@ void Dflash2Drafter::init_ring_log() {
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;
     if (!log_on_) {
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata dflash2: the ring log's staging does not fit in pinned memory: the log is off\n");
+        std::fprintf(stderr, "slender dflash2: the ring log's staging does not fit in pinned memory: the log is off\n");
     }
 }
 
@@ -2249,7 +2249,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
         if (slot_pos_[(size_t) (p % kRing)] == (((int64_t) epoch_ << 32) | p)) continue;   // the ring already holds this row
         if (cur_.logged(p)) pos.push_back((int32_t) p);
         else {
-            if (++*missing <= 8 && std::getenv("STRATA_DF2_RING_STATS") != nullptr) std::fprintf(stderr, "strata dflash2 ring: position %lld was never logged (hist %zu)\n", (long long) p, cur_.hist.size());
+            if (++*missing <= 8 && std::getenv("SLENDER_DF2_RING_STATS") != nullptr) std::fprintf(stderr, "slender dflash2 ring: position %lld was never logged (hist %zu)\n", (long long) p, cur_.hist.size());
         }
     }
     if (pos.empty()) return true;
@@ -2291,7 +2291,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     // (the host vectors die with this scope: wait for the copies)
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     static const bool batch_on = [] {
-        const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
+        const char* e = std::getenv("SLENDER_DF2_CTX_BATCH");
         return !(e != nullptr && e[0] == '0');
     }();
     const bool was_fork = fork_;
@@ -2387,15 +2387,15 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
     if (hi > lo) {
         if (!rebuild(lo, hi, &rebuilt, &missing, err)) {
-            std::fprintf(stderr, "strata dflash2: %s: the ring starts over for this request\n", err.c_str());
+            std::fprintf(stderr, "slender dflash2: %s: the ring starts over for this request\n", err.c_str());
             invalidate_ring();
             missing = hi - lo;
             rebuilt = 0;
         }
     }
-    static const bool verbose = std::getenv("STRATA_DF2_RING_STATS") != nullptr;
+    static const bool verbose = std::getenv("SLENDER_DF2_RING_STATS") != nullptr;
     if (verbose)
-        std::fprintf(stderr, "strata dflash2 ring: request %lld resume %lld of %lld: live log %.1f MiB (%lld positions), parked %zu lineages %.1f MiB, rebuilt %lld rows (missing %lld) in %.2f ms%s\n",
+        std::fprintf(stderr, "slender dflash2 ring: request %lld resume %lld of %lld: live log %.1f MiB (%lld positions), parked %zu lineages %.1f MiB, rebuilt %lld rows (missing %lld) in %.2f ms%s\n",
                      (long long) ring_stats.requests, (long long) resume, (long long) n, (double) cur_.bytes() / 1048576.0, (long long) cur_.hist.size(), stash_.size(),
                      (double) ring_stash_bytes() / 1048576.0, (long long) rebuilt, (long long) missing, ms_since(t0), swapped ? " (swapped in)" : "");
     ring_stats.rows_rebuilt += rebuilt;
@@ -2446,7 +2446,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
     static const bool batch_on = [] {
-        const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
+        const char* e = std::getenv("SLENDER_DF2_CTX_BATCH");
         return !(e != nullptr && e[0] == '0');
     }();
     if (batch_on && n > kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
@@ -2555,7 +2555,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
 }
 
 bool Dflash2Drafter::overlap_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || !defined(CUDART_VERSION) || CUDART_VERSION < 11010
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(SLENDER_GPU_METAL) || !defined(CUDART_VERSION) || CUDART_VERSION < 11010
     return false;
 #else
     static const bool on = [] {
@@ -2748,7 +2748,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         if (qrc == cudaErrorNotReady) {
             const auto spin_end = Clock::now() + std::chrono::microseconds(400);
             while (qrc == cudaErrorNotReady && Clock::now() < spin_end) {
-                strata_cpu_pause();
+                slender_cpu_pause();
                 qrc = cudaStreamQuery(cs_);
             }
         }
@@ -2809,4 +2809,4 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

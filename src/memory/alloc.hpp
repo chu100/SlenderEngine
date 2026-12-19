@@ -8,7 +8,7 @@
 
 #include "memory/detail.hpp"
 
-namespace strata::memory {
+namespace slender::memory {
 
 float* dalloc(size_t n);
 
@@ -22,4 +22,4 @@ template <class T> T* dalloc_t(size_t n) {
 /// n KV cells' elements (see kv_cfg), zeroed; kept as float* and cast to the element type by the kernels
 float* kv_alloc(size_t n);
 
-}  // namespace strata::memory
+}  // namespace slender::memory

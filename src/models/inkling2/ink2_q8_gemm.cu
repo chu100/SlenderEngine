@@ -9,7 +9,7 @@
 
 #include "ink2_q8_gemm.hpp"
 #include "ink2_kernels.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,7 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::ink2gpu::q8pf {
+namespace slender::ink2gpu::q8pf {
 namespace {
 
 // 64x64x128 tile constants (small/medium projections: 36 KiB static SMEM -> 2 CTAs/SM on sm_89 & sm_120)
@@ -648,11 +648,11 @@ void warmup() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, quantize_q8_act_kernel);
     (void) cudaFuncGetAttributes(&attr, rmsnorm_quantize_q8_act_kernel);
-#if !defined(STRATA_USE_HIP)
+#if !defined(SLENDER_USE_HIP)
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        strata::cc_major_of(major) >= 8) {
+        slender::cc_major_of(major) >= 8) {
         (void) cudaFuncGetAttributes(&attr, q8_0_gemm_tc_kernel);
         (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128);
     }
@@ -713,4 +713,4 @@ void gemm_q8_0_multi(const void* w_q8, const void* act_buf, int T, int N, int K,
     }
 }
 
-}  // namespace strata::ink2gpu::q8pf
+}  // namespace slender::ink2gpu::q8pf

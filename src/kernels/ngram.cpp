@@ -1,12 +1,12 @@
 // src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
 //
-// See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
-#include "strata/kernels/ngram.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/dequant.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/ngram/ple_reader.hpp"
-#include "strata/platform/memory.hpp"
+// See include/slender/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
+#include "slender/kernels/ngram.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/dequant.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/ngram/ple_reader.hpp"
+#include "slender/platform/memory.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -46,7 +46,7 @@
 #include <windows.h>
 #endif
 
-namespace strata::kernels {
+namespace slender::kernels {
 
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
@@ -173,7 +173,7 @@ bool ple_consts_from_gguf(const GgufFile& meta, PleConsts& out, std::string& err
     }
     int tensor_hd = 0;
     if (table_tensor != nullptr && table_tensor->shape.size() == 2 && table_tensor->shape[0] > 0) {
-        const MetaValue* fmt_key = meta.get("strata.ple.format");
+        const MetaValue* fmt_key = meta.get("slender.ple.format");
         const bool nvfp4x16 = std::strcmp(table_tensor->type_name(), "I8") == 0 &&
                               fmt_key != nullptr && fmt_key->s == "nvfp4x16";
         if (nvfp4x16) {
@@ -363,8 +363,8 @@ uint32_t row_bytes_for(PleFormat fmt, int head_dim) {
 // THE FORMAT TABLE (see PleFormatInfo). One entry per table type; the block formats decode `head_dim/32` blocks of 32.
 namespace {
 void dequantize_q4_1_block(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
-    const float m = strata::fp16_to_fp32(strata::read_u16(block + 2));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
+    const float m = slender::fp16_to_fp32(slender::read_u16(block + 2));
     const uint8_t* qs = block + 4;
     for (int j = 0; j < 16; ++j) {
         out[j] = (float) (qs[j] & 0x0F) * d + m;
@@ -404,7 +404,7 @@ void f32_dequant_row(const uint8_t* row, float* out, int head_dim) {
     std::memcpy(out, row, (size_t) head_dim * sizeof(float));
 }
 void dequant_q2_0_n(const uint8_t* row, float /*scale*/, int head_dim, float* out) {
-    for (int b = 0; b < head_dim / 64; ++b) strata::dequantize_q2_0(row + (size_t) b * 18, out + b * 64);
+    for (int b = 0; b < head_dim / 64; ++b) slender::dequantize_q2_0(row + (size_t) b * 18, out + b * 64);
 }
 template <void (*Block)(const uint8_t*, float*), int BlockBytes>
 void dequant_blocks_n(const uint8_t* row, float /*scale*/, int head_dim, float* out) {
@@ -429,13 +429,13 @@ void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_d
 
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl, dequant_iq4_nl_n},
-    {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>, dequant_blocks_n<strata::dequantize_q5_0, 22>},
+    {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<slender::dequantize_q5_0, 22>, dequant_blocks_n<slender::dequantize_q5_0, 22>},
     {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8, dequant_fp8_n},
     // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL, Swift-1.5 Q4_K_L, and Qwen4-35B-A3B as Q8_0, a Q5_K_M finetune as Q5_1
-    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>, dequant_blocks_n<strata::dequantize_q5_1, 24>},
-    {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>, dequant_blocks_n<strata::dequantize_q8_0, 34>},
+    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<slender::dequantize_q5_1, 24>, dequant_blocks_n<slender::dequantize_q5_1, 24>},
+    {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<slender::dequantize_q8_0, 34>, dequant_blocks_n<slender::dequantize_q8_0, 34>},
     // Q4_0 (plain llama-quantize Q4_0 files, #599): 90-byte rows @160 / 72-byte @128 (18-byte blocks), a linear 4-bit grid
-    {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>, dequant_blocks_n<strata::dequantize_q4_0, 18>},
+    {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<slender::dequantize_q4_0, 18>, dequant_blocks_n<slender::dequantize_q4_0, 18>},
     // BF16 (#586): the checkpoint's own table at full precision, 320-byte rows @160 / 256-byte @128; self-describing
     {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16, dequant_bf16_n},
     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows @160 / 72-byte @128
@@ -498,7 +498,7 @@ namespace {
 
 #if !defined(_WIN32)
 constexpr uint64_t kPleShmHeaderBytes = 4096;
-constexpr char kPleShmMagic[16] = "STRATA-PLE-V1\0\0";
+constexpr char kPleShmMagic[16] = "SLENDER-PLE-V1\0\0";
 constexpr uint32_t kPleShmVersion = 1;
 constexpr uint32_t kPleShmStateEmpty = 0;
 constexpr uint32_t kPleShmStateReady = 1;
@@ -586,7 +586,7 @@ std::string normalize_shm_path(const std::string& p) {
 }
 
 bool parse_ple_shm_env(std::string& path_out) {
-    const std::string v = trim_ws(std::getenv("STRATA_PLE_SHM"));
+    const std::string v = trim_ws(std::getenv("SLENDER_PLE_SHM"));
     if (v.empty() || eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) {
         path_out.clear();
         return false;
@@ -602,8 +602,8 @@ bool parse_ple_shm_env(std::string& path_out) {
 #if !defined(_WIN32)
 void ple_try_madvise_hugepage(void* addr, size_t len) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (addr == nullptr || len == 0 || std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return;
-    const char* force_thp = std::getenv("STRATA_PLE_THP");
+    if (addr == nullptr || len == 0 || std::getenv("SLENDER_NO_LARGEPAGES") != nullptr) return;
+    const char* force_thp = std::getenv("SLENDER_PLE_THP");
     const bool force_on = force_thp != nullptr && force_thp[0] == '1';
     if (!force_on) {
         if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
@@ -631,7 +631,7 @@ void ple_try_madvise_hugepage(void* addr, size_t len) {
 
 std::string default_ple_shm_path(uint64_t fingerprint) {
     char buf[128];
-    std::snprintf(buf, sizeof buf, "/dev/shm/strata-ple-%u-%016llx.bin",
+    std::snprintf(buf, sizeof buf, "/dev/shm/slender-ple-%u-%016llx.bin",
                   (unsigned) getuid(), (unsigned long long) fingerprint);
     return buf;
 }
@@ -1089,8 +1089,8 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         out_base = nullptr;
         out_map_bytes = 0;
         if (src_data == nullptr || need == 0) return false;
-        if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return false;
-        const char* env = std::getenv("STRATA_PLE_HUGEPAGE");
+        if (std::getenv("SLENDER_NO_LARGEPAGES") != nullptr) return false;
+        const char* env = std::getenv("SLENDER_PLE_HUGEPAGE");
         const bool disabled = env != nullptr && env[0] == '0';
         if (disabled) return false;
         const bool forced = env != nullptr && (std::strcmp(env, "force") == 0 || std::strcmp(env, "2") == 0);
@@ -1128,7 +1128,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         out_map_bytes = (uint64_t) lbytes;
         return true;
 #elif defined(__linux__) && defined(MADV_HUGEPAGE)
-        const char* force_thp = std::getenv("STRATA_PLE_THP");
+        const char* force_thp = std::getenv("SLENDER_PLE_THP");
         const bool thp_forced = forced || (force_thp != nullptr && force_thp[0] == '1');
         if (!thp_forced && ple_linux_thp_is_never()) return false;
         const uint64_t avail = ple_linux_mem_available_bytes();
@@ -1282,8 +1282,8 @@ struct PleTable::Impl {
     // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
-    strata::ngram::PleReader reader;
-    strata::ngram::PleReader::Ticket ticket;
+    slender::ngram::PleReader reader;
+    slender::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
@@ -1292,7 +1292,7 @@ struct PleTable::Impl {
     uint8_t raw[PLE_N_HEADS * kPleRowBytesBufMax] = {};
     static constexpr size_t kMaxPrefetch = 16;
     size_t n_prefetch = 0;
-    strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
+    slender::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * kPleRowBytesBufMax] = {};
     uint32_t last_hint_rows[PLE_N_HEADS] = {};
@@ -1301,7 +1301,7 @@ struct PleTable::Impl {
     int head_dim = PLE_HEAD_DIM;      // runtime per-head width (160 Flash-Next, 128 Qwen4-35B-A3B)
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out) const { fmt->dequant_n(row, scale, head_dim, out); }
-    // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
+    // SLENDER_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
     uint64_t table_offset = 0;
@@ -1316,7 +1316,7 @@ struct PleTable::Impl {
     std::vector<uint32_t> hint_tmp;
     mutable int check_reports = 0;
     static bool check_on() {
-        static const bool on = [] { const char* v = std::getenv("STRATA_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool on = [] { const char* v = std::getenv("SLENDER_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
         return on;
     }
     /// One decoded row (`out`, from `raw`): when a value is not finite or beyond 1e5 (a real PLE value is orders smaller; the
@@ -1339,7 +1339,7 @@ struct PleTable::Impl {
                 read = (uint32_t) f.gcount() == rb;
             }
         }
-        std::fprintf(stderr, "strata ple check: %s: row %u (file offset %llu, page offset %llu): value %d of %d decodes to %g", where,
+        std::fprintf(stderr, "slender ple check: %s: row %u (file offset %llu, page offset %llu): value %d of %d decodes to %g", where,
                      row, (unsigned long long) at, (unsigned long long) (at % 4096), bad, head_dim, (double) out[bad]);
         if (!read) {
             std::fprintf(stderr, "; the file could not be re-read\n");
@@ -1393,8 +1393,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     // [head_dim, n_rows]: ne0 = head_dim (160 for Flash-Next, 128 for Qwen4-35B-A3B) is the FAST axis, so the ROW
     // index is shape[1] and a row is contiguous. The NVFP4 table is I8 bytes with ne0 = row_bytes_for(NVFP4, head_dim),
-    // marked strata.ple.format = nvfp4x16.
-    const MetaValue* fmt_key = impl_->file->get("strata.ple.format");
+    // marked slender.ple.format = nvfp4x16.
+    const MetaValue* fmt_key = impl_->file->get("slender.ple.format");
     const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
     const PleFormatInfo* fmt = nvfp4x16 ? &ple_format_info(PleFormat::NVFP4) : ple_format_for_type(t->type_name());
     if (fmt == nullptr) {
@@ -1430,8 +1430,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         return false;
     }
     if (fmt->needs_scale) {
-        const MetaValue* f = impl_->file->get("strata.ple.format");
-        const MetaValue* s = impl_->file->get("strata.ple.scale");
+        const MetaValue* f = impl_->file->get("slender.ple.format");
+        const MetaValue* s = impl_->file->get("slender.ple.scale");
         const char* want = nvfp4x16 ? "nvfp4x16" : "f8_e4m3";
         bool got_scale = false;
         if (f != nullptr && f->s == want && s != nullptr && s->num() > 0.0) {
@@ -1461,8 +1461,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             }
         }
         if (!got_scale) {
-            err = std::string("per_layer_token_embd.weight is I8 without strata.ple.format = ") + want +
-                  " and a positive strata.ple.scale" +
+            err = std::string("per_layer_token_embd.weight is I8 without slender.ple.format = ") + want +
+                  " and a positive slender.ple.scale" +
                   (nvfp4x16 ? "" : " (or scalar F32 per_layer_token_embd.scale tensor)");
             close();
             return false;
@@ -1592,13 +1592,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
             std::fprintf(stderr, "slenderengine: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
                          (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
-        const strata::platform::LockResult lr =
-            strata::platform::lock_resident((void*) impl_->data, need);
+        const slender::platform::LockResult lr =
+            slender::platform::lock_resident((void*) impl_->data, need);
         if (lr.ok && lr.locked_bytes >= need) {
             impl_->locked = true;
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
-            if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
+            if (lr.locked_bytes > 0) slender::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
             std::fprintf(stderr, "slenderengine: PLE table lock failed (%s): touching its pages instead\n",
                          lr.note.c_str());
             volatile uint8_t sink = 0;
@@ -1760,7 +1760,7 @@ bool PleTable::unlock() {
     if (impl_->huge_backed) return false;   // MEM_LARGE_PAGES allocations stay locked until VirtualFree
 #endif
     const uint64_t unlock_bytes = impl_->huge_backed ? impl_->huge_map_bytes : (impl_->n_rows * (uint64_t) impl_->rb);
-    strata::platform::unlock_resident((void*) impl_->data, unlock_bytes);
+    slender::platform::unlock_resident((void*) impl_->data, unlock_bytes);
     impl_->locked = false;
     return true;
 }
@@ -2249,7 +2249,7 @@ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_del
 
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
-    const strata::ngram::ReaderStats s = impl_->reader.snapshot();
+    const slender::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
     int n = std::snprintf(buf, sizeof buf,
                   "ple io: %llu rows, %.1f%% row-cache hits, %llu SSD reads (%.1f MB), read p50 %.0f us p99 %.0f us, "
@@ -2317,4 +2317,4 @@ void PleTable::gather(const uint32_t* rows16, float* out) const {
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out + (size_t) h * impl_->head_dim);
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

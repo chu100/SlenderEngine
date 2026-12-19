@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from strata_control import tls  # noqa: E402
+from slender_control import tls  # noqa: E402
 
 tls.install()       # #3722: the operating system's certificates
 
@@ -25,7 +25,7 @@ def tree(repo: str, revision: str) -> dict:
     out = {}
     url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1&expand=0"
     while url:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata-pin"}), timeout=60) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "slender-pin"}), timeout=60) as r:
             for e in json.load(r):
                 if e.get("type") == "file" and e.get("lfs"):
                     out[e["path"]] = (int(e["lfs"]["size"]), e["lfs"]["oid"])

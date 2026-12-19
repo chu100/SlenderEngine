@@ -19,10 +19,10 @@
 #include <cmath>
 #include <cstring>
 
-#include <strata/kernels/cpu/pool.hpp>
-#include <strata/kernels/f16_bits.hpp>
+#include <slender/kernels/cpu/pool.hpp>
+#include <slender/kernels/f16_bits.hpp>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 inline void cpu_pause() {
@@ -161,7 +161,7 @@ inline void f32x4(const __m256i v, __m256& o0, __m256& o1, __m256& o2, __m256& o
 inline float h2f(const uint8_t* p) {
     uint16_t h = 0;
     std::memcpy(&h, p, 2);
-    return strata::kernels::f32_from_f16(h);
+    return slender::kernels::f32_from_f16(h);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -418,7 +418,7 @@ bool CpuMoe::open(CpuMoeIo* io, std::vector<CpuMoeLayer> layers, int nthreads, s
 
     // Plan thread count + P-core affinity using shared topology detection (PoolAffinity::Auto pins hybrid Intel
     // CPUs like i7-14700KF strictly to physical P-cores, eliminating E-core barrier stragglers).
-    namespace cpu = strata::kernels::cpu;
+    namespace cpu = slender::kernels::cpu;
     const cpu::CpuTopology topo = cpu::detect_cpu_topology(/*skip_first=*/true, cpu::PoolAffinity::Auto);
     const cpu::PoolPlan plan = cpu::plan_pool_workers(cpu::pool_plan_input(topo));
     if (nthreads <= 0) {
@@ -495,7 +495,7 @@ void CpuMoe::close() {
 // request so consecutive pinned layers inside a decode/verify step dispatch with 0 us OS wakeup latency and zero
 // mutex traffic; after 20 ms idle they nap on 1 ms `cv_.wait_for` so idle CPU burn drops to 0%.
 void CpuMoe::request_thread(int tid) {
-    namespace cpu = strata::kernels::cpu;
+    namespace cpu = slender::kernels::cpu;
     cpu::ThreadAffinity prev{};
     if (tid >= 0 && (size_t) tid < core_for_.size() && core_for_[(size_t) tid] >= 0) {
         prev = cpu::pin_current_thread(core_for_[(size_t) tid]);
@@ -566,9 +566,9 @@ void CpuMoe::run_request(int tid, uint32_t seq) {
         micros_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
                               .count());
         requests_.fetch_add(1);
-        // STRATA_INK2_CPU_LOG=1: the request's three phases, for tuning (not a gate; one line a request)
+        // SLENDER_INK2_CPU_LOG=1: the request's three phases, for tuning (not a gate; one line a request)
         static const bool log = [] {
-            const char* v = std::getenv("STRATA_INK2_CPU_LOG");
+            const char* v = std::getenv("SLENDER_INK2_CPU_LOG");
             return v != nullptr && v[0] == '1';
         }();
         if (log)
@@ -809,5 +809,5 @@ void CpuMoe::compute(int tid) {
     }
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu
 

@@ -2,7 +2,7 @@
 // HIP wave32 FP16/BF16 -> FP32 dense prefill GEMM (v_dot2_f32_f16 + BF16 FMA + skinny N=1..8 DPP)
 // vs hipBLAS/rocBLAS reference across real Qwen4-35B-A3B prefill shapes.
 
-#include "strata/kernels/hip_dense_gemm.hpp"
+#include "slender/kernels/hip_dense_gemm.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -115,8 +115,8 @@ int run_shape(const Shape& sh, hipblasHandle_t blas, hipStream_t stream) {
                              HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
 
     const bool ok = sh.bf16
-                        ? strata::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream)
-                        : strata::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
+                        ? slender::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream)
+                        : slender::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
     if (!ok) {
         std::fprintf(stderr, "hip_dense_gemm returned false for %s\n", sh.name);
         return 1;
@@ -146,9 +146,9 @@ int run_shape(const Shape& sh, hipblasHandle_t blas, hipStream_t stream) {
     // Warm up GPU clocks before timing
     for (int w = 0; w < 3; ++w) {
         if (sh.bf16) {
-            strata::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
+            slender::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
         } else {
-            strata::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
+            slender::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
         }
     }
     CHECK_HIP(hipStreamSynchronize(stream));
@@ -170,9 +170,9 @@ int run_shape(const Shape& sh, hipblasHandle_t blas, hipStream_t stream) {
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int it = 0; it < kIters; ++it) {
         if (sh.bf16) {
-            strata::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
+            slender::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
         } else {
-            strata::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
+            slender::kernels::hip_dense_gemm_f16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream);
         }
     }
     CHECK_HIP(hipEventRecord(e1, stream));
@@ -215,7 +215,7 @@ int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (%s), %d CUs\n", prop.name, prop.gcnArchName, prop.multiProcessorCount);
-    if (!strata::kernels::hip_dense_gemm_enabled()) {
+    if (!slender::kernels::hip_dense_gemm_enabled()) {
         std::fprintf(stderr, "hip_dense_gemm_enabled() is false on this device, skipping\n");
         return 77;
     }

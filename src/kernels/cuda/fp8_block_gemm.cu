@@ -3,15 +3,15 @@
 //
 // Zero DeepGEMM dependency, zero SM100-only tcgen05 instructions.
 
-#include "strata/core/emulate.hpp"
-#include "strata/kernels/fp8_block_gemm.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/kernels/fp8_block_gemm.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
 #if defined(__HIPCC__)
 
-namespace strata::kernels::fp8blk {
+namespace slender::kernels::fp8blk {
 
 bool available(int) { return false; }
 
@@ -24,7 +24,7 @@ void gemv_fp8_block(const uint8_t*, const float*, const float*, float*, int, int
 void gemv_fp8_block_f16(const uint8_t*, const float*, const uint16_t*, float*, int, int, int, int, float, int, int,
                         void*) {}
 
-}  // namespace strata::kernels::fp8blk
+}  // namespace slender::kernels::fp8blk
 
 #else
 
@@ -34,7 +34,7 @@ void gemv_fp8_block_f16(const uint8_t*, const float*, const uint16_t*, float*, i
 
 #include <atomic>
 
-namespace strata::kernels::fp8blk {
+namespace slender::kernels::fp8blk {
 namespace {
 
 constexpr int kWarpsPerBlock = 4;
@@ -380,7 +380,7 @@ bool available(int dev) {
         (void) cudaGetLastError();
         return false;
     }
-    const bool ok = (10 * strata::cc_major_of(major) + strata::cc_minor_of(minor)) >= 75;
+    const bool ok = (10 * slender::cc_major_of(major) + slender::cc_minor_of(minor)) >= 75;
     cached[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
@@ -426,6 +426,6 @@ void gemv_fp8_block_f16(const uint8_t* W_fp8, const float* scale_inv, const uint
     launch_gemv_fp8_block<uint16_t>(W_fp8, scale_inv, X_f16, Y, T, N, K, ldy, beta, block_n, block_k, stream);
 }
 
-}  // namespace strata::kernels::fp8blk
+}  // namespace slender::kernels::fp8blk
 
 #endif  // defined(__HIPCC__)

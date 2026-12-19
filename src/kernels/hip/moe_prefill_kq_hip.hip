@@ -14,8 +14,8 @@
 //   - Zero-launch-overhead generation-tagged atomic dynamic work-stealing across all CUs (eliminates MoE tail skew!).
 //   - Compile-guarded native RDNA3/3.5/4 (gfx11xx/gfx120x) FP16 WMMA path.
 
-#include "strata/kernels/hip_moe_prefill.hpp"
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/kernels/hip_moe_prefill.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -33,28 +33,28 @@
 #include <cstring>
 #include <mutex>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
-using strata::prefill::fused::Batch;
-using strata::prefill::fused::NativeGeom;
+using slender::prefill::fused::Batch;
+using slender::prefill::fused::NativeGeom;
 
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-#define STRATA_HIP_MOE_W11 1
+#define SLENDER_HIP_MOE_W11 1
 #else
-#define STRATA_HIP_MOE_W11 0
+#define SLENDER_HIP_MOE_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
-#define STRATA_HIP_MOE_W12 1
+#define SLENDER_HIP_MOE_W12 1
 #else
-#define STRATA_HIP_MOE_W12 0
+#define SLENDER_HIP_MOE_W12 0
 #endif
 
-#define STRATA_HIP_MOE_WMMA (STRATA_HIP_MOE_W11 || STRATA_HIP_MOE_W12)
+#define SLENDER_HIP_MOE_WMMA (SLENDER_HIP_MOE_W11 || SLENDER_HIP_MOE_W12)
 
 constexpr int kThreads = 128;   // 4 wave32s = 2M x 2N; each lane owns 8M x 8N = 64 FP32 acc VGPRs
 constexpr int kBM = 64;         // routed rows per tile (matches fused::kTileRows)
@@ -1141,8 +1141,8 @@ hip_moe_prefill_kq_v2_kernel(const Batch b, const NativeGeom g, const Tables tb,
 // ========================================================================================================
 // RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) Native FP16 WMMA Fused MoE Prefill Kernel (64x128x32)
 // ========================================================================================================
-#if STRATA_HIP_MOE_WMMA
-#if STRATA_HIP_MOE_W11
+#if SLENDER_HIP_MOE_WMMA
+#if SLENDER_HIP_MOE_W11
 constexpr int kMoeWmmaKL = 16;
 #define MOE_W_KOFF(hi) 0
 #define MOE_W_ROW(i, hi) (2 * (i) + (hi))
@@ -1159,7 +1159,7 @@ __device__ __forceinline__ moe_wf8_t moe_wmma_f16(const uint16_t* a_ptr, const u
     moe_wh_t af, bf;
     __builtin_memcpy(&af, a_ptr, sizeof(af));
     __builtin_memcpy(&bf, b_ptr, sizeof(bf));
-#if STRATA_HIP_MOE_W11
+#if SLENDER_HIP_MOE_W11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
@@ -1340,7 +1340,7 @@ const DevCap& current_dev_cap() noexcept {
     DevCap& c = g_cap[idx];
     if (c.done) return c;
     c.done = true;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     c.wave32 = false;
     return c;
 #else
@@ -1348,7 +1348,7 @@ const DevCap& current_dev_cap() noexcept {
     if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
         c.wave32 = (prop.warpSize == 32);
         c.sms = (prop.multiProcessorCount > 0) ? prop.multiProcessorCount : 1;
-#if STRATA_HIP_MOE_WMMA
+#if SLENDER_HIP_MOE_WMMA
         c.has_wmma = gfx_arch_is_gfx11_wmma(prop.gcnArchName) || gfx_arch_is_gfx12(prop.gcnArchName);
 #endif
     } else {
@@ -1401,7 +1401,7 @@ int g_hip_prefill_moe_override = -1;
 template <int TY, bool GU>
 void launch_one(bool use_wmma, unsigned grid, hipStream_t s, const Batch& b, const NativeGeom& g, const Tables& tb,
                 const uint16_t* act_f16, const int32_t* src, uint16_t* ha_f16, float* dm, uint32_t gen) {
-#if STRATA_HIP_MOE_WMMA
+#if SLENDER_HIP_MOE_WMMA
     if (use_wmma) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_prefill_kq_wmma_kernel<TY, GU>), dim3(grid), dim3(kThreads), 0, s,
                            b, g, tb, act_f16, src, ha_f16, dm, gen);
@@ -1508,4 +1508,4 @@ bool hip_moe_prefill_kq(const Batch& b, const NativeGeom& g, int n_expert, int64
     return true;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

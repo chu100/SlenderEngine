@@ -8,12 +8,12 @@
 // Deliberate limits, stated so they are not surprises: the header object is iterated in file order (a checkpoint's
 // tensors are packed in that order, which is what makes a sequential load a sequential read); duplicate names are
 // refused; a dtype outside StDtype is refused by name at open.
-#include "strata/artifact/safetensors_reader.hpp"
+#include "slender/artifact/safetensors_reader.hpp"
 
 #include <cstring>
 #include <stdexcept>
 
-#include "strata/artifact/json.hpp"
+#include "slender/artifact/json.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -28,7 +28,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata {
+namespace slender {
 namespace {
 
 /// safetensors' dtype names, exactly as a checkpoint writes them (torch's `str(dtype).split('.')[-1]`, with the
@@ -192,31 +192,31 @@ void SafetensorsFile::open() {
 }
 
 void SafetensorsFile::parse(const uint8_t* header, size_t n) {
-    const strata::json::Value root = strata::json::parse((const char*) header, n);
-    if (root.kind != strata::json::Kind::Object) throw std::runtime_error("the header is not a JSON object");
+    const slender::json::Value root = slender::json::parse((const char*) header, n);
+    if (root.kind != slender::json::Kind::Object) throw std::runtime_error("the header is not a JSON object");
     for (const auto& [key, val] : root.object) {
         if (key == "__metadata__") {
-            if (val.kind != strata::json::Kind::Object) throw std::runtime_error("__metadata__ is not an object");
+            if (val.kind != slender::json::Kind::Object) throw std::runtime_error("__metadata__ is not an object");
             for (const auto& [mk, mv] : val.object)
-                if (mv.kind == strata::json::Kind::String) meta_[mk] = mv.string;
+                if (mv.kind == slender::json::Kind::String) meta_[mk] = mv.string;
             continue;
         }
-        if (val.kind != strata::json::Kind::Object)
+        if (val.kind != slender::json::Kind::Object)
             throw std::runtime_error("tensor " + key + " is not an object");
         StTensor t;
         t.name = key;
-        const strata::json::Value* dt = val.get("dtype");
-        const strata::json::Value* sh = val.get("shape");
-        const strata::json::Value* off = val.get("data_offsets");
-        if (!dt || dt->kind != strata::json::Kind::String) throw std::runtime_error(key + ": no dtype");
-        if (!sh || sh->kind != strata::json::Kind::Array) throw std::runtime_error(key + ": no shape");
-        if (!off || off->kind != strata::json::Kind::Array || off->array.size() != 2)
+        const slender::json::Value* dt = val.get("dtype");
+        const slender::json::Value* sh = val.get("shape");
+        const slender::json::Value* off = val.get("data_offsets");
+        if (!dt || dt->kind != slender::json::Kind::String) throw std::runtime_error(key + ": no dtype");
+        if (!sh || sh->kind != slender::json::Kind::Array) throw std::runtime_error(key + ": no shape");
+        if (!off || off->kind != slender::json::Kind::Array || off->array.size() != 2)
             throw std::runtime_error(key + ": no data_offsets");
         t.dtype = dtype_of(dt->string);
         if (t.dtype == StDtype::Unknown)
             throw std::runtime_error(key + ": dtype " + dt->string + " (this reader has no value type for it)");
         for (const auto& d : sh->array) {
-            if (d.kind != strata::json::Kind::Number || d.number < 0 || d.number != (double) (int64_t) d.number)
+            if (d.kind != slender::json::Kind::Number || d.number < 0 || d.number != (double) (int64_t) d.number)
                 throw std::runtime_error(key + ": a shape entry that is not a whole count");
             t.shape.push_back((int64_t) d.number);
         }
@@ -239,4 +239,4 @@ void SafetensorsFile::parse(const uint8_t* header, size_t n) {
     if (tensors_.empty()) throw std::runtime_error("the checkpoint holds no tensors");
 }
 
-}  // namespace strata
+}  // namespace slender

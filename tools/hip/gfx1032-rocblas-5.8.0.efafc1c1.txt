@@ -1,7 +1,7 @@
 # rocBLAS solution indices for the prompt path's FP16-out GEMMs; valid for this architecture and rocBLAS build only
 # rows: type N K ldy T solution   (type f16o: FP16 in, FP16 out, FP32 compute; Gemm::f16_inplace)
 # solution: rocBLAS's solution index, or `default` where its own choice measured best at that bucket
-STRATA_ROCBLAS_TUNING_V1 gfx1032 5.8.0.efafc1c1
+SLENDER_ROCBLAS_TUNING_V1 gfx1032 5.8.0.efafc1c1
 f16o 10240 2560 10240 256 -1086852533   # 4.10113 ms -> 1.0233 ms
 f16o 10240 2560 10240 512 -1086852565   # 8.78477 ms -> 2.02353 ms
 f16o 10240 2560 10240 768 -1086852549   # 13.4132 ms -> 3.0214 ms

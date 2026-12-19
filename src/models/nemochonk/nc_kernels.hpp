@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 // Every launcher returns false and fills `err` when the launch/copy fails.  Weight tables and vectors are BF16 bits
 // (uint16_t) on the device and widened to FP32 in-register (`uint32_t(u16) << 16`); activations are float32.  The
@@ -59,4 +59,4 @@ bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales,
 bool nc_mxfp4_linear(const float* x, const uint8_t* codes, const uint8_t* scales, int in, int out, float alpha,
                      float* y, std::string& err);
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

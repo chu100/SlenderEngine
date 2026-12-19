@@ -1,7 +1,7 @@
 // Exercise the public opt-in dispatch, including tails, padded rows and a nonzero carried state.  The FP32
 // recurrence is the all-head reference; short cases also use an independent double-precision CPU recurrence.
-#include "strata/prefill/kernels.hpp"
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/prefill/kernels.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -84,10 +84,10 @@ Output run(const Input& in, int ld, bool reference, int64_t split = 0) {
     auto scratch = upload(std::vector<float>(std::max<int64_t>(in.n, 1) * ROW));
     auto call = [&](int64_t start, int64_t n) {
         if (reference)
-            strata::prefill::gdn_recurrence_variant(5, state, h + start * C, g + start * HV, b + start * HV,
+            slender::prefill::gdn_recurrence_variant(5, state, h + start * C, g + start * HV, b + start * HV,
                 z + start * ROW, gm, 1e-6f, scratch, y + start * ld, n, nullptr, ld);
         else
-            strata::prefill::gdn_recurrence(state, h + start * C, g + start * HV, b + start * HV,
+            slender::prefill::gdn_recurrence(state, h + start * C, g + start * HV, b + start * HV,
                 z + start * ROW, gm, 1e-6f, scratch, y + start * ld, n, nullptr, ld);
         ck(cudaDeviceSynchronize(), "recurrence");
     };
@@ -157,8 +157,8 @@ bool cpu_check(const Input& in, int ld, const Output& got) {
     return ok;
 }
 // One path's time for one layer's recurrence + norm (GPU-event median of 7 runs after 2 warmups, the same start state each
-// run).  STRATA_GDN_CHUNKED is read once per process, so --bench (this path) and --bench-default (gfx1151's default: the
-// existing kernels with STRATA_GDN_PP=2 and STRATA_GDN_NOY=1) are separate runs of this binary.
+// run).  SLENDER_GDN_CHUNKED is read once per process, so --bench (this path) and --bench-default (gfx1151's default: the
+// existing kernels with SLENDER_GDN_PP=2 and SLENDER_GDN_NOY=1) are separate runs of this binary.
 void bench(const char* path) {
     for (int64_t t : {64, 256, 2048, 16384, 32768}) {
         const Input in(t, 2, 1, false);
@@ -172,7 +172,7 @@ void bench(const char* path) {
         for (int round = -2; round < 7; ++round) {
             ck(cudaMemcpy(state, in.state.data(), in.state.size() * sizeof(float), cudaMemcpyHostToDevice), "reset");
             ck(cudaEventRecord(start), "event");
-            strata::prefill::gdn_recurrence(state, h, g, b, z, gm, 1e-6f, scratch, y, t, nullptr, ROW + 8);
+            slender::prefill::gdn_recurrence(state, h, g, b, z, gm, 1e-6f, scratch, y, t, nullptr, ROW + 8);
             ck(cudaEventRecord(end), "event"); ck(cudaEventSynchronize(end), "time");
             float ms = 0;
             ck(cudaEventElapsedTime(&ms, start, end), "time");
@@ -189,21 +189,21 @@ void bench(const char* path) {
 int main(int argc, char** argv) {
     const bool bench_default = argc > 1 && std::strcmp(argv[1], "--bench-default") == 0;
     const bool off = argc > 1 && (std::strcmp(argv[1], "--off") == 0 || std::strcmp(argv[1], "--default") == 0 || bench_default);
-    setting("STRATA_GDN_CHUNKED", off ? "0" : "1");
-    setting("STRATA_GDN_HEAD", "1"); setting("STRATA_GDN_PP", "2");
-    if (argc > 1 && std::strncmp(argv[1], "--bench", 7) == 0) setting("STRATA_GDN_NOY", "1");   // gfx1151's default
+    setting("SLENDER_GDN_CHUNKED", off ? "0" : "1");
+    setting("SLENDER_GDN_HEAD", "1"); setting("SLENDER_GDN_PP", "2");
+    if (argc > 1 && std::strncmp(argv[1], "--bench", 7) == 0) setting("SLENDER_GDN_NOY", "1");   // gfx1151's default
 #ifdef _WIN32
-    _putenv_s("STRATA_GDN_REC_HEADS", "");
-    if (argc > 1 && std::strcmp(argv[1], "--default") == 0) _putenv_s("STRATA_GDN_CHUNKED", "");
+    _putenv_s("SLENDER_GDN_REC_HEADS", "");
+    if (argc > 1 && std::strcmp(argv[1], "--default") == 0) _putenv_s("SLENDER_GDN_CHUNKED", "");
 #else
-    unsetenv("STRATA_GDN_REC_HEADS");
-    if (argc > 1 && std::strcmp(argv[1], "--default") == 0) unsetenv("STRATA_GDN_CHUNKED");
+    unsetenv("SLENDER_GDN_REC_HEADS");
+    if (argc > 1 && std::strcmp(argv[1], "--default") == 0) unsetenv("SLENDER_GDN_CHUNKED");
 #endif
     int device = 0;
     cudaDeviceProp props{};
     ck(cudaGetDevice(&device), "device"); ck(cudaGetDeviceProperties(&props, device), "properties");
-    const bool wmma = strata::kernels::gfx_arch_is_gfx11_wmma(props.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(props.gcnArchName);
-    const bool rdna2 = strata::kernels::gfx_arch_is_gfx103(props.gcnArchName);
+    const bool wmma = slender::kernels::gfx_arch_is_gfx11_wmma(props.gcnArchName) || slender::kernels::gfx_arch_is_gfx12_wmma(props.gcnArchName);
+    const bool rdna2 = slender::kernels::gfx_arch_is_gfx103(props.gcnArchName);
     const bool wy_active = !off && (rdna2 || wmma);
     std::printf("device=%s chunked=%d wmma=%d rdna2=%d wy_active=%d\n", props.gcnArchName, !off, wmma, rdna2, wy_active);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) { bench("chunked"); return 0; }
@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
         // Focused fused conv1d + GDN recurrence + norm microbenchmark (HV=32, C=8192 = Qwen3.5-35B-A3B exact shape).
         // Respects caller's SLENDER_GDN_FP32_WY & SLENDER_GDN_SB_CH env vars so A/B runs compare cleanly.
         const int hv32 = 32, c32 = 8192, row32 = hv32 * S;
-        strata::prefill::set_prefill_geom(2048, 4, 256, HK, hv32, c32, 512, 16, 8);
+        slender::prefill::set_prefill_geom(2048, 4, 256, HK, hv32, c32, 512, 16, 8);
         const char* mode_s = std::getenv("SLENDER_GDN_FP32_WY");
         const char* sb_s = std::getenv("SLENDER_GDN_SB_CH");
         std::printf("BENCH_WY HV=%d C=%d SLENDER_GDN_FP32_WY=%s SLENDER_GDN_SB_CH=%s\n",
@@ -245,11 +245,11 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(dst, state0.data(), state0.size() * sizeof(float), cudaMemcpyHostToDevice), "rst");
                 ck(cudaMemcpy(dhist, hist0.data(), hist0.size() * sizeof(float), cudaMemcpyHostToDevice), "rh");
                 ck(cudaEventRecord(e0), "ev");
-                const bool fused = strata::prefill::gdn_conv_recurrence_fused(
+                const bool fused = slender::prefill::gdn_conv_recurrence_fused(
                     dhist, dqkv, dcw, dh, dst, dg, db, dz, dgm, 1e-6f, 1e-6f, dy, dy16, t, nullptr, ld);
                 if (!fused) {
-                    strata::prefill::gdn_conv(dhist, dqkv, dcw, dh, t, 1e-6f, nullptr);
-                    strata::prefill::gdn_recurrence_variant(5, dst, dh, dg, db, dz, dgm, 1e-6f, dy, dy16, t, nullptr, ld);
+                    slender::prefill::gdn_conv(dhist, dqkv, dcw, dh, t, 1e-6f, nullptr);
+                    slender::prefill::gdn_recurrence_variant(5, dst, dh, dg, db, dz, dgm, 1e-6f, dy, dy16, t, nullptr, ld);
                 }
                 ck(cudaEventRecord(e1), "ev"); ck(cudaEventSynchronize(e1), "sync");
                 float ms = 0; ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
@@ -306,8 +306,8 @@ int main(int argc, char** argv) {
         if (wy_active) {
             auto run_fused_geom = [&](int hv, int ch_c) {
                 const int row = hv * S;
-                if (hv == 32) strata::prefill::set_prefill_geom(2048, 4, 256, HK, hv, ch_c, 512, 16, 8);
-                else          strata::prefill::set_prefill_geom(2560, 4, 320, HK, hv, ch_c, 640, 24, 10);
+                if (hv == 32) slender::prefill::set_prefill_geom(2048, 4, 256, HK, hv, ch_c, 512, 16, 8);
+                else          slender::prefill::set_prefill_geom(2560, 4, 320, HK, hv, ch_c, 640, 24, 10);
                 for (int64_t t : {64, 65, 128, 257, 512, 1024, 4096}) {
                     std::mt19937 rng(100 + (unsigned) t + (unsigned) hv);
                     std::normal_distribution<float> norm(0, 0.5f);
@@ -333,10 +333,10 @@ int main(int argc, char** argv) {
                     ck(cudaMalloc(&dh, (size_t) t * ch_c * sizeof(float)), "m");
                     ck(cudaMalloc(&dscr, (size_t) t * row * sizeof(float)), "m");
                     // Reference: unfused gdn_conv + serial FP32 quad2c(v5)
-                    strata::prefill::gdn_conv(dhist_ref, dqkv, dcw, dh, t, 1e-6f, nullptr);
-                    strata::prefill::gdn_recurrence_variant(5, dst_ref, dh, dg, db, dz, dgm, 1e-6f, dscr, dy_ref, t, nullptr, ld);
+                    slender::prefill::gdn_conv(dhist_ref, dqkv, dcw, dh, t, 1e-6f, nullptr);
+                    slender::prefill::gdn_recurrence_variant(5, dst_ref, dh, dg, db, dz, dgm, 1e-6f, dscr, dy_ref, t, nullptr, ld);
                     // Test: fused CH=32 Exact WY
-                    const bool ran = strata::prefill::gdn_conv_recurrence_fused(
+                    const bool ran = slender::prefill::gdn_conv_recurrence_fused(
                         dhist_got, dqkv, dcw, dh, dst_got, dg, db, dz, dgm, 1e-6f, 1e-6f, dscr, dy_got, t, nullptr, ld);
                     ck(cudaDeviceSynchronize(), "sync");
                     const auto st_ref = download(dst_ref, state0.size());
@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
             };
             run_fused_geom(32, 8192);
             run_fused_geom(48, 10240);
-            strata::prefill::set_prefill_geom(2560, 4, 320, HK, HV, C, 640, 24, 10);
+            slender::prefill::set_prefill_geom(2560, 4, 320, HK, HV, C, 640, 24, 10);
         }
     }
     std::printf("FAILURES: %d\n", failures);

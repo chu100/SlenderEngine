@@ -24,12 +24,12 @@
 
 #include "ink2_residency.hpp"
 
-#if !defined(STRATA_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
+#if !defined(SLENDER_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 #endif
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 class ExpertCache {
 public:
@@ -200,4 +200,4 @@ private:
     uint64_t total_wave_dma_staged_ = 0;
 };
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

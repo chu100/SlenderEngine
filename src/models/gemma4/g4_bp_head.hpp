@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 inline constexpr int kBpMaxCols = 8;
 inline constexpr int kBpMaxSurv = 16384;
@@ -72,4 +72,4 @@ void bp422_full_logits_row(const G4BpHeadWeights& w, const float* x_row, float s
 void bp422_get_stats(const G4BpHeadScratch& sc, unsigned long long* out_scored,
                      unsigned long long* out_survivors, void* stream = nullptr);
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

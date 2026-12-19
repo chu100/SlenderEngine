@@ -17,7 +17,7 @@ Model families (`--model`, or pick from the interactive menu):
                  and generates launchers that pass `--ssd` / `--ssd2`.
   - `inkling2`, `minicpm5`, `gemma4`: no packing step - they run directly from the GGUF or native
                  checkpoint, so setup only writes the preset and launchers.
-  - `build-only`: build `strata` + `nc_pack_bank` and stop.
+  - `build-only`: build `slender` + `nc_pack_bank` and stop.
 
 Dual-SSD notes:
   - Qwen4 / Flash-Next (`--ssd <dir1> --ssd2 <dir2>`): the engine's `--ssd-stripe <dir1>,<dir2>` requires the
@@ -236,9 +236,9 @@ def check_cuda_toolkit_compat(cc: float, cuda_ver: tuple[int, int] | None) -> bo
     return True
 
 
-def build_engine(preset: str, dry_run: bool, *, targets: Iterable[str] = ("strata",)) -> bool:
-    """Configure + build the CMake preset. `targets` is `strata` for the model families, and
-    `strata` + `nc_pack_bank` for NemoChonk / `build-only`."""
+def build_engine(preset: str, dry_run: bool, *, targets: Iterable[str] = ("slender",)) -> bool:
+    """Configure + build the CMake preset. `targets` is `slender` for the model families, and
+    `slender` + `nc_pack_bank` for NemoChonk / `build-only`."""
     target_list = [str(t) for t in targets]
     cmd_cfg = ["cmake", "--preset", preset]
     cmd_bld = ["cmake", "--build", "--preset", preset, "--target", *target_list]
@@ -262,8 +262,8 @@ def build_engine(preset: str, dry_run: bool, *, targets: Iterable[str] = ("strat
 
 
 def target_binary_exists(target: str, preset: str) -> bool:
-    """True when the CMake target's binary exists at `build/<preset>/<binary>[.exe]` (`strata` builds `slenderengine`)."""
-    binary = "slenderengine" if target == "strata" else target
+    """True when the CMake target's binary exists at `build/<preset>/<binary>[.exe]` (`slender` builds `slenderengine`)."""
+    binary = "slenderengine" if target == "slender" else target
     exe = binary + (".exe" if IS_WIN else "")
     return (ROOT / "build" / preset / exe).is_file()
 
@@ -1143,7 +1143,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-build",
         action="store_true",
-        help="Skip building: slenderengine (strata), and nc_pack_bank for NemoChonk / build-only",
+        help="Skip building: slenderengine (slender), and nc_pack_bank for NemoChonk / build-only",
     )
     ap.add_argument(
         "--no-pack",
@@ -1187,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     if ram_gib:
         print(f"  RAM:    {ram_gib} GiB")
     if vendor == "amd":
-        print("  Build:  AMD ROCm / HIP (see docs/AMD_HIP.md — build with -DSTRATA_ENABLE_HIP=ON)")
+        print("  Build:  AMD ROCm / HIP (see docs/AMD_HIP.md — build with -DSLENDER_ENABLE_HIP=ON)")
     else:
         print(f"  Build:  {preset} [{arch_label}]")
     if low_vram:
@@ -1196,8 +1196,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if vendor == "amd" and not args.no_build and not args.dry_run:
         print("\nAMD GPU detected. CUDA presets do not apply; build with:")
-        print("  cmake -S . -B build/hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON")
-        print("  cmake --build build/hip --target strata")
+        print("  cmake -S . -B build/hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLENDER_ENABLE_HIP=ON")
+        print("  cmake --build build/hip --target slender")
         print("Re-run slender_setup.py with --no-build after building to generate configs/launchers.")
         return 0
 
@@ -1240,7 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     # NemoChonk needs the bank packer too; build-only builds both binaries.
-    build_targets = ["strata", "nc_pack_bank"] if choice in ("nemochonk", "build-only") else ["strata"]
+    build_targets = ["slender", "nc_pack_bank"] if choice in ("nemochonk", "build-only") else ["slender"]
     if choice == "build-only":
         if not cuda_ok and not args.dry_run:
             return 1
@@ -1386,7 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         tok_dir = "pack/inkling2/tokenizer"
         src_flag = "--gguf" if str(mpath).lower().endswith(".gguf") else "--hf"  # the native safetensors folder has no GGUF
-        tokenizer_hint = f"python3 tools/strata_tokenizer.py {src_flag} {mpath} --out pack/inkling2"
+        tokenizer_hint = f"python3 tools/slender_tokenizer.py {src_flag} {mpath} --out pack/inkling2"
         _, _, cli_l, web_l = write_configs_and_launchers(
             "inkling2", "Inkling-2-Mini", "inkling2", "inkling-2-mini", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )
@@ -1408,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
             "gpu": args.gpu or "0",
         }
         tok_dir = "pack/minicpm5/tokenizer"
-        tokenizer_hint = f"python3 tools/strata_tokenizer.py --gguf {mpath} --out pack/minicpm5"
+        tokenizer_hint = f"python3 tools/slender_tokenizer.py --gguf {mpath} --out pack/minicpm5"
         _, _, cli_l, web_l = write_configs_and_launchers(
             "minicpm5", "MiniCPM5-15B-A2.5B", "minicpm5_moe", "minicpm5-15b", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )
@@ -1439,7 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         if mmproj:
             cfg["mmproj"] = mmproj
         tok_dir = "pack/gemma4/tokenizer"
-        tokenizer_hint = f"python3 tools/strata_tokenizer.py --gguf {mpath} --out pack/gemma4"
+        tokenizer_hint = f"python3 tools/slender_tokenizer.py --gguf {mpath} --out pack/gemma4"
         _, _, cli_l, web_l = write_configs_and_launchers(
             "gemma4", "Gemma 4 26B-A4B", "gemma4", "gemma-4-26b-a4b", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )

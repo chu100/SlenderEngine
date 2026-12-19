@@ -34,13 +34,13 @@
 
 #include <cuda_runtime.h>
 
-#include <strata/artifact/gguf_reader.hpp>
+#include <slender/artifact/gguf_reader.hpp>
 
 #include "ink2_kernels.hpp"
 #include "ink2_native_load_api.hpp"
 #include "memory/detail.hpp"
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 /// The placement order for the outer layers: L20/L21 first (Q5_K/Q5_0, no fast CPU dot), then L22 (Q4_K gu is on
@@ -73,7 +73,7 @@ size_t compute_safe_pin_cap(size_t avail_ram, size_t total_ram) {
     }
     (void) total_ram;
 #endif
-    if (const char* env = std::getenv("STRATA_INK2_PIN_MIB")) {
+    if (const char* env = std::getenv("SLENDER_INK2_PIN_MIB")) {
         const size_t lim = (size_t) std::strtoull(env, nullptr, 10) << 20;
         if (lim > 0 && lim < cap) cap = lim;
     }
@@ -149,14 +149,14 @@ void ResidencyMap::unpin(void* p, size_t bytes) {
     if (p) cudaFreeHost(p);
 }
 
-bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& why) {
+bool ResidencyMap::open(const slender::GgufModel& gm, size_t room, std::string& why) {
     close();
     layers_.assign((size_t) NPHYS, LayerExperts{});
     for (int phys = 0; phys < NPHYS; ++phys) {
         LayerExperts& L = layers_[(size_t) phys];
         size_t sh_gu = 0, sh_dn = 0;
-        const strata::TensorInfo* tgu = gm.find(layer_name(phys, "ffn_gate_up_exps.weight"), &sh_gu);
-        const strata::TensorInfo* tdn = gm.find(layer_name(phys, "ffn_down_exps.weight"), &sh_dn);
+        const slender::TensorInfo* tgu = gm.find(layer_name(phys, "ffn_gate_up_exps.weight"), &sh_gu);
+        const slender::TensorInfo* tdn = gm.find(layer_name(phys, "ffn_down_exps.weight"), &sh_dn);
         if (!tgu || !tdn) {
             L.where = Residency::Missing;
             continue;
@@ -183,13 +183,13 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
     return open_planned(room, why);
 }
 
-bool ResidencyMap::open(const strata::inkling2native::NativeSource& ns, size_t room, std::string& why) {
+bool ResidencyMap::open(const slender::inkling2native::NativeSource& ns, size_t room, std::string& why) {
     close();
     layers_.assign((size_t) NPHYS, LayerExperts{});
     for (int phys = 0; phys < NPHYS; ++phys) {
         LayerExperts& L = layers_[(size_t) phys];
-        const strata::TensorInfo* tgu = ns.find(layer_name(phys, "ffn_gate_up_exps.weight"));
-        const strata::TensorInfo* tdn = ns.find(layer_name(phys, "ffn_down_exps.weight"));
+        const slender::TensorInfo* tgu = ns.find(layer_name(phys, "ffn_gate_up_exps.weight"));
+        const slender::TensorInfo* tdn = ns.find(layer_name(phys, "ffn_down_exps.weight"));
         if (!tgu || !tdn) {
             L.where = Residency::Missing;
             continue;
@@ -233,9 +233,9 @@ bool ResidencyMap::open_planned(size_t room, std::string& why) {
     pinned_layers_.clear();
     note_.clear();
 
-    // MR-7c P8 Step 4: optional --expert-vram <GiB> / STRATA_INK2_EXPERT_VRAM_GIB budget cap
+    // MR-7c P8 Step 4: optional --expert-vram <GiB> / SLENDER_INK2_EXPERT_VRAM_GIB budget cap
     // (lets a 16 GB card simulate a 12 GB RTX 4070 Ti via `--expert-vram 9.0` cleanly).
-    if (const char* cap_gib = std::getenv("STRATA_INK2_EXPERT_VRAM_GIB")) {
+    if (const char* cap_gib = std::getenv("SLENDER_INK2_EXPERT_VRAM_GIB")) {
         const double gib = std::atof(cap_gib);
         if (gib > 0.0) {
             const size_t cap_bytes = (size_t) (gib * (double) (1ULL << 30));
@@ -426,8 +426,8 @@ bool ResidencyMap::open_planned(size_t room, std::string& why) {
         size_t avail_ram = 0, total_ram = 0;
         (void) query_host_ram(avail_ram, total_ram);
         const size_t safe_pin_cap = compute_safe_pin_cap(avail_ram, total_ram);
-        if (std::getenv("STRATA_INK2_PIN_MIB") != nullptr) {
-            note_ += "pinned arena capped by STRATA_INK2_PIN_MIB; ";
+        if (std::getenv("SLENDER_INK2_PIN_MIB") != nullptr) {
+            note_ += "pinned arena capped by SLENDER_INK2_PIN_MIB; ";
         }
 
         // Tier 1: try one contiguous `cudaHostAllocMapped` arena when within the safe pinning cap.
@@ -612,4 +612,4 @@ void ResidencyMap::close() {
     pinned_layers_.clear();
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

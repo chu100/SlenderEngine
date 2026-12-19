@@ -1,5 +1,5 @@
-// src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
-#include "strata/spec/suffix_drafter.hpp"
+// src/spec/suffix_drafter.cpp - see include/slender/spec/suffix_drafter.hpp.
+#include "slender/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +9,7 @@
 #include <limits>
 #include <string>
 
-namespace strata::spec {
+namespace slender::spec {
 
 namespace {
 
@@ -21,9 +21,8 @@ uint64_t mix(uint64_t x) {
     return x ^ (x >> 33);
 }
 
-const char* sfx_env(const char* slender_name, const char* strata_name) {
-    if (const char* e = std::getenv(slender_name); e != nullptr && e[0] != '\0') return e;
-    if (const char* e = std::getenv(strata_name); e != nullptr && e[0] != '\0') return e;
+const char* sfx_env(const char* name) {
+    if (const char* e = std::getenv(name); e != nullptr && e[0] != '\0') return e;
     return nullptr;
 }
 
@@ -1279,14 +1278,14 @@ int g_sfx_v3_default = 1;
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
 
 bool SuffixDrafter::v2_default() {
-    if (const char* e = sfx_env("SLENDER_SUFFIX_V2", "STRATA_SUFFIX_V2"); e != nullptr) return e[0] != '0';
+    if (const char* e = sfx_env("SLENDER_SUFFIX_V2"); e != nullptr) return e[0] != '0';
     return g_sfx_v2_default != 0;
 }
 
 void SuffixDrafter::set_v3_default(bool on) { g_sfx_v3_default = on ? 1 : 0; }
 
 bool SuffixDrafter::v3_default() {
-    if (const char* e = sfx_env("SLENDER_SUFFIX_V3", "STRATA_SUFFIX_V3"); e != nullptr) return e[0] != '0';
+    if (const char* e = sfx_env("SLENDER_SUFFIX_V3"); e != nullptr) return e[0] != '0';
     return g_sfx_v3_default != 0;
 }
 
@@ -1307,9 +1306,9 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 }
 
 void SuffixDrafter::configure_from_env() {
-    if (const char* c = sfx_env("SLENDER_SUFFIX_CONS", "STRATA_SUFFIX_CONS"); c != nullptr)
+    if (const char* c = sfx_env("SLENDER_SUFFIX_CONS"); c != nullptr)
         cons_single_ = (std::max)(0, std::atoi(c));
-    if (const char* d = sfx_env("SLENDER_SUFFIX_DIGIT0", "STRATA_SUFFIX_DIGIT0"); d != nullptr)
+    if (const char* d = sfx_env("SLENDER_SUFFIX_DIGIT0"); d != nullptr)
         digit0_ = std::atoi(d);
 }
 
@@ -1721,4 +1720,4 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     return k;
 }
 
-}  // namespace strata::spec
+}  // namespace slender::spec

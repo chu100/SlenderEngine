@@ -110,7 +110,7 @@ def test_build_preset_binary_auto_discovery(tmp_path: Path, monkeypatch):
 
     dirs = presets_mod._default_bin_dirs()
     assert preset_dir in dirs, f"build/<preset>/ not searched: {dirs}"
-    assert presets_mod._find_binary(["slenderengine", "strata"], None) == str(exe)
+    assert presets_mod._find_binary(["slenderengine"], None) == str(exe)
 
     warns: list[str] = []
     argv, backend = build_engine_argv({"model": "/m/q.gguf"}, warn=warns.append)
@@ -142,10 +142,10 @@ def test_missing_binary_raises_clear_actionable_error(tmp_path: Path, monkeypatc
     monkeypatch.setattr(presets_mod.shutil, "which", lambda _name: None)
 
     with pytest.raises(EngineBinaryNotFound) as ei:
-        presets_mod._find_binary(["slenderengine", "strata"], None)
+        presets_mod._find_binary(["slenderengine"], None)
     msg = str(ei.value)
     assert "SlenderEngine binary not found" in msg
-    assert "slenderengine" in msg and "strata" in msg
+    assert "slenderengine" in msg
     assert str(tmp_path / "build") in msg, "searched directories must be listed"
     assert "PATH" in msg
     assert "cmake --preset" in msg and "--bin-dir" in msg

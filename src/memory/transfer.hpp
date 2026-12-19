@@ -19,7 +19,7 @@
 
 #include "memory/detail.hpp"
 
-namespace strata::memory {
+namespace slender::memory {
 
 /// The prompt's expert stream from a PAGEABLE arena (the file-mapped blob cache, or the malloc'd copy): a
 /// cudaMemcpyAsync from pageable memory is done by the calling thread (HIP on Windows measured 4.5 s of a 7.4 s
@@ -27,7 +27,7 @@ namespace strata::memory {
 /// each layer's copy list: device-resident runs as device-to-device copies, host runs through a ring of pinned chunks
 /// (filled by `threads` memcpy threads, sent by DMA on the copy stream, each chunk reused after its copy's event).
 /// The engine thread only waits when it needs a layer (stream_take). Same bytes into the same staging buffer.
-/// STRATA_Q36_RING=0 keeps the direct copies; STRATA_Q36_RING_MIB (16) and STRATA_Q36_RING_THREADS (3) tune it.
+/// SLENDER_Q36_RING=0 keeps the direct copies; SLENDER_Q36_RING_MIB (16) and SLENDER_Q36_RING_THREADS (3) tune it.
 struct ExpertStreamer {
     struct Seg {
         uint8_t* dst;
@@ -42,7 +42,7 @@ struct ExpertStreamer {
         cudaEvent_t done_ev;   // recorded here after the job's copies: the engine's stream waits on it
     };
     cudaStream_t cst = nullptr;
-    cudaStream_t cst2 = nullptr;   // a second copy stream (STRATA_Q36_RING_STREAMS=2): ring chunks alternate between them
+    cudaStream_t cst2 = nullptr;   // a second copy stream (SLENDER_Q36_RING_STREAMS=2): ring chunks alternate between them
     cudaEvent_t join_ev = nullptr;
     size_t chunk = 0;
     std::vector<uint8_t*> ring;
@@ -189,4 +189,4 @@ struct ExpertStreamer {
     }
 };
 
-}  // namespace strata::memory
+}  // namespace slender::memory

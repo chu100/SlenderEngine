@@ -66,7 +66,7 @@ def read_pack_blob_bytes(pack_dir, n_layer=None):
 def read_profile(path, n_expert=N_EXPERT, n_layer=N_LAYER):
     blob = Path(path).read_bytes()
     if blob[:4] != MAGIC:
-        raise SystemExit(f"{path}: not a Strata profile")
+        raise SystemExit(f"{path}: not a Slender profile")
     ver, nl, ne, slots, n = struct.unpack_from("<5I", blob, 4)
     if (nl, ne) != (n_layer, n_expert):
         raise SystemExit(f"{path}: {nl}x{ne}, not {n_layer}x{n_expert}")

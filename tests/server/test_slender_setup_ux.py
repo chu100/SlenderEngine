@@ -100,7 +100,7 @@ def test_pack_exists_requires_native_experts_and_dense_bin(tmp_path: Path):
     (pack / "dense.bin").write_bytes(b"dense")
     assert not setup_mod.pack_exists(pack)                                    # interrupted before the completion marker
 
-    (pack / "native_experts.txt").write_text("# strata native experts v3: ...\n", encoding="utf-8")
+    (pack / "native_experts.txt").write_text("# slender native experts v3: ...\n", encoding="utf-8")
     assert setup_mod.pack_exists(pack)                                        # both markers present
 
     (pack / "dense.bin").unlink()
@@ -282,7 +282,7 @@ def test_stripe_payload_sources_uses_native_experts_shards_when_no_experts_bin(t
     # v3 native_experts.txt: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard].  The first
     # layer names shard 2; the second has no shard column and therefore belongs to the model's shard 1.
     (pack / "native_experts.txt").write_text(
-        "# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
+        "# slender native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
         "0 1 0 0 16 0 0 0 m-00002-of-00002.gguf\n"
         "1 1 0 0 16 0 0 0\n",
         encoding="utf-8",
@@ -388,23 +388,23 @@ def test_build_engine_targets_include_nc_pack_bank(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(setup_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(setup_mod.shutil, "which", lambda _name: "cmake")
 
-    # NemoChonk / build-only pass both targets: `--target strata nc_pack_bank`.
-    assert setup_mod.build_engine("cuda-sm89", False, targets=["strata", "nc_pack_bank"]) is True
+    # NemoChonk / build-only pass both targets: `--target slender nc_pack_bank`.
+    assert setup_mod.build_engine("cuda-sm89", False, targets=["slender", "nc_pack_bank"]) is True
     assert calls == [
         ["cmake", "--preset", "cuda-sm89"],
-        ["cmake", "--build", "--preset", "cuda-sm89", "--target", "strata", "nc_pack_bank"],
+        ["cmake", "--build", "--preset", "cuda-sm89", "--target", "slender", "nc_pack_bank"],
     ]
 
-    # The model families keep building only `strata`.
+    # The model families keep building only `slender`.
     calls.clear()
     assert setup_mod.build_engine("cuda-sm89", False) is True
-    assert calls[-1] == ["cmake", "--build", "--preset", "cuda-sm89", "--target", "strata"]
+    assert calls[-1] == ["cmake", "--build", "--preset", "cuda-sm89", "--target", "slender"]
 
     # A dry run prints the planned commands and runs nothing.
     calls.clear()
-    assert setup_mod.build_engine("cuda-sm89", True, targets=["strata", "nc_pack_bank"]) is True
+    assert setup_mod.build_engine("cuda-sm89", True, targets=["slender", "nc_pack_bank"]) is True
     out = capsys.readouterr().out
-    assert "--target strata nc_pack_bank" in out
+    assert "--target slender nc_pack_bank" in out
     assert calls == []
 
 
@@ -413,7 +413,7 @@ def test_build_only_dry_run_plans_both_binaries_without_building():
     proc = run_setup(SETUP_REL, "--model", "build-only", "--dry-run")
     assert proc.returncode == 0, proc.stderr
     out = proc.stdout + proc.stderr
-    assert "--target strata nc_pack_bank" in out
+    assert "--target slender nc_pack_bank" in out
     assert "cmake --preset" in out
     assert _root_snapshot(GENERATED_NAMES) == before
 
@@ -692,7 +692,7 @@ def test_flashnext_dry_run_skips_present_pack_and_plans_dual_ssd_stripe(tmp_path
     pack.mkdir(parents=True)
     (pack / "dense.bin").write_bytes(b"dense")
     (pack / "native_experts.txt").write_text(
-        "# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
+        "# slender native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
         "0 1 0 0 16 0 0 0 Qwen3.8-Flash-Next-IQ3_S-00002-of-00002.gguf\n"
         "1 1 0 0 16 0 0 0\n",
         encoding="utf-8",
@@ -775,7 +775,7 @@ def test_qwen4_main_copies_dual_ssd_payload_and_wires_stripe(
     pack.mkdir(parents=True)
     (pack / "dense.bin").write_bytes(b"d" * 16)
     (pack / "native_experts.txt").write_text(
-        "# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
+        "# slender native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard]\n"
         "0 1 0 0 16 0 0 0\n",
         encoding="utf-8",
     )

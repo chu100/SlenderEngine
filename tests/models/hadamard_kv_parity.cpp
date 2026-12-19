@@ -16,8 +16,8 @@
 
 namespace {
 
-using namespace strata::ink2gpu;
-using namespace strata::memory;
+using namespace slender::ink2gpu;
+using namespace slender::memory;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {

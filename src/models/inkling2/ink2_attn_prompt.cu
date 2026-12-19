@@ -6,7 +6,7 @@
 
 #include "models/inkling2/ink2_attn_prompt.hpp"
 #include "models/inkling2/ink2_kernels.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 constexpr int kPos = 64;                  // query positions per CTA
@@ -711,12 +711,12 @@ __global__ void kv_stage_to_ring_q8_kernel(uint8_t* __restrict__ k_ring, uint8_t
 }  // namespace
 
 bool attn_prompt_tc_available() {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return false;   // the tensor-core kernel is NVIDIA assembly (an empty stub here)
 #endif
     static int cached = -1;
     if (cached >= 0) return cached != 0;
-    const char* no_tc = std::getenv("STRATA_INK2_NO_TC_PREFILL");
+    const char* no_tc = std::getenv("SLENDER_INK2_NO_TC_PREFILL");
     if (no_tc != nullptr && no_tc[0] != '\0' && std::strcmp(no_tc, "0") != 0) {
         cached = 0;
         return false;
@@ -724,7 +724,7 @@ bool attn_prompt_tc_available() {
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        strata::cc_major_of(major) >= 8) {
+        slender::cc_major_of(major) >= 8) {
         cached = 1;
     } else {
         cached = 0;
@@ -781,4 +781,4 @@ void kv_stage_to_ring_q8(void* k_ring, void* v_ring, const void* k_chunk, const 
         pos0, src_off, n_copy, ring_cap);
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

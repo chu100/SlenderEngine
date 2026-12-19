@@ -1,7 +1,7 @@
 // src/core/gfx12_extra_test.cpp - the gfx12 extra defaults (gfx12_extra.hpp) and their off switches (no GPU needed).
-#include "strata/core/arch_defaults.hpp"
-#include "strata/core/gfx12_chunk.hpp"
-#include "strata/core/gfx12_extra.hpp"
+#include "slender/core/arch_defaults.hpp"
+#include "slender/core/gfx12_chunk.hpp"
+#include "slender/core/gfx12_extra.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,78 +29,78 @@ static bool has(const std::vector<std::pair<std::string, std::string>>& t, const
 }
 
 int main() {
-    using namespace strata::core;
-    unset("STRATA_GFX12_DEFAULTS");
-    unset("STRATA_DEFAULTS");
-    unset("STRATA_HEAD_MIX_MULTI");
+    using namespace slender::core;
+    unset("SLENDER_GFX12_DEFAULTS");
+    unset("SLENDER_DEFAULTS");
+    unset("SLENDER_HEAD_MIX_MULTI");
     // the exact extra: gfx12 only
-    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
-    CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "SLENDER_HEAD_MIX_MULTI", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "SLENDER_HEAD_MIX_MULTI", "1"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
     // the off switches
-    put("STRATA_GFX12_DEFAULTS", "0");
+    put("SLENDER_GFX12_DEFAULTS", "0");
     CHECK(gfx12_exact_extra_env("gfx1201").empty());
-    unset("STRATA_GFX12_DEFAULTS");
-    CHECK(gfx12_exact_extra_env("gfx1201", true).empty());     // STRATA_DEFAULTS=026
+    unset("SLENDER_GFX12_DEFAULTS");
+    CHECK(gfx12_exact_extra_env("gfx1201", true).empty());     // SLENDER_DEFAULTS=026
     CHECK(!gfx12_exact_extra_env("gfx1201", false).empty());
     // apply: sets it, keeps a value the user set, does nothing off gfx12 or with the switch off
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") != nullptr && std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "1");
-    unset("STRATA_HEAD_MIX_MULTI");
-    put("STRATA_HEAD_MIX_MULTI", "0");
+    CHECK(std::getenv("SLENDER_HEAD_MIX_MULTI") != nullptr && std::string(std::getenv("SLENDER_HEAD_MIX_MULTI")) == "1");
+    unset("SLENDER_HEAD_MIX_MULTI");
+    put("SLENDER_HEAD_MIX_MULTI", "0");
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "0");
-    unset("STRATA_HEAD_MIX_MULTI");
+    CHECK(std::string(std::getenv("SLENDER_HEAD_MIX_MULTI")) == "0");
+    unset("SLENDER_HEAD_MIX_MULTI");
     apply_arch_defaults("gfx1100", false);
-    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
-    put("STRATA_GFX12_DEFAULTS", "0");
+    CHECK(std::getenv("SLENDER_HEAD_MIX_MULTI") == nullptr);
+    put("SLENDER_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
+    CHECK(std::getenv("SLENDER_HEAD_MIX_MULTI") == nullptr);
     // the value-changing default (separate commit): gfx12 only, the same off switches, and the user's own setting wins
-    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_WMMA", "1"));
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_SELECT_ALT_MIN_TOKENS", "28672"));
+    unset("SLENDER_GFX12_DEFAULTS"); unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
+    CHECK(has(gfx12_value_changing_env("gfx1201", false), "SLENDER_SELECT_WMMA", "1"));
+    CHECK(has(gfx12_value_changing_env("gfx1201", false), "SLENDER_SELECT_ALT_MIN_TOKENS", "28672"));
     CHECK(gfx12_value_changing_env("gfx1201", true).empty());
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(gfx12_value_changing_env(other, false).empty());
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_SELECT_WMMA") != nullptr && std::string(std::getenv("STRATA_SELECT_WMMA")) == "1");
-    CHECK(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS") != nullptr && std::string(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS")) == "28672");
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    put("STRATA_SELECT_WMMA", "0");   // the off switch
+    CHECK(std::getenv("SLENDER_SELECT_WMMA") != nullptr && std::string(std::getenv("SLENDER_SELECT_WMMA")) == "1");
+    CHECK(std::getenv("SLENDER_SELECT_ALT_MIN_TOKENS") != nullptr && std::string(std::getenv("SLENDER_SELECT_ALT_MIN_TOKENS")) == "28672");
+    unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
+    put("SLENDER_SELECT_WMMA", "0");   // the off switch
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::string(std::getenv("STRATA_SELECT_WMMA")) == "0");
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    CHECK(std::string(std::getenv("SLENDER_SELECT_WMMA")) == "0");
+    unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
     apply_arch_defaults("gfx1100", false);
-    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr);
-    // STRATA_MMQ_KQ (the K-quant experts' prompt products on MMQ): Linux gfx12 only, the same off switches, the user's own value wins
-    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_DEFAULTS"); unset("STRATA_MMQ_KQ");
+    CHECK(std::getenv("SLENDER_SELECT_WMMA") == nullptr);
+    // SLENDER_MMQ_KQ (the K-quant experts' prompt products on MMQ): Linux gfx12 only, the same off switches, the user's own value wins
+    unset("SLENDER_GFX12_DEFAULTS"); unset("SLENDER_DEFAULTS"); unset("SLENDER_MMQ_KQ");
 #if defined(_WIN32)
-    CHECK(!has(gfx12_value_changing_env("gfx1201", false), "STRATA_MMQ_KQ", "1"));
+    CHECK(!has(gfx12_value_changing_env("gfx1201", false), "SLENDER_MMQ_KQ", "1"));
 #else
-    CHECK(has(gfx12_value_changing_env("gfx1201", false), "STRATA_MMQ_KQ", "1"));
-    CHECK(has(gfx12_value_changing_env("gfx1200:xnack-", false), "STRATA_MMQ_KQ", "1"));
-    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(!has(gfx12_value_changing_env(other, false), "STRATA_MMQ_KQ", "1"));
-    CHECK(!has(gfx12_value_changing_env("gfx1201", true), "STRATA_MMQ_KQ", "1"));     // STRATA_DEFAULTS=026
+    CHECK(has(gfx12_value_changing_env("gfx1201", false), "SLENDER_MMQ_KQ", "1"));
+    CHECK(has(gfx12_value_changing_env("gfx1200:xnack-", false), "SLENDER_MMQ_KQ", "1"));
+    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(!has(gfx12_value_changing_env(other, false), "SLENDER_MMQ_KQ", "1"));
+    CHECK(!has(gfx12_value_changing_env("gfx1201", true), "SLENDER_MMQ_KQ", "1"));     // SLENDER_DEFAULTS=026
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") != nullptr && std::string(std::getenv("STRATA_MMQ_KQ")) == "1");
-    unset("STRATA_MMQ_KQ"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    put("STRATA_MMQ_KQ", "0");                                                           // the off switch
+    CHECK(std::getenv("SLENDER_MMQ_KQ") != nullptr && std::string(std::getenv("SLENDER_MMQ_KQ")) == "1");
+    unset("SLENDER_MMQ_KQ"); unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
+    put("SLENDER_MMQ_KQ", "0");                                                           // the off switch
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::string(std::getenv("STRATA_MMQ_KQ")) == "0");
-    unset("STRATA_MMQ_KQ"); unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    CHECK(std::string(std::getenv("SLENDER_MMQ_KQ")) == "0");
+    unset("SLENDER_MMQ_KQ"); unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
     apply_arch_defaults("gfx1100", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") == nullptr);
-    put("STRATA_GFX12_DEFAULTS", "0");
+    CHECK(std::getenv("SLENDER_MMQ_KQ") == nullptr);
+    put("SLENDER_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_MMQ_KQ") == nullptr);
-    unset("STRATA_GFX12_DEFAULTS");
+    CHECK(std::getenv("SLENDER_MMQ_KQ") == nullptr);
+    unset("SLENDER_GFX12_DEFAULTS");
 #endif
-    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
-    put("STRATA_GFX12_DEFAULTS", "0");
+    unset("SLENDER_SELECT_WMMA"); unset("SLENDER_SELECT_ALT_MIN_TOKENS");
+    put("SLENDER_GFX12_DEFAULTS", "0");
     apply_arch_defaults("gfx1201", false);
-    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_SELECT_ALT_MIN_TOKENS") == nullptr);
-    // the gfx12 prompt-chunk ceiling of a bare --prefill auto (gfx12_chunk.hpp): 32768 by default, 16384 with STRATA_GFX12_CHUNK=16, none with =0,
+    CHECK(std::getenv("SLENDER_SELECT_WMMA") == nullptr && std::getenv("SLENDER_SELECT_ALT_MIN_TOKENS") == nullptr);
+    // the gfx12 prompt-chunk ceiling of a bare --prefill auto (gfx12_chunk.hpp): 32768 by default, 16384 with SLENDER_GFX12_CHUNK=16, none with =0,
     // and the RAM guard steps 32768 -> 16384 -> 8192
     CHECK(gfx12_chunk_ceiling(nullptr) == 32768);
     CHECK(gfx12_chunk_ceiling("1") == 32768);

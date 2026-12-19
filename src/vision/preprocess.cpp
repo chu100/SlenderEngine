@@ -1,5 +1,5 @@
-// src/vision/preprocess.cpp - see include/strata/vision/preprocess.hpp.
-#include "strata/vision/preprocess.hpp"
+// src/vision/preprocess.cpp - see include/slender/vision/preprocess.hpp.
+#include "slender/vision/preprocess.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +14,7 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
-namespace strata::vision {
+namespace slender::vision {
 
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels,
                   std::vector<uint8_t>* alpha) {
@@ -370,4 +370,4 @@ void patchify_padded(const Image& img, const Geometry& g, const float mean[3], c
     }
 }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

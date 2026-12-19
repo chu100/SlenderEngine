@@ -25,7 +25,7 @@
 //
 // What this file is NOT: no 1M paged-sparse KV, no DSpark, no Qwen 27B (MR-7c), and no Q-STD panel (INK-8's row).
 #include "inkling2_gpu.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -51,8 +51,8 @@
 
 #include <cuda_runtime.h>
 
-#include <strata/artifact/gguf_reader.hpp>
-#include <strata/core/ctx_bound.hpp>
+#include <slender/artifact/gguf_reader.hpp>
+#include <slender/core/ctx_bound.hpp>
 
 #include "ink2_attn_prompt.hpp"
 #include "ink2_dspark.hpp"
@@ -61,7 +61,7 @@
 #include "ink2_kernels.hpp"
 #include "ink2_native_load_api.hpp"
 #include "ink2_nvfp4_prefill.hpp"
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
 #include "ink2_wmma_hip.hpp"
 #endif
 #include "ink2_q8_gemm.hpp"
@@ -70,10 +70,10 @@
 #include "memory/detail.hpp"
 #include "memory/paged_sparse_kv.hpp"
 
-#include <strata/prefill/gemm.hpp>
-#include <strata/prefill/moe_mmq.hpp>
+#include <slender/prefill/gemm.hpp>
+#include <slender/prefill/moe_mmq.hpp>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 /// MR-7b.2 P1a: the prompt path's BF16 tile shapes.  `kPfMaxK` is the widest K any dense weight of this model reads
@@ -109,7 +109,7 @@ std::atomic<const char*> g_open_phase{nullptr};
 
 bool open_trace_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_INK2_OPEN_TRACE");
+        const char* e = std::getenv("SLENDER_INK2_OPEN_TRACE");
         return e != nullptr && e[0] == '1';
     }();
     return on;
@@ -197,12 +197,12 @@ int64_t prefill_tile_bytes(int max_cols, const TileLayoutCfg& cfg) {
 int64_t mmq_scratch_bytes(int max_cols, bool dense) {
     const int64_t c = std::max(1, max_cols);
     const int64_t rows = c * TOPK + c;                                   // + the tile slack
-    const int64_t xq = (std::max)((int64_t) strata::prefill::mmq::q8_bytes(rows, NE),
-                                  (int64_t) strata::prefill::mmq::q8_bytes(c, kPfMaxK));
+    const int64_t xq = (std::max)((int64_t) slender::prefill::mmq::q8_bytes(rows, NE),
+                                  (int64_t) slender::prefill::mmq::q8_bytes(c, kPfMaxK));
     return xq
            + rows * 2 * NFF * 4                     // mmq_gu
            + rows * NFF * 4                         // mmq_h
-           + (int64_t) strata::prefill::mmq::q8_bytes(rows, NFF)   // mmq_hq
+           + (int64_t) slender::prefill::mmq::q8_bytes(rows, NFF)   // mmq_hq
            + rows * NE * 4                          // mmq_dn
            + (int64_t) (NEXP + 1) * 4               // mmq_bounds
            + (int64_t) (c * TOPK) * 4               // mmq_ids
@@ -214,7 +214,7 @@ int64_t mmq_scratch_bytes(int max_cols, bool dense) {
 
 
 /// The widest activation chunk.  512 columns is 205 MiB of workspace at this model's buffer list, which fits the
-/// plan's 512 MiB reserve; STRATA_INK2_COLS raises it for a bench (a bigger workspace is a bigger allocation).
+/// plan's 512 MiB reserve; SLENDER_INK2_COLS raises it for a bench (a bigger workspace is a bigger allocation).
 constexpr int kMaxColsDefault = 512;
 constexpr int kMaxColsCeiling = 4096;
 constexpr int kMaxBank = 4;   ///< the largest depth bank (ip % 6 == 0: ip = 0, 6, 12, 18 -> 4 entries)
@@ -393,7 +393,7 @@ struct Work {
 
 /// Single source of truth for workspace compaction (shared by `place_experts` budget & `ensure_work`/`split_work`).
 struct WorkLayoutCfg {
-    bool no_alias = false;      ///< STRATA_INK2_NO_WORK_ALIAS=1 (un-aliased oracle)
+    bool no_alias = false;      ///< SLENDER_INK2_NO_WORK_ALIAS=1 (un-aliased oracle)
     bool compact_ctrl = false;  ///< fused_decode && !dump_enabled() && !no_alias (`control_into` unreachable)
     int parts_mode = 0;         ///< 0 = FP32 (8*NE*c), 1 = sm_120a FP16 (4*NE*c), 2 = sm_89 FP16+H (6*NE*c)
 };
@@ -556,7 +556,7 @@ Work split_work(float* base, int c, const WorkLayoutCfg& cfg) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// M2: the decode step ledger, behind STRATA_INK2_PROFILE=1.
+// M2: the decode step ledger, behind SLENDER_INK2_PROFILE=1.
 //
 // Default off.  When off, every entry point below returns on the first `if (!on)`, so a step issues exactly the same
 // launches, copies and synchronizes with exactly the same arguments as the build before this change - the gate proves
@@ -855,8 +855,8 @@ int g_dump_base = 0;
 // The device model
 // =================================================================================================================
 struct GpuModel::Impl {
-    const strata::GgufModel* gm = nullptr;
-    const strata::inkling2native::NativeSource* ns = nullptr;
+    const slender::GgufModel* gm = nullptr;
+    const slender::inkling2native::NativeSource* ns = nullptr;
     std::vector<uint8_t> load_scratch;  ///< reusable single-tensor buffer for streaming NativeSource loads (freed after open)
     std::vector<Block> blocks;
     W emb, head, tok_norm, out_res_q, out_norm, res_q, res_kv;
@@ -864,7 +864,7 @@ struct GpuModel::Impl {
     float* d_trunk_out = nullptr;    ///< P8: decode fused trunk output [kTrunkProjFull] (34 KiB)
     void* d_dec_q8 = nullptr;        ///< P8 Step 2: fused decode Q8_1 scratch (3x NE + 1x 3072)
     size_t dec_q8_ne_stride = 0;
-    bool fused_decode = true;        ///< P8 Step 2: fused glue + NVFP4 MoE (STRATA_INK2_NVFP4_REF=1 disables)
+    bool fused_decode = true;        ///< P8 Step 2: fused glue + NVFP4 MoE (SLENDER_INK2_NVFP4_REF=1 disables)
     std::vector<Slot> slots;
     ResidencyMap res;
 
@@ -908,7 +908,7 @@ struct GpuModel::Impl {
     // it allocates nothing itself; `pf_w` and `pf_x` are the ONE BF16 weight tile and activation tile a chunk reuses for
     // every projection (a weight is dequantized again per chunk, never cached across chunks), and `pf_y` is the FP32
     // product.  32 MiB of cuBLAS workspace + 32 MiB of tiles = the 64 MiB the budget holds back before residency.
-    strata::prefill::Gemm gemm;
+    slender::prefill::Gemm gemm;
     void* pf_arena = nullptr;   ///< Queue 3 Task 3.3: single contiguous prompt tile arena (lent to ExpertCache in decode)
     size_t pf_arena_bytes = 0;
     uint16_t* pf_w = nullptr;   ///< [kPfMaxRows][kPfMaxK] BF16: the largest weight the dense path sends (in pf_arena)
@@ -917,7 +917,7 @@ struct GpuModel::Impl {
     void* pf_ws = nullptr;      ///< the cuBLAS/fp4pf workspace (in pf_arena)
     size_t pf_ws_bytes = 0;
     int64_t pf_bytes = 0;       ///< the whole tile + workspace reservation
-    bool gemv_prefill = false;  ///< STRATA_INK2_GEMV_PREFILL=1: every width takes the exact GEMV path (the oracle)
+    bool gemv_prefill = false;  ///< SLENDER_INK2_GEMV_PREFILL=1: every width takes the exact GEMV path (the oracle)
     bool gemm_failed = false;   ///< a Gemm call failed once: every later projection takes the GEMV path
     // MR-7b.2 P1b: the grouped Top-8 Situ MoE's tail (the down product's BF16 [m][NFF] tile) and its host bucket arrays.
     // `pf_h` is the ONE tile the whole prompt path reuses - 512 x 1,152 BF16 = 1.125 MiB, inside `pf_y`'s page budget
@@ -944,10 +944,10 @@ struct GpuModel::Impl {
     int staged_phys = -1;       ///< Stage 2 Prefill: pinned physical layer currently staged/in-flight in `res.stage(0)`
     bool staged_inflight = false;
     bool grouped_ok = false;    ///< the grouped path's buffers exist (the per-job path otherwise)
-    bool moe_grouped_on = true;  ///< STRATA_INK2_MOE_NOGROUP=1: the per-job MoE path only (the grouped path's oracle)
-    bool fp4_prefill_on = true;  ///< MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (STRATA_INK2_NO_FP4_PREFILL=1 off)
-    bool fp4_prefill_f16 = false; ///< STRATA_INK2_FP4_PREFILL_F16=1: force portable sm_89 mma.f16 fallback
-    bool q8_gemm_on = true;      ///< Stage 2 Prefill: direct Q8_0 INT8 TC dense GEMM (STRATA_INK2_NO_Q8_GEMM=1 off)
+    bool moe_grouped_on = true;  ///< SLENDER_INK2_MOE_NOGROUP=1: the per-job MoE path only (the grouped path's oracle)
+    bool fp4_prefill_on = true;  ///< MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (SLENDER_INK2_NO_FP4_PREFILL=1 off)
+    bool fp4_prefill_f16 = false; ///< SLENDER_INK2_FP4_PREFILL_F16=1: force portable sm_89 mma.f16 fallback
+    bool q8_gemm_on = true;      ///< Stage 2 Prefill: direct Q8_0 INT8 TC dense GEMM (SLENDER_INK2_NO_Q8_GEMM=1 off)
     bool all_exps_nvfp4 = false; ///< true when every layer's expert pair in the GGUF is NVFP4 (type 40)
     bool all_dense_q8 = false;   ///< true when every layer has fused Q8_0 trunk and Q8_0 attn_output
     // MR-7b.2 P1a: the full-attention layers' tau, from the GGUF's own log_scale_floor / log_scale_alpha (the model
@@ -967,19 +967,19 @@ struct GpuModel::Impl {
     // appends after the replay), so it is passed as the live row.
     // -------------------------------------------------------------------------------------------------------------
     SparseCfg sparse;
-    std::unique_ptr<strata::memory::PagedSparseKv> store;
+    std::unique_ptr<slender::memory::PagedSparseKv> store;
     int full_layer_of[NLOG] = {};      ///< the store's layer index for a full-attention logical slot, -1 otherwise
     int n_full_slots = 0;
     int store_page_size = 64;
     int store_channels = 0;
     int64_t store_page_k_bytes = 0;
     std::vector<int> store_slots;      ///< the logical slots whose KV lives in the store
-    strata::memory::PagedSelect sel{};  ///< the decode's union (one row)
-    strata::memory::PagedSelectArgs* d_sel_args = nullptr;
+    slender::memory::PagedSelect sel{};  ///< the decode's union (one row)
+    slender::memory::PagedSelectArgs* d_sel_args = nullptr;
     /// The HOST side of `d_sel_args`.  It is a member, not a local, because a captured decode records the memcpy's host
     /// address: a stack temporary would be gone by the replay, and the kernel would then read garbage (that is what
     /// made the second sparse run of one prompt fault intermittently).
-    strata::memory::PagedSelectArgs h_sel_args{};
+    slender::memory::PagedSelectArgs h_sel_args{};
     float* d_sel_q = nullptr;          ///< [1][NHEADS][HD]: this column's q, laid out for the selector's rows
     float* d_flash_partial = nullptr;  ///< the Split-K partials, one decode column
     int flash_splits_cap = 0;
@@ -1001,8 +1001,8 @@ struct GpuModel::Impl {
     ~Impl() { release_all(); }
 
     void release_all();
-    const strata::TensorInfo* find_tensor(const std::string& name, size_t* out_sh = nullptr) const;
-    const uint8_t* read_tensor_host(const std::string& name, const strata::TensorInfo*& out_t, bool& need_sync,
+    const slender::TensorInfo* find_tensor(const std::string& name, size_t* out_sh = nullptr) const;
+    const uint8_t* read_tensor_host(const std::string& name, const slender::TensorInfo*& out_t, bool& need_sync,
                                     std::string& err);
     W upload(const std::string& name, std::string& err);
     W upload_bf16(const std::string& name, std::string& err);
@@ -1064,7 +1064,7 @@ struct GpuModel::Impl {
 
     /// MR-7b.2 P1a: Y[ncols][n_out] = X[ncols][n_in] . W[n_out][n_in]^T, one projection of a chunk.
     ///
-    /// A chunk of `ncols >= kPfGemmCols` (and not the oracle's STRATA_INK2_GEMV_PREFILL=1) takes the batched path: the
+    /// A chunk of `ncols >= kPfGemmCols` (and not the oracle's SLENDER_INK2_GEMV_PREFILL=1) takes the batched path: the
     /// activation column block is cast to BF16, the weight is dequantized to BF16 once for this chunk, and both go to
     /// `Gemm::bf16` - which is documented as row-major X[T, K] and row-major W[N, K] with an FP32 [T, N] out, i.e.
     /// exactly the token-major buffers here, so nothing is transposed.  Every other width, and every failure, falls
@@ -1129,11 +1129,11 @@ struct GpuModel::Impl {
     // otherwise.  The activation is quantized ONCE per input buffer (`q8_apply`) and reused by every projection that
     // reads that buffer, which is why `mx` is threaded through the layer instead of quantized per call.
     //
-    // The opt-out is `STRATA_INK2_NO_MMVQ=1` (the Q-STD oracle: every projection back on the exact FP32 GEMV on the
-    // same binary), and `STRATA_INK2_ACC_DOUBLE=1` also forces it, because a dp4a chain is FP32 by construction and
+    // The opt-out is `SLENDER_INK2_NO_MMVQ=1` (the Q-STD oracle: every projection back on the exact FP32 GEMV on the
+    // same binary), and `SLENDER_INK2_ACC_DOUBLE=1` also forces it, because a dp4a chain is FP32 by construction and
     // could not reproduce the host's `double` accumulator.
     // -------------------------------------------------------------------------------------------------------------
-    bool mmvq_on = true;                 ///< STRATA_INK2_NO_MMVQ=1: the exact FP32 GEMV everywhere (the P7a oracle)
+    bool mmvq_on = true;                 ///< SLENDER_INK2_NO_MMVQ=1: the exact FP32 GEMV everywhere (the P7a oracle)
     /// The q8_1 image of one activation buffer, quantized once per `apply` (a graph records that one kernel an
     /// application, so a replay re-quantizes the live data - the host decision is the same at capture and eagerly).
     struct Q8Slot {
@@ -1178,21 +1178,21 @@ struct GpuModel::Impl {
     //
     // The BF16 prompt path dequantizes each expert's pair to BF16 and runs two cuBLAS GEMMs - 6,144 `dequant_bf16_mat`
     // calls a 2,048-column chunk (one a projection of a bucket), plus 2 x 128 x (chunks / 32) of them for the routed
-    // experts.  `strata::prefill::mmq::Context::run` multiplies the weights where they lie (int8 tensor cores, q8_1
+    // experts.  `slender::prefill::mmq::Context::run` multiplies the weights where they lie (int8 tensor cores, q8_1
     // activations) - one call an expert group an product - so the dequantize and its bandwidth leave the chunk.
     //
     // What it costs: the activations are rounded to q8_1 (the W4A8 form, `moe_mmq.hpp`'s default), which is NOT the
-    // BF16 path's rounding.  `STRATA_INK2_NO_MMQ_PREFILL=1` keeps the BF16 path on the same binary as the Q-STD oracle,
-    // and `STRATA_PREFILL_NVFP4=w4a4` (sm_12x) selects Blackwell's FP4 x FP4 MMA for the benchmark comparison.
+    // BF16 path's rounding.  `SLENDER_INK2_NO_MMQ_PREFILL=1` keeps the BF16 path on the same binary as the Q-STD oracle,
+    // and `SLENDER_PREFILL_NVFP4=w4a4` (sm_12x) selects Blackwell's FP4 x FP4 MMA for the benchmark comparison.
     //
     // The plan's shape: quantize `work.cur2` once a layer, then ONE `run` across every active expert for gate/up, the
     // exact Situ (beta 4, lb 25) with the per-expert `s_gu` folded in, ONE `run` for down, and a weighted scatter-add
     // with `s_dn`.  The per-expert scales stay on the device (`scale_gu_rows` / `scale_down_rows`, the API that already
     // exists for exactly this), so nothing here reads one on the host.
     // -------------------------------------------------------------------------------------------------------------
-    bool mmq_prefill = false;            ///< STRATA_INK2_NO_MMQ_PREFILL=1 turns it off (the BF16 oracle)
-    bool mmq_dense_on = false;           ///< STRATA_INK2_MMQ_DENSE=1: the dense chunk projections on MMQ too (opt-in)
-    std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
+    bool mmq_prefill = false;            ///< SLENDER_INK2_NO_MMQ_PREFILL=1 turns it off (the BF16 oracle)
+    bool mmq_dense_on = false;           ///< SLENDER_INK2_MMQ_DENSE=1: the dense chunk projections on MMQ too (opt-in)
+    std::unique_ptr<slender::prefill::mmq::Context> mmq_ctx;
     /// The scratch a fused prefill needs, allocated once at open for the widest chunk:
     ///   `mmq_xq`   the layer's q8_1 activation image, `q8_bytes(total_rows, w_cols)` (row padded to 512)
     ///   `mmq_gu`   the gate/up product, [rows][2*NFF] FP32
@@ -1244,7 +1244,7 @@ struct GpuModel::Impl {
     //   * **the output head** - the last mix_states, the output norm, the lm_head GEMV and the softcap.  The logits
     //     read-back is the one host round trip a decode legitimately needs, so it stays outside, after the replay.
     //
-    // **A graph re-reads its input BUFFERS at replay, never its kernel ARGUMENTS** (`include/strata/core/graph.hpp`
+    // **A graph re-reads its input BUFFERS at replay, never its kernel ARGUMENTS** (`include/slender/core/graph.hpp`
     // NOTE 2).  Every per-step value therefore lives in device memory: `d_step_args` (the position), `d_tok` (the
     // token, uploaded before the replay on the same stream), and the buffers the body itself carries forward.  The host
     // state a captured body advances - `bank_n` and `msg_on`, both pure functions of which application runs - is
@@ -1253,7 +1253,7 @@ struct GpuModel::Impl {
     //
     // **Lifecycle**: a graph is bound to the buffers the body recorded, so `graphs_invalidate()` (destroy execs, then
     // graphs) runs on `reset_state()`, on any full-attention KV buffer reallocation (`ensure_cap`), and in
-    // `release_all()`.  `STRATA_INK2_NO_GRAPH=1` is the oracle; `STRATA_INK2_PROFILE=1` and an active tensor dump both
+    // `release_all()`.  `SLENDER_INK2_NO_GRAPH=1` is the oracle; `SLENDER_INK2_PROFILE=1` and an active tensor dump both
     // force it off, because the ledger's events and the dump's read-backs cannot be recorded (and must not be).
     // -------------------------------------------------------------------------------------------------------------
     enum GraphKind : int { GK_CORE = 0, GK_RUN = 1, GK_HEAD = 2, GK_VERIFY = 3 };
@@ -1320,7 +1320,7 @@ struct GpuModel::Impl {
     // pinned layer does for its MoE - so the layer joins the step's graph instead of taking a host round trip.  That is
     // what turns P3a's three graphs into one.
     //
-    // `cpu_on` is false for the P3a oracle (`STRATA_INK2_NO_CPU_MOE=1`), when no CPU row kernel covers a pinned
+    // `cpu_on` is false for the P3a oracle (`SLENDER_INK2_NO_CPU_MOE=1`), when no CPU row kernel covers a pinned
     // layer's types, or when a capture is impossible (a profile or a dump, which the graphs are already off for).
     // `cpu_layers` mirrors `res`'s placement; `cpu_io_dev` is the device alias of `cpu_io` (UVA: the same memory).
     // -------------------------------------------------------------------------------------------------------------
@@ -1403,7 +1403,7 @@ struct GpuModel::Impl {
 //
 // BF16-rounded activation x BF16-rounded weight, accumulated in FP32: the contract llama.cpp's batched CUDA path runs and
 // the same one the dense GEMM already uses for Flash-Next.  It is NOT bit-identical to the FP32 GEMV by construction, so
-// STRATA_INK2_GEMV_PREFILL=1 keeps the GEMV path as the parity oracle, and this returns false (caller runs the GEMV)
+// SLENDER_INK2_GEMV_PREFILL=1 keeps the GEMV path as the parity oracle, and this returns false (caller runs the GEMV)
 // whenever the shape, the tiles or an error says the batched path does not apply.
 // ---------------------------------------------------------------------------------------------------------------
 bool GpuModel::Impl::gemm_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols,
@@ -1472,13 +1472,13 @@ void GpuModel::Impl::gemv_decode(int ggml_type, const void* w, const float* x, f
 // cuBLAS.  At a 2,048-column chunk that is 6,144 dequantize launches, each writing 7.1 MiB (gate/up) or 5.3 MiB (down)
 // of BF16 that is then read once - and it is why the prompt does not get faster with a wider chunk the way it should.
 //
-// `strata::prefill::mmq::Context::run` reads the expert where it lies: the weights stay in their 4-bit blocks and the
+// `slender::prefill::mmq::Context::run` reads the expert where it lies: the weights stay in their 4-bit blocks and the
 // activations are rounded to q8_1, multiplied by int8 tensor cores.  ONE call covers every expert of a layer (its `n`,
 // `bounds` walk), so the gate/up product and the down product are two launches a layer wherever the experts live -
 // resident, or read through the pinned arena's UVA alias.
 //
 // Rounding: W4A8 rounds the ACTIVATION to q8_1, not to BF16, so the first token moves.  The Q-STD gate measures it
-// against `STRATA_INK2_NO_MMQ_PREFILL=1` (the BF16 path on the same binary).  `STRATA_PREFILL_NVFP4=w4a4` selects the
+// against `SLENDER_INK2_NO_MMQ_PREFILL=1` (the BF16 path on the same binary).  `SLENDER_PREFILL_NVFP4=w4a4` selects the
 // sm_12x FP4 x FP4 MMA for a speed comparison; it is opt-in and documented as the larger drift.
 //
 // The per-expert scales never touch the host: `mmq_tails` is gathered on the device from the layer's two scale tensors
@@ -1518,7 +1518,7 @@ int gs_blocks(int64_t n) { return (int) ((n + 255) / 256); }
 bool GpuModel::Impl::mmq_rows(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols) {
     if (!mmq_prefill || !mmq_ctx || ncols < kPfGemmCols || n_in <= 0 || n_out <= 0) return false;
     if (!mmq_dense_on || mmq_dense == nullptr) return false;
-    if (!strata::prefill::mmq::fits(ggml_type, n_out)) return false;
+    if (!slender::prefill::mmq::fits(ggml_type, n_out)) return false;
     if ((int64_t) ncols > mmq_rows_cap) return false;
     if ((int64_t) ncols * n_in > mmq_src_cap) return false;
     // Inkling's activations are COLUMN-per-token (`X[in][token]`); MMQ's `xq` is ROW-major (a token a row), and
@@ -1526,16 +1526,16 @@ bool GpuModel::Impl::mmq_rows(int ggml_type, const void* w, const float* x, floa
     // values the GEMM path's `cast_f32_to_bf16` walks.  (The routed-expert path needs no transpose: its gather kernel
     // packs token `pf_tok[row]`'s column, and a token appears TOPK times.)
     transpose_cols_kernel<<<dim3(gs_blocks(n_in), (unsigned) ncols), 256, 0, stream>>>(x, mmq_src, n_in, ncols);
-    strata::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, ggml_type, n_in, n_in, ncols, stream);
+    slender::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, ggml_type, n_in, n_in, ncols, stream);
     h_bounds2.assign(2, 0);
     h_bounds2[1] = ncols;
     CK(cudaMemcpyAsync(mmq_bounds, h_bounds2.data(), sizeof(int32_t) * 2, cudaMemcpyHostToDevice, stream));
-    strata::prefill::mmq::Product p;
+    slender::prefill::mmq::Product p;
     p.w = w;
     p.type = ggml_type;
     p.w_rows = n_out;
     p.w_cols = n_in;
-    p.expert_bytes = strata::prefill::mmq::matrix_bytes(ggml_type, n_out, n_in);
+    p.expert_bytes = slender::prefill::mmq::matrix_bytes(ggml_type, n_out, n_in);
     p.n = 1;
     p.xq = mmq_xq;
     p.bounds = mmq_bounds;
@@ -1554,7 +1554,7 @@ bool GpuModel::Impl::mmq_rows(int ggml_type, const void* w, const float* x, floa
 bool GpuModel::Impl::mmq_open() {
 
     if (!mmq_prefill) return false;
-    if (!strata::prefill::mmq::built()) {
+    if (!slender::prefill::mmq::built()) {
         std::fprintf(stderr, "ink2gpu: this build has no MMQ prompt kernels; the prompt stays on the BF16 path\n");
         return false;
     }
@@ -1566,11 +1566,11 @@ bool GpuModel::Impl::mmq_open() {
     const int64_t rows_pad = rows + max_cols;
     // `mmq_xq` holds EITHER the routed path's `rows` rows of NE values, OR a dense projection's `max_cols` rows of up to
     // `kPfMaxK` values (the control block's `cat` is 2 * NE = 4,608 wide), whichever needs more bytes.
-    const int64_t xq = (std::max)((int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NE),
-                                  (int64_t) strata::prefill::mmq::q8_bytes(max_cols, kPfMaxK));
+    const int64_t xq = (std::max)((int64_t) slender::prefill::mmq::q8_bytes(rows_pad, NE),
+                                  (int64_t) slender::prefill::mmq::q8_bytes(max_cols, kPfMaxK));
     const int64_t gu = rows_pad * 2 * NFF * 4;
     const int64_t h = rows_pad * NFF * 4;
-    const int64_t hq = (int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NFF);
+    const int64_t hq = (int64_t) slender::prefill::mmq::q8_bytes(rows_pad, NFF);
     const int64_t dn = rows_pad * NE * 4;
     cudaError_t e = cudaMalloc((void**) &mmq_xq, (size_t) xq);
     if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_gu, (size_t) gu);
@@ -1596,7 +1596,7 @@ bool GpuModel::Impl::mmq_open() {
     // the dense path's own weights/activations stay in `pf_w`/`pf_x`; the routed path's packing is its own allocation,
     // sized for the widest job set (a (token, expert) job a row), which is what `mmq_rows_cap` guards.
     if (e == cudaSuccess) e = cudaMalloc((void**) &mmq_src, (size_t) (rows_pad * NE * 4));
-    // `mmq_dense` is the opt-in dense path's product tile (`STRATA_INK2_MMQ_DENSE=1`): not bought unless it can run.
+    // `mmq_dense` is the opt-in dense path's product tile (`SLENDER_INK2_MMQ_DENSE=1`): not bought unless it can run.
     if (e == cudaSuccess && mmq_dense_on)
         e = cudaMalloc((void**) &mmq_dense, sizeof(float) * (size_t) max_cols * (size_t) kPfMaxRows);
     if (e != cudaSuccess) {
@@ -1607,11 +1607,11 @@ bool GpuModel::Impl::mmq_open() {
     }
     mmq_rows_cap = rows;
     mmq_src_cap = (std::max)((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK);
-    mmq_ctx = std::make_unique<strata::prefill::mmq::Context>();
-    strata::prefill::mmq::iota(mmq_ids, rows, stream);
+    mmq_ctx = std::make_unique<slender::prefill::mmq::Context>();
+    slender::prefill::mmq::iota(mmq_ids, rows, stream);
     std::fprintf(stderr, "ink2gpu: MMQ prefill on: W4A8 (int8 tensor cores + q8_1 activations), one run across all active "
-                         "experts a product; %.1f MiB of scratch for %lld rows (STRATA_INK2_NO_MMQ_PREFILL=1 keeps the "
-                         "BF16 path, STRATA_PREFILL_NVFP4=w4a4 the sm_12x FP4 MMA)\n",
+                         "experts a product; %.1f MiB of scratch for %lld rows (SLENDER_INK2_NO_MMQ_PREFILL=1 keeps the "
+                         "BF16 path, SLENDER_PREFILL_NVFP4=w4a4 the sm_12x FP4 MMA)\n",
                  (double) (xq + gu + h + hq + dn) / 1048576.0, (long long) rows);
     return true;
 }
@@ -1777,7 +1777,7 @@ void GpuModel::Impl::release_all() {
     copy_stream = nullptr;
     // MR-7c P5: the paged store (it owns a pinned pool and its own VRAM tiers) and the sparse buffers
     if (store) {
-        strata::memory::paged_select_free(sel);
+        slender::memory::paged_select_free(sel);
         store.reset();
     }
     for (void** p : {(void**) &d_sel_args, (void**) &d_sel_q, (void**) &d_flash_partial, (void**) &d_swa_stage_k,
@@ -1790,13 +1790,13 @@ void GpuModel::Impl::release_all() {
     stream = nullptr;
 }
 
-const strata::TensorInfo* GpuModel::Impl::find_tensor(const std::string& name, size_t* out_sh) const {
+const slender::TensorInfo* GpuModel::Impl::find_tensor(const std::string& name, size_t* out_sh) const {
     if (out_sh) *out_sh = 0;
     if (ns != nullptr) return ns->find(name);
     return gm != nullptr ? gm->find(name, out_sh) : nullptr;
 }
 
-const uint8_t* GpuModel::Impl::read_tensor_host(const std::string& name, const strata::TensorInfo*& out_t,
+const uint8_t* GpuModel::Impl::read_tensor_host(const std::string& name, const slender::TensorInfo*& out_t,
                                                 bool& need_sync, std::string& err) {
     out_t = nullptr;
     need_sync = false;
@@ -1829,7 +1829,7 @@ const uint8_t* GpuModel::Impl::read_tensor_host(const std::string& name, const s
 }
 
 W GpuModel::Impl::upload(const std::string& name, std::string& err) {
-    const strata::TensorInfo* t = nullptr;
+    const slender::TensorInfo* t = nullptr;
     bool need_sync = false;
     const uint8_t* data = read_tensor_host(name, t, need_sync, err);
     if (!data || !t) return W{};
@@ -1857,7 +1857,7 @@ W GpuModel::Impl::upload(const std::string& name, std::string& err) {
 }
 
 W GpuModel::Impl::upload_bf16(const std::string& name, std::string& err) {
-    const strata::TensorInfo* t = find_tensor(name);
+    const slender::TensorInfo* t = find_tensor(name);
     if (!t) {
         err = "ink2gpu: missing tensor " + name;
         return W{};
@@ -1937,9 +1937,9 @@ bool GpuModel::Impl::load_dense(std::string& err) {
     open_trace("load_dense:blocks");
     blocks.resize((size_t) NPHYS);
     int n_fused_trunk = 0;
-    const bool allow_fuse = std::getenv("STRATA_INK2_NO_FUSED_TRUNK") == nullptr;
-    auto is_q8_ne = [&](const std::string& name, int want_out) -> const strata::TensorInfo* {
-        const strata::TensorInfo* t = find_tensor(name);
+    const bool allow_fuse = std::getenv("SLENDER_INK2_NO_FUSED_TRUNK") == nullptr;
+    auto is_q8_ne = [&](const std::string& name, int want_out) -> const slender::TensorInfo* {
+        const slender::TensorInfo* t = find_tensor(name);
         if (!t || t->type != 8 || t->shape.size() < 2) return nullptr;
         if ((int) t->shape[0] != NE || (int) t->shape[1] != want_out) return nullptr;
         return t;
@@ -1981,7 +1981,7 @@ bool GpuModel::Impl::load_dense(std::string& err) {
             b.proj_fused = true;
             ++n_fused_trunk;
             auto place = [&](W& dst, const std::string& name, int row0, int rows) -> bool {
-                const strata::TensorInfo* t = nullptr;
+                const slender::TensorInfo* t = nullptr;
                 bool need_sync = false;
                 const uint8_t* data = read_tensor_host(name, t, need_sync, err);
                 if (!data || !t) return false;
@@ -2077,16 +2077,16 @@ bool GpuModel::Impl::load_dense(std::string& err) {
         return false;
     }
     // P8 Step 1: keep token_embd.weight in page-locked host memory (0 MiB VRAM) via cudaHostGetDevicePointer.
-    // A decode step gathers only 1 row (4.6 KiB BF16) over PCIe; STRATA_INK2_EMBED_VRAM=1 forces VRAM.
+    // A decode step gathers only 1 row (4.6 KiB BF16) over PCIe; SLENDER_INK2_EMBED_VRAM=1 forces VRAM.
     open_trace("load_dense:emb");
     {
         size_t sh = 0;
-        const strata::TensorInfo* te = find_tensor("token_embd.weight", &sh);
+        const slender::TensorInfo* te = find_tensor("token_embd.weight", &sh);
         if (!te) {
             err = "ink2gpu: missing tensor token_embd.weight";
             return false;
         }
-        const bool force_vram = std::getenv("STRATA_INK2_EMBED_VRAM") != nullptr;
+        const bool force_vram = std::getenv("SLENDER_INK2_EMBED_VRAM") != nullptr;
         const size_t rb = row_bytes((int) te->type, (int) te->shape[0]);
         if (rb == 0) {
             err = "ink2gpu: token_embd.weight has unsupported type " + std::to_string(te->type);
@@ -2169,8 +2169,8 @@ bool GpuModel::Impl::place_experts(std::string& err) {
         const int64_t need_mib = (growth >> 20) + 112;
         if (need_mib > def_ctx) def_ctx = need_mib;
     }
-    const int64_t reserve = (int64_t) env_int("STRATA_INK2_VRAM_RESERVE_MIB", (int) def_res) << 20;
-    const int64_t ctx = (int64_t) env_int("STRATA_INK2_CONTEXT_MIB", (int) def_ctx) << 20;
+    const int64_t reserve = (int64_t) env_int("SLENDER_INK2_VRAM_RESERVE_MIB", (int) def_res) << 20;
+    const int64_t ctx = (int64_t) env_int("SLENDER_INK2_CONTEXT_MIB", (int) def_ctx) << 20;
     // The state and the workspace are allocated after this, so their size is worked out here and taken off the budget
     // first - the placement must not spend VRAM that a cache or a chunk will then need.
     int64_t state = 0;
@@ -2178,7 +2178,7 @@ bool GpuModel::Impl::place_experts(std::string& err) {
         const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
         const bool swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
         int cap = kSwaRing;
-        if (!swa) cap = (std::max)(kFullCapFloor, env_int("STRATA_INK2_FULL_CAP", kFullCapFloor));
+        if (!swa) cap = (std::max)(kFullCapFloor, env_int("SLENDER_INK2_FULL_CAP", kFullCapFloor));
         // MR-7c P5: under the paged store a full-attention slot allocates no cache (its KV lives in the pinned pool),
         // so the context reservation is the store's bounded tiers and not `--max-context` x the cache.
         if (!swa && sparse.sparse_kv) cap = 0;
@@ -2190,8 +2190,8 @@ bool GpuModel::Impl::place_experts(std::string& err) {
     // Inspect expert & dense quant types so workspace/tile compaction is exact before VRAM placement.
     all_exps_nvfp4 = true;
     for (int phys = 0; phys < NPHYS; ++phys) {
-        const strata::TensorInfo* tgu = find_tensor("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight");
-        const strata::TensorInfo* tdn = find_tensor("blk." + std::to_string(phys) + ".ffn_down_exps.weight");
+        const slender::TensorInfo* tgu = find_tensor("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight");
+        const slender::TensorInfo* tdn = find_tensor("blk." + std::to_string(phys) + ".ffn_down_exps.weight");
         if (tgu && tdn && (tgu->type != 40 || tdn->type != 40)) {
             all_exps_nvfp4 = false;
             break;
@@ -2204,8 +2204,8 @@ bool GpuModel::Impl::place_experts(std::string& err) {
             break;
         }
     }
-    const bool no_alias = std::getenv("STRATA_INK2_NO_WORK_ALIAS") != nullptr;
-    const bool pinned_direct = std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr;
+    const bool no_alias = std::getenv("SLENDER_INK2_NO_WORK_ALIAS") != nullptr;
+    const bool pinned_direct = std::getenv("SLENDER_INK2_PINNED_DIRECT") != nullptr;
     work_cfg.no_alias = no_alias;
     work_cfg.compact_ctrl = !no_alias && fused_decode && !ink2::dump_enabled();
     if (!no_alias && fp4_prefill_on && !gemv_prefill && all_exps_nvfp4 && moe_grouped_on && !pinned_direct) {
@@ -2347,8 +2347,8 @@ bool GpuModel::Impl::place_experts(std::string& err) {
             b.ex = res.layer(phys);
             if (b.ex.where == Residency::Missing) continue;
             size_t sh_gu = 0, sh_dn = 0;
-            const strata::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", &sh_gu);
-            const strata::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", &sh_dn);
+            const slender::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", &sh_gu);
+            const slender::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", &sh_dn);
             if (!tgu || !tdn) continue;
             const uint8_t* src_gu = gm->shard(sh_gu).tensor_data(*tgu);
             const uint8_t* src_dn = gm->shard(sh_dn).tensor_data(*tdn);
@@ -2504,7 +2504,7 @@ void GpuModel::Impl::init_slots() {
         s.swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
         s.cap = s.swa ? kSwaRing : kFullCapFloor;
         if (!s.swa) {
-            const int cap = env_int("STRATA_INK2_FULL_CAP", kFullCapFloor);
+            const int cap = env_int("SLENDER_INK2_FULL_CAP", kFullCapFloor);
             if (cap > s.cap) s.cap = cap;
         }
         // MR-7c P5: a full-attention slot whose KV lives in the paged store owns no VRAM cache of its own (the store
@@ -2597,7 +2597,7 @@ void GpuModel::Impl::ensure_bank(int ncols) {
 
 void GpuModel::Impl::ensure_cap(Slot& s, int need) {
     if (s.swa || s.cap <= 0 || need < s.cap) return;   // a store-backed full-attention slot owns no cache (cap 0)
-    const int want = strata::core::ctx_grow_cap(s.cap, kFullCapFloor, need, ctx);
+    const int want = slender::core::ctx_grow_cap(s.cap, kFullCapFloor, need, ctx);
     if (want <= s.cap) return;   // the cells this run serves are already allocated (or the slot is at the floor)
     // MR-7b.2 P3a: a reallocation moves `s.ck`/`s.cv`, which a cached graph recorded as an argument - so the graphs go
     // before the old buffers are freed.
@@ -2644,15 +2644,15 @@ void GpuModel::Impl::ensure_cap(Slot& s, int need) {
 // ---------------------------------------------------------------------------------------------------------------
 bool GpuModel::Impl::sparse_open() {
     if (!sparse.sparse_kv) return true;
-    strata::memory::PagedKvCfg c{};
+    slender::memory::PagedKvCfg c{};
     c.n_full_layers = 8;
     c.n_kv_heads = NKVH;
     c.n_q_heads = NHEADS;
     c.head_dim = HD;
     c.page_size = sparse.page_size > 0 ? sparse.page_size : 64;
     c.max_tokens = (int) (std::max)(ctx, (int64_t) NLOG * 1024);
-    c.kv_fmt_k = (strata::memory::KvFmt) sparse.kv_k;
-    c.kv_fmt_v = (strata::memory::KvFmt) sparse.kv_v;
+    c.kv_fmt_k = (slender::memory::KvFmt) sparse.kv_k;
+    c.kv_fmt_v = (slender::memory::KvFmt) sparse.kv_v;
     c.sink_tokens = sparse.sink_tokens;
     c.local_tail_tokens = sparse.local_tail_tokens;
     // `hot_cache_bytes` is PER LAYER in the store (its LRU is one a layer), so the flag's budget is divided across the
@@ -2664,7 +2664,7 @@ bool GpuModel::Impl::sparse_open() {
     // The union must hold the mandatory tiers AND the ranked pages.  It must ALSO hold every page a prefill below the
     // sparse threshold can see: the threshold is what bounds that list, so `prefill_threshold / page_size` pages is the
     // worst case (`--inkling-sparse-prefill-threshold` is the user's knob, and the store's VRAM price follows it).
-    const int tier_pages = strata::memory::paged_kv_sink_pages(c) + strata::memory::paged_kv_tail_pages(c);
+    const int tier_pages = slender::memory::paged_kv_sink_pages(c) + slender::memory::paged_kv_tail_pages(c);
     const int prefill_all_pages = (int) (std::max)((int64_t) 1, (sparse.prefill_threshold + c.page_size - 1) / c.page_size);
     // `--inkling-sparse-topk` names TOKENS (default 16,384 = 256 pages of P=64), so the page count is that over the page
     // size; 0 means "all pages" (the exact-parity gate's form).
@@ -2679,10 +2679,10 @@ bool GpuModel::Impl::sparse_open() {
     c.top_k_pages = (int) (std::max)((int64_t) 1, capped);
     c.union_rows = 1;   // a decode is one row; the union and its scratch slots are priced for one
     store_page_size = c.page_size;
-    store_channels = (int) strata::memory::paged_kv_channels(c);
-    store_page_k_bytes = strata::memory::paged_kv_page_k_bytes(c);
-    sparse_kv_host = (int64_t) strata::memory::paged_kv_host_pool_bytes(c);
-    sparse_kv_vram = (int64_t) strata::memory::paged_kv_vram_bytes(c);
+    store_channels = (int) slender::memory::paged_kv_channels(c);
+    store_page_k_bytes = slender::memory::paged_kv_page_k_bytes(c);
+    sparse_kv_host = (int64_t) slender::memory::paged_kv_host_pool_bytes(c);
+    sparse_kv_vram = (int64_t) slender::memory::paged_kv_vram_bytes(c);
     const int64_t vram_free = [&] {
         size_t f = 0, t = 0;
         CK(cudaMemGetInfo(&f, &t));
@@ -2692,8 +2692,8 @@ bool GpuModel::Impl::sparse_open() {
                  "ink2gpu: paged-sparse KV on: %d full-attention layers, %dx%d heads x %d, page %d, %d pages a layer "
                  "(%lld tokens); K %s / V %s; sink %d + tail %d tokens, hot %zu MiB total, top-K %d pages\n",
                  c.n_full_layers, c.n_kv_heads, c.n_q_heads, c.head_dim, c.page_size,
-                 strata::memory::paged_kv_pages(c), (long long) c.max_tokens,
-                 strata::memory::kv_fmt_name(c.kv_fmt_k), strata::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens,
+                 slender::memory::paged_kv_pages(c), (long long) c.max_tokens,
+                 slender::memory::kv_fmt_name(c.kv_fmt_k), slender::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens,
                  c.local_tail_tokens, (size_t) sparse.hot_mib, c.top_k_pages);
     std::fprintf(stderr,
                  "ink2gpu: paged-sparse KV price: pinned host RAM %.2f GiB, store VRAM %.1f MiB (of %lld MiB free)\n",
@@ -2705,20 +2705,20 @@ bool GpuModel::Impl::sparse_open() {
         return false;
     }
     try {
-        store = std::make_unique<strata::memory::PagedSparseKv>(c, stream);
+        store = std::make_unique<slender::memory::PagedSparseKv>(c, stream);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ink2gpu: the paged-sparse store could not be opened: %s\n", e.what());
         store.reset();
         return false;
     }
-    strata::memory::paged_select_init(sel, c, 1, stream);
+    slender::memory::paged_select_init(sel, c, 1, stream);
     if (sel.max_selected <= 0) {
         std::fprintf(stderr, "ink2gpu: the paged-sparse store selected no union capacity\n");
         store.reset();
         return false;
     }
-    CK(cudaMalloc((void**) &d_sel_args, sizeof(strata::memory::PagedSelectArgs)));
-    CK(cudaMemsetAsync(d_sel_args, 0, sizeof(strata::memory::PagedSelectArgs), stream));
+    CK(cudaMalloc((void**) &d_sel_args, sizeof(slender::memory::PagedSelectArgs)));
+    CK(cudaMemsetAsync(d_sel_args, 0, sizeof(slender::memory::PagedSelectArgs), stream));
     CK(cudaMalloc((void**) &d_sel_q, (size_t) NHEADS * HD * sizeof(float)));
     CK(cudaMalloc((void**) &d_sparse_k, (size_t) store_page_size * store_channels * sizeof(float)));
     CK(cudaMalloc((void**) &d_sparse_v, (size_t) store_page_size * store_channels * sizeof(float)));
@@ -2749,14 +2749,14 @@ void GpuModel::Impl::sparse_attention(int il, int ncols, int base, bool captured
                                       const float* sink, float* attn) {
     if (!sparse_full_slot(il)) return;
     const int layer = full_layer_of[il];
-    const strata::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
-    const int mk = fk == strata::memory::KvFmt::Q8_0  ? KV_MODE_Q8
-                 : fk == strata::memory::KvFmt::Q4_0  ? KV_MODE_Q4
-                 : fk == strata::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
+    const slender::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
+    const int mk = fk == slender::memory::KvFmt::Q8_0  ? KV_MODE_Q8
+                 : fk == slender::memory::KvFmt::Q4_0  ? KV_MODE_Q4
+                 : fk == slender::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
                                                       : KV_MODE_F32;
-    const int mv = fv == strata::memory::KvFmt::Q8_0  ? KV_MODE_Q8
-                 : fv == strata::memory::KvFmt::Q4_0  ? KV_MODE_Q4
-                 : fv == strata::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
+    const int mv = fv == slender::memory::KvFmt::Q8_0  ? KV_MODE_Q8
+                 : fv == slender::memory::KvFmt::Q4_0  ? KV_MODE_Q4
+                 : fv == slender::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
                                                       : KV_MODE_F32;
     // the step's own K/V row (column-0 of this call) is the live key: it is not in the store until `flush_sparse` runs
     const float* live_k = d_kvscratch + (size_t) il * 2 * KVROW;
@@ -2765,8 +2765,8 @@ void GpuModel::Impl::sparse_attention(int il, int ncols, int base, bool captured
         // the selector reads [M][n_q_heads][head_dim] f32; this one column's q is exactly one row of that layout
         CK(cudaMemcpyAsync(d_sel_q, q + (size_t) c * (size_t) (NHEADS * HD), (size_t) NHEADS * HD * sizeof(float),
                            cudaMemcpyDeviceToDevice, stream));
-        strata::memory::PagedSelectArgs& a = h_sel_args;   // the member: a capture bakes this host address
-        a = strata::memory::PagedSelectArgs{};
+        slender::memory::PagedSelectArgs& a = h_sel_args;   // the member: a capture bakes this host address
+        a = slender::memory::PagedSelectArgs{};
         a.q = d_sel_q;
         a.seq_len = base + c;   // the positions the store holds (a captured replay ignores it: `args->pos` wins)
         a.m = 1;
@@ -2811,14 +2811,14 @@ void GpuModel::Impl::sparse_prefill_attention(int il, int ncols, int base, float
     const int used_pages = (int) (std::min)((seq + store_page_size - 1) / store_page_size,
                                             (int64_t) store->pages_per_layer());
     const bool block_sparse = sparse.sparse_topk > 0 && seq > sparse.prefill_threshold;
-    const strata::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
-    const int mk = fk == strata::memory::KvFmt::Q8_0  ? KV_MODE_Q8
-                 : fk == strata::memory::KvFmt::Q4_0  ? KV_MODE_Q4
-                 : fk == strata::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
+    const slender::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
+    const int mk = fk == slender::memory::KvFmt::Q8_0  ? KV_MODE_Q8
+                 : fk == slender::memory::KvFmt::Q4_0  ? KV_MODE_Q4
+                 : fk == slender::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
                                                       : KV_MODE_F32;
-    const int mv = fv == strata::memory::KvFmt::Q8_0  ? KV_MODE_Q8
-                 : fv == strata::memory::KvFmt::Q4_0  ? KV_MODE_Q4
-                 : fv == strata::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
+    const int mv = fv == slender::memory::KvFmt::Q8_0  ? KV_MODE_Q8
+                 : fv == slender::memory::KvFmt::Q4_0  ? KV_MODE_Q4
+                 : fv == slender::memory::KvFmt::NVFP4 ? KV_MODE_NVFP4
                                                       : KV_MODE_F32;
     std::vector<int32_t> pages;
     if (block_sparse) {
@@ -2833,7 +2833,7 @@ void GpuModel::Impl::sparse_prefill_attention(int il, int ncols, int base, float
         CK(cudaMemcpyAsync(d_prefill_q, q, need * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         const int topk = sparse.sparse_topk > 0 ? std::max(1, sparse.sparse_topk / store_page_size) : 1;
         const int got = store->select_pages_for_block(layer, d_prefill_q,
-                                                      std::min(ncols, strata::memory::PAGED_KV_MAX_BLOCK), (int) seq,
+                                                      std::min(ncols, slender::memory::PAGED_KV_MAX_BLOCK), (int) seq,
                                                       topk, d_store_pages, stream);
         pages.resize((size_t) std::max(0, got));
         if (!pages.empty())
@@ -3023,10 +3023,10 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
     const LayerExperts& L = b.ex;
     if (L.where == Residency::Missing) return false;
     // Both products must be types this build's MMQ has an instance for (L20..23 carry Q5_0 / IQ4_NL / IQ4_XS / Q5_K /
-    // Q4_K, and Q5_0 is only built under STRATA_ORCA_Q4KS_MMQ): the check is asked here, once a layer, and costs no CUDA
+    // Q4_K, and Q5_0 is only built under SLENDER_ORCA_Q4KS_MMQ): the check is asked here, once a layer, and costs no CUDA
     // call - it is the same probe the tile choice makes, so a gate cannot see a tile-less product abort the process
     // (#420).
-    if (!strata::prefill::mmq::fits(L.gu_type, 2 * NFF) || !strata::prefill::mmq::fits(L.dn_type, NE)) return false;
+    if (!slender::prefill::mmq::fits(L.gu_type, 2 * NFF) || !slender::prefill::mmq::fits(L.dn_type, NE)) return false;
     // MMQ reads an expert where it lies, at `expert_bytes` a slice, so the pair has to be ONE contiguous region: a
     // resident layer's buffer.  The pinned arena's UVA alias is NOT taken: `L.devmap` is the mapping of that layer's own
     // pair, and on this model a pinned layer's bytes live in a host arena the product would read at PCIe speed anyway -
@@ -3095,7 +3095,7 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
     // the activation image: row i is token pf_tok[i]'s column of `work.cur2`, packed into MMQ's row-major form
     gather_cols_kernel<<<dim3(gs_blocks(NE), (unsigned) n_jobs), 256, 0, stream>>>(work.cur2, pf_tok, mmq_src, NE,
                                                                                    ncols);
-    strata::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, L.gu_type, NE, NE, n_jobs, stream);
+    slender::prefill::mmq::quantize(mmq_src, nullptr, mmq_xq, L.gu_type, NE, NE, n_jobs, stream);
     CK(cudaMemsetAsync(work.moe, 0, sizeof(float) * (size_t) NE * (size_t) ncols, stream));
     const int max_rows = *std::max_element(pf_counts.begin(), pf_counts.end());   // the most tokens ONE expert has
     if (max_rows <= 0) return true;
@@ -3105,7 +3105,7 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
     if (scaled) tails_gather_kernel<<<(NEXP + 255) / 256, 256, 0, stream>>>(
         mmq_tails, b.gu_scale.present() ? b.gu_scale.f() : nullptr, b.dn_scale.present() ? b.dn_scale.f() : nullptr);
     // ---- gate/up ----
-    strata::prefill::mmq::Product gu;
+    slender::prefill::mmq::Product gu;
     gu.w = base;
     gu.type = L.gu_type;
     gu.w_rows = 2 * NFF;
@@ -3121,14 +3121,14 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
     gu.ld_dst = 2 * NFF;
     mmq_ctx->run(gu, stream);
     if (scaled)
-        strata::prefill::mmq::scale_gu_rows(mmq_gu, 2 * NFF, NFF, mmq_bounds, NEXP, mmq_tails, 0, n_jobs, stream);
+        slender::prefill::mmq::scale_gu_rows(mmq_gu, 2 * NFF, NFF, mmq_bounds, NEXP, mmq_tails, 0, n_jobs, stream);
     // the exact Situ (beta 4, lb 25), FP32 in and out, over every job's gate/up row pair
     situ_f32_kernel<<<dim3((NFF + 255) / 256, (unsigned) n_jobs), 256, 0, stream>>>(mmq_gu, mmq_h, n_jobs, NFF);
     CK(cudaGetLastError());
     // and its q8_1 image for the down product: the down weight's activation contract
-    strata::prefill::mmq::quantize(mmq_h, nullptr, mmq_hq, L.dn_type, NFF, NFF, n_jobs, stream);
+    slender::prefill::mmq::quantize(mmq_h, nullptr, mmq_hq, L.dn_type, NFF, NFF, n_jobs, stream);
     // ---- down ----
-    strata::prefill::mmq::Product dn;
+    slender::prefill::mmq::Product dn;
     dn.w = base + L.gu_bytes;
     dn.type = L.dn_type;
     dn.w_rows = NE;
@@ -3144,7 +3144,7 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
     dn.ld_dst = NE;
     mmq_ctx->run(dn, stream);
     if (b.dn_scale.present())
-        strata::prefill::mmq::scale_down_rows(mmq_dn, NE, mmq_bounds, NEXP, mmq_tails, n_jobs, stream);
+        slender::prefill::mmq::scale_down_rows(mmq_dn, NE, mmq_bounds, NEXP, mmq_tails, n_jobs, stream);
     // ---- the weighted scatter: dst[tok[row]] += y[row] * w[row] (the router's weight; s_down is already in `y`) ----
     scatter_add_rows_kernel<<<dim3(gs_blocks(NE), (unsigned) ncols), 256, 0, stream>>>(mmq_dn, pf_tokw, pf_by_tok,
                                                                                         work.moe, ncols, NE);
@@ -3153,7 +3153,7 @@ bool GpuModel::Impl::moe_mmq_group(const Block& b, int ncols) {
 
 bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
     if (!grouped_ok || !moe_grouped_on || gemv_prefill || ncols < kPfMoeCols || !prefill_moe_tiles_ok()) return false;
-    if (std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr) return false;   // the MR-7b UVA opt-in keeps its path
+    if (std::getenv("SLENDER_INK2_PINNED_DIRECT") != nullptr) return false;   // the MR-7b UVA opt-in keeps its path
     const LayerExperts& L = b.ex;
     if (L.where == Residency::Missing) return false;
     const int n_jobs = ncols * TOPK;
@@ -3205,16 +3205,16 @@ bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
     // the combine is an accumulation, so the layer's output starts at zero
     CK(cudaMemsetAsync(work.moe, 0, sizeof(float) * (size_t) NE * (size_t) ncols, stream));
 
-#if defined(STRATA_USE_HIP)
-    // gfx11: one matrix-core product over every routed expert, NVFP4 decoded inside it (STRATA_INK2_NO_WMMA=1 off)
+#if defined(SLENDER_USE_HIP)
+    // gfx11: one matrix-core product over every routed expert, NVFP4 decoded inside it (SLENDER_INK2_NO_WMMA=1 off)
     if (resident && L.gu_type == 40 && L.dn_type == 40 && gu_e == (size_t) (2 * NFF) * (NE / 64 * 36) &&
         dn_e == (size_t) NE * (NFF / 64 * 36)) {
         ProfZone zr(PC_MOE_RES);
         const unsigned char* gu0 = (const unsigned char*) L.dev;
-        const strata::ink2wmma::MoeLayer ml{gu0, gu0 + L.gu_bytes, gu_e, dn_e, s_gu_d, s_dn_d, work.cur2, work.moe,
+        const slender::ink2wmma::MoeLayer ml{gu0, gu0 + L.gu_bytes, gu_e, dn_e, s_gu_d, s_dn_d, work.cur2, work.moe,
                                             pf_counts.data(), pf_off.data(), pf_tok_h.data(), pf_wts_h.data(),
                                             pf_ids_h.data(), ncols, TOPK, NEXP, NE, NFF};
-        if (strata::ink2wmma::moe(ml, stream)) return true;
+        if (slender::ink2wmma::moe(ml, stream)) return true;
     }
 #endif
 
@@ -3328,8 +3328,8 @@ bool GpuModel::Impl::moe_grouped_alloc() {
 // ---------------------------------------------------------------------------------------------------------------
 bool GpuModel::Impl::cpu_moe_open() {
     if (res.pinned_layers().empty()) return false;
-    const char* en = std::getenv("STRATA_INK2_CPU_MOE");
-    const char* no = std::getenv("STRATA_INK2_NO_CPU_MOE");
+    const char* en = std::getenv("SLENDER_INK2_CPU_MOE");
+    const char* no = std::getenv("SLENDER_INK2_NO_CPU_MOE");
     const bool explicit_off = (en != nullptr && en[0] == '0') || (no != nullptr && no[0] == '1');
     const bool explicit_on = (en != nullptr && en[0] == '1');
     if (explicit_off) return false;
@@ -3337,7 +3337,7 @@ bool GpuModel::Impl::cpu_moe_open() {
         // When fused NVFP4 ExpertCache covers all pinned layers (including 12 GB with 548 MiB staging + multi-region
         // arena lending -> >99% outer hit rate in VRAM at GPU bandwidth), stay on GPU ExpertCache by default;
         // auto-enable CpuMoe only when ExpertCache cannot cover the pinned layers (e.g. mixed-quant GGUFs) or when
-        // explicitly requested via STRATA_INK2_CPU_MOE=1.
+        // explicitly requested via SLENDER_INK2_CPU_MOE=1.
         if (fused_decode && expert_cache.covers_all_pinned(res)) {
             return false;
         }
@@ -3423,7 +3423,7 @@ bool GpuModel::Impl::cpu_moe_open() {
     }
     CK(cudaStreamSynchronize(stream));   // the two scale copies above
 
-    const char* thr_env = std::getenv("STRATA_INK2_CPU_THREADS");
+    const char* thr_env = std::getenv("SLENDER_INK2_CPU_THREADS");
     cpu_threads = (thr_env != nullptr && thr_env[0] != '\0') ? std::atoi(thr_env) : 0;   // 0 = auto P-core topology
     cpu_pool = std::make_unique<CpuMoe>();
     std::string err;
@@ -3438,7 +3438,7 @@ bool GpuModel::Impl::cpu_moe_open() {
     }
     cpu_on = true;
     std::fprintf(stderr, "ink2gpu: pinned-layer CPU AVX2/FMA MoE on: %d of %d pinned layer(s), %d thread(s) [%s] "
-                         "(STRATA_INK2_CPU_MOE=0 disables)\n",
+                         "(SLENDER_INK2_CPU_MOE=0 disables)\n",
                  supported, (int) res.pinned_layers().size(), cpu_pool->threads(),
                  cpu_pool->affinity_note().c_str());
     return true;
@@ -3568,7 +3568,7 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
     if (moe_mmq_group(b, ncols)) return;
 
     // MR-7b.2 P1b: a wide chunk takes the grouped bucket path (it does its own router read-back and combine); every
-    // narrower chunk, and the STRATA_INK2_GEMV_PREFILL=1 oracle, keeps the per-job path below bit for bit.
+    // narrower chunk, and the SLENDER_INK2_GEMV_PREFILL=1 oracle, keeps the per-job path below bit for bit.
     if (moe_grouped(b, ncols)) return;
 
     moe_build_jobs(work.ids, work.weights, ncols, TOPK, d_jobs, stream);
@@ -3593,7 +3593,7 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
             moe_combine_at(work.parts, work.weights + (size_t) t, work.moe + (size_t) t * NE, NE, t * TOPK, TOPK, ncols,
                            stream);
         return;
-    } else if (L.devmap != nullptr && (st_gu == nullptr || std::getenv("STRATA_INK2_PINNED_DIRECT") != nullptr)) {
+    } else if (L.devmap != nullptr && (st_gu == nullptr || std::getenv("SLENDER_INK2_PINNED_DIRECT") != nullptr)) {
         ProfZone zr(PC_MOE_RES);   // read in place through the UVA alias: GPU work only, no host round trip
         // MR-7b: the pinned pair, read in place through the UVA alias.  The kernels already take the bytes between two
         // experts and a device pointer, so an arena the device can address needs no gather at all: the same three
@@ -3704,7 +3704,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     const StepArgs* pa = graph_pos_top >= 0 ? d_step_args : nullptr;
 
     // MR-7c P8 Step 2 + P7b: fused decode/verify glue + fast NVFP4 MoE fast path (row-invariant for c=1..8).
-    // Disabled under STRATA_INK2_NVFP4_REF=1, STRATA_INK2_NO_FUSED_DECODE=1, STRATA_INK2_NO_MMVQ=1, or tensor dump.
+    // Disabled under SLENDER_INK2_NVFP4_REF=1, SLENDER_INK2_NO_FUSED_DECODE=1, SLENDER_INK2_NO_MMVQ=1, or tensor dump.
     const bool use_fused_step = (fused_decode && (c == 1 || (verify_mode && c <= kVerifyMax)) && mmvq_on &&
                                  b.proj_fused && d_trunk_out != nullptr && d_dec_q8 != nullptr &&
                                  !ink2::dump_enabled());
@@ -4271,15 +4271,15 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         }
     } else if (pa == nullptr) {
         bool matrix_attn = false;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
         // gfx11: the matrix-core prompt kernel (ink2_wmma_hip.cu), with the same chunk staging as the sm_80 one
         // Every width: the plain path overwrites the sliding-window ring (1,032 rows) once a chunk passes 9 tokens.
-        matrix_attn = strata::ink2wmma::available();
+        matrix_attn = slender::ink2wmma::available();
 #endif
         const auto prompt_attn = [&](const void* k_chunk, const void* v_chunk, int window) {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
             if (matrix_attn) {
-                strata::ink2wmma::attention(q_ptr, r_ptr, sink_ptr, b.relbias.f(), slot.ck, slot.cv, slot.cap, k_chunk,
+                slender::ink2wmma::attention(q_ptr, r_ptr, sink_ptr, b.relbias.f(), slot.ck, slot.cv, slot.cap, k_chunk,
                                             v_chunk, base, c, window, w.attn, stream);
                 return;
             }
@@ -4793,7 +4793,7 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     // `max_cols` columns, and a chunk is not a step (a 32K prompt is 64 of them, which would both swamp the mean and
     // overrun the zone pool).  Prefill chunks are counted separately and reported as such.
     static const bool prof_prefill = []() {
-        const char* e = std::getenv("STRATA_INK2_PROFILE");
+        const char* e = std::getenv("SLENDER_INK2_PROFILE");
         return e != nullptr && e[0] == '2';
     }();
     const bool prof_step = g_prof.on && (prof_prefill ? (n > 1) : (n == 1));
@@ -5237,13 +5237,13 @@ GpuModel::GpuModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 GpuModel::~GpuModel() = default;
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+std::unique_ptr<GpuModel> GpuModel::open(const slender::GgufModel& gm, int64_t context, const TauParams& tau,
                                          std::string& err) {
     return open(gm, context, tau, SparseCfg{}, err);
 }
 
-std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
-                                              const strata::inkling2native::NativeSource* ns,
+std::unique_ptr<GpuModel> GpuModel::open_impl(const slender::GgufModel* gm,
+                                              const slender::inkling2native::NativeSource* ns,
                                               int64_t context, const TauParams& tau,
                                               const SparseCfg& sparse_cfg, std::string& err) {
 #if defined(_WIN32)
@@ -5257,14 +5257,14 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     impl->tau_floor = tau.floor >= 1 ? tau.floor : 8192;
     impl->tau_alpha = tau.alpha >= 0.0f ? tau.alpha : 0.1f;
     impl->sparse = sparse_cfg;
-    // MR-7c P5: STRATA_INK2_NO_FLASH_ATTN=1 keeps the legacy full-attention kernel on the same binary as the oracle a
+    // MR-7c P5: SLENDER_INK2_NO_FLASH_ATTN=1 keeps the legacy full-attention kernel on the same binary as the oracle a
     // parity gate compares the Split-K one against (`--inkling-sparse-kv` decides the store, separately).
     impl->flash_attn = [] {
-        const char* e = std::getenv("STRATA_INK2_NO_FLASH_ATTN");
+        const char* e = std::getenv("SLENDER_INK2_NO_FLASH_ATTN");
         return !(e != nullptr && e[0] == '1');
     }();
     if (!impl->flash_attn)
-        std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_FLASH_ATTN=1: the legacy full-attention kernel (the Split-K "
+        std::fprintf(stderr, "ink2gpu: SLENDER_INK2_NO_FLASH_ATTN=1: the legacy full-attention kernel (the Split-K "
                              "oracle)\n");
     // Initialize device and enable cudaDeviceMapHost BEFORE the CUDA primary context is created by
     // cudaStreamCreateWithFlags so mapped host allocations (token_embd, ResidencyMap, DSpark) never fail or leave a
@@ -5293,47 +5293,47 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     impl->d_work.stream = impl->stream;
     impl->d_bank.stream = impl->stream;
     impl->d_keep.stream = impl->stream;
-    impl->kv_mode = kv_mode_from_name(std::getenv("STRATA_INK2_KV"));
+    impl->kv_mode = kv_mode_from_name(std::getenv("SLENDER_INK2_KV"));
     if (impl->kv_mode < 0) impl->kv_mode = KV_MODE_Q8;
-    set_acc_double(env_int("STRATA_INK2_ACC_DOUBLE", 0) != 0);
-    impl->swa_gqa3_on = (std::getenv("STRATA_INK2_NO_SWA_GQA3") == nullptr) && !acc_double();
-    // MR-7c P8: STRATA_INK2_NVFP4_REF=1 is the unfused FP32 reference oracle (exact parity gate).
-    set_nvfp4_ref(env_int("STRATA_INK2_NVFP4_REF", 0) != 0);
-    // MR-7c P7a: the dp4a decode is the default; STRATA_INK2_NO_MMVQ=1 is the Q-STD oracle (every decode projection and
+    set_acc_double(env_int("SLENDER_INK2_ACC_DOUBLE", 0) != 0);
+    impl->swa_gqa3_on = (std::getenv("SLENDER_INK2_NO_SWA_GQA3") == nullptr) && !acc_double();
+    // MR-7c P8: SLENDER_INK2_NVFP4_REF=1 is the unfused FP32 reference oracle (exact parity gate).
+    set_nvfp4_ref(env_int("SLENDER_INK2_NVFP4_REF", 0) != 0);
+    // MR-7c P7a: the dp4a decode is the default; SLENDER_INK2_NO_MMVQ=1 is the Q-STD oracle (every decode projection and
     // every routed expert back on the exact FP32 unpack on the same binary), and a double accumulator cannot be a dp4a
-    // chain, so STRATA_INK2_ACC_DOUBLE=1 turns it off too.
+    // chain, so SLENDER_INK2_ACC_DOUBLE=1 turns it off too.
     impl->mmvq_on = [] {
-        const char* e = std::getenv("STRATA_INK2_NO_MMVQ");
+        const char* e = std::getenv("SLENDER_INK2_NO_MMVQ");
         return !(e != nullptr && e[0] == '1');
     }() && !acc_double() && !nvfp4_ref();
-    impl->fused_decode = impl->mmvq_on && (env_int("STRATA_INK2_NO_FUSED_DECODE", 0) == 0);
+    impl->fused_decode = impl->mmvq_on && (env_int("SLENDER_INK2_NO_FUSED_DECODE", 0) == 0);
     if (nvfp4_ref())
-        std::fprintf(stderr, "ink2gpu: STRATA_INK2_NVFP4_REF=1: unfused FP32 reference decode oracle active\n");
+        std::fprintf(stderr, "ink2gpu: SLENDER_INK2_NVFP4_REF=1: unfused FP32 reference decode oracle active\n");
     else if (!impl->mmvq_on)
         std::fprintf(stderr, "ink2gpu: %s=1: the exact FP32 unpack for every decode product (the P7a MMVQ oracle)\n",
-                     acc_double() ? "STRATA_INK2_ACC_DOUBLE" : "STRATA_INK2_NO_MMVQ");
+                     acc_double() ? "SLENDER_INK2_ACC_DOUBLE" : "SLENDER_INK2_NO_MMVQ");
     else
         std::fprintf(stderr, "ink2gpu: dp4a decode on (%s): q8_1 activations, fused NVFP4 MoE + glue chain "
-                             "(STRATA_INK2_NVFP4_REF=1 is the oracle)\n",
+                             "(SLENDER_INK2_NVFP4_REF=1 is the oracle)\n",
                      impl->fused_decode ? "P8 fused glue+MoE" : "unfused");
     std::fflush(stderr);
     // MR-7b.2 P2: the vectorized per-type decode is the default; this keeps the exact scalar `row_at` loop in the
     // single-token GEMV and the routed-expert kernels as an oracle on the same binary.
-    set_scalar_gemv(env_int("STRATA_INK2_SCALAR_GEMV", 0) != 0);
+    set_scalar_gemv(env_int("SLENDER_INK2_SCALAR_GEMV", 0) != 0);
     if (scalar_gemv())
-        std::fprintf(stderr, "ink2gpu: STRATA_INK2_SCALAR_GEMV=1: the exact scalar row_at GEMV path (the P2 oracle)\n");
+        std::fprintf(stderr, "ink2gpu: SLENDER_INK2_SCALAR_GEMV=1: the exact scalar row_at GEMV path (the P2 oracle)\n");
     // M2: the decode step ledger, default off.  Both halves read the same switch: the kernel launch counter in
     // ink2_kernels.cu and the event zones here.
     {
-        const bool on = env_int("STRATA_INK2_PROFILE", 0) != 0;
+        const bool on = env_int("SLENDER_INK2_PROFILE", 0) != 0;
         set_ink2_profile(on);
         g_prof.on = on;
         if (on) {
             if (!g_prof.ensure())
-                std::fprintf(stderr, "ink2gpu: STRATA_INK2_PROFILE=1 but the CUDA events could not be created; the "
+                std::fprintf(stderr, "ink2gpu: SLENDER_INK2_PROFILE=1 but the CUDA events could not be created; the "
                                      "ledger is off\n");
             else
-                std::fprintf(stderr, "ink2gpu: STRATA_INK2_PROFILE=1: the step ledger is on (CUDA events, %d zones, "
+                std::fprintf(stderr, "ink2gpu: SLENDER_INK2_PROFILE=1: the step ledger is on (CUDA events, %d zones, "
                                      "counted launches and drains)\n", Prof::kMaxZones);
         }
     }
@@ -5351,9 +5351,9 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                 def_cols = 2048;
             } else if (total_b > (10ULL << 30)) {
 #if defined(_WIN32)
-                const int64_t res_mib = env_int("STRATA_INK2_VRAM_RESERVE_MIB", 256);
+                const int64_t res_mib = env_int("SLENDER_INK2_VRAM_RESERVE_MIB", 256);
 #else
-                const int64_t res_mib = env_int("STRATA_INK2_VRAM_RESERVE_MIB", 128);
+                const int64_t res_mib = env_int("SLENDER_INK2_VRAM_RESERVE_MIB", 128);
 #endif
                 int64_t ctx_mib = 64;
                 if (!impl->sparse.sparse_kv && impl->ctx > kFullCapFloor) {
@@ -5362,7 +5362,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                     const int64_t need_mib = (growth >> 20) + 112;
                     if (need_mib > ctx_mib) ctx_mib = need_mib;
                 }
-                ctx_mib = env_int("STRATA_INK2_CONTEXT_MIB", (int) ctx_mib);
+                ctx_mib = env_int("SLENDER_INK2_CONTEXT_MIB", (int) ctx_mib);
                 const int64_t dspark_mib = (impl->sparse.spec_max >= 2 && !impl->sparse.sparse_kv) ? 420 : 0;
                 const uint64_t need_2048_bytes =
                     (uint64_t) (2050 + 160 + 370 + dspark_mib + res_mib + ctx_mib + 8000) << 20;
@@ -5371,7 +5371,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                 def_cols = 256;
             }
         }
-        if (const char* cap_gib = std::getenv("STRATA_INK2_EXPERT_VRAM_GIB")) {
+        if (const char* cap_gib = std::getenv("SLENDER_INK2_EXPERT_VRAM_GIB")) {
             const double gib = std::atof(cap_gib);
             if (gib > 0.0) {
                 int sim_cols = 256;
@@ -5380,23 +5380,23 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                 if (sim_cols < def_cols) def_cols = sim_cols;
             }
         }
-        impl->max_cols = (std::max)(1, (std::min)(kMaxColsCeiling, env_int("STRATA_INK2_COLS", def_cols)));
+        impl->max_cols = (std::max)(1, (std::min)(kMaxColsCeiling, env_int("SLENDER_INK2_COLS", def_cols)));
     }
-    // MR-7b.2 P1a: STRATA_INK2_GEMV_PREFILL=1 keeps today's exact gemv_f32 prefill for every width - the parity oracle
+    // MR-7b.2 P1a: SLENDER_INK2_GEMV_PREFILL=1 keeps today's exact gemv_f32 prefill for every width - the parity oracle
     // the batched BF16 GEMM path is gated against.  Read once, here, so a chunk's choice cannot change inside a run.
     impl->gemv_prefill = [] {
-        const char* e = std::getenv("STRATA_INK2_GEMV_PREFILL");
+        const char* e = std::getenv("SLENDER_INK2_GEMV_PREFILL");
         return e != nullptr && e[0] == '1';
     }();
     // MR-7b.2 P1b: an A/B oracle for the grouped MoE ALONE - the dense GEMM path stays on, only the routed experts go
     // back to the per-job kernels, so a difference between the two runs is the grouped arithmetic and nothing else.
     impl->moe_grouped_on = [] {
-        const char* e = std::getenv("STRATA_INK2_MOE_NOGROUP");
+        const char* e = std::getenv("SLENDER_INK2_MOE_NOGROUP");
         return !(e != nullptr && e[0] == '1');
     }();
     // Read Stage 2 Prefill switches BEFORE `place_experts()` so workspace & tile compaction match exact runtime usage!
     const bool dev_sm80_plus = [] {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
         return false;   // HIP reports the gfx major as the compute capability; the sm_80+ kernels are NVIDIA assembly
 #endif
         int dev = 0, major = 0;
@@ -5405,33 +5405,33 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
             (void) cudaGetLastError();
             return false;
         }
-        return strata::cc_major_of(major) >= 8;
+        return slender::cc_major_of(major) >= 8;
     }();
     impl->fp4_prefill_on = dev_sm80_plus && [] {
-        const char* e = std::getenv("STRATA_INK2_NO_FP4_PREFILL");
+        const char* e = std::getenv("SLENDER_INK2_NO_FP4_PREFILL");
         return !(e != nullptr && e[0] == '1');
     }();
     impl->fp4_prefill_f16 = [] {
-        const char* e = std::getenv("STRATA_INK2_FP4_PREFILL_F16");
+        const char* e = std::getenv("SLENDER_INK2_FP4_PREFILL_F16");
         return e != nullptr && e[0] == '1';
     }();
-    impl->q8_gemm_on = dev_sm80_plus && (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr) && !acc_double() && !ink2::dump_enabled();
+    impl->q8_gemm_on = dev_sm80_plus && (std::getenv("SLENDER_INK2_NO_Q8_GEMM") == nullptr) && !acc_double() && !ink2::dump_enabled();
     // MR-7c P7a Part 2b: the fused MMQ prefill.  **OPT-IN AND EXPERIMENTAL, and NOT for quality work.**
     //
     // Measured on 5060Ti-Linux-sm120 at a 2,048-column chunk on a 1K prompt: 1.15x the BF16 path's tok/s, and the
     // routed-expert product on its own reproduces the BF16 path (KL 5.8e-6 with the dense products on the exact GEMV).
     // But with the BF16 DENSE products in the same chunk the first token lands at KL 0.26 with argmax still exact - a
     // defect this step did not isolate (the routed product and the aliasing were each cleared byte for byte on their
-    // own).  Q-STD therefore HOLDs the path: it is off by default, `STRATA_INK2_NO_MMQ_PREFILL=1` states that
-    // explicitly, and `STRATA_INK2_MMQ_PREFILL=1` is what turns it on for the benchmark it was measured for.
+    // own).  Q-STD therefore HOLDs the path: it is off by default, `SLENDER_INK2_NO_MMQ_PREFILL=1` states that
+    // explicitly, and `SLENDER_INK2_MMQ_PREFILL=1` is what turns it on for the benchmark it was measured for.
     impl->mmq_prefill = [] {
-        const char* e = std::getenv("STRATA_INK2_NO_MMQ_PREFILL");
+        const char* e = std::getenv("SLENDER_INK2_NO_MMQ_PREFILL");
         if (e != nullptr && e[0] == '1') return false;
-        const char* on = std::getenv("STRATA_INK2_MMQ_PREFILL");
+        const char* on = std::getenv("SLENDER_INK2_MMQ_PREFILL");
         return on != nullptr && on[0] == '1';
     }();
     impl->mmq_dense_on = [] {
-        const char* e = std::getenv("STRATA_INK2_MMQ_DENSE");
+        const char* e = std::getenv("SLENDER_INK2_MMQ_DENSE");
         return e != nullptr && e[0] == '1';
     }();
     if (!impl->load_dense(err)) return nullptr;
@@ -5467,7 +5467,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     open_trace("open_impl:prefill_tiles");
     const bool tiles = !impl->gemv_prefill && impl->prefill_tiles_alloc();
     if (impl->gemv_prefill)
-        std::fprintf(stderr, "ink2gpu: STRATA_INK2_GEMV_PREFILL=1: the exact GEMV path for every width (the parity "
+        std::fprintf(stderr, "ink2gpu: SLENDER_INK2_GEMV_PREFILL=1: the exact GEMV path for every width (the parity "
                              "oracle; no prompt tiles allocated)\n");
     else if (!tiles)
         std::fprintf(stderr, "ink2gpu: the prompt GEMM path is off; every chunk takes the exact GEMV path\n");
@@ -5483,51 +5483,51 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         if (impl->fp4_prefill_on) {
             const bool tc = !impl->fp4_prefill_f16 && fp4pf::fp4_tc_available();
             std::fprintf(stderr, "ink2gpu: P8 2-term NVFP4 grouped MoE prefill on (%s, zero host syncs; "
-                                 "STRATA_INK2_NO_FP4_PREFILL=1 is the BF16 oracle)\n",
+                                 "SLENDER_INK2_NO_FP4_PREFILL=1 is the BF16 oracle)\n",
                          tc ? "Blackwell sm_120a mxf4nvf4 TC" : "portable sm_89 mma.f16 TC");
         }
         if (impl->q8_gemm_on) {
             std::fprintf(stderr, "ink2gpu: Stage 2 direct Q8_0 INT8 TC dense GEMM on (m16n8k32.s8, sm_80+; "
-                                 "STRATA_INK2_NO_Q8_GEMM=1 is the BF16 cuBLAS oracle)\n");
+                                 "SLENDER_INK2_NO_Q8_GEMM=1 is the BF16 cuBLAS oracle)\n");
         }
         if (impl->kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
             std::fprintf(stderr, "ink2gpu: Stage 1 Tensor-Core FlashAttention prefill on (m16n8k16 FP16 TC, Full + SWA, "
-                                 "sm_80+; STRATA_INK2_NO_TC_PREFILL=1 is the scalar oracle)\n");
+                                 "sm_80+; SLENDER_INK2_NO_TC_PREFILL=1 is the scalar oracle)\n");
         }
         // MR-7c P7a Part 2b: the fused MMQ prefill's scratch, and its Context (one a prompt path).  It needs the
         // grouped path's host bucket arrays, so it is opened after them; a failure prints why and leaves the prompt on
         // the BF16 tiles above.  OFF by default (see `mmq_prefill`): its Q-STD drift does not clear the plan's bar, so
-        // `STRATA_INK2_MMQ_PREFILL=1` is the switch and the message says which path is running.
+        // `SLENDER_INK2_MMQ_PREFILL=1` is the switch and the message says which path is running.
         if (impl->mmq_prefill) {
             if (impl->grouped_ok) impl->mmq_open();
-        } else if (std::getenv("STRATA_INK2_NO_MMQ_PREFILL") == nullptr) {
+        } else if (std::getenv("SLENDER_INK2_NO_MMQ_PREFILL") == nullptr) {
             std::fprintf(stderr, "ink2gpu: the prompt keeps the BF16 dequant + cuBLAS path; the fused MMQ prefill is "
-                                 "opt-in (STRATA_INK2_MMQ_PREFILL=1), measured 1.15x faster but at KL 0.0567 on 1K "
+                                 "opt-in (SLENDER_INK2_MMQ_PREFILL=1), measured 1.15x faster but at KL 0.0567 on 1K "
                                  "against this build's BF16 path (Q-STD HOLD, so it cannot be the default)\n");
         } else {
-            std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_MMQ_PREFILL=1: the prompt keeps the BF16 dequant + cuBLAS "
+            std::fprintf(stderr, "ink2gpu: SLENDER_INK2_NO_MMQ_PREFILL=1: the prompt keeps the BF16 dequant + cuBLAS "
                                  "path (the P7a prefill oracle)\n");
         }
     }
 
-    // MR-7b.2 P3a: the decode step's CUDA graphs.  On by default; `STRATA_INK2_NO_GRAPH=1` is the oracle, and the
-    // profile (`STRATA_INK2_PROFILE=1`) or an active tensor dump force it off - the ledger's events inside a captured
+    // MR-7b.2 P3a: the decode step's CUDA graphs.  On by default; `SLENDER_INK2_NO_GRAPH=1` is the oracle, and the
+    // profile (`SLENDER_INK2_PROFILE=1`) or an active tensor dump force it off - the ledger's events inside a captured
     // body would be recorded once at capture and never elapsed per replay, and a dump's read-backs cannot be recorded
     // at all.  Read once, here, so a step's path cannot change inside a run.
     {
-        const char* no = std::getenv("STRATA_INK2_NO_GRAPH");
+        const char* no = std::getenv("SLENDER_INK2_NO_GRAPH");
         const bool off_env = no != nullptr && no[0] == '1';
         const bool blocked = g_prof.on || ink2::dump_enabled();
         impl->graph_on = !off_env && !blocked;
         if (off_env)
-            std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_GRAPH=1: decode runs eagerly (the graph oracle)\n");
+            std::fprintf(stderr, "ink2gpu: SLENDER_INK2_NO_GRAPH=1: decode runs eagerly (the graph oracle)\n");
         else if (blocked)
             std::fprintf(stderr, "ink2gpu: decode graphs are off: %s and a capture cannot record it (the eager path "
                                  "keeps the ledger/dump exact)\n",
-                         g_prof.on ? "STRATA_INK2_PROFILE=1" : "a tensor dump");
+                         g_prof.on ? "SLENDER_INK2_PROFILE=1" : "a tensor dump");
         else
             std::fprintf(stderr, "ink2gpu: decode CUDA graphs are on (loop core captured as one graph; "
-                                 "STRATA_INK2_NO_GRAPH=1 disables)\n");
+                                 "SLENDER_INK2_NO_GRAPH=1 disables)\n");
         if (impl->graph_on) {
             if (cudaMalloc((void**) &impl->d_step_args, sizeof(StepArgs)) != cudaSuccess) {
                 impl->d_step_args = nullptr;
@@ -5544,7 +5544,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     if (impl->fused_decode && !impl->res.pinned_layers().empty()) {
         open_trace("open_impl:expert_cache");
         impl->expert_cache.open(impl->res, impl->stream);
-        const char* no_arena = std::getenv("STRATA_INK2_NO_ARENA_LOAN");
+        const char* no_arena = std::getenv("SLENDER_INK2_NO_ARENA_LOAN");
         const bool allow_arena_loan = !(no_arena != nullptr && no_arena[0] == '1');
         if (allow_arena_loan && impl->expert_cache.managed_count() > 0) {
             const size_t decode_work_bytes =
@@ -5572,7 +5572,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     }
 
     // MR-7b.2 P3b + Fix 2: pinned-layer CPU AVX2/FMA MoE doorbell (default-ON when ExpertCache coverage < 50%
-    // on low-VRAM cards like 12 GB, or when ExpertCache doesn't cover all pinned layers; STRATA_INK2_CPU_MOE=0 opts out).
+    // on low-VRAM cards like 12 GB, or when ExpertCache doesn't cover all pinned layers; SLENDER_INK2_CPU_MOE=0 opts out).
     if (!impl->res.pinned_layers().empty()) {
         open_trace("open_impl:cpu_moe");
         impl->cpu_moe_open();
@@ -5651,12 +5651,12 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     return std::unique_ptr<GpuModel>(new GpuModel(std::move(impl)));
 }
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+std::unique_ptr<GpuModel> GpuModel::open(const slender::GgufModel& gm, int64_t context, const TauParams& tau,
                                          const SparseCfg& sparse_cfg, std::string& err) {
     return open_impl(&gm, nullptr, context, tau, sparse_cfg, err);
 }
 
-std::unique_ptr<GpuModel> GpuModel::open_native(const strata::inkling2native::NativeSource& ns, int64_t context,
+std::unique_ptr<GpuModel> GpuModel::open_native(const slender::inkling2native::NativeSource& ns, int64_t context,
                                                 const TauParams& tau, const SparseCfg& sparse_cfg, std::string& err) {
     return open_impl(nullptr, &ns, context, tau, sparse_cfg, err);
 }
@@ -5670,7 +5670,7 @@ bool GpuModel::prefill(const std::vector<int>& ids, std::vector<float>& logits) 
         ink2::dump_begin(impl_->pos, ids);
     }
     // MR-7b: the prompt runs in chunks of up to `max_cols` columns, so a layer's weights are read once a chunk and the
-    // attention sees the chunk's whole K/V.  A chunk of 1 is the MR-7a step, so `STRATA_INK2_COLS=1` reproduces it.
+    // attention sees the chunk's whole K/V.  A chunk of 1 is the MR-7a step, so `SLENDER_INK2_COLS=1` reproduces it.
     const int width = std::max(1, impl_->max_cols);
     std::vector<int32_t> buf;
     for (size_t at = 0; at < ids.size();) {
@@ -5728,7 +5728,7 @@ bool GpuModel::spec_step_sampled(int anchor_token, std::vector<int>& out_tokens,
         if (wlim > 0 && wlim < max_m) max_m = wlim;
     }
     const int max_k = (std::max)(1, max_m - 1);
-    static const bool fixed_k = std::getenv("STRATA_INK2_SPEC_FIXED") != nullptr;
+    static const bool fixed_k = std::getenv("SLENDER_INK2_SPEC_FIXED") != nullptr;
     int K = max_k;
     if (!fixed_k && max_k >= 3) {
         // Adaptive DraftPolicy: pick K = clamp(round(ema_match) + 1, 2, max_k) to maximize tok/ms!
@@ -5745,9 +5745,9 @@ bool GpuModel::spec_step_sampled(int anchor_token, std::vector<int>& out_tokens,
     const auto t1 = Clock::now();
 
     // Confidence-gated verify truncation (0-ULP bit-exact): stop verifying past low-confidence drafts so we don't
-    // pay target MoE bandwidth for tokens DSpark itself expects to reject. STRATA_INK2_CONF_THRESH=0 disables.
+    // pay target MoE bandwidth for tokens DSpark itself expects to reject. SLENDER_INK2_CONF_THRESH=0 disables.
     static const float conf_thresh = []() -> float {
-        const char* e = std::getenv("STRATA_INK2_CONF_THRESH");
+        const char* e = std::getenv("SLENDER_INK2_CONF_THRESH");
         return (e != nullptr && e[0] != '\0') ? std::strtof(e, nullptr) : 0.25f;
     }();
     int K_ver = K;
@@ -5796,7 +5796,7 @@ bool GpuModel::spec_step_sampled(int anchor_token, std::vector<int>& out_tokens,
         for (int i = 0; i < m_match + 1; ++i) out_tokens[(size_t) i] = (int) target_argmax[i];
     }
     const int a = m_match + 1;  // 1 <= a <= M_ver
-    if (std::getenv("STRATA_INK2_DSPARK_DEBUG") != nullptr && impl_->spec_steps < 6) {
+    if (std::getenv("SLENDER_INK2_DSPARK_DEBUG") != nullptr && impl_->spec_steps < 6) {
         std::fprintf(stderr, "DSPARK_DBG step=%llu pos=%d anchor=%d match=%d/%d | draft=[",
                      (unsigned long long) impl_->spec_steps, pos0, anchor_token, m_match, K_ver);
         for (int i = 0; i < K_ver; ++i) std::fprintf(stderr, "%d%s", drafts[i], i + 1 < K_ver ? "," : "");
@@ -5833,7 +5833,7 @@ bool GpuModel::spec_step_sampled(int anchor_token, std::vector<int>& out_tokens,
     return true;
 }
 
-/// M2: the step ledger, printed when the run ends and STRATA_INK2_PROFILE=1 was set.  One line a category with the mean
+/// M2: the step ledger, printed when the run ends and SLENDER_INK2_PROFILE=1 was set.  One line a category with the mean
 /// milliseconds a step, the share, and - for the exactness the plan asks for - the counted kernel launches and stream
 /// drains a step, plus the host gap (the wall step time the events do not cover: launch cost, the driver, and the host
 /// between two kernels).
@@ -5902,8 +5902,8 @@ void GpuModel::sparse_note(std::string& note) const {
                   "paged-sparse KV: %d full-attention layers, page %d, %d pages a layer, K %s / V %s, sink %d + tail %d "
                   "tokens, hot %d slots, top-K %s pages, prefill sparse above %lld tokens, pinned host %.2f GiB, store "
                   "VRAM %.1f MiB",
-                  c.n_full_layers, c.page_size, impl_->store->pages_per_layer(), strata::memory::kv_fmt_name(c.kv_fmt_k),
-                  strata::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens, c.local_tail_tokens, impl_->store->hot_slots(),
+                  c.n_full_layers, c.page_size, impl_->store->pages_per_layer(), slender::memory::kv_fmt_name(c.kv_fmt_k),
+                  slender::memory::kv_fmt_name(c.kv_fmt_v), c.sink_tokens, c.local_tail_tokens, impl_->store->hot_slots(),
                   topk, (long long) impl_->sparse.prefill_threshold, (double) impl_->sparse_kv_host / 1073741824.0,
                   (double) impl_->sparse_kv_vram / 1048576.0);
     note = buf;
@@ -5911,4 +5911,4 @@ void GpuModel::sparse_note(std::string& note) const {
 
 size_t GpuModel::pinned_experts() const { return impl_->res.pinned_experts(); }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

@@ -1,5 +1,5 @@
 // src/core/coproc_client.cpp - Primary-engine client for heterogeneous cold-expert GPU co-processor.
-#include "strata/core/coproc_client.hpp"
+#include "slender/core/coproc_client.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,7 +15,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::core {
+namespace slender::core {
 
 CoprocClient::~CoprocClient() { close(); }
 
@@ -392,4 +392,4 @@ bool CoprocClient::finish(float* out, int64_t h_dim, std::string& err) {
 
 #endif
 
-}  // namespace strata::core
+}  // namespace slender::core

@@ -1,10 +1,10 @@
-// src/split/src/split_lora.cpp - Zero-extra-comm TP-sharded GGUF LoRA adapter loader for strata-split.
+// src/split/src/split_lora.cpp - Zero-extra-comm TP-sharded GGUF LoRA adapter loader for slender-split.
 #include "split_lora.hpp"
 
 #include "env.hpp"
 #include "tensor_convert.hpp"
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -272,7 +272,7 @@ ShardSpec classify_moe(const std::string& base, const CardIndexMap& im, int& out
     return {};
 }
 
-void bind_card_2d(CardLora& cl, int l, const std::string& key, const strata::core::LoraTensor* ptr) {
+void bind_card_2d(CardLora& cl, int l, const std::string& key, const slender::core::LoraTensor* ptr) {
     if (l < 0) {
         if (key == "output") cl.output_weight = ptr;
         return;
@@ -285,7 +285,7 @@ void bind_card_2d(CardLora& cl, int l, const std::string& key, const strata::cor
         cl.ple_value = ptr;
         return;
     }
-    strata::core::LoraLayer& L = cl.layers[static_cast<size_t>(l)];
+    slender::core::LoraLayer& L = cl.layers[static_cast<size_t>(l)];
     if (key == "attn_qkv") L.attn_qkv = ptr;
     else if (key == "attn_gate") L.attn_gate = ptr;
     else if (key == "ssm_alpha") L.ssm_alpha = ptr;
@@ -311,9 +311,9 @@ void bind_card_2d(CardLora& cl, int l, const std::string& key, const strata::cor
     cl.layer_active[static_cast<size_t>(l)] = L.any() ? 1u : 0u;
 }
 
-void bind_card_moe(CardLora& cl, int l, const std::string& key, const strata::core::LoraMoeTensor* ptr) {
+void bind_card_moe(CardLora& cl, int l, const std::string& key, const slender::core::LoraMoeTensor* ptr) {
     if (l < 0 || l >= NL) return;
-    strata::core::LoraLayer& L = cl.layers[static_cast<size_t>(l)];
+    slender::core::LoraLayer& L = cl.layers[static_cast<size_t>(l)];
     if (key == "ffn_gate_exps") L.moe.gate = ptr;
     else if (key == "ffn_up_exps") L.moe.up = ptr;
     else if (key == "ffn_down_exps") L.moe.down = ptr;
@@ -876,10 +876,10 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[static_cast<size_t>(c)].dev);
         std::string pwhy;
-        if (strata::kernels::strata_cuda_peer_enable_and_probe(devs, pwhy)) {
+        if (slender::kernels::slender_cuda_peer_enable_and_probe(devs, pwhy)) {
             lora_p2p = true;
             if (NCARD == 4) {
-                lora_2x2_pix = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, lora_pix, lora_pxb);
+                lora_2x2_pix = slender::kernels::slender_cuda_peer_detect_2x2_pix(devs, lora_pix, lora_pxb);
             }
         }
     }
@@ -891,7 +891,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
         const CardIndexMap im = build_card_indices(cw);
         CardLora& cl = new_cards[static_cast<size_t>(c)];
         cl.dev = cw.dev;
-        cl.layers.assign(static_cast<size_t>(NL), strata::core::LoraLayer{});
+        cl.layers.assign(static_cast<size_t>(NL), slender::core::LoraLayer{});
         cl.layer_active.assign(static_cast<size_t>(NL), 0u);
 
         struct Staged2D {
@@ -1173,7 +1173,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
 
             const auto* base_dev = static_cast<const uint8_t*>(cl.d_arena);
             for (const auto& st : s2d) {
-                strata::core::LoraTensor lt;
+                slender::core::LoraTensor lt;
                 lt.in_dim = st.in_dim;
                 lt.out_dim = st.out_dim;
                 lt.rank = st.rank;
@@ -1186,7 +1186,7 @@ bool SplitLoraSet::load(const Model& m, const std::vector<std::pair<std::string,
                 bind_card_2d(cl, st.layer, st.key, &cl.dense_storage.back());
             }
             for (const auto& st : smoe) {
-                strata::core::LoraMoeTensor mt;
+                slender::core::LoraMoeTensor mt;
                 mt.in_dim = st.in_dim;
                 mt.out_dim = st.out_dim;
                 mt.rank = st.rank;

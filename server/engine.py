@@ -1205,7 +1205,7 @@ class AsyncEngineSupervisor:
             return 0
         raw = os.environ.get("SLENDER_COALESCE_PREFILL")
         if raw is None or raw == "":
-            raw = os.environ.get("STRATA_COALESCE_PREFILL")
+            raw = os.environ.get("SLENDER_COALESCE_PREFILL")
         if raw is None or raw == "":
             limit = 4
         else:

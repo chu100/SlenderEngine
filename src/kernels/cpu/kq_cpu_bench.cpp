@@ -6,8 +6,8 @@
 //
 //     kq_cpu_bench [--pairs q4_K/q5_1,q5_K/q8_0,q6_K/q8_0,q8_0/q8_0,iq3_s/iq4_nl] [--threads 1,8,16,32] [--nt 1,2,4]
 //                  [--mb 4096] [--reps 3] [--ram-gbs N]
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/native_expert.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/native_expert.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-namespace cpu = strata::kernels::cpu;
+namespace cpu = slender::kernels::cpu;
 
 namespace {
 
@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
         const void* act[kMaxT];
         const void* hq[kMaxT];
         // a Q2_0 down takes the pool's own path (pool.cpp, run_split_multi_native and drain mode 6): the activation
-        // as an ActQ (act_quant_any) and Strata's Q2_0 rows (q2_rows_any), not ggml-cpu's Q2_0 dot
+        // as an ActQ (act_quant_any) and Slender's Q2_0 rows (q2_rows_any), not ggml-cpu's Q2_0 dot
         const bool q2_down = cpu::q2_native_kernels(f.d_type);
         std::vector<cpu::ActQ> h2(q2_down ? kMaxT : 0);
         const cpu::ActQ* a2[kMaxT] = {};
@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
             hq[t] = ha[t].data();
         }
         std::printf("\n%s: %zu experts of %.3f MB (%.0f MB)%s%s\n", pair.c_str(), E, f.bytes / 1e6, E * (double) f.bytes / 1e6,
-                    q2_gu ? ", Q2_0 gate/up" : "", q2_down ? ", Q2_0 down on Strata's rows (the pool's path)" : "");
+                    q2_gu ? ", Q2_0 gate/up" : "", q2_down ? ", Q2_0 down on Slender's rows (the pool's path)" : "");
         for (int nt : nts) {
             for (int T : threads) {
                 if (T < 1) continue;

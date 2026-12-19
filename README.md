@@ -24,7 +24,7 @@ One `slenderengine` binary detects the model architecture automatically from you
 | **MiniCPM5-15B-A2.5B** (`minicpm5_moe`) | **All 25 GGML quants** (`Q2_0`..`Q8_0`, `IQ1`..`IQ4`, `MXFP4`, `NVFP4`) | **DSpark** (`--drafter auto --spec 8`) | **32K** (512K extended) | **145.7 tok/s** (Pure `Q8_0`, 16 GB) · 4 GB GTX 1650 non-TC supported (`Q4_K_M` / `IQ4_XS`) |
 | **Gemma 4 26B-A4B** (`gemma4`) | `UD-Q4_K_M`, `Q4_K`–`Q8_0` GGUF | In-process 0-MiB Vision (`--mmproj`) · **MTP** (`--mtp`, auto `--mtp-q4` on `<=16 GiB`) · Speed Pack (`NQ=4` shared-KV, `ADAPT_FETCH=2`) | **64K–256K** (CUDA Graphs) | **96.7 tok/s** plain · **127.5 tok/s** w/ MTP · **3,260 tok/s** prefill (RTX 5060 Ti 16 GB) |
 
-See [docs/MODELS_QUICKREF.md](docs/MODELS_QUICKREF.md) for the full per-family flag and quantization matrix, and [docs/fork/NEMOCHONK.md](docs/fork/NEMOCHONK.md) for the NemoChonk Day-0 guide (bank packing, expert flags, dual-SSD, measured numbers).
+See [docs/MODELS_QUICKREF.md](docs/MODELS_QUICKREF.md) for the full per-family flag and quantization matrix, and [docs/models/NEMOCHONK.md](docs/models/NEMOCHONK.md) for the NemoChonk Day-0 guide (bank packing, expert flags, dual-SSD, measured numbers).
 
 ---
 
@@ -34,11 +34,11 @@ See [docs/MODELS_QUICKREF.md](docs/MODELS_QUICKREF.md) for the full per-family f
 |---|---|---|
 | **4 GB VRAM / 16 GB RAM** (GTX 1650 `sm_75`, RTX 3050 4 GB `sm_86`) | **Qwen4-35B-A3B** (`GSQ-RCO IQ2_S` or **40% Hot `UD-Q4_K_M` + 60% Cold `IQ2_S`** + `DFlash2 Q4_0`, auto `low_vram_profile`, lazy 16K-chunked 262K `--kv int8`), **MiniCPM5-15B** (`Q4_K_M`/`IQ4_XS`) | [`config.qwen4-4gb-16gb-iq2s.json`](examples/config.qwen4-4gb-16gb-iq2s.json) · [`config.qwen4-4gb-16gb-mixed.json`](examples/config.qwen4-4gb-16gb-mixed.json) · [4 GB Guide](docs/HARDWARE_GUIDES.md#4-gb-vram--16-gb-ram-gtx-1650--rtx-3050-4-gb) |
 | **8–10 GB VRAM** (RTX 4060, RTX 3080 10 GB, RTX 2060–2080) | **Qwen4-35B-A3B** (`UD-Q4_K_M`, 128K `--kv-resident 20480`), **Inkling-2-Mini** (`--vram-budget 5.0`/`7.0`), **MiniCPM5-15B** (`Q4_K_M`/`Q6_K`) | [`config.qwen4-8gb-128k.json`](examples/config.qwen4-8gb-128k.json) · [`config.qwen4-rtx20.json`](examples/config.qwen4-rtx20.json) · [8–10 GB Guide](docs/HARDWARE_GUIDES.md#810-gb-vram-rtx-4060--rtx-3080-10-gb--rtx-20-series) |
-| **12–16 GB VRAM** (RTX 4070 Ti, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4080/5080) | **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Inkling-2-Mini**, **MiniCPM5-15B**, **Gemma 4 26B-A4B** (`UD-Q4_K_M`–`Q8_0` / `NVFP4`, 64K–256K ctx, 1M Qwen4) · **NemoChonk-Nano-95B-A7B** (Day-0; measured on a 12 GB card with 32 GB RAM: 8,001–8,400 MiB VRAM peak) | [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) · [`config.qwen4.json`](examples/config.qwen4.json) · [12–16 GB Guide](docs/HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb) · [NemoChonk guide](docs/fork/NEMOCHONK.md) |
+| **12–16 GB VRAM** (RTX 4070 Ti, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4080/5080) | **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Inkling-2-Mini**, **MiniCPM5-15B**, **Gemma 4 26B-A4B** (`UD-Q4_K_M`–`Q8_0` / `NVFP4`, 64K–256K ctx, 1M Qwen4) · **NemoChonk-Nano-95B-A7B** (Day-0; measured on a 12 GB card with 32 GB RAM: 8,001–8,400 MiB VRAM peak) | [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) · [`config.qwen4.json`](examples/config.qwen4.json) · [12–16 GB Guide](docs/HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb) · [NemoChonk guide](docs/models/NEMOCHONK.md) |
 | **RTX 20-series / GTX 16xx (`sm_75`)** | First-class Turing Tensor Cores on RTX 20; non-TC SIMT safety on GTX 16xx | `cmake --preset cuda-sm75` · [`config.qwen4-rtx20.json`](examples/config.qwen4-rtx20.json) · [RTX 20 / GTX 16 Guide](docs/HARDWARE_GUIDES.md#rtx-20-series--gtx-16xx-sm_75-turing) |
 | **Tesla V100 16/32 GB (`sm_70` Volta)** | First-class Volta WMMA & `m8n8k4` fast paths (all 19 opts default-ON) — **requires CUDA 12.8** | `cmake --preset cuda-sm70-volta` · [`config.qwen4-v100.json`](examples/config.qwen4-v100.json) · [V100 Guide](docs/HARDWARE_GUIDES.md#tesla-v100-sm_70-volta--cuda-128-required) |
-| **2×–4× Multi-GPU (Matched & Mismatched — Linux & Windows)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `Q8_0` / mixed `gate != up` GGUFs): **single binary** `--tp auto` / `--tp 2` / `--tp 4` + `--tp-weights auto\|w0,w1,...` + `--kv nvfp4` (multi-arch fatbins `-DSTRATA_SPLIT_ARCHS="86;120"` for e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB, TP2/TP4 LoRA, automatic Windows WDDM `FNX_CUDA_MEMOP`). `--tp` works only for **Qwen4 / Flash-Next**; every other family is single-GPU. | [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json) · [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json) · [Multi-GPU Guide](docs/HARDWARE_GUIDES.md#multi-gpu-2x--4x) · [MULTI_GPU.md](docs/MULTI_GPU.md) |
-| **AMD RX 6600 (`gfx1032`) & RDNA2–4 (Linux & Windows 11)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` w/ Wave 1–4 native RDNA HIP kernels, zero `libhipblaslt` DLLs, `--kv nvfp4`, auto `STRATA_HC_Q8` + `bf16` GDN) + opt-in HIP builds for Inkling-2, MiniCPM5, Gemma 4 & Vision | [RX 6600 Guide](docs/HARDWARE_GUIDES.md#amd-rx-6600-gfx1032--windows-11--linux) · [AMD_HIP.md](docs/AMD_HIP.md) |
+| **2×–4× Multi-GPU (Matched & Mismatched — Linux & Windows)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `Q8_0` / mixed `gate != up` GGUFs): **single binary** `--tp auto` / `--tp 2` / `--tp 4` + `--tp-weights auto\|w0,w1,...` + `--kv nvfp4` (multi-arch fatbins `-DSLENDER_SPLIT_ARCHS="86;120"` for e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB, TP2/TP4 LoRA, automatic Windows WDDM `FNX_CUDA_MEMOP`). `--tp` works only for **Qwen4 / Flash-Next**; every other family is single-GPU. | [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json) · [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json) · [Multi-GPU Guide](docs/HARDWARE_GUIDES.md#multi-gpu-2x--4x) · [MULTI_GPU.md](docs/MULTI_GPU.md) |
+| **AMD RX 6600 (`gfx1032`) & RDNA2–4 (Linux & Windows 11)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` w/ Wave 1–4 native RDNA HIP kernels, zero `libhipblaslt` DLLs, `--kv nvfp4`, auto `SLENDER_HC_Q8` + `bf16` GDN) + opt-in HIP builds for Inkling-2, MiniCPM5, Gemma 4 & Vision | [RX 6600 Guide](docs/HARDWARE_GUIDES.md#amd-rx-6600-gfx1032--windows-11--linux) · [AMD_HIP.md](docs/AMD_HIP.md) |
 
 ---
 
@@ -60,18 +60,18 @@ python tools/slender_setup.py
 ./run-qwen4-cli.sh     # Direct CLI / benchmark launcher
 ```
 
-> **Windows (MSVC + CUDA, single-GPU & multi-GPU TP):** Open **"x64 Native Tools Command Prompt for VS 2022"** first, then run `python tools\slender_setup.py` from the `SlenderEngine` folder. Setup builds with the preset for your GPU (`win-msvc-cuda-sm75` for RTX 20 / GTX 16xx, `win-msvc-cuda-sm89` for RTX 40, `win-msvc-cuda-native` otherwise; RTX 30 / RTX 50 use `cuda-sm86` / `cuda-sm120`); the launchers are `.bat` files (`run-qwen4-web.bat`, `run-qwen4-cli.bat`, ...). Multi-GPU TP (`--tp 2`, `--tp 4`, `--tp auto`, **Qwen4 / Flash-Next only**) is **built directly into `slenderengine.exe`** by default on CUDA (`STRATA_BUILD_SPLIT=ON`, `STRATA_BUILD_SPLIT_EMBEDDED=ON`) with zero separate `-split-*` binaries needed. For mismatched GPUs (e.g., **RTX 5060 Ti 16 GB + RTX 3060 12 GB**), configure with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSTRATA_SPLIT_ARCHS="86;120"`.
+> **Windows (MSVC + CUDA, single-GPU & multi-GPU TP):** Open **"x64 Native Tools Command Prompt for VS 2022"** first, then run `python tools\slender_setup.py` from the `SlenderEngine` folder. Setup builds with the preset for your GPU (`win-msvc-cuda-sm75` for RTX 20 / GTX 16xx, `win-msvc-cuda-sm89` for RTX 40, `win-msvc-cuda-native` otherwise; RTX 30 / RTX 50 use `cuda-sm86` / `cuda-sm120`); the launchers are `.bat` files (`run-qwen4-web.bat`, `run-qwen4-cli.bat`, ...). Multi-GPU TP (`--tp 2`, `--tp 4`, `--tp auto`, **Qwen4 / Flash-Next only**) is **built directly into `slenderengine.exe`** by default on CUDA (`SLENDER_BUILD_SPLIT=ON`, `SLENDER_BUILD_SPLIT_EMBEDDED=ON`) with zero separate `-split-*` binaries needed. For mismatched GPUs (e.g., **RTX 5060 Ti 16 GB + RTX 3060 12 GB**), configure with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSLENDER_SPLIT_ARCHS="86;120"`.
 
 **What setup does, per family** (`--model` skips the menu; `--no-build` skips the build; `--no-pack` skips automatic packing — including the NemoChonk mirror copy — and prints the manual commands; `--dry-run` prints the plan and writes nothing). Prompts appear only in an interactive terminal; in a script or CI the wizard uses the flags you pass or its defaults:
 
-- **NemoChonk (`--model nemochonk`):** builds `strata` + `nc_pack_bank`; prompts for the snapshot directory and a bank path; checks for ~45 GiB free; runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size; optionally copies the bank to a second SSD (`--ssd2`) and wires `--ssd`/`--ssd2`; writes the preset + launchers.
-- **Qwen4 / Flash-Next (`--model qwen4` / `--model flashnext`):** builds `strata`; runs `tools/iq_pack.py` (and `tools/dflash2_pack.py` when a DFlash2 source is given) if the pack is missing; can copy the pack/expert files to a second SSD for `--ssd`/`--ssd2` striping; writes the preset + launchers.
+- **NemoChonk (`--model nemochonk`):** builds `slender` + `nc_pack_bank`; prompts for the snapshot directory and a bank path; checks for ~45 GiB free; runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size; optionally copies the bank to a second SSD (`--ssd2`) and wires `--ssd`/`--ssd2`; writes the preset + launchers.
+- **Qwen4 / Flash-Next (`--model qwen4` / `--model flashnext`):** builds `slender`; runs `tools/iq_pack.py` (and `tools/dflash2_pack.py` when a DFlash2 source is given) if the pack is missing; can copy the pack/expert files to a second SSD for `--ssd`/`--ssd2` striping; writes the preset + launchers.
 - **Inkling 2 Mini / MiniCPM5-15B-A2.5B / Gemma 4 (`--model inkling2` / `minicpm5` / `gemma4`):** no pack step needed; writes the preset + launchers (with the family's VRAM/RAM budget flags where they apply).
-- **Build only (`--model build-only`):** builds `strata` + `nc_pack_bank` and stops.
+- **Build only (`--model build-only`):** builds `slender` + `nc_pack_bank` and stops.
 
 > **Launchers and config files:** setup writes `config-<model>.json`, `server-<model>.json`, `run-<model>-cli` and `run-<model>-web`. For NemoChonk the generated `config-nemochonk.json` holds only the model (`model`/`ctx`/`max-context` are the keys the engine's `--config` allowlist accepts; the bank flags are not in it) and the launcher passes `--ssd "<bank>"` (and `--ssd2 "<bank2>"` when given) on the command line; `python -m server` and saved presets forward those directly.
 
-> **Fast-build defaults:** `STRATA_BUILD_TESTS=OFF` (pass `-DSTRATA_BUILD_TESTS=ON` for `ctest`) and `STRATA_FAST_BUILD=ON` (auto-wires `sccache`/`ccache`, `nvcc --threads=0`, and `mold`/`lld` on Linux) keep builds fast out of the box. `nc_pack_bank` is a standard target, so it does not need tests enabled. See [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md) for all CUDA and AMD HIP build commands.
+> **Fast-build defaults:** `SLENDER_BUILD_TESTS=OFF` (pass `-DSLENDER_BUILD_TESTS=ON` for `ctest`) and `SLENDER_FAST_BUILD=ON` (auto-wires `sccache`/`ccache`, `nvcc --threads=0`, and `mold`/`lld` on Linux) keep builds fast out of the box. `nc_pack_bank` is a standard target, so it does not need tests enabled. See [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md) for all CUDA and AMD HIP build commands.
 
 <details>
 <summary><strong>Manual commands (if you prefer to run each step yourself)</strong></summary>
@@ -82,8 +82,8 @@ python tools/slender_setup.py
 # Build the engine and the NemoChonk bank packer.
 # Binaries: build/<preset>/slenderengine[.exe] and build/<preset>/nc_pack_bank[.exe]
 cmake --preset cuda-native
-cmake --build --preset cuda-native --target strata nc_pack_bank
-# Windows: cmake --preset win-msvc-cuda-native; cmake --build --preset win-msvc-cuda-native --target strata nc_pack_bank
+cmake --build --preset cuda-native --target slender nc_pack_bank
+# Windows: cmake --preset win-msvc-cuda-native; cmake --build --preset win-msvc-cuda-native --target slender nc_pack_bank
 
 # Pack the NemoChonk routed-expert bank (real 95B only; exactly 44.625 GiB = 47,915,728,896 B;
 # ~2-3 min measured on: RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5-6000, two NVMe, Windows 11)
@@ -122,7 +122,7 @@ python -m server -m <shard1.gguf> --pack pack/qwen4 --ssd D:\ssd1 --ssd2 E:\ssd2
 | `win-msvc-cuda-sm89` | Windows | `89` | Windows RTX 40 series (alias: `win-sm89`) |
 | `multi-arch` | Linux / Windows | `89;120a` | Single binary for Ada + Blackwell (CUDA 13.0+) |
 
-Compiled binary location: `build/<preset>/slenderengine` (with a `strata` alias beside it); the NemoChonk bank packer is `build/<preset>/nc_pack_bank` (a standard target — no test build needed). `python -m server` auto-discovers `build/<preset>/` (and `build/<preset>/Release/`), so `--bin-dir` is optional. Never omit `-DSTRATA_ENABLE_CUDA=ON` on manual CMake builds (presets enable CUDA and `Release` automatically).
+Compiled binary location: `build/<preset>/slenderengine`; the NemoChonk bank packer is `build/<preset>/nc_pack_bank` (a standard target — no test build needed). `python -m server` auto-discovers `build/<preset>/` (and `build/<preset>/Release/`), so `--bin-dir` is optional. Never omit `-DSLENDER_ENABLE_CUDA=ON` on manual CMake builds (presets enable CUDA and `Release` automatically).
 
 </details>
 
@@ -143,7 +143,7 @@ Every family starts from the same five ideas. The server warns once and drops an
 |---|---|---|
 | `--model` / `-m` | What to load | A GGUF file, a native checkpoint directory (`config.json` + `.safetensors`, e.g. Inkling 2 Mini), or a NemoChonk snapshot directory (`params.json` + `tekken.json`). The engine CLI also accepts `--native`. |
 | `--ctx` | Context length; alias of `--max-context` | `python -m server` takes an integer token count (`--ctx 262144`); the engine CLI also accepts `-c 262k` / `--ctx 262k`. NemoChonk was measured at `--ctx 4096`. |
-| `--ram` / `--vram-budget` | The model's big memory budget | `--ram` / `--ram-cache-gib <GiB>` = NemoChonk pinned host-RAM expert cache (`0` = pure SSD streaming; auto when omitted — see [NEMOCHONK.md](docs/fork/NEMOCHONK.md)). `--vram-budget` / `--expert-vram <GiB\|auto>` = Inkling 2 Mini / MiniCPM5 VRAM budget. Gemma 4 uses `--reserve-mib` / `--host-cap` (its `--vram-reserve-mib` is mapped to `--reserve-mib`). Qwen4 / Flash-Next keep `--resident-budget-gib`, `--ram-keep-gib` and `--vram-reserve-mib`. |
+| `--ram` / `--vram-budget` | The model's big memory budget | `--ram` / `--ram-cache-gib <GiB>` = NemoChonk pinned host-RAM expert cache (`0` = pure SSD streaming; auto when omitted — see [NEMOCHONK.md](docs/models/NEMOCHONK.md)). `--vram-budget` / `--expert-vram <GiB\|auto>` = Inkling 2 Mini / MiniCPM5 VRAM budget. Gemma 4 uses `--reserve-mib` / `--host-cap` (its `--vram-reserve-mib` is mapped to `--reserve-mib`). Qwen4 / Flash-Next keep `--resident-budget-gib`, `--ram-keep-gib` and `--vram-reserve-mib`. |
 | `--ssd` / `--ssd2` | Put experts on a drive | NemoChonk: bank **file** paths (`--ssd <bank>`; optional `--ssd2 <bank2>` is a full copy of the bank). Qwen4 / Flash-Next: two expert **directories**, mapped to the engine's `--ssd-stripe <dir1>,<dir2>` when both are given (each must hold the same `experts.bin` or matching GGUF shard files; `--ssd` alone warns that it has no effect; `--ssd-stripe <dir1>,<dir2>` is also first-class on the server). Inkling 2 Mini / MiniCPM5 / Gemma 4: not applicable — they run from their GGUF or native checkpoint, so `--ssd`/`--ssd2` are warned about and dropped. |
 | `--port` | HTTP port for the Web UI + API | `python -m server` only (default `8080`). The engine has no `--port`. |
 
@@ -276,7 +276,7 @@ Measured on **1× RTX 5060 Ti 16 GB (`sm_120`, Linux)**, `UD-Q4_K_M`, `--kv q8_0
 
 <br>
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5-6000, two NVMe SSDs, CUDA 13.4 sm_89)**, `NemoChonk-Nano-95B-A7B-Preview` snapshot of 2026-12-18, greedy, `--ctx 4096`, `STRATA_NC_HOST_EMBED=1`, `STRATA_NC_RAM_CACHE_GIB=8` (full details in [docs/fork/NEMOCHONK.md](docs/fork/NEMOCHONK.md)):
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5-6000, two NVMe SSDs, CUDA 13.4 sm_89)**, `NemoChonk-Nano-95B-A7B-Preview` snapshot of 2026-12-18, greedy, `--ctx 4096`, `SLENDER_NC_HOST_EMBED=1`, `SLENDER_NC_RAM_CACHE_GIB=8` (full details in [docs/models/NEMOCHONK.md](docs/models/NEMOCHONK.md)):
 
 | Metric | Measured |
 |---|---|
@@ -331,7 +331,7 @@ On **4–8 GB GPUs** (including **4 GB GTX 1650 `sm_75` non-TC**), use `Q4_K_M` 
 
 <br>
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`, 262K context (see [docs/fork/PERFORMANCE.md](docs/fork/PERFORMANCE.md)): **42.8–44.1 tok/s** short answers, **36.6–43.0 tok/s** after 50K prompt, **2,864–2,881 tok/s** 50K prompt read.
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`, 262K context (see [docs/models/PERFORMANCE.md](docs/models/PERFORMANCE.md)): **42.8–44.1 tok/s** short answers, **36.6–43.0 tok/s** after 50K prompt, **2,864–2,881 tok/s** 50K prompt read.
 
 </details>
 
@@ -341,7 +341,7 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`
 
 ### Zero-Config CLI, LoRA, In-Process Vision & `--help-env`
 
-Run directly with zero config file — SlenderEngine auto-sizes KV streaming, expert caching, prefill chunks, and sibling `*mmproj*.gguf` vision discovery, and prints a 1-line `slenderengine: auto: ...` summary at startup. NemoChonk auto-sizes its pinned host-RAM expert cache from available RAM and picks host vs VRAM embedding from free VRAM (`nemochonk: host_embed: auto ...` and `nemochonk: RAM cache: auto ...` lines; details in [docs/fork/NEMOCHONK.md](docs/fork/NEMOCHONK.md)):
+Run directly with zero config file — SlenderEngine auto-sizes KV streaming, expert caching, prefill chunks, and sibling `*mmproj*.gguf` vision discovery, and prints a 1-line `slenderengine: auto: ...` summary at startup. NemoChonk auto-sizes its pinned host-RAM expert cache from available RAM and picks host vs VRAM embedding from free VRAM (`nemochonk: host_embed: auto ...` and `nemochonk: RAM cache: auto ...` lines; details in [docs/models/NEMOCHONK.md](docs/models/NEMOCHONK.md)):
 
 ```bash
 # Zero-config serve worker (shorthand -m, --draft <pack>, -c 262k; add --kv nvfp4 for -45% KV VRAM)
@@ -357,13 +357,13 @@ slenderengine --gpu 0,1 --tp auto --kv nvfp4 -m models/Qwen4-35B-A3B-UD-Q4_K_M-0
 # --tokens is a comma-separated list of Tekken token IDs; use python -m server for chat.
 slenderengine --model "<snapshot_dir>" --ssd "<bank_path>/nc_experts.bank" --ctx 4096 --tokens <comma-separated ids> --n 128 --stop-eos
 
-# Print all canonical SLENDER_* environment variables (STRATA_* accepted as alias)
+# Print all canonical SLENDER_* environment variables
 slenderengine --help-env
 ```
 
 - **Native `--kv nvfp4` (alias `--kv fp4`):** Works across single-GPU CUDA/HIP, multi-GPU TP2/TP4, RAM/SSD `--park` snapshots, and the Web UI. Cuts KV VRAM **`-45%` vs `int8`** (`1.41 GiB` for 256K single-GPU = **`+645` hot VRAM expert slots**; `0.95 GiB/card` TP2 256K; **`2.23 GiB/card` TP4 1M** = `-5.50 GiB` total) with **better KL than `int8`** on Qwen4-35B-A3B (`9.42e-3` vs `1.16e-2`), zero Hadamard rotation, and fused sigmoid gate ON. Multi-arch Phase 2 fast prefill delivers **`+8.2%` faster 64K prefill than `int8`** on Blackwell `sm_120a` (native FP4 MMA), Ada `sm_89` TensorBridge (`f16.e4m3.e4m3.f16`), Ampere `sm_80/86` IMMA, and full HIP / RX 6600 support.
 - **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` `Q4_K_M`, `Q5_K_M`, `Q6_K`, and `IQ3_M` GGUFs (including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) work out of the box on both single-GPU (`tools/iq_pack.py --compat-bf16`, 100% zero-copy GGUF streaming) and multi-GPU TP.
-- **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest):** Works everywhere on CUDA (and opt-in on HIP via `-DSTRATA_HIP_VISION=ON`) — auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`) and runs in-process over `GENI`/`BGENI` under `python -m server` with no separate `strata-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
+- **In-process Vision (`libslender_vision`, 0 MiB VRAM at rest):** Works everywhere on CUDA (and opt-in on HIP via `-DSLENDER_HIP_VISION=ON`) — auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`) and runs in-process over `GENI`/`BGENI` under `python -m server` with no separate `slender-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
 
 Save engine flags in a flat JSON file (keys are CLI flags without `--`; keys starting with `//` or `_` are comments). **Any CLI flag passed after `--config` overrides the JSON file across all 5 model families.** A `--config` file may carry only flags the engine accepts: for NemoChonk that means the allowlisted keys such as `model` and `ctx`/`max-context`, while the bank and RAM/embedding flags (`--ssd`, `--ssd2`, `--ram-cache-gib`, `--host-embed`/`--no-host-embed`, `--vram-slots`) go on the command line — the setup-generated NemoChonk launcher already does this for you.
 
@@ -401,11 +401,11 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
 | `ERR_CONNECTION_REFUSED` in browser on `:8080` | `slenderengine --serve` is only the stdin/stdout engine worker. Launch the Web UI/HTTP server with `python -m server -m <model> --port 8080` (or `./run-<model>-web.sh`); `<model>` is a GGUF file, a native checkpoint directory, or a NemoChonk snapshot directory. |
 | `SlenderEngine binary not found` when starting `python -m server` | Build for your GPU (`cmake --preset ...`) so the binary lands in `build/<preset>/slenderengine`; the server auto-discovers `build/<preset>/`, or pass `--bin-dir <dir>`. |
 | `no kernel image available` / `compute_70` build error | Build with the preset matching your GPU (`cuda-native`, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, or **`cuda-sm70-volta` with CUDA 12.8** for V100 — CUDA 13 dropped `sm_70`). |
-| `cmake -S . -B build` did not build `slenderengine` | Use `cmake --preset cuda-native` (or pass `-DSTRATA_ENABLE_CUDA=ON`). |
+| `cmake -S . -B build` did not build `slenderengine` | Use `cmake --preset cuda-native` (or pass `-DSLENDER_ENABLE_CUDA=ON`). |
 | Windows MSVC build says compiler not found or runs slowly | Build from **"x64 Native Tools Command Prompt for VS 2022"** using a `win-msvc-cuda-*` preset (always Release). |
 | Missing Qwen4 shard 2 (Unsloth split) | Pass `--ple-gguf path/to/engram.gguf_file` directly, or stamp shard 2 with `python3 tools/stamp_gguf_split.py`. |
 | `dflash2_pack.py` missing `config.json` on RadixArk Qwen4 | Fixed: `tools/dflash2_pack.py` auto-derives Qwen4 geometry from `model.safetensors` headers (or accepts `--config` / `--target-layers` / `--source`). |
-| NemoChonk: `primary bank open failed`, `bank size mismatch`, or `second bank size mismatch` | `--ssd` (or `STRATA_NC_BANK`) must point at a full `nc_experts.bank` written by `nc_pack_bank` (exactly 47,915,728,896 B = 44.625 GiB); `--ssd2`/`STRATA_NC_BANK2` must be a full copy of the same bank. Re-run `nc_pack_bank` if the pack was partial and check the path. |
+| NemoChonk: `primary bank open failed`, `bank size mismatch`, or `second bank size mismatch` | `--ssd` (or `SLENDER_NC_BANK`) must point at a full `nc_experts.bank` written by `nc_pack_bank` (exactly 47,915,728,896 B = 44.625 GiB); `--ssd2`/`SLENDER_NC_BANK2` must be a full copy of the same bank. Re-run `nc_pack_bank` if the pack was partial and check the path. |
 | Server warns `--ssd alone has no effect for Qwen4 / Flash-Next` | Two-drive striping for Qwen4 / Flash-Next needs both directories: `--ssd <dir1> --ssd2 <dir2>`, each holding the same `experts.bin` (or matching GGUF shard files); the setup wizard copies them for you. Drop `--ssd` to use one drive. |
 | Server prints `[warn] --xxx is not supported for <family>; ignoring it` | That flag belongs to another family, so the server warns once and drops it instead of silently ignoring it. NemoChonk: `--ram`/`--ram-cache-gib`, `--ssd`/`--ssd2`, `--host-embed`/`--no-host-embed`, `--vram-slots`; Inkling 2 Mini / MiniCPM5: `--vram-budget`/`--expert-vram`, `--drafter`; Gemma 4: `--reserve-mib`, `--host-cap`, `--mtp`; `--tp` is Qwen4 / Flash-Next only. |
 | `--tp` fails on a non-Qwen4 model | `--tp 2/4/auto` works only for Qwen4 / Flash-Next; every other family is single-GPU. Drop `--tp` and pick a card with `--gpu <id>` if needed. |
@@ -417,6 +417,6 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
 ## Documentation & Credits
 
 - **Core Guides:** [Docs Index](docs/README.md) · [Hardware Guides (4 GB → 4× GPU, RTX 20, V100)](docs/HARDWARE_GUIDES.md) · [DFlash2, MTP, DSpark & Mixed Quant](docs/DFLASH2_AND_SPECULATIVE.md) · [In-Process Vision](docs/VISION.md) · [Serving, Web UI & OpenAI API](docs/SERVING_AND_WEBUI.md) · [Models & CLI Quick Reference](docs/MODELS_QUICKREF.md) · [Benchmarks](docs/BENCHMARKS.md)
-- **Engineering Notes:** [Quality Testing](docs/fork/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [NemoChonk-Nano-95B-A7B Day-0](docs/fork/NEMOCHONK.md) · [AMD HIP](docs/AMD_HIP.md) · [Architecture & Fork History](FORK.md)
-- **Credits:** SlenderEngine is an independent CUDA inference engine originally forked from [Strata](https://github.com/Niko1221/Strata) (`c62d5e3`); multi-GPU split execution (`src/split/`) builds on **sFNX** (`third_party/sfnx/`), GGUF & quant formats follow [llama.cpp](https://github.com/ggml-org/llama.cpp), and paged-expert overlap / SLRU designs are inspired by [SGLang](https://github.com/sgl-project/sglang).
+- **Engineering Notes:** [Quality Testing](docs/models/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [NemoChonk-Nano-95B-A7B Day-0](docs/models/NEMOCHONK.md) · [AMD HIP](docs/AMD_HIP.md) · [Architecture & Fork History](FORK.md)
+- **Credits:** SlenderEngine is an independent CUDA inference engine originally forked from the upstream project (see [LICENSE](LICENSE)) (`c62d5e3`); multi-GPU split execution (`src/split/`) builds on **sFNX** (`third_party/sfnx/`), GGUF & quant formats follow [llama.cpp](https://github.com/ggml-org/llama.cpp), and paged-expert overlap / SLRU designs are inspired by [SGLang](https://github.com/sgl-project/sglang).
 - **License:** [MIT](LICENSE) (model weights carry their own licenses).

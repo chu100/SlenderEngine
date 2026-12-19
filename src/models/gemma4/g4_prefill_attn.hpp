@@ -15,7 +15,7 @@
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 /// Pre-compute FP16 derived keys K = rope(V * k_norm) for positions [0, n_total) of a global k_eq_v layer
 /// into contiguous `k16_buf` ([n_kv][n_total][hd] __half), once per prefill chunk.
@@ -89,4 +89,4 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
                       const float2* rope_lo = nullptr, const float2* rope_hi = nullptr, int rope_pairs = 0,
                       const G4ImageSpan* image_spans = nullptr, int n_image_spans = 0);
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

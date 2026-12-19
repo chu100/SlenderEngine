@@ -1,9 +1,9 @@
 // src/runtime/driver.cpp - the plain modes over the contract.  The loops and their prints are the q36 engine's,
 // moved verbatim (MR-4): same random bench prompt (seed 1234), same three reps, same "gen:"/"bench" lines, same
 // "prompt N tokens in ..." summary, so a run's output is comparable across the move.
-#include "strata/runtime/driver.hpp"
-#include "strata/runtime/gguf_eos.hpp"
-#include "strata/runtime/serve.hpp"
+#include "slender/runtime/driver.hpp"
+#include "slender/runtime/gguf_eos.hpp"
+#include "slender/runtime/serve.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::runtime {
+namespace slender::runtime {
 namespace {
 
 double ms_since(const std::chrono::steady_clock::time_point& t0) {
@@ -253,4 +253,4 @@ int run_plain(ModelBackend& be, int argc, char** argv) {
     return run_tokens(be, tokens, force, dump, n, eos_ids, stop_on_eos);
 }
 
-}  // namespace strata::runtime
+}  // namespace slender::runtime

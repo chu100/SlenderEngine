@@ -14,9 +14,9 @@
 
 #include <cuda_runtime.h>
 
-#include "strata/platform/direct_file.hpp"
+#include "slender/platform/direct_file.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 NcExpertLayout make_expert_layout(const NemochonkConfig& cfg) {
     NcExpertLayout l;
@@ -41,13 +41,13 @@ bool pin_host_region(void* base, size_t bytes, bool ram_cache, std::string& err)
     if (reg == cudaSuccess) return true;
     if (ram_cache) {
         err = "NEMOCHONK pager: cudaHostRegister failed for the " + std::to_string(bytes) + "-byte RAM cache (" +
-              cudaGetErrorString(reg) + "); lower --ram-cache-gib / STRATA_NC_RAM_CACHE_GIB (or set it to 0 for pure "
+              cudaGetErrorString(reg) + "); lower --ram-cache-gib / SLENDER_NC_RAM_CACHE_GIB (or set it to 0 for pure "
               "SSD streaming) and retry";
     } else {
         err = "NEMOCHONK pager: cudaHostRegister failed for the " + std::to_string(bytes) +
               "-byte pinned staging record (" + cudaGetErrorString(reg) +
               "); the 1-record staging buffer is always pinned, even with --ram-cache-gib 0 / "
-              "STRATA_NC_RAM_CACHE_GIB=0, so free host RAM (close other memory-heavy programs) and retry";
+              "SLENDER_NC_RAM_CACHE_GIB=0, so free host RAM (close other memory-heavy programs) and retry";
     }
     return false;
 }
@@ -55,8 +55,8 @@ bool pin_host_region(void* base, size_t bytes, bool ram_cache, std::string& err)
 }  // namespace
 
 struct NcExpertPager::Impl {
-    strata::platform::DirectFile file;     // drive 0: even expert ids
-    strata::platform::DirectFile file2;    // drive 1: odd expert ids; opened only when a second bank is configured
+    slender::platform::DirectFile file;     // drive 0: even expert ids
+    slender::platform::DirectFile file2;    // drive 1: odd expert ids; opened only when a second bank is configured
     bool dual = false;
     NcExpertLayout layout;
     int num_moe_blocks = 0;
@@ -86,10 +86,10 @@ struct NcExpertPager::Impl {
     /// expert ids -> second bank (drive 1) when dual-drive is configured.  Both banks share the same layout and
     /// byte offsets, so the offset is identical on either drive.
     bool read_record(uint64_t record, int expert, uint8_t* dst, std::string& err) {
-        strata::platform::DirectFile& src = (dual && (expert & 1) != 0) ? file2 : file;
+        slender::platform::DirectFile& src = (dual && (expert & 1) != 0) ? file2 : file;
         const uint64_t offset = record * layout.record_bytes;
         if (!src.submit(offset, dst, (uint32_t) layout.record_bytes, 0, err)) return false;
-        strata::platform::Completion c;
+        slender::platform::Completion c;
         while (true) {
             const int got = src.wait(&c, 1, -1);
             if (got > 0) break;
@@ -113,12 +113,12 @@ struct NcExpertPager::Impl {
         }
         if (staging_base != nullptr) {
             cudaHostUnregister(staging_base);
-            strata::platform::DirectFile::free_aligned(staging_base);
+            slender::platform::DirectFile::free_aligned(staging_base);
             staging_base = nullptr;
         }
         if (ram_base != nullptr) {
             cudaHostUnregister(ram_base);
-            strata::platform::DirectFile::free_aligned(ram_base);
+            slender::platform::DirectFile::free_aligned(ram_base);
             ram_base = nullptr;
         }
         ram_slots = 0;
@@ -167,7 +167,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     }
     if (impl->file.size() != expected) {
         // Keep the historical "bank size mismatch for <path> (expected N bytes, got M)" wording for the first bank
-        // (docs/fork/NEMOCHONK.md's troubleshooting section quotes it); NcEngine::open adds the nc_pack_bank hint.
+        // (docs/models/NEMOCHONK.md's troubleshooting section quotes it); NcEngine::open adds the nc_pack_bank hint.
         err = "NEMOCHONK pager: bank size mismatch for " + bank_path + " (expected " + std::to_string(expected) +
               " bytes, got " + std::to_string(impl->file.size()) + ")";
         impl->release();
@@ -177,7 +177,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
         // Second drive: the full bank must also live there; odd expert ids are read from file2, even ids from file.
         impl->dual = true;
         if (!impl->file2.open(bank_path2, err)) {
-            err = "NEMOCHONK pager: cannot open second bank (--ssd2 / STRATA_NC_BANK2) at " + bank_path2 +
+            err = "NEMOCHONK pager: cannot open second bank (--ssd2 / SLENDER_NC_BANK2) at " + bank_path2 +
                   " (expected " + std::to_string(expected) + " bytes; it must be a full copy of the first bank " +
                   bank_path + "): " + err;
             impl->release();
@@ -185,10 +185,10 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
         }
         if (impl->file2.size() != expected) {
             err = "NEMOCHONK pager: second bank size mismatch for " + bank_path2 +
-                  " (--ssd2 / STRATA_NC_BANK2): expected " + std::to_string(expected) + " bytes, got " +
+                  " (--ssd2 / SLENDER_NC_BANK2): expected " + std::to_string(expected) + " bytes, got " +
                   std::to_string(impl->file2.size()) + " bytes; the second bank must be a full copy of the first bank (" +
                   bank_path + "), not a partial split; copy the bank file to " + bank_path2 +
-                  ", or drop --ssd2 / STRATA_NC_BANK2 to use a single drive";
+                  ", or drop --ssd2 / SLENDER_NC_BANK2 to use a single drive";
             impl->release();
             return false;
         }
@@ -200,7 +200,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     if (alloc != cudaSuccess) {
         err = "NEMOCHONK pager: cudaMalloc failed for " + std::to_string(vram_slots) + " VRAM staging slots (" +
               std::to_string(vram_bytes) + " bytes): " + cudaGetErrorString(alloc) +
-              "; lower --vram-slots / STRATA_NC_VRAM_SLOTS or free VRAM and retry";
+              "; lower --vram-slots / SLENDER_NC_VRAM_SLOTS or free VRAM and retry";
         impl->release();
         return false;
     }
@@ -211,16 +211,16 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     impl->ram_slots = (int) want_slots;
     if (impl->ram_slots > 0) {
         impl->ram_bytes = (size_t) impl->ram_slots * (size_t) layout.record_bytes;
-        void* base = strata::platform::DirectFile::alloc_aligned(impl->ram_bytes);
+        void* base = slender::platform::DirectFile::alloc_aligned(impl->ram_bytes);
         if (base == nullptr) {
             err = "NEMOCHONK pager: cannot allocate the " + std::to_string(impl->ram_bytes) +
-                  "-byte pinned RAM cache; lower --ram-cache-gib / STRATA_NC_RAM_CACHE_GIB (or set it to 0 for pure "
+                  "-byte pinned RAM cache; lower --ram-cache-gib / SLENDER_NC_RAM_CACHE_GIB (or set it to 0 for pure "
                   "SSD streaming) and retry";
             impl->release();
             return false;
         }
         if (!pin_host_region(base, impl->ram_bytes, true, err)) {
-            strata::platform::DirectFile::free_aligned(base);
+            slender::platform::DirectFile::free_aligned(base);
             impl->release();
             return false;
         }
@@ -228,7 +228,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
         impl->slot_key.assign((size_t) impl->ram_slots, -1);
     } else {
         impl->ram_bytes = (size_t) layout.record_bytes;
-        void* base = strata::platform::DirectFile::alloc_aligned(impl->ram_bytes);
+        void* base = slender::platform::DirectFile::alloc_aligned(impl->ram_bytes);
         if (base == nullptr) {
             err = "NEMOCHONK pager: cannot allocate the " + std::to_string(impl->ram_bytes) +
                   "-byte pinned staging record";
@@ -236,7 +236,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
             return false;
         }
         if (!pin_host_region(base, impl->ram_bytes, false, err)) {
-            strata::platform::DirectFile::free_aligned(base);
+            slender::platform::DirectFile::free_aligned(base);
             impl->release();
             return false;
         }
@@ -316,4 +316,4 @@ uint64_t NcExpertPager::nvme_reads() const { return impl_ ? impl_->nvme_reads : 
 uint64_t NcExpertPager::ram_hits() const { return impl_ ? impl_->ram_hits : 0; }
 uint64_t NcExpertPager::records_fetched() const { return impl_ ? impl_->records_fetched : 0; }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

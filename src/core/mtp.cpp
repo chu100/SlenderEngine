@@ -1,44 +1,44 @@
-// src/core/mtp.cpp - see include/strata/core/mtp.hpp.
-#include "strata/core/mtp.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/pin_budget.hpp"
-#include "strata/kernels/qsa_prompt_attn.hpp"
-#include "strata/core/coupled_draft.hpp"
-#include "strata/core/spec_prob.hpp"
-#include "strata/core/on_device.hpp"
-#include "strata/core/p2p.hpp"
-#include "strata/core/progress.hpp"
+// src/core/mtp.cpp - see include/slender/core/mtp.hpp.
+#include "slender/core/mtp.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/core/pin_budget.hpp"
+#include "slender/kernels/qsa_prompt_attn.hpp"
+#include "slender/core/coupled_draft.hpp"
+#include "slender/core/spec_prob.hpp"
+#include "slender/core/on_device.hpp"
+#include "slender/core/p2p.hpp"
+#include "slender/core/progress.hpp"
 
-#include "strata/core/native_head.hpp"
-#include "strata/core/peer_experts.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/fused_gr.hpp"
-#include "strata/kernels/gr.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/native_moe.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/q80_bitplane_head.hpp"
-#include "strata/kernels/native_qsa.hpp"
-#include "strata/kernels/native_rope.hpp"
-#include "strata/kernels/native_router.hpp"
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/rope.hpp"
-#include "strata/kernels/router_top10.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/sampler.hpp"
-#include "strata/kernels/shared_expert.hpp"
-#include "strata/kernels/verify_kernels.hpp"
-#include "strata/kernels/ngram.hpp"
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/core/native_head.hpp"
+#include "slender/core/peer_experts.hpp"
+#include "slender/platform/memory.hpp"
+#include "slender/kernels/bf16_gemv.hpp"
+#include "slender/kernels/cpu/expert.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/fused_gr.hpp"
+#include "slender/kernels/gr.hpp"
+#include "slender/kernels/kv_q4.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/native_moe.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/q80_bitplane_head.hpp"
+#include "slender/kernels/native_qsa.hpp"
+#include "slender/kernels/native_rope.hpp"
+#include "slender/kernels/native_router.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/rope.hpp"
+#include "slender/kernels/router_top10.hpp"
+#include "slender/kernels/s2_expert_grouped.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/sampler.hpp"
+#include "slender/kernels/shared_expert.hpp"
+#include "slender/kernels/verify_kernels.hpp"
+#include "slender/kernels/ngram.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -56,7 +56,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include "strata/platform/cpu_relax.hpp"
+#include "slender/platform/cpu_relax.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -72,82 +72,82 @@
 #include <unistd.h>
 #endif
 
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
 #include "ggml.h"   // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load
 #endif
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
 // The Metal backend's MTP drafter (metal/src/engine/window.cpp, beside the decode window it reads): load, prefill and
 // draft hand over to it; bind has nothing to bind there.
-namespace strata::metal_engine {
+namespace slender::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_bind_state(strata::core::QsaState& st);
+void mtp_bind_state(slender::core::QsaState& st);
 bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
-}  // namespace strata::metal_engine
+}  // namespace slender::metal_engine
 #endif
 
-namespace strata::core {
+namespace slender::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
 
-// #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
+// #783 PR-i: SLENDER_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+        const char* v = std::getenv("SLENDER_MTP_CATCHUP_ALL");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
 }
-// STRATA_MTP_CHAIN_GRAPH (default 1): fuse catch-up + steps 0..max_steps-1 into a single CUDA graph launch for
+// SLENDER_MTP_CHAIN_GRAPH (default 1): fuse catch-up + steps 0..max_steps-1 into a single CUDA graph launch for
 // greedy unforced MTP chains of 2..6 drafts, eliminating per-step WDDM launch + host-sync roundtrips.
 // Set =0 to revert to per-step launches (round_exec_ + step_exec_[j]) for clean A/B comparison.
 bool mtp_chain_graph_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_CHAIN_GRAPH");
+        const char* v = std::getenv("SLENDER_MTP_CHAIN_GRAPH");
         return v == nullptr || v[0] != '0';
     }();
     return on;
 }
-// STRATA_MTP_ZERO_SYNC (default 1): skip the critical-path cudaStreamSynchronize(cs_) at the end of draft() once
+// SLENDER_MTP_ZERO_SYNC (default 1): skip the critical-path cudaStreamSynchronize(cs_) at the end of draft() once
 // wait_step(n-1) observes the final draft token via PCIe posted write, syncing cs_ lazily before the next launch
 // or idle()/kv_state()/experts_lend(). Set =0 for immediate sync A/B comparison.
 bool mtp_zero_sync_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_ZERO_SYNC");
+        const char* v = std::getenv("SLENDER_MTP_ZERO_SYNC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 }
-// STRATA_MTP_HC_Q8 (default 1 on CUDA/HIP): keep MTP's 3 hyper-connection down/up projections in Q8_0 so
+// SLENDER_MTP_HC_Q8 (default 1 on CUDA/HIP): keep MTP's 3 hyper-connection down/up projections in Q8_0 so
 // fused_gr_read_multi runs gr_down_q8_v2 / gr_up_q8_v2 (~47% less HC weight traffic per draft step).
 // attn_hyper_connection retains its BF16 copy for Prefill::draft_kv; mlp_hyper_connection and hyper_connection_mixer
 // live as Q8_0 only. Set =0 to keep BF16 HC weights.
 bool mtp_hc_q8_on() {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_HC_Q8");
+        const char* v = std::getenv("SLENDER_MTP_HC_Q8");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 #endif
 }
-// STRATA_MTP_SCREEN_HEAD (default 1 on CUDA sm_70+): use the 2-bit mapped Q8_0 proxy screener for MTP's pruned
+// SLENDER_MTP_SCREEN_HEAD (default 1 on CUDA sm_70+): use the 2-bit mapped Q8_0 proxy screener for MTP's pruned
 // draft head (2.5 bits/weight proxy + exact Q8_0 Stage-2 rescore directly from the main head, including 4+2+2
 // in-place bit-plane layout), cutting head traffic and VRAM while keeping Dynamic OOV vocab active even under
 // --mtp-q4 all. Set =0 to fall back to a gathered Q4_0/Q8_0 dhead_ copy.
 bool mtp_screen_head_on(int dev) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) dev;
     return false;
 #else
-    const char* env = std::getenv("STRATA_MTP_SCREEN_HEAD");
+    const char* env = std::getenv("SLENDER_MTP_SCREEN_HEAD");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906)
     (void) dev;
     return false;
 #else
@@ -158,24 +158,24 @@ bool mtp_screen_head_on(int dev) {
         (void) cudaGetLastError();
         return false;
     }
-    return strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) >= 70;
+    return slender::cc_major_of(cc_major) * 10 + slender::cc_minor_of(cc_minor) >= 70;
 #endif
 #endif
 }
 int mtp_screen_k() {
     static const int k = [] {
-        const char* v = std::getenv("STRATA_MTP_SCREEN_K");
+        const char* v = std::getenv("SLENDER_MTP_SCREEN_K");
         if (v != nullptr && v[0] != '\0') return (std::max)(32, (std::min)(512, std::atoi(v)));
         return 256;
     }();
     return k;
 }
-// STRATA_MTP_COND_GRAPH (default 1 on CUDA >= 12.4): wrap steps 1..steps-1 in nested cudaGraphNodeTypeConditional
+// SLENDER_MTP_COND_GRAPH (default 1 on CUDA >= 12.4): wrap steps 1..steps-1 in nested cudaGraphNodeTypeConditional
 // (If) nodes inside chain_exec_ so early-stopped rounds skip unexecuted draft steps on the GPU. Set =0 for fallback.
 bool mtp_cond_graph_on() {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_COND_GRAPH");
+        const char* v = std::getenv("SLENDER_MTP_COND_GRAPH");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -183,29 +183,29 @@ bool mtp_cond_graph_on() {
     return false;
 #endif
 }
-// STRATA_MTP_SHARED_MULTI (default 1): use shared_expert_multi (fuses SwiGLU+Q8_1 and reuses pre-quantized Q8_1
+// SLENDER_MTP_SHARED_MULTI (default 1): use shared_expert_multi (fuses SwiGLU+Q8_1 and reuses pre-quantized Q8_1
 // input) instead of legacy 7-launch shared_expert. Set =0 to revert to legacy shared_expert for A/B testing.
 bool mtp_shared_multi_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_SHARED_MULTI");
+        const char* v = std::getenv("SLENDER_MTP_SHARED_MULTI");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 }
-// STRATA_FUSE_ROUTER_PLAN (default 1 on CUDA, matching verify.cpp): fuse top-K router + all-resident grouped plan
+// SLENDER_FUSE_ROUTER_PLAN (default 1 on CUDA, matching verify.cpp): fuse top-K router + all-resident grouped plan
 // into one 1-CTA launch (native_router_topk_plan, 0-ULP exact). Set =0 to fall back to router + moe_group_resident.
 bool mtp_fuse_router_plan_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(SLENDER_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_FUSE_ROUTER_PLAN");
+        const char* v = std::getenv("SLENDER_FUSE_ROUTER_PLAN");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 #endif
 }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
 bool mtp_device_is_sm89_or_sm120() {
     static int per_dev[64] = {};
     int dev = 0;
@@ -215,30 +215,30 @@ bool mtp_device_is_sm89_or_sm120() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) (void) cudaGetLastError();
-        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
-        const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
-        const char* sm70_off = std::getenv("STRATA_SM70_PERF");
-        const char* sm89_off = std::getenv("STRATA_SM89_PERF");
+        const int cc = ok ? 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr) : 0;
+        const char* nv_off = std::getenv("SLENDER_NV_DEFAULTS");
+        const char* sm70_off = std::getenv("SLENDER_SM70_PERF");
+        const char* sm89_off = std::getenv("SLENDER_SM89_PERF");
         const bool allow_nv = !(nv_off != nullptr && nv_off[0] == '0');
         const bool allow_70 = allow_nv && !(sm70_off != nullptr && sm70_off[0] == '0');
         const bool allow_89 = allow_nv && !(sm89_off != nullptr && sm89_off[0] == '0');
         const bool is_70 = cc == 70 && allow_70;
         const bool is_89 = cc == 89 && allow_89;
-        const bool is_120 = allow_nv && strata::sm120_default(maj, mnr);
+        const bool is_120 = allow_nv && slender::sm120_default(maj, mnr);
         per_dev[dev] = (is_70 || is_89 || is_120) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
 #endif
-// STRATA_FUSE_HEAD_GR (default on sm_89/sm_120 CUDA, matching verify.cpp): fold the MLP gr_write into the final
+// SLENDER_FUSE_HEAD_GR (default on sm_89/sm_120 CUDA, matching verify.cpp): fold the MLP gr_write into the final
 // hyper-connection mixer read (eliminates gr_write_multi + 40 KB R_ round-trip per step). Set =0 to disable.
 bool mtp_fuse_head_gr_on() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
+        const char* v = std::getenv("SLENDER_FUSE_HEAD_GR");
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
     return mtp_device_is_sm89_or_sm120();
 #else
     return false;
@@ -257,12 +257,12 @@ void mtp_plan_unpack(int32_t* plan, int64_t capx, unsigned long long*& ptr, int3
     const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     ptr = reinterpret_cast<unsigned long long*>(plan + ptr_off);
 }
-// STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
+// SLENDER_MTP_Q8_SM60=1 (opt-in, with SLENDER_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
 // order; the replies do not depend on the drafts)
 bool mtp_q8_sm60() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_Q8_SM60");
+        const char* v = std::getenv("SLENDER_MTP_Q8_SM60");
         return v != nullptr && v[0] == '1';
     }();
     return on;
@@ -272,7 +272,7 @@ constexpr int GGML_Q4_0 = 2;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-#if STRATA_HAS_CUDA_P2P
+#if SLENDER_HAS_CUDA_P2P
 int ptr_device(const void* ptr, int fallback_dev) {
     if (ptr == nullptr) return fallback_dev;
     cudaPointerAttributes attr{};
@@ -286,7 +286,7 @@ int ptr_device(const void* ptr, int fallback_dev) {
 #endif
 
 cudaError_t copy_peer_or_d2d_async(void* dst, int dst_dev, const void* src, size_t bytes, cudaStream_t cs) {
-#if STRATA_HAS_CUDA_P2P
+#if SLENDER_HAS_CUDA_P2P
     const int src_dev = ptr_device(src, dst_dev);
     if (src_dev != dst_dev && p2p_verified(src_dev, dst_dev))
         return cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, cs);
@@ -307,20 +307,20 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
+    if (slender::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
-strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
+slender::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
 // 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
 #if defined(_WIN32)
-#define STRATA_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))
-#define STRATA_FILE_TELL64(f) _ftelli64(f)
+#define SLENDER_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))
+#define SLENDER_FILE_TELL64(f) _ftelli64(f)
 #else
-#define STRATA_FILE_SEEK64(f, o, w) fseeko((f), (off_t) (o), (w))
-#define STRATA_FILE_TELL64(f) ftello(f)
+#define SLENDER_FILE_SEEK64(f, o, w) fseeko((f), (off_t) (o), (w))
+#define SLENDER_FILE_TELL64(f) ftello(f)
 #endif
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
@@ -334,11 +334,11 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
         FILE* f;
         ~Closer() { if (f != nullptr) std::fclose(f); }
     } closer{f};
-    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
-    const long long n = (long long) STRATA_FILE_TELL64(f);
-    if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
+    if (SLENDER_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
+    const long long n = (long long) SLENDER_FILE_TELL64(f);
+    if (n < 0 || SLENDER_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
 #if !defined(_WIN32)
-    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+    slender::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
 #endif
     out.resize((size_t) n);
     return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
@@ -441,7 +441,7 @@ void quantize_q8_0_rows(const float* src, int64_t rows, int64_t cols, std::vecto
     }
 }
 
-bool dequant_gguf_to_f32(const strata::TensorInfo& t, const uint8_t* raw, int64_t n_elems, std::vector<float>& out,
+bool dequant_gguf_to_f32(const slender::TensorInfo& t, const uint8_t* raw, int64_t n_elems, std::vector<float>& out,
                          std::string& err) {
     out.resize((size_t) n_elems);
     if (t.type == 0) {   // F32
@@ -498,7 +498,7 @@ bool dequant_gguf_to_f32(const strata::TensorInfo& t, const uint8_t* raw, int64_
         }
         return true;
     }
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
     if (const auto* tt = ggml_get_type_traits((ggml_type) t.type); tt != nullptr && tt->to_float != nullptr) {
         tt->to_float(raw, out.data(), n_elems);
         return true;
@@ -508,7 +508,7 @@ bool dequant_gguf_to_f32(const strata::TensorInfo& t, const uint8_t* raw, int64_
     return false;
 }
 
-std::string detect_mtp_block_prefix(const strata::GgufModel& gm) {
+std::string detect_mtp_block_prefix(const slender::GgufModel& gm) {
     auto find_suffix = [&](const char* wanted) -> std::string {
         for (size_t s = 0; s < gm.size(); ++s) {
             for (const auto& t : gm.shard(s).tensors()) {
@@ -558,7 +558,7 @@ bool is_hc_weight_tensor(const std::string& name) {
 }
 
 // Compute conservative per-step and cumulative-product probability lower bounds for GPU conditional chain graphs
-// (STRATA_MTP_COND_GRAPH=1) when `chain_rule_` (STRATA_SPEC_COST=1 / DraftPolicy::keep_draft) is installed.
+// (SLENDER_MTP_COND_GRAPH=1) when `chain_rule_` (SLENDER_SPEC_COST=1 / DraftPolicy::keep_draft) is installed.
 // Calling `rule(0, ...)` resets ChainState without mutating DraftPolicy; the real `rule(0, p0)` after wait_step(0)
 // overwrites ChainState and chain_rows with the true step-0 outcome.
 void compute_chain_rule_thresholds(const std::function<bool(int, float)>& rule, int max_steps,
@@ -660,14 +660,14 @@ constexpr const char* kRequiredQ8[] = {
 size_t mtp_xq_il_offset(const ModelGeometry& g) {
     const uint64_t N = (uint64_t) g.n_embd, NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim;
     const uint64_t sh_ff = (uint64_t) (g.n_ff_shexp > 0 ? g.n_ff_shexp : g.n_ff);
-    const size_t xq_front = strata::kernels::native_q8_1_bytes((int) N, (int) strata::kernels::kVerifyNarrowT);
-    const size_t xq_rest = strata::kernels::native_q8_1_bytes((int) std::max<uint64_t>(NH * HD, sh_ff), 1);
+    const size_t xq_front = slender::kernels::native_q8_1_bytes((int) N, (int) slender::kernels::kVerifyNarrowT);
+    const size_t xq_rest = slender::kernels::native_q8_1_bytes((int) std::max<uint64_t>(NH * HD, sh_ff), 1);
     return (std::max(xq_front, xq_rest) + 255) & ~size_t(255);
 }
 
 bool mtp_mmvq_il_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MMVQ_IL");
+        const char* v = std::getenv("SLENDER_MMVQ_IL");
         return v == nullptr || v[0] != '0';
     }();
     return on;
@@ -777,8 +777,8 @@ MtpDrafter::~MtpDrafter() {
         if (sh_join_) cudaEventDestroy(sh_join_);
     }
     if (owns_weights_ && dense_) {
-        for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
-            if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
+        for (const auto& t : tensors_)   // the SLENDER_MTP_Q8_SM60 registrations first (a no-op for the rest)
+            if (t.kind == "q8_0") slender::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
@@ -787,8 +787,8 @@ MtpDrafter::~MtpDrafter() {
     if (owns_arena_ && arena_) cudaFree(arena_);
     if (owns_head_logits_ && head_logits_) cudaFree(head_logits_);
     if (owns_draft_head_ && dhead_) {
-        strata::kernels::native_q6_k_unpack(dhead_);
-        strata::kernels::native_q8_0_sm60_release(dhead_);
+        slender::kernels::native_q6_k_unpack(dhead_);
+        slender::kernels::native_q8_0_sm60_release(dhead_);
         cudaFree(dhead_);
     }
     if (owns_draft_head_ && dscreen_) cudaFree(dscreen_);
@@ -867,7 +867,7 @@ const void* MtpDrafter::wq(const char* name, int& type) const {
 
 // --mtp-q4: every active Q8_0 projection of dense.bin as Q4_0 (ggml's reference quantizer), in one device buffer
 bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& err) {
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
     uint64_t total = 0;
     std::vector<std::pair<const Tensor*, uint64_t>> plan;
     for (const auto& t : tensors_) {
@@ -917,7 +917,7 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
     if (q4_ && !make_q4_dense(blob, err)) return false;
 
     const bool want_hc_q8 = g_ != nullptr && mtp_hc_q8_on() &&
-                            strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr) &&
+                            slender::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr) &&
                             (g_->hc * g_->n_embd) % 32 == 0 && g_->hc_lr % 32 == 0;
     auto has_tensor_kind = [&](const std::string& name, const char* kind) -> bool {
         for (const auto& t : tensors_)
@@ -1052,13 +1052,13 @@ void MtpDrafter::copy_arena_from(const MtpDrafter& src) {
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) window; (void) shared;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
-    if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
-    strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
+    if (!slender::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
+    slender::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
     return true;
 #endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
@@ -1068,7 +1068,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     // (the draft layer's kernels - the resident grouping, the grouped experts, the fused reads - are built for the narrow window)
-    if (max_t < 1 || max_t > strata::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
+    if (max_t < 1 || max_t > slender::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -1098,7 +1098,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // ---- direct GGUF MTP loader (standalone mtp-*.gguf or main model shard containing blk.<id>.nextn.*)
     if (shared == nullptr && is_gguf_path(rt_dir)) {
         try {
-            strata::GgufModel gm = strata::GgufModel::open_allow_missing_ple(rt_dir);
+            slender::GgufModel gm = slender::GgufModel::open_allow_missing_ple(rt_dir);
             const std::string p = detect_mtp_block_prefix(gm);
             if (p.empty()) {
                 err = "mtp gguf: no blk.<id>.nextn.eh_proj.weight tensor found in " + rt_dir +
@@ -1118,15 +1118,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 blob.insert(blob.end(), ptr, ptr + nbytes);
                 tensors_.push_back(Tensor{name, kind, rows, cols, off, (uint64_t) nbytes});
             };
-            auto find_t = [&](const std::string& suffix, size_t* shard = nullptr) -> const strata::TensorInfo* {
+            auto find_t = [&](const std::string& suffix, size_t* shard = nullptr) -> const slender::TensorInfo* {
                 return gm.find(p + suffix, shard);
             };
-            auto need_t = [&](const std::string& suffix, size_t& shard) -> const strata::TensorInfo* {
-                const strata::TensorInfo* t = gm.find(p + suffix, &shard);
+            auto need_t = [&](const std::string& suffix, size_t& shard) -> const slender::TensorInfo* {
+                const slender::TensorInfo* t = gm.find(p + suffix, &shard);
                 if (!t) err = "mtp gguf: missing tensor " + p + suffix;
                 return t;
             };
-            auto raw_of = [&](const strata::TensorInfo& t, size_t shard) -> const uint8_t* {
+            auto raw_of = [&](const slender::TensorInfo& t, size_t shard) -> const uint8_t* {
                 if (!gm.in_bounds(t, shard)) {
                     err = "mtp gguf: tensor " + t.name + " payload is out of bounds or has unknown block geometry";
                     return nullptr;
@@ -1135,7 +1135,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             };
             auto emit_f32 = [&](const std::string& src_sfx, const std::string& dst_name, int64_t expected_elems) -> bool {
                 size_t shard = 0;
-                const strata::TensorInfo* t = need_t(src_sfx, shard);
+                const slender::TensorInfo* t = need_t(src_sfx, shard);
                 if (!t) return false;
                 if ((int64_t) t->elements() != expected_elems) {
                     err = "mtp gguf: " + t->name + " has " + std::to_string(t->elements()) + " elements, expected " +
@@ -1151,7 +1151,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             };
             auto emit_bf16 = [&](const std::string& src_sfx, const std::string& dst_name, int64_t rows, int64_t cols) -> bool {
                 size_t shard = 0;
-                const strata::TensorInfo* t = need_t(src_sfx, shard);
+                const slender::TensorInfo* t = need_t(src_sfx, shard);
                 if (!t) return false;
                 if ((int64_t) t->elements() != rows * cols ||
                     (t->shape.size() == 2 && ((int64_t) t->shape[0] != cols || (int64_t) t->shape[1] != rows))) {
@@ -1174,7 +1174,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             };
             auto emit_q8 = [&](const std::string& src_sfx, const std::string& dst_name, int64_t rows, int64_t cols) -> bool {
                 size_t shard = 0;
-                const strata::TensorInfo* t = need_t(src_sfx, shard);
+                const slender::TensorInfo* t = need_t(src_sfx, shard);
                 if (!t) return false;
                 if ((int64_t) t->elements() != rows * cols || cols % 32 != 0 ||
                     (t->shape.size() == 2 && ((int64_t) t->shape[0] != cols || (int64_t) t->shape[1] != rows))) {
@@ -1200,7 +1200,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 !emit_f32("nextn.hnorm.weight", "pre_fc_norm_hidden.weight", HC * N)) return false;
             {
                 size_t eh_shard = 0;
-                const strata::TensorInfo* eh = need_t("nextn.eh_proj.weight", eh_shard);
+                const slender::TensorInfo* eh = need_t("nextn.eh_proj.weight", eh_shard);
                 if (!eh) return false;
                 if (eh->shape.size() != 2 || (int64_t) eh->shape[0] != 2 * N || (int64_t) eh->shape[1] != N) {
                     err = "mtp gguf: unexpected nextn.eh_proj.weight shape";
@@ -1231,7 +1231,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     append_dense("fc_hidden.weight", "q8_0", N, N, fh.data(), fh.size());
                 }
             }
-            const bool hc_q8_gguf = mtp_hc_q8_on() && strata::kernels::fused_gr_supported(N, HC, LR) &&
+            const bool hc_q8_gguf = mtp_hc_q8_on() && slender::kernels::fused_gr_supported(N, HC, LR) &&
                                     (HC * N) % 32 == 0 && LR % 32 == 0;
             for (const auto& hc_pair : {std::pair<const char*, const char*>{"hc_attn", "attn_hyper_connection"},
                                         std::pair<const char*, const char*>{"hc_ffn", "mlp_hyper_connection"}}) {
@@ -1245,7 +1245,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     if (hc_q8_gguf && !emit_q8(hs + "_down.weight", hd + ".input_mix_weight_down.weight", LR, HC * N)) return false;
                     if (keep_bf16 && !emit_bf16(hs + "_down.weight", hd + ".input_mix_weight_down.weight", LR, HC * N)) return false;
                     if (!emit_bf16(hs + "_inject.weight", hd + ".block_inject_weight.weight", HC, HC * N)) return false;
-                } else if (const strata::TensorInfo* di = find_t(hs + "_down_inject.weight", &di_shard)) {
+                } else if (const slender::TensorInfo* di = find_t(hs + "_down_inject.weight", &di_shard)) {
                     if (di->shape.size() != 2 || (int64_t) di->shape[0] != HC * N || (int64_t) di->shape[1] != LR + HC) {
                         err = "mtp gguf: unexpected " + di->name + " shape (expected [" + std::to_string(HC * N) + ", " +
                               std::to_string(LR + HC) + "])";
@@ -1328,7 +1328,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     !emit_q8("attn_v.weight", "self_attn.v_proj.weight", NKV * HD, N)) return false;
             } else {
                 size_t qkv_shard = 0;
-                const strata::TensorInfo* qkv = need_t("attn_qkv.weight", qkv_shard);
+                const slender::TensorInfo* qkv = need_t("attn_qkv.weight", qkv_shard);
                 if (!qkv) return false;
                 const int64_t rq = NH * 2 * HD, rk = NKV * HD, rv = NKV * HD;
                 if ((int64_t) qkv->elements() != (rq + rk + rv) * N) { err = "mtp gguf: unexpected attn_qkv.weight shape"; return false; }
@@ -1365,10 +1365,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!upload_dense(blob, err)) return false;
 
             size_t g_shard = 0, u_shard = 0, gu_shard = 0, d_shard = 0;
-            const strata::TensorInfo* t_g = find_t("ffn_gate_exps.weight", &g_shard);
-            const strata::TensorInfo* t_u = find_t("ffn_up_exps.weight", &u_shard);
-            const strata::TensorInfo* t_gu = find_t("ffn_gate_up_exps.weight", &gu_shard);
-            const strata::TensorInfo* t_d = need_t("ffn_down_exps.weight", d_shard);
+            const slender::TensorInfo* t_g = find_t("ffn_gate_exps.weight", &g_shard);
+            const slender::TensorInfo* t_u = find_t("ffn_up_exps.weight", &u_shard);
+            const slender::TensorInfo* t_gu = find_t("ffn_gate_up_exps.weight", &gu_shard);
+            const slender::TensorInfo* t_d = need_t("ffn_down_exps.weight", d_shard);
             if (!t_d) return false;
             const bool sep_gu = (t_g != nullptr && t_u != nullptr);
             if (!sep_gu && t_gu == nullptr) {
@@ -1399,7 +1399,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
             const int gu_t = sep_gu ? (int) t_g->type : (int) t_gu->type;
             const int d_t = (int) t_d->type;
-            if (!strata::kernels::native_expert_supported(gu_t, d_t, N, FF)) {
+            if (!slender::kernels::native_expert_supported(gu_t, d_t, N, FF)) {
                 err = "mtp gguf: expert types " + std::to_string(gu_t) + "/" + std::to_string(d_t) +
                       " are not supported by native_expert_grouped at N=" + std::to_string(N) + ", FF=" + std::to_string(FF);
                 return false;
@@ -1410,15 +1410,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             const uint8_t* d_base = raw_of(*t_d, d_shard);
             if ((sep_gu && (!g_base || !u_base)) || (!sep_gu && !gu_base) || !d_base) return false;
 
-            const strata::kernels::NativeExpertLayout src_l = strata::kernels::native_expert_layout(gu_t, d_t, N, FF);
+            const slender::kernels::NativeExpertLayout src_l = slender::kernels::native_expert_layout(gu_t, d_t, N, FF);
             int dst_gu_t = gu_t, dst_d_t = d_t;
             const char* dst_label = nullptr;
-#ifdef STRATA_NATIVE_EXPERTS
-            // Opt-in STRATA_MTP_EXP_Q=q4_0|q4_k|q3_k|q2_k shrinks blk.40's routed experts at load (e.g. 528 MiB Q5_K ->
+#ifdef SLENDER_NATIVE_EXPERTS
+            // Opt-in SLENDER_MTP_EXP_Q=q4_0|q4_k|q3_k|q2_k shrinks blk.40's routed experts at load (e.g. 528 MiB Q5_K ->
             // 432/330/252 MiB) for ultra-tight 8 GB GPUs. Kept off by default because requantizing blk.40 reduces MTP
             // draft acceptance enough on 12 GB+ cards to outweigh the extra trunk slots.
             {
-                const char* eq = std::getenv("STRATA_MTP_EXP_Q");
+                const char* eq = std::getenv("SLENDER_MTP_EXP_Q");
                 int want_t = -1;
                 if (eq != nullptr && eq[0] != '\0') {
                     if (std::strcmp(eq, "q4_0") == 0) { want_t = (int) GGML_TYPE_Q4_0; dst_label = "Q4_0"; }
@@ -1426,8 +1426,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     else if (std::strcmp(eq, "q2_k") == 0) { want_t = (int) GGML_TYPE_Q2_K; dst_label = "Q2_K"; }
                     else if (std::strcmp(eq, "q4_k") == 0) { want_t = (int) GGML_TYPE_Q4_K; dst_label = "Q4_K"; }
                 }
-                if (want_t >= 0 && strata::kernels::native_expert_supported(want_t, want_t, N, FF)) {
-                    const auto cand_l = strata::kernels::native_expert_layout(want_t, want_t, N, FF);
+                if (want_t >= 0 && slender::kernels::native_expert_supported(want_t, want_t, N, FF)) {
+                    const auto cand_l = slender::kernels::native_expert_layout(want_t, want_t, N, FF);
                     const auto* gu_tt = ggml_get_type_traits((ggml_type) gu_t);
                     const auto* d_tt = ggml_get_type_traits((ggml_type) d_t);
                     if (cand_l.bytes > 0 && cand_l.bytes < src_l.bytes &&
@@ -1439,7 +1439,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
             }
 #endif
-            nat_l_ = strata::kernels::native_expert_layout(dst_gu_t, dst_d_t, N, FF);
+            nat_l_ = slender::kernels::native_expert_layout(dst_gu_t, dst_d_t, N, FF);
             exp_fmt_ = 8;
             blob_bytes_ = nat_l_.bytes;
             const uint64_t bytes = (uint64_t) NE * blob_bytes_;
@@ -1449,7 +1449,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
             const size_t src_gu_e = src_l.up_off;
             const size_t src_dn_e = (size_t) N * src_l.d_row;
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
             if (dst_gu_t != gu_t || dst_d_t != d_t) {
                 const auto qt0 = std::chrono::steady_clock::now();
                 const auto* gu_tt = ggml_get_type_traits((ggml_type) gu_t);
@@ -1545,7 +1545,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         // ---- the routed experts, one blob each
         // DRAFT-QUANT: <rt>/experts.fmt "q8_0" (= "native 8 8"), "q4_0" (= "native 2 2"), or "native <gu> <d>"
         // selects native GGUF blobs [gate | up | down], run by native_expert_grouped
-        exp_fmt_ = 0; blob_bytes_ = strata::kernels::cpu::BLOB;
+        exp_fmt_ = 0; blob_bytes_ = slender::kernels::cpu::BLOB;
         std::ifstream ff(rt_dir + "/experts.fmt");
         std::string fmt;
         int gu_t = -1, d_t = -1;
@@ -1556,8 +1556,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             else { err = "mtp: experts.fmt must be \"q8_0\", \"q4_0\", or \"native <gate/up ggml type> <down ggml type>\""; return false; }
         }
         if (gu_t >= 0) {
-            if (!strata::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff)) { err = "mtp: experts.fmt names types " + std::to_string(gu_t) + "/" + std::to_string(d_t) + " this build has no expert kernels for"; return false; }
-            nat_l_ = strata::kernels::native_expert_layout(gu_t, d_t, g.n_embd, g.n_ff);
+            if (!slender::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff)) { err = "mtp: experts.fmt names types " + std::to_string(gu_t) + "/" + std::to_string(d_t) + " this build has no expert kernels for"; return false; }
+            nat_l_ = slender::kernels::native_expert_layout(gu_t, d_t, g.n_embd, g.n_ff);
             exp_fmt_ = 8; blob_bytes_ = nat_l_.bytes;
             std::fprintf(stderr, "mtp: draft experts are native blobs (%s/experts.fmt: gate/up type %d, down type %d): %llu bytes each, up at %llu, down at %llu\n",
                          rt_dir.c_str(), gu_t, d_t, (unsigned long long) nat_l_.bytes, (unsigned long long) nat_l_.up_off, (unsigned long long) nat_l_.down_off);
@@ -1582,7 +1582,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the " + std::to_string(g.n_expert) + " experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
-        strata::platform::advise_willneed(fileno(f), 0, bytes);
+        slender::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
         std::vector<uint8_t> chunk(64u << 20);
         for (uint64_t off = 0; off < bytes;) {
@@ -1597,7 +1597,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         int wt_dummy = -1;
         if (!wq(n, wt_dummy)) { err = std::string("mtp: ") + n + " is missing"; return false; }
     }
-    // STRATA_MTP_Q8_SM60=1: the projections on the Pascal GEMV (--batch's shared drafters read the same pointers), as
+    // SLENDER_MTP_Q8_SM60=1: the projections on the Pascal GEMV (--batch's shared drafters read the same pointers), as
     // packed copies like the main model's: the prompt path's draft_kv reads four of them in the GGUF layout (MMQ);
     // --mtp-q4 reads its Q4_0 copies instead
     if (shared == nullptr && dense4_ == nullptr && mtp_q8_sm60()) {
@@ -1606,20 +1606,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         for (const char* n : kRequiredQ8)
             for (const auto& t : tensors_)
                 if (t.name == n && t.kind == "q8_0" &&
-                    strata::kernels::native_q8_0_sm60_pack_quiet(dense_ + t.off, (int) t.cols, (int) t.rows,
+                    slender::kernels::native_q8_0_sm60_pack_quiet(dense_ + t.off, (int) t.cols, (int) t.rows,
                                                                  ("MTP " + t.name).c_str())) {
                     ++packed;
                     packed_bytes += t.bytes;   // a copy is the same 34 bytes per 32 values
                 }
         vram_ += packed_bytes;
         if (packed > 0)
-            std::fprintf(stderr, "slenderengine mtp: %d of %zu projections on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1, %.1f "
+            std::fprintf(stderr, "slenderengine mtp: %d of %zu projections on the Pascal Q8_0 GEMV (SLENDER_MTP_Q8_SM60=1, %.1f "
                                  "MiB more VRAM)\n", packed, sizeof(kRequiredQ8) / sizeof(kRequiredQ8[0]),
                          (double) packed_bytes / 1048576.0);
     }
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
-    const strata::kernels::QsaShapes s = shapes_of(g);
+    const slender::kernels::QsaShapes s = shapes_of(g);
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
@@ -1654,7 +1654,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     window_ = (window > 0 && window < max_cells) ? window : 0;
     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
-    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    attn_scratch_floats_ = (int64_t) slender::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
@@ -1711,7 +1711,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(N);
             xn_ = hn_;   // hn_ is dead after fc_hidden + add_streams_broadcast, before any fused_gr_read_multi
             const size_t xq_base = mtp_xq_il_offset(g);
-            const size_t xil_bytes = strata::kernels::native_q8_1_il_bytes((int) N, (int) strata::kernels::kVerifyNarrowT);
+            const size_t xil_bytes = slender::kernels::native_q8_1_il_bytes((int) N, (int) slender::kernels::kVerifyNarrowT);
             xq_ = b.take<uint8_t>(xq_base + xil_bytes);
             qfull_ = b.take<float>(NH * 2 * HD); qcur_ = b.take<float>(NH * HD);
             kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
@@ -1721,26 +1721,26 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             shared_ = b.take<float>(N); parts_ = b.take<float>(K * N); y_ = b.take<float>(N);
             sample_ = b.take<float>(N);
             {
-                const strata::kernels::GrShapes gsh{g.n_embd, g.hc, g.hc_lr};
-                uint8_t* gr_mem = b.take<uint8_t>(strata::kernels::gr_workspace_bytes(gsh));
-                if (gr_mem != nullptr) strata::kernels::gr_workspace_init(gsh, gr_mem, own_gr_);
+                const slender::kernels::GrShapes gsh{g.n_embd, g.hc, g.hc_lr};
+                uint8_t* gr_mem = b.take<uint8_t>(slender::kernels::gr_workspace_bytes(gsh));
+                if (gr_mem != nullptr) slender::kernels::gr_workspace_init(gsh, gr_mem, own_gr_);
             }
             hit_slot_ = b.take<int32_t>(K); hit_dst_ = b.take<int32_t>(K); hit_count_ = b.take<int32_t>(4);
             grp_ptr_ = b.take<unsigned long long>(K); grp_start_ = b.take<int32_t>(K + 1);
             grp_counts_ = b.take<int32_t>(4);
             if (exp_fmt_ == 8) {   // DRAFT-QUANT: q8_1 activations (36 bytes a block of 32) and the native kernel's scratch
                 nat_xq_ = b.take<uint8_t>((N / 32) * 36);
-                nat_scratch_ = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) K, g.n_ff));
+                nat_scratch_ = b.take<uint8_t>(slender::kernels::native_expert_scratch_bytes((int64_t) K, g.n_ff));
             } else {
                 hit_xq_ = b.take<uint8_t>((N / 32) * 34); hit_xs_ = b.take<float>(N / 32);
-                hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) K, g.n_embd, g.n_ff));
+                hit_scratch_ = b.take<uint8_t>(slender::kernels::moe_hit_grouped_scratch_bytes((int64_t) K, g.n_embd, g.n_ff));
             }
-            sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes((int64_t) sh_ff));
+            sh_scratch_ = (float*) b.take<uint8_t>(slender::kernels::shared_expert_scratch_bytes((int64_t) sh_ff));
             x_bf16_ = b.take<uint16_t>(N);
             out_ids_ = b.take<int32_t>(T + 4);
             probs_ = b.take<float>(T + 4);
-            arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes(1));
-            top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes(1));
+            arg_scratch_ = b.take<uint8_t>(slender::kernels::argmax_rows_scratch_bytes(1));
+            top_scratch_ = b.take<uint8_t>(slender::kernels::row_top_prob_scratch_bytes(1));
             dummy_inj_ = b.take<float>(HC);
         };
         Bump count;
@@ -1760,28 +1760,28 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             cudaMemcpy(res_ident_, rid.data(), rid.size() * 4, cudaMemcpyHostToDevice);
         }
         // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
-        // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
+        // on stage 0 waits for it, so its stream gets the highest priority there (SLENDER_MTP_PRIORITY=0: the default)
         bool prio = false;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
-        static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)   // (HIP, Metal: the default priority)
+        static const bool hi_prio = [] { const char* v = std::getenv("SLENDER_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
         int prio_lo = 0, prio_hi = 0;
         if (force_on_ && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
             prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
         cudaGetLastError();
 #endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
+#if defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906)
+        // engine-latency, SLENDER_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
         // highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level), so the drafter gets a
         // queue of its own: its round no longer waits behind the commit graph that the verifier's stream launched just before
         // it (the commit is only needed by the next window, and now runs beside the draft).  R9700, UD-Q4_K_XL: draft wall
         // 5.8 -> 3.5 ms a window (notes-latency.md).
         {
             static const bool hip_prio = [] {
-                if (const char* v = std::getenv("STRATA_MTP_HIP_PRIO"); v != nullptr && *v != 0) return std::atoi(v) != 0;
+                if (const char* v = std::getenv("SLENDER_MTP_HIP_PRIO"); v != nullptr && *v != 0) return std::atoi(v) != 0;
                 int dev = 0;
                 cudaDeviceProp prop{};
                 return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                       strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
+                       slender::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
             }();
             int lo = 0, hi = 0;
             if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
@@ -1790,7 +1790,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
 #endif
         if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
-#if !defined(STRATA_USE_HIP)
+#if !defined(SLENDER_USE_HIP)
         if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&sh_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1800,16 +1800,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #else
         // HIP keeps the shared expert on cs_, so nothing uses this branch stream, and #1240 stopped creating it and its two
         // events (an R9700 lost prompt speed with them after the first request).  On gfx103x the stream's existence alone
-        // makes prompts read faster: RX 6800, Windows, STRATA_HIP_PROMPT_F16=1, a 7.9K-token prompt at 798-808 tok/s
+        // makes prompts read faster: RX 6800, Windows, SLENDER_HIP_PROMPT_F16=1, a 7.9K-token prompt at 798-808 tok/s
         // with it and 584-596 without, all of it in the prompt path's "wait copy" phase (3,081 -> 75 ms); the two events
-        // change nothing.  So gfx103x creates the stream and no other HIP card does.  STRATA_MTP_SIDE_STREAM=1 / =0 forces
+        // change nothing.  So gfx103x creates the stream and no other HIP card does.  SLENDER_MTP_SIDE_STREAM=1 / =0 forces
         // either.
         {
             int dev = 0;
             cudaDeviceProp prop{};
             bool on = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                       std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
-            if (const char* v = std::getenv("STRATA_MTP_SIDE_STREAM"); v != nullptr && *v != 0) on = std::atoi(v) != 0;
+            if (const char* v = std::getenv("SLENDER_MTP_SIDE_STREAM"); v != nullptr && *v != 0) on = std::atoi(v) != 0;
             if (on && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
                 err = "mtp: streams";
                 return false;
@@ -1818,7 +1818,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
     }
     if (g.n_expert < 512 && ss.k < 10 &&
-        strata::kernels::native_router_topk_supported((int) g.n_expert, (int) ss.k) &&
+        slender::kernels::native_router_topk_supported((int) g.n_expert, (int) ss.k) &&
         g.n_expert + (10 - ss.k) <= 512) {
         (void) rr_pad_init(this, (int) g.n_expert, (int) ss.k);
     }
@@ -1839,18 +1839,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 }
 
 namespace {
-// STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
+// SLENDER_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
 // rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
 bool full_head_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
     return on;
 }
 
-// Item D5: STRATA_MTP_DYNAMIC_VOCAB (default 1 when a pruned draft vocab is active): reserve up to
+// Item D5: SLENDER_MTP_DYNAMIC_VOCAB (default 1 when a pruned draft vocab is active): reserve up to
 // kMaxDynamicVocab = 512 dynamic tail rows in the draft head for frequent OOV conversation/prompt tokens.
 bool mtp_dynamic_vocab_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_DYNAMIC_VOCAB");
+        const char* v = std::getenv("SLENDER_MTP_DYNAMIC_VOCAB");
         return v == nullptr || v[0] != '0';
     }();
     return on;
@@ -1975,11 +1975,11 @@ std::string MtpDrafter::resolve_vocab_file(bool log) const {
 }
 
 bool MtpDrafter::top2_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_MTP_TOP2"); return v && v[0] == '1'; }();
     return on;
 }
 
-// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
+// SLENDER_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
 void MtpDrafter::record_top2(int j) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
@@ -2123,10 +2123,10 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
         }
     }
     const bool will_screen =
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         dhead_ == nullptr && dscreen_ == nullptr && owns_draft_head_ && sub_n >= 4096 &&
         g_ != nullptr && g_->n_embd > 0 && head_row_bytes == (uint64_t) (g_->n_embd / 32) * 34ull &&
-        mtp_screen_head_on(device_) && strata::kernels::mtp_screen_supported((int) g_->n_embd) &&
+        mtp_screen_head_on(device_) && slender::kernels::mtp_screen_supported((int) g_->n_embd) &&
         !coupled_draft_env() && !top2_env() && !mtp_q8_sm60();
 #else
         false;
@@ -2143,27 +2143,27 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
                          : (uint64_t) logits_nv * sizeof(float);
     if (dhead_ == nullptr && dscreen_ == nullptr && owns_draft_head_) {
         if (will_screen) {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
             const int64_t n_tot = sub_n + dyn_extra;
-            bytes += (uint64_t) strata::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot) +
-                     (uint64_t) strata::kernels::mtp_screen_scratch_bytes(n_tot) +
+            bytes += (uint64_t) slender::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot) +
+                     (uint64_t) slender::kernels::mtp_screen_scratch_bytes(n_tot) +
                      sub_raw_bytes + (uint64_t) dyn_extra * 8ull;
 #endif
         } else if (sub_n > 0) {
             uint64_t eff_row_bytes = head_row_bytes;
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
             if (q4_head_ && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0)
                 eff_row_bytes = (uint64_t) (g_->n_embd / 32) * 18;
 #endif
             bytes += (uint64_t) (sub_n + dyn_extra) * eff_row_bytes + sub_raw_bytes + (uint64_t) dyn_extra * 8ull;
         }
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
         else if (q4_head_ && n_vocab > 0 && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0) {
             bytes += (uint64_t) n_vocab * (uint64_t) (g_->n_embd / 32) * 18;
         }
 #endif
     }
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map (shared with
+    // coupled draft sampling (SLENDER_SPEC_COUPLED=1 only): an upper bound - the id -> subset map (shared with
     // solo when !owns_draft_head_), the penalty ring, the split scratch (64 lists of 64 entries at most) and params
     if (coupled_draft_env() && cparams_ == nullptr) {
         if (owns_draft_head_ && sub_n > 0) bytes += (uint64_t) n_vocab * 4;
@@ -2194,16 +2194,16 @@ bool MtpDrafter::draft_head_view(const NativeHead* head, const std::string& voca
 
 bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
-    const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
+    const size_t scratch = slender::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "slenderengine mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
+        std::fprintf(stderr, "slenderengine mtp: SLENDER_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
                              "argmax drafts\n", (long long) nv);
         return true;
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
-    if (cudaMalloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != cudaSuccess ||
+    if (cudaMalloc((void**) &cparams_, sizeof(slender::kernels::SamplerParams)) != cudaSuccess ||
         cudaMalloc((void**) &cring_, ring) != cudaSuccess || cudaMalloc(&cscratch_, scratch) != cudaSuccess ||
-        !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
+        !mapped(sizeof(slender::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
         !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
         return false;
@@ -2215,7 +2215,7 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     }
     cudaMemset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
-    vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
+    vram_ += sizeof(slender::kernels::SamplerParams) + ring + scratch;
     if (dvocab_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         if (shared != nullptr && shared->dinv_ != nullptr && shared->dvocab_ == dvocab_ &&
             shared->n_vocab_ == n_vocab_) {
@@ -2241,18 +2241,18 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     }
     coupled_ok_ = true;
     if (spec_prob_env())
-        std::fprintf(stderr, "slenderengine mtp: probabilistic draft acceptance on (STRATA_SPEC_PROB): sampled requests draft by "
+        std::fprintf(stderr, "slenderengine mtp: probabilistic draft acceptance on (SLENDER_SPEC_PROB): sampled requests draft by "
                              "sampling the draft head's distribution over %lld tokens; %s\n", (long long) nv,
                      spec_gate_pick()
                          ? "pick gate: masked mu offers, min(1, p/mu) acceptance and (p-mu)+ rejection/NULL residuals"
                          : "top gate (compatibility): q offers, min(1, p/q) acceptance and (p-q)+ rejection residuals");
     else
-        std::fprintf(stderr, "slenderengine mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
+        std::fprintf(stderr, "slenderengine mtp: coupled draft sampling on (SLENDER_SPEC_COUPLED): sampled requests draft with the "
                              "target's chain and Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
 
-void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
+void MtpDrafter::set_draft_sampling(const slender::kernels::SamplerParams& sp) {
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
     if (!coupled_active_) return;
     if (cs_busy_ && cs_) { (void) cudaStreamSynchronize(cs_); cs_busy_ = false; }
@@ -2297,7 +2297,7 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
     if (!opts.empty())
         std::fprintf(stderr, "slenderengine mtp: hint: a smaller draft vocabulary needs less VRAM: %s. Start once with it - "
                              "START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
-                             "keeps it (\"draft_vocab\" in its strata-*.json config); or a smaller --context in "
+                             "keeps it (\"draft_vocab\" in its slender-*.json config); or a smaller --context in "
                              "setup.\n",
                      opts.c_str());
     else
@@ -2309,7 +2309,7 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 // --mtp-q4: gather the draft head's subset rows (or the full main head when `raw` is empty) in chunks and
 // quantize straight into a Q4_0-sized dhead_ buffer (no full-size Q8_0/Q6_K copy allocated or kept in VRAM).
 bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t>& raw, std::string& err) {
-#ifdef STRATA_NATIVE_EXPERTS
+#ifdef SLENDER_NATIVE_EXPERTS
     const int64_t N = g_->n_embd;
     const auto* tt = ggml_get_type_traits((ggml_type) head->type());
     if (tt == nullptr || tt->to_float == nullptr || N % 32 != 0) {
@@ -2398,7 +2398,7 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
                                       cudaMemcpyHostToDevice) == cudaSuccess;
                 }
                 if (ok_c) {
-                    strata::kernels::gather_rows((const uint8_t*) head->weights(), in_row,
+                    slender::kernels::gather_rows((const uint8_t*) head->weights(), in_row,
                                                  cross_dev ? dv_chunk : (dvocab_ + off), cnt, tmp, nullptr);
                     ok_c = cudaMemcpy(h_src.data(), tmp, (size_t) (cnt * in_row), cudaMemcpyDeviceToHost) == cudaSuccess;
                 }
@@ -2437,7 +2437,7 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
     return true;
 #endif
@@ -2460,13 +2460,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dscreen_ = shared->dscreen_;
         dscreen_bytes_ = shared->dscreen_bytes_;
         dscreen_k_ = shared->dscreen_k_;
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         if (dscreen_ != nullptr) {
             if (!owns_stream_ && shared->dscreen_scr_ != nullptr) {
                 dscreen_scr_ = shared->dscreen_scr_;
                 owns_dscreen_scr_ = false;
             } else {
-                const size_t sb = strata::kernels::mtp_screen_scratch_bytes(shared->n_dvocab_);
+                const size_t sb = slender::kernels::mtp_screen_scratch_bytes(shared->n_dvocab_);
                 if (cudaMalloc(&dscreen_scr_, sb) != cudaSuccess) {
                     err = "mtp: shared draft screen scratch does not fit";
                     return false;
@@ -2485,7 +2485,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         owns_draft_head_ = false;
     }
     // the draft head's token subset (resolved from --mtp-draft-vocab, rt_dir, or GGUF auto-discovery),
-    // the 2-bit mapped Q8_0 screen head (STRATA_MTP_SCREEN_HEAD=1), and --mtp-q4 head fallback
+    // the 2-bit mapped Q8_0 screen head (SLENDER_MTP_SCREEN_HEAD=1), and --mtp-q4 head fallback
     if (dhead_ == nullptr && dscreen_ == nullptr && shared == nullptr) {
         bool have_subset = false;
         std::vector<uint8_t> raw;
@@ -2525,7 +2525,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
         }
         bool built_screen = false;
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         const bool can_screen =
             have_subset &&
             mtp_screen_head_on(device_) &&
@@ -2533,7 +2533,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             head->weights() != nullptr &&
             !head->on_host() &&
             (head->device() < 0 || head->device() == device_) &&
-            strata::kernels::mtp_screen_supported((int) g_->n_embd) &&
+            slender::kernels::mtp_screen_supported((int) g_->n_embd) &&
             !coupled_draft_env() &&
             !top2_env() &&
             !mtp_q8_sm60() &&
@@ -2543,8 +2543,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             const int64_t n_cap = mtp_dynamic_vocab_on() ? (int64_t) kMaxDynamicVocab : 0;
             const int64_t n_tot = n_base + n_cap;
             const size_t dvocab_bytes = (size_t) n_tot * sizeof(int32_t);
-            const size_t s_bytes = strata::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot);
-            const size_t scr_bytes = strata::kernels::mtp_screen_scratch_bytes(n_tot);
+            const size_t s_bytes = slender::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot);
+            const size_t scr_bytes = slender::kernels::mtp_screen_scratch_bytes(n_tot);
             if (s_bytes > 0 && scr_bytes > 0 &&
                 cudaMalloc((void**) &dvocab_, dvocab_bytes) == cudaSuccess &&
                 cudaMalloc(&dscreen_, s_bytes) == cudaSuccess &&
@@ -2555,7 +2555,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 // Unused dynamic OOV tail slots carry id -1: masked to -inf in Stage 1 and zeroed in dscreen_.
                 for (int64_t i = n_base; i < n_tot; ++i) dvocab_host_[(size_t) i] = -1;
                 cudaMemcpy(dvocab_, dvocab_host_.data(), dvocab_bytes, cudaMemcpyHostToDevice);
-                strata::kernels::mtp_screen_pack_mapped(head->weights(), dvocab_, 0, n_tot, n_tot, (int) g_->n_embd,
+                slender::kernels::mtp_screen_pack_mapped(head->weights(), dvocab_, 0, n_tot, n_tot, (int) g_->n_embd,
                                                         n_vocab_, head->bitplane_inplace(), dscreen_, nullptr);
                 if (cudaDeviceSynchronize() == cudaSuccess) {
                     n_dvocab_base_ = n_base;
@@ -2607,7 +2607,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 const int head_dev = head->device();
                 const bool cross_dev = (head_dev >= 0 && head_dev != device_);
                 const bool repacked_sub =
-                    (head->type() == 14 && strata::kernels::native_q6_k_packed_enabled()) ||
+                    (head->type() == 14 && slender::kernels::native_q6_k_packed_enabled()) ||
                     (head->type() == GGML_Q8_0 && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34);
                 const bool want_dyn = mtp_dynamic_vocab_on() && !cross_dev && !repacked_sub && !head->bitplane_inplace();
                 const int64_t n_cap = want_dyn ? (int64_t) kMaxDynamicVocab : 0;
@@ -2647,13 +2647,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
                                cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
                         if (ok_x) {
-                            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_base,
+                            slender::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_base,
                                                          (uint8_t*) tmp, nullptr);
                             ok_x = cudaDeviceSynchronize() == cudaSuccess;
                         }
                     }
                     const size_t copy_bytes = (size_t) (n_base * row_bytes);
-#if STRATA_HAS_CUDA_P2P
+#if SLENDER_HAS_CUDA_P2P
                     if (ok_x && p2p_verified(head_dev, device_)) {
                         ok_x = cudaMemcpyPeerAsync(dhead_, device_, tmp, head_dev, copy_bytes, cs_) == cudaSuccess &&
                                cudaStreamSynchronize(cs_) == cudaSuccess;
@@ -2669,7 +2669,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     }
                     if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
                 } else {
-                    strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_base, dhead_, nullptr);
+                    slender::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_base, dhead_, nullptr);
                 }
                 if (n_cap > 0) {
                     cudaMemset(dhead_ + (size_t) (n_base * row_bytes), 0, (size_t) (n_cap * row_bytes));
@@ -2695,19 +2695,19 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
                 dhead_type_ = head->type();
                 dhead_plain_ = true;
-                if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+                if (dhead_type_ == 14 && slender::kernels::native_q6_k_packed_enabled()) {   // SLENDER_Q6_PACKED=1
                     dhead_plain_ = false;
-                    strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
+                    slender::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                       "MTP draft head");
                 }
-                // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
+                // SLENDER_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
                 // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
                 if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
-                    strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
+                    slender::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
                                                                     "MTP draft head"))
                 {
                     dhead_plain_ = false;
-                    std::fprintf(stderr, "slenderengine mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
+                    std::fprintf(stderr, "slenderengine mtp: the draft head on the Pascal Q8_0 GEMV (SLENDER_MTP_Q8_SM60=1)\n");
                 }
         }
     }
@@ -2733,9 +2733,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     return true;
 }
 
-// STRATA_MTP_PROFILE=1 (measurement only): GPU stamps between the draft layer's stages in the round graph and in every
+// SLENDER_MTP_PROFILE=1 (measurement only): GPU stamps between the draft layer's stages in the round graph and in every
 // step graph (each stamp is one more node, so the totals run a little high); the per-stage averages are printed every
-// 300 rounds with STRATA_DRAFT_TIMING's line.  Off: no stamp is recorded and nothing changes.
+// 300 rounds with SLENDER_DRAFT_TIMING's line.  Off: no stamp is recorded and nothing changes.
 namespace {
 constexpr int kMpSlots = 24;
 constexpr int kMpGraphs = 17;   // the round graph (0) and the steps 1..16
@@ -2751,7 +2751,7 @@ struct MtpProf {
     double sum[2][kMpSlots] = {};
     int64_t n[2] = {0, 0};
     MtpProf() {
-        const char* e = std::getenv("STRATA_MTP_PROFILE");
+        const char* e = std::getenv("SLENDER_MTP_PROFILE");
         on = e != nullptr && e[0] == '1';
     }
     void init() {
@@ -2761,7 +2761,7 @@ struct MtpProf {
         h.assign((size_t) kMpSlots * kMpGraphs, 0);
     }
     void stamp(int i, cudaStream_t cs) const {
-        if (on && d != nullptr && base >= 0) strata::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
+        if (on && d != nullptr && base >= 0) slender::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
     }
     void collect(int n_steps_run) {   // after the round's sync: the round graph and steps 1..n_steps_run-1
         if (!on || d == nullptr) return;
@@ -2791,7 +2791,7 @@ struct MtpProf {
                 std::snprintf(b, sizeof b, " %s %.3f", kMpNames[i], sum[k][i] / 1e6 / (double) n[k]);
                 out += b;
             }
-            std::fprintf(stderr, "strata mtp profile (%s, ms per graph over %lld):%s | total %.3f\n", k == 0 ? "round" : "step",
+            std::fprintf(stderr, "slender mtp profile (%s, ms per graph over %lld):%s | total %.3f\n", k == 0 ? "round" : "step",
                          (long long) n[k], out.c_str(), tot / 1e6 / (double) n[k]);
             for (double& x : sum[k]) x = 0;
             n[k] = 0;
@@ -2800,13 +2800,13 @@ struct MtpProf {
 };
 MtpProf g_mp;
 
-// STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
+// SLENDER_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
-    if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
-#if defined(STRATA_GPU_METAL)
+    if (std::getenv("SLENDER_VERIFY_NODES") == nullptr || graph == nullptr) return;
+#if defined(SLENDER_GPU_METAL)
     (void) what;    // Metal has no graph nodes to list
 #else
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     using NodeT = hipGraphNode_t;
     using NodeTypeT = hipGraphNodeType;
 #define MTP_GET_NODES hipGraphGetNodes
@@ -2826,7 +2826,7 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
         NodeTypeT ty;
         MTP_NODE_TYPE(nd, &ty);
         std::string name = "type" + std::to_string((int) ty);
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
         if (ty == hipGraphNodeTypeKernel) {
             hipKernelNodeParams kp{};
             if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
@@ -2852,20 +2852,20 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
 
 bool mtp_qfuse_hc_on() {
     static const int env = [] {
-        // only STRATA_QFUSE_HC (not STRATA_QFUSE, which the gfx1151 table sets): the draft layer's q8_1 images from the hyper-connection
+        // only SLENDER_QFUSE_HC (not SLENDER_QFUSE, which the gfx1151 table sets): the draft layer's q8_1 images from the hyper-connection
         // read were run on gfx1201 only (#3264), so every other target keeps the separate quantize unless asked
-        if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0 ? 1 : 0;
+        if (const char* v = std::getenv("SLENDER_QFUSE_HC")) return std::atoi(v) != 0 ? 1 : 0;
         return -1;
     }();
     if (env >= 0) return env != 0;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     static int per_dev[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
         cudaDeviceProp p;
         per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                       strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+                       slender::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #else
@@ -2874,15 +2874,15 @@ bool mtp_qfuse_hc_on() {
 }
 
 bool mtp_head_mix_multi_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
+        const char* v = std::getenv("SLENDER_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
 #else
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
+        const char* v = std::getenv("SLENDER_HEAD_MIX_MULTI");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -2900,7 +2900,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
 }
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
@@ -3002,13 +3002,13 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             mm_front(wt_v_proj, wp_v_proj, vcur_, (int) N, (int) (NKV * HD), T, il_kv);
         }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
-        // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
+        // (every row is independent; the rope keeps its per-token positions). SLENDER_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
-            const char* v = std::getenv("STRATA_NO_BATCH_KV_STEP");
+            const char* v = std::getenv("SLENDER_NO_BATCH_KV_STEP");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope fused (bit-identical to the pair, rope_parity
-        // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
+        // check 6; SLENDER_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
         // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
         const int32_t* kpos = kpos_ + row0 * NKV;
@@ -3023,7 +3023,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
             }
         }
-        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
+        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with SLENDER_KV_ROT=1
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
@@ -3059,7 +3059,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
 }
 
 void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const QsaShapes s = shapes_of(*g_);
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
@@ -3067,7 +3067,7 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -3107,8 +3107,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         else if (ident_shared_mutable_) window_ids(const_cast<int32_t*>(step), T, (int) cap_, ident_, cap_, cs);
-        // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
-        static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+        // SLENDER_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
+        static const bool split_attn = [] { const char* v = std::getenv("SLENDER_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
@@ -3176,12 +3176,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool fuse_head_gr = mtp_fuse_head_gr_on() && fused_gr_ok;
         const bool head_mix_multi_on = mtp_head_mix_multi_on() && fused_gr_ok;
         // the shared expert only reads mixed_ / sh_x_q8_1 and writes shared_: a branch beside the router and the routed
-        // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
+        // experts, joined before the combine (CUDA; HIP keeps one stream: SLENDER_MTP_SHARED_BRANCH=0 does too)
         static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
             return false;
 #else
-            const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
+            const char* v = std::getenv("SLENDER_MTP_SHARED_BRANCH");
             return v == nullptr || std::atoi(v) != 0;
 #endif
         }();
@@ -3231,7 +3231,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool has_rr = (rr_res_ != nullptr && rr_margin_ > 0.0f);
         const bool fast_router = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
         const bool use_fused_router_plan =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
             mtp_fuse_router_plan_on() && !has_rr && native_router_enabled() &&
             native_router_topk_plan_supported((int) g.n_expert, (int) K) &&
             res_ident_ != nullptr && plan_ != nullptr;
@@ -3243,7 +3243,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         int32_t* e_counts = grp_counts_;
         int32_t* e_dst = hit_dst_;
         int32_t* e_tok = hit_slot_;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
         if (use_fused_router_plan) {
             if (T > 1)
                 bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
@@ -3309,8 +3309,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         }
         if (exp_fmt_ == 8) {   // DRAFT-QUANT: native draft experts (reuses nat_xq_ quantized once before sh_fork_)
-            const strata::kernels::NativeExpertLayout& nl = nat_l_;
-            strata::kernels::native_expert_grouped(nl, e_ptr, e_start, e_counts, e_dst, e_tok, (int64_t) T * K,
+            const slender::kernels::NativeExpertLayout& nl = nat_l_;
+            slender::kernels::native_expert_grouped(nl, e_ptr, e_start, e_counts, e_dst, e_tok, (int64_t) T * K,
                                                    (int64_t) T * K, nat_xq_, nat_scratch_, parts_, cs);
         } else {
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
@@ -3324,8 +3324,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             shared_rows();
         }
         g_mp.stamp(11, cs);
-        static const bool no_multi_gr = [] {   // #783 PR-g: STRATA_NO_MULTI_GR=1 keeps the per-token GR calls
-            const char* v = std::getenv("STRATA_NO_MULTI_GR");
+        static const bool no_multi_gr = [] {   // #783 PR-g: SLENDER_NO_MULTI_GR=1 keeps the per-token GR calls
+            const char* v = std::getenv("SLENDER_NO_MULTI_GR");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         if (defer_sh_gate) {
@@ -3378,7 +3378,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on || (fused_gr_ok && mix_use_q8)) {
-            // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row when BF16): bitwise the same sums
+            // the window's rows in one read (SLENDER_HEAD_MIX_MULTI=0 keeps gr_read per row when BF16): bitwise the same sums
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -3404,7 +3404,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(13, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         if (dscreen_ != nullptr && !coupled_rec_) {
             mtp_screen_top1_mapped(dscreen_, head_->weights(), xq_, (int) N, n_dvocab_, n_vocab_, dscreen_k_, dvocab_,
                                    head_->bitplane_inplace(), !map_in_select_rec_, dscreen_scr_, out_ids_,
@@ -3432,7 +3432,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
-            if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
+            if (m_q_ != nullptr)   // SLENDER_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
                 spec_draft_sample(head_logits_, (int) nv, has_dvocab ? dvocab_ : nullptr, has_dvocab ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
                                   spec_gate_pick(), spec_draft_temp_scale(), cs);
@@ -3463,7 +3463,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 }
 
 namespace {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 bool graph_leaf_nodes(cudaGraph_t g, std::vector<cudaGraphNode_t>& leaves) {
     leaves.clear();
     size_t nn = 0;
@@ -3511,7 +3511,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     if (!sync_if_busy(err)) return false;
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[4] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4},
                               {pos_, m_pos_, (int64_t) T * g_->n_head},
@@ -3537,7 +3537,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     if (!sync_if_busy(err)) return false;
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -3550,14 +3550,14 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head, NKV = g_->n_head_kv;
-    // the draft round's eight inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
+    // the draft round's eight inputs in one launch (SLENDER_MTP_MULTI_COPY=0 keeps the separate copies)
     const MappedCopy in[8] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
                               {kpos_, m_kpos_, (int64_t) 2 * T * NKV}, {row_, m_row_, 2}, {Rin_, window_R_, T * HCN},
                               {step_ + ra * 4, m_step_ + ra * 4, 4}, {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 8, cs_);
     ok = record_front(T, 0, cs_, err);
     const bool fold_map =
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         !coupled;
 #else
         false;
@@ -3576,7 +3576,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         map_in_select_rec_ = false;
     }
     if (ok) {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         if (fold_map)
             mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_, dvocab_);
         else
@@ -3601,7 +3601,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
     if (!sync_if_busy(err)) return false;
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
     g_mp.init();
@@ -3610,7 +3610,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
     const bool fold_map =
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         !coupled;
 #else
         false;
@@ -3624,7 +3624,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_rec_ = false;
     map_in_select_rec_ = false;
     if (ok) {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         if (fold_map)
             mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_, dvocab_);
         else
@@ -3643,11 +3643,11 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     return done;
 }
 
-// Single-launch chained graph (STRATA_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
+// Single-launch chained graph (SLENDER_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
 // (0..steps-1) captured back-to-back in ONE CUDA graph.  All step/pos/kpos rows (0..T-1 catch-up, ra = 2*max_t_-1
 // draft 0, and max_t_+j-1 steps 1..steps-1) are disjoint and staged in a single 6-entry copy_from_mapped_multi.
 // When `need_prob == false` (!has_gate && probs == nullptr), omits row_top_prob_split completely; when `need_prob == true`
-// on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), wraps steps 1..steps-1 in nested cudaGraphNodeTypeConditional (If) nodes
+// on CUDA >= 12.4 (SLENDER_MTP_COND_GRAPH=1), wraps steps 1..steps-1 in nested cudaGraphNodeTypeConditional (If) nodes
 // keyed on `m_min_p_` (either scalar min_p or per-step/cumulative chain_rule_ thresholds) so early-stopped rounds skip
 // unused draft steps on the GPU.
 bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& err) {
@@ -3658,7 +3658,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
     cudaGraphExec_t& exec = need_prob ? chain_exec_[T][steps] : chain_exec_noprob_[T][steps];
     if (exec) return true;
     if (!sync_if_busy(err)) return false;
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head, NKV = g_->n_head_kv;
     const int ra = 2 * max_t_ - 1;
@@ -3671,7 +3671,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
         {row_, m_row_, 2},
         {Rin_, window_R_, T * HCN},
     };
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     if (need_prob && mtp_cond_graph_on() && cond_graph_ok_ && m_min_p_ != nullptr) {
         cudaGraph_t root_graph = nullptr;
         cudaGraphConditionalHandle cond_h[kMaxChainGraphSteps] = {};
@@ -3799,7 +3799,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
     g_mp.base = 0;
     copy_from_mapped_multi(in, 6, cs_);
     const bool fold_map =
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         true;
 #else
         false;
@@ -3821,7 +3821,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
     if (ok) {
         const float* const p_src = need_prob ? probs_ : nullptr;
         float* const p_dst = need_prob ? m_prob_ : nullptr;
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
         mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, p_src, p_dst, dvocab_);
 #else
         mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, p_src, p_dst);
@@ -3842,7 +3842,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
             const bool last = (j + 1 == steps);
             const float* const p_src = need_prob ? probs_ : nullptr;
             float* const p_dst = need_prob ? m_prob_ : nullptr;
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
             mtp_select(last ? nullptr : R_, last ? 0 : HCN, out_ids_, row_ + 1, last ? nullptr : Rin_,
                        last ? nullptr : tok_, m_out_, j, cs_, p_src, p_dst, dvocab_);
 #else
@@ -3868,9 +3868,9 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
-    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const slender::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = (std::max)(int64_t{0}, b1 - st_.n_slots);
-    strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
+    slender::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
     cudaStreamSynchronize(cs_);
     cs_busy_ = false;
 }
@@ -3890,15 +3890,15 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
         pf_cap_ = max_t_ * per_row;
     }
     for (int T = 1; T <= max_t_; ++T)
-        if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
+        if (!capture_prefill_dev(T, err)) return false;   // (SLENDER_MTP_PREFILL_SYNC's loop syncs anyway)
     return true;
 }
 
-// STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP's default
+// SLENDER_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP's default
 static bool prefill_per_group_sync() {
     static const bool v = [] {
-        if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
-#if defined(STRATA_USE_HIP)
+        if (const char* e = std::getenv("SLENDER_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
+#if defined(SLENDER_USE_HIP)
         return true;
 #else
         return false;
@@ -3937,9 +3937,9 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return slender::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
     if (!sync_if_busy(err)) return false;
@@ -3950,7 +3950,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
-    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
+    // order.  SLENDER_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
     // HIP defaults to the old loop.  This pass runs whenever E-9 (Prefill::draft_kv) declines, which it does for the
     // drafter's ring (KV streaming, --kv-resident), and on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four
     // device copies per group, ~2,000 groups per 8192-token chunk, no sync) sometimes never completes: the prompt hangs
@@ -4051,7 +4051,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return true;
 }
 
-// STRATA_DRAFT_TIMING=1: where a draft round's time goes, from cudaEvent pairs around each graph launch (GPU time of the round
+// SLENDER_DRAFT_TIMING=1: where a draft round's time goes, from cudaEvent pairs around each graph launch (GPU time of the round
 // graph and of each step, and the idle gap the host's decision leaves between two steps) and the host's own wall time.
 namespace {
 struct DraftTiming {
@@ -4061,7 +4061,7 @@ struct DraftTiming {
     double pre_ms = 0, launch_ms = 0, ple_ms = 0, wait0_ms = 0, waitj_ms = 0;   // host: staging, graph launch calls, PLE prefetch, spins
     int64_t rounds = 0, steps = 0;
     DraftTiming() {
-        const char* e = std::getenv("STRATA_DRAFT_TIMING");
+        const char* e = std::getenv("SLENDER_DRAFT_TIMING");
         on = e != nullptr && e[0] == '1';
     }
     void init() {
@@ -4072,11 +4072,11 @@ struct DraftTiming {
     void report() const {
         if (rounds == 0) return;
         const double r = (double) rounds;
-        std::fprintf(stderr, "strata mtp draft timing: %lld rounds, %.2f steps/round: wall %.3f ms = round graph %.3f + steps %.3f GPU "
+        std::fprintf(stderr, "slender mtp draft timing: %lld rounds, %.2f steps/round: wall %.3f ms = round graph %.3f + steps %.3f GPU "
                              "(%.3f per step) + host gaps between graphs %.3f + tail %.3f (per round)\n",
                      (long long) rounds, (double) steps / r, wall_ms / r, round_ms / r, step_ms / r,
                      steps > 0 ? step_ms / (double) steps : 0.0, gap_ms / r, tail_ms / r);
-        std::fprintf(stderr, "strata mtp draft timing (host, per round): staging %.3f, graph launch calls %.3f, PLE prefetch %.3f, "
+        std::fprintf(stderr, "slender mtp draft timing (host, per round): staging %.3f, graph launch calls %.3f, PLE prefetch %.3f, "
                              "wait for draft 0 %.3f, waits for the steps %.3f\n",
                      pre_ms / r, launch_ms / r, ple_ms / r, wait0_ms / r, waitj_ms / r);
     }
@@ -4088,13 +4088,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     {
         if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
         const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
         const Clock::time_point t0 = Clock::now();
         int n = 0;
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
+        if (!slender::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;
         if (result) *result = {n, max_steps};
@@ -4151,7 +4151,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     // GPU conditional early-exit rule for chain_exec_cond_:
-    //   - When STRATA_SPEC_COST=1 installs chain_rule_, probe its exact per-step and cumulative lower bounds into
+    //   - When SLENDER_SPEC_COST=1 installs chain_rule_, probe its exact per-step and cumulative lower bounds into
     //     h_min_p_[1..6] / h_min_p_[8..13] with sentinel h_min_p_[0] = -1.0f so GPU conditional nodes skip unused
     //     trailing steps instead of staying permanently open (h_min_p_[0] = 0.0f).
     //   - Otherwise use the scalar min_p floor in h_min_p_[0].
@@ -4188,8 +4188,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (!do_ple) return;
         const Clock::time_point tp = Clock::now();
         struct PleT { bool on; double& acc; Clock::time_point t; ~PleT() { if (on) acc += std::chrono::duration<double, std::milli>(Clock::now() - t).count(); } } ple_t{dth, g_dt.ple_ms, tp};
-        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-        strata::kernels::ngram_rows(&tok, ple_prev, 1, pss->ple.consts, rows16);
+        uint32_t rows16[slender::kernels::PLE_N_HEADS];
+        slender::kernels::ngram_rows(&tok, ple_prev, 1, pss->ple.consts, rows16);
         ple_prev[0] = ple_prev[1];
         ple_prev[1] = tok;
         pss->ple.table->prefetch_rows(rows16);
@@ -4201,17 +4201,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         uint32_t spins = 0;
         while (((volatile int32_t*) h_out_)[j] < 0) {
 #if defined(_WIN32) || defined(__x86_64__)
-            strata_cpu_pause();
+            slender_cpu_pause();
 #endif
             if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
         }
-        strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
+        slender_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
     };
     if (use_chain_graph) {
         // Single-launch chained graph: 1 cudaGraphLaunch + 1 WDDM flush (cudaStreamQuery) + zero-sync exit once
         // the final draft token lands via PCIe posted write.  When need_prob == false, uses chain_exec_noprob_
-        // (omits row_top_prob_split); when need_prob == true on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), conditional
-        // graph nodes skip unused steps on the GPU under both min_p and STRATA_SPEC_COST=1 chain_rule_.
+        // (omits row_top_prob_split); when need_prob == true on CUDA >= 12.4 (SLENDER_MTP_COND_GRAPH=1), conditional
+        // graph nodes skip unused steps on the GPU under both min_p and SLENDER_SPEC_COST=1 chain_rule_.
         g_dt.init();
         const bool dt = has_gate && g_dt.on;
         if (dt) g_dt.pre_ms += hms(t0);
@@ -4432,7 +4432,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
-    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
+    if (T < 1 || T > slender::kernels::kVerifyLongT || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
         return false;
     }
@@ -4579,7 +4579,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
                              float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     {   // the decode window's row 0 is the residual (the window that just ran)
         (void) R_row;
         std::vector<int32_t> toks((size_t) T, token);
@@ -4683,7 +4683,7 @@ void MtpDrafter::reset_context_tokens() {
     }
     dyn_oov_tokens_.clear();
     dyn_pending_.clear();
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
     if (owns_draft_head_ && n_dvocab_cap_ > 0 && dyn_flushed_ > 0 &&
         (dhead_ != nullptr || dscreen_ != nullptr) && dvocab_ != nullptr && head_ != nullptr) {
         const OnDevice on_device(device_);
@@ -4705,7 +4705,7 @@ void MtpDrafter::reset_context_tokens() {
             for (int64_t i = 0; i < dyn_flushed_; ++i) dvocab_host_[(size_t) (n_dvocab_base_ + i)] = -1;
             cudaMemcpyAsync(dvocab_ + n_dvocab_base_, dvocab_host_.data() + n_dvocab_base_,
                             (size_t) dyn_flushed_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
-            strata::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, n_dvocab_base_, dyn_flushed_,
+            slender::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, n_dvocab_base_, dyn_flushed_,
                                                     n_dvocab_, (int) g_->n_embd, n_vocab_, head_->bitplane_inplace(),
                                                     dscreen_, cs_);
             cs_busy_ = true;
@@ -4724,7 +4724,7 @@ void MtpDrafter::reset_context_tokens() {
 }
 
 void MtpDrafter::flush_dynamic_vocab(cudaStream_t cs) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) cs;
     return;
 #else
@@ -4743,11 +4743,11 @@ void MtpDrafter::flush_dynamic_vocab(cudaStream_t cs) {
     cudaMemcpyAsync(dyn_ids_dev_, dyn_pending_.data(), (size_t) m * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
     cudaMemcpyAsync(dvocab_ + at, dyn_ids_dev_, (size_t) m * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
     if (dscreen_ != nullptr) {
-        strata::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, at, m, n_dvocab_, (int) g_->n_embd,
+        slender::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, at, m, n_dvocab_, (int) g_->n_embd,
                                                 n_vocab_, head_->bitplane_inplace(), dscreen_, cs);
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
-        strata::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dyn_ids_dev_, m,
+        slender::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dyn_ids_dev_, m,
                                      dhead_ + (size_t) (at * row_bytes), cs);
     }
     for (int64_t i = 0; i < m; ++i) {
@@ -4777,7 +4777,7 @@ void MtpDrafter::set_batch_slots(MtpDrafter* const* slots, int n_slots) {
 }
 
 void MtpDrafter::free_batch_arena() {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_GPU_METAL)
     if (ba_.ev_h2d) cudaEventDestroy(ba_.ev_h2d);
     if (ba_.mem) cudaFree(ba_.mem);
     if (ba_.h_tok) cudaFreeHost(ba_.h_tok);
@@ -4791,7 +4791,7 @@ void MtpDrafter::free_batch_arena() {
 }
 
 bool MtpDrafter::ensure_batch_arena(std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     err = "mtp draft_batch: not implemented on Metal";
     return false;
 #else
@@ -4834,9 +4834,9 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         ba_.lo = b.take<float>(B * (uint64_t) g.hc_lr);
         ba_.rs = b.take<float>(B * HC);
         ba_.bo = b.take<float>(B * N);
-        ba_.xq = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(xq_cols, (int) B));
-        ba_.xil = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(xq_cols, (int) B));
-        ba_.sh_xq = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max<uint64_t>(N, sh_ff), (int) B));
+        ba_.xq = b.take<uint8_t>(slender::kernels::native_q8_1_bytes(xq_cols, (int) B));
+        ba_.xil = b.take<uint8_t>(slender::kernels::native_q8_1_il_bytes(xq_cols, (int) B));
+        ba_.sh_xq = b.take<uint8_t>(slender::kernels::native_q8_1_bytes((int) std::max<uint64_t>(N, sh_ff), (int) B));
         ba_.qfull = b.take<float>(B * NH * 2 * HD);
         ba_.qcur = b.take<float>(B * NH * HD);
         ba_.kcur = b.take<float>(B * NKV * HD);
@@ -4863,15 +4863,15 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         ba_.plan = b.take<int32_t>((uint64_t) mtp_plan_words((int64_t) (B * K)));
         if (exp_fmt_ == 8) {
             ba_.nat_xq = b.take<uint8_t>(B * (N / 32) * 36);
-            ba_.nat_scratch = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) (B * K), g.n_ff));
+            ba_.nat_scratch = b.take<uint8_t>(slender::kernels::native_expert_scratch_bytes((int64_t) (B * K), g.n_ff));
         } else {
             ba_.hit_xq = b.take<uint8_t>(B * (N / 32) * 34);
             ba_.hit_xs = b.take<float>(B * (N / 32));
-            ba_.hit_scratch = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (B * K), g.n_embd, g.n_ff));
+            ba_.hit_scratch = b.take<uint8_t>(slender::kernels::moe_hit_grouped_scratch_bytes((int64_t) (B * K), g.n_embd, g.n_ff));
         }
         ba_.head_logits = dscreen_ != nullptr ? nullptr : b.take<float>(B * (uint64_t) nv);
-        ba_.arg_scratch = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) B));
-        ba_.top_scratch = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) B));
+        ba_.arg_scratch = b.take<uint8_t>(slender::kernels::argmax_rows_scratch_bytes((int) B));
+        ba_.top_scratch = b.take<uint8_t>(slender::kernels::row_top_prob_scratch_bytes((int) B));
         ba_.dummy_inj = b.take<float>(B * HC);
         ba_.ident = b.take<int32_t>((uint64_t) cap_);
     };
@@ -4913,12 +4913,12 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
 
 bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float* const* R_ptrs,
                                 const int32_t* tokens, const int64_t* pos, bool with_q, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) B; (void) slot_ptrs; (void) R_ptrs; (void) tokens; (void) pos; (void) with_q;
     err = "mtp draft_batch: not implemented on Metal";
     return false;
 #else
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const int64_t HCN = HC * N;
@@ -5170,7 +5170,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
         err = "mtp draft_batch: null input/output pointer";
         return false;
     }
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     err = "mtp draft_batch: not implemented on Metal";
     return false;
 #else
@@ -5207,7 +5207,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
         flush_dynamic_vocab(cs_);
     }
 
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
@@ -5223,15 +5223,15 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
     const bool need_bf16_x = !shared_expert_native_bf16_enabled();
     const bool fast_router = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
     static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
         return false;
 #else
-        const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
+        const char* v = std::getenv("SLENDER_MTP_SHARED_BRANCH");
         return v == nullptr || std::atoi(v) != 0;
 #endif
     }();
     static const bool split_attn = [] {
-        const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
+        const char* v = std::getenv("SLENDER_QSA_SPLIT_ATTN");
         return v != nullptr && std::atoi(v) != 0;
     }();
 
@@ -5375,7 +5375,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
 
             // ---- Router + grouped plan (fused 1-CTA native_router_topk_plan on CUDA when supported)
             const bool use_fused_rp_b =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
                 mtp_fuse_router_plan_on() && native_router_enabled() &&
                 native_router_topk_plan_supported((int) g.n_expert, (int) K) &&
                 res_ident_ != nullptr && ba_.plan != nullptr;
@@ -5387,7 +5387,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
             int32_t* eb_counts = ba_.grp_counts;
             int32_t* eb_dst = ba_.hit_dst;
             int32_t* eb_tok = ba_.hit_slot;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
             if (use_fused_rp_b) {
                 if (B > 1)
                     bf16_gemv_fp32_mmvf_multi(ba_.mixed, N, bf16("mlp.gate.weight"), ba_.logits, g.n_expert,
@@ -5586,7 +5586,7 @@ bool MtpDrafter::draft_batch_windows(const BatchDraftSlot* slots, int n_slots, i
         err = "mtp draft_batch_windows: null pointer";
         return false;
     }
-#if defined(STRATA_GPU_METAL)
+#if defined(SLENDER_GPU_METAL)
     (void) out_probs;
     err = "mtp draft_batch_windows: not implemented on Metal";
     return false;
@@ -5640,7 +5640,7 @@ bool MtpDrafter::draft_batch_windows(const BatchDraftSlot* slots, int n_slots, i
 
     if (!cu_slots.empty()) {
         if (n_dvocab_cap_ > 0) note_context_tokens(cu_tok.data(), (int) cu_tok.size());
-        const int max_chunk = std::min(BatchArena::kMaxB, strata::kernels::kFusedGrMaxT);
+        const int max_chunk = std::min(BatchArena::kMaxB, slender::kernels::kFusedGrMaxT);
         for (size_t off = 0; off < cu_slots.size(); off += (size_t) max_chunk) {
             const int B = (int) std::min<size_t>((size_t) max_chunk, cu_slots.size() - off);
             if (!batch_front_kv(B, cu_slots.data() + off, cu_R.data() + off,
@@ -5653,4 +5653,4 @@ bool MtpDrafter::draft_batch_windows(const BatchDraftSlot* slots, int n_slots, i
 #endif
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

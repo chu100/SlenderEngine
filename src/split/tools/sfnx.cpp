@@ -1,4 +1,4 @@
-// sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
+// sFNX engine process for its front end (front/, Slender's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
 //   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
@@ -53,13 +53,13 @@
 #include "../src/win_compat.hpp"
 #include "sfnx_input.hpp"
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 #endif
 #if defined(FNX_VISION)
-#include "strata/vision/encoder_cuda.hpp"
-#include "strata/vision/encoder_region.hpp"
-#include "strata/vision/mmproj.hpp"
-#include "strata/vision/preprocess.hpp"
+#include "slender/vision/encoder_cuda.hpp"
+#include "slender/vision/encoder_region.hpp"
+#include "slender/vision/mmproj.hpp"
+#include "slender/vision/preprocess.hpp"
 #endif
 
 namespace {
@@ -225,7 +225,7 @@ Args parse_args(int argc, char** argv) {
                 throw std::runtime_error("--lora-scaled needs a finite float scale (got '" + s + "')");
             a.lora_specs.emplace_back(p, sc);
         }
-        else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
+        else if (k == "--layer-split") val();   // Slender's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();
             if (const char* e = fnx::env_raw("FNX_ROPE_SCALE"); e && s != e)
@@ -319,7 +319,7 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 
 struct VisionCtx {
 #if defined(FNX_VISION)
-    strata::vision::CudaEncoder* enc = nullptr;
+    slender::vision::CudaEncoder* enc = nullptr;
 #endif
     int dev = 0;
     int max_tokens = 4096;
@@ -400,14 +400,14 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
 #if defined(FNX_VISION)
         if (vctx == nullptr || vctx->enc == nullptr || !vctx->enc->available())
             throw std::runtime_error("GENI: raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)");
-        strata::vision::CudaEncoder& enc = *vctx->enc;
+        slender::vision::CudaEncoder& enc = *vctx->enc;
         {
             std::string serr;
             if (!enc.ensure_staged(serr))
                 throw std::runtime_error("GENI: vision projector staging failed: " + serr);
         }
         const size_t K = media_paths.size();
-        strata::vision::Geometry vg;
+        slender::vision::Geometry vg;
         vg.patch = enc.hp().patch;
         vg.merge = enc.hp().merge;
         const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
@@ -415,8 +415,8 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
         vg.min_tokens = (enc.hp().min_pixels > 0 && cell_px > 0) ? (int) (enc.hp().min_pixels / cell_px) : 64;
         vg.max_tokens = vctx->max_tokens > 0 ? vctx->max_tokens : 4096;
 
-        std::vector<strata::vision::Image> dec_imgs(K);
-        std::vector<strata::vision::Size> canvases(K);
+        std::vector<slender::vision::Image> dec_imgs(K);
+        std::vector<slender::vision::Size> canvases(K);
         std::vector<int> grid_nx(K, 0), grid_ny(K, 0), grid_rows(K, 0);
         int max_tok = 0;
         for (size_t k = 0; k < K; ++k) {
@@ -433,11 +433,11 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
 
             std::vector<uint8_t> alpha;
             std::string derr;
-            if (!strata::vision::decode_image(raw.data(), raw.size(), dec_imgs[k], derr,
-                                              strata::vision::kMaxImagePixels, &alpha))
+            if (!slender::vision::decode_image(raw.data(), raw.size(), dec_imgs[k], derr,
+                                              slender::vision::kMaxImagePixels, &alpha))
                 throw std::runtime_error("GENI: " + media_paths[k] + ": " + derr);
-            if (!alpha.empty()) dec_imgs[k] = strata::vision::composite_alpha_white(dec_imgs[k], alpha);
-            canvases[k] = strata::vision::fit_size(dec_imgs[k].w, dec_imgs[k].h, vg);
+            if (!alpha.empty()) dec_imgs[k] = slender::vision::composite_alpha_white(dec_imgs[k], alpha);
+            canvases[k] = slender::vision::fit_size(dec_imgs[k].w, dec_imgs[k].h, vg);
             if (canvases[k].w <= 0 || canvases[k].h <= 0)
                 throw std::runtime_error("GENI: " + media_paths[k] + ": fit_size failed");
             grid_nx[k] = (int) ((int64_t) canvases[k].w / fside);
@@ -458,13 +458,13 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
         }
         const size_t floor_b = (size_t) (128ull << 20);
         const size_t avail_b = (free_b > floor_b) ? (free_b - floor_b) : 0u;
-        strata::vision::EncoderPlan enc_plan =
-            enc.select_plan(max_tok, avail_b, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+        slender::vision::EncoderPlan enc_plan =
+            enc.select_plan(max_tok, avail_b, (int) K, slender::vision::ExecMode::Auto, 0, 0);
         if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > avail_b) {
             const size_t tight_floor = (size_t) (64ull << 20);
             const size_t tight_avail = (free_b > tight_floor) ? (free_b - tight_floor) : 0u;
             enc_plan = enc.select_plan(max_tok, tight_avail, (int) K,
-                                       strata::vision::ExecMode::Streaming2Slot, 0, 0);
+                                       slender::vision::ExecMode::Streaming2Slot, 0, 0);
             if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > tight_avail)
                 throw std::runtime_error("GENI: insufficient free VRAM on card 0 for transient vision encoder (" +
                                          std::to_string((unsigned long long) (free_b >> 20)) + " MiB free, need " +
@@ -476,9 +476,9 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
             throw std::runtime_error("GENI: cudaMalloc failed for transient vision encoder arena (" +
                                      std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)");
         }
-        strata::vision::EncoderRegion reg;
+        slender::vision::EncoderRegion reg;
         struct VisCleanup {
-            strata::vision::EncoderRegion* r;
+            slender::vision::EncoderRegion* r;
             void** arena;
             ~VisCleanup() {
                 r->release(true);
@@ -503,7 +503,7 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
         }
 #else
         (void) vctx;
-        throw std::runtime_error("GENI: raw image input requires CUDA build with strata_vision (--mmproj)");
+        throw std::runtime_error("GENI: raw image input requires CUDA build with slender_vision (--mmproj)");
 #endif
     }
 
@@ -647,16 +647,16 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             if (v != "0" && v != "1") throw std::runtime_error(cmd + ": ckpt=" + v + " is not 0 or 1");
             r.hints.cache = v == "1";
         }
-        else if (k == "pin") {   // a client's strata_prefix: sFNX's cache has no pinned checkpoints
+        else if (k == "pin") {   // a client's slender_prefix: sFNX's cache has no pinned checkpoints
             static bool said = false;
-            if (!said) std::fprintf(stderr, "slenderengine: pin= (a client's strata_prefix) is not supported: such requests go on without it\n");
+            if (!said) std::fprintf(stderr, "slenderengine: pin= (a client's slender_prefix) is not supported: such requests go on without it\n");
             said = true;
         }
-        // Strata's per-request engine tuning (strata_tune) and its control vector: nothing in sFNX to set
+        // Slender's per-request engine tuning (slender_tune) and its control vector: nothing in sFNX to set
         else if (k == "pcie_frac" || k == "spec_min_p" || k == "pipe" || k == "aux_cpus" || k == "cvec") {
             static std::set<std::string> said;
             if (said.insert(k).second)
-                std::fprintf(stderr, "slenderengine: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
+                std::fprintf(stderr, "slenderengine: %s= (Slender's per-request engine tuning or control vector) has nothing to set in sfnx: "
                                      "such requests go on without it\n", k.c_str());
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
@@ -851,8 +851,8 @@ struct Server {
             const char* s = std::getenv(k);
             return s != nullptr && std::strcmp(s, v) == 0;
         };
-        if (env_is("FNX_PEER", "0") || env_is("STRATA_NO_P2P", "1") ||
-            env_is("STRATA_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1")) {
+        if (env_is("FNX_PEER", "0") || env_is("SLENDER_NO_P2P", "1") ||
+            env_is("SLENDER_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1")) {
             return "host";
         }
         if (fnx::NCARD == 4) {
@@ -860,7 +860,7 @@ struct Server {
             devs.reserve(fnx::NCARD);
             for (int c = 0; c < fnx::NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
             int pix[4] = {}, pxb[4] = {};
-            if (strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix, pxb)) return "2x2-PIX";
+            if (slender::kernels::slender_cuda_peer_detect_2x2_pix(devs, pix, pxb)) return "2x2-PIX";
             return "PIX";
         }
         if (fnx::NCARD == 2) return "PIX";
@@ -1707,8 +1707,8 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
             const char* s = std::getenv(k);
             return s != nullptr && std::strcmp(s, v) == 0;
         };
-        const bool peer_disabled = env_is("FNX_PEER", "0") || env_is("STRATA_NO_P2P", "1") ||
-                                   env_is("STRATA_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1");
+        const bool peer_disabled = env_is("FNX_PEER", "0") || env_is("SLENDER_NO_P2P", "1") ||
+                                   env_is("SLENDER_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1");
         bool all_screens = !peer_disabled;
         for (int c = 0; c < fnx::NCARD; ++c)
             all_screens = all_screens && (m.cards[c].head_screen != nullptr && m.cards[c].out.s.q != nullptr);
@@ -1787,7 +1787,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
 #if defined(FNX_VISION)
-    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
+    std::unique_ptr<slender::vision::CudaEncoder> vision_enc;
 #endif
     bool vision_inproc = false;
     try {
@@ -1807,12 +1807,12 @@ int main(int argc, char** argv) {
                 const std::filesystem::path gdir = std::filesystem::path(a.gguf).parent_path();
                 if (!gdir.empty()) search_dirs.push_back(gdir.string());
             }
-            const std::string found = strata::vision::resolve_mmproj_path(
-                a.mmproj_path, search_dirs, strata::vision::ProjectorKind::Qwen3VL, fnx::N, &diag);
+            const std::string found = slender::vision::resolve_mmproj_path(
+                a.mmproj_path, search_dirs, slender::vision::ProjectorKind::Qwen3VL, fnx::N, &diag);
             if (!found.empty()) {
                 std::string verr;
-                auto enc = std::make_unique<strata::vision::CudaEncoder>();
-                if (strata::vision::lazy_vision_enabled()) {
+                auto enc = std::make_unique<slender::vision::CudaEncoder>();
+                if (slender::vision::lazy_vision_enabled()) {
                     if (!enc->prepare_lazy(found, "qwen3vl_merger", fnx::N, true, m->cards[0].dev, verr))
                         throw std::runtime_error("cannot prepare mmproj " + found + ": " + verr);
                     std::fprintf(stderr,
@@ -1821,7 +1821,7 @@ int main(int argc, char** argv) {
                                  found.c_str(), (double) enc->weights_bytes() / 1048576.0, m->cards[0].dev,
                                  enc->hp().patch, enc->hp().merge, enc->hp().merge, enc->hp().proj);
                 } else {
-                    strata::vision::Mmproj mp;
+                    slender::vision::Mmproj mp;
                     if (!mp.open(found, verr, "qwen3vl_merger"))
                         throw std::runtime_error("cannot open mmproj " + found + ": " + verr);
                     if (mp.hp().proj != fnx::N)
@@ -1850,7 +1850,7 @@ int main(int argc, char** argv) {
         }
 #else
         if (!a.mmproj_path.empty())
-            throw std::runtime_error("--mmproj requires CUDA build with strata_vision");
+            throw std::runtime_error("--mmproj requires CUDA build with slender_vision");
 #endif
         if (a.draft == "dflash2") {
             df2.emplace();

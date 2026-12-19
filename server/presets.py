@@ -527,7 +527,7 @@ def _find_in_dirs(names: list[str], dirs: list[Path], *, search_path: bool = Fal
     return None
 
 
-_UNIFIED_BINARY_NAMES = ["slenderengine", "strata", "strata-generate"]
+_UNIFIED_BINARY_NAMES = ["slenderengine"]
 
 
 class EngineBinaryNotFound(RuntimeError):
@@ -595,7 +595,7 @@ def _find_binary(names: list[str], bin_dir: Path | None) -> str:
         f"Searched: {'; '.join(searched)}.\n"
         "Build it with the preset for your GPU, for example:\n"
         "  cmake --preset cuda-native          (Windows: win-msvc-cuda-native)\n"
-        "  cmake --build --preset cuda-native --target strata\n"
+        "  cmake --build --preset cuda-native --target slender\n"
         f"or pass --bin-dir <dir> pointing at the folder that contains {looked[0]}.",
         searched=searched,
     )
@@ -1378,12 +1378,12 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None, *,
     tp = 1 if tp_auto else int(raw_tp or 1)
     is_split = (not tp_auto) and tp in (2, 3, 4)
     bdir = Path(bin_dir) if bin_dir else None
-    unified_names = ["slenderengine", "strata", "strata-generate"]
+    unified_names = ["slenderengine"]
     use_unified_tp = False
     if is_split:
         if tp == 3:
-            split_names = ["slenderengine-split-3", "strata-split-3",
-                           "slenderengine-split-qwen4-3", "strata-split-qwen4-3"]
+            split_names = ["slenderengine-split-3",
+                           "slenderengine-split-qwen4-3"]
             legacy_hit = _find_existing_binary(split_names, bdir)
             if legacy_hit:
                 exe_path = legacy_hit
@@ -1391,8 +1391,7 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None, *,
                 exe_path = _find_binary(unified_names, bdir)
                 use_unified_tp = True
         else:
-            split_names = [f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
-                           f"strata-split-qwen4-{tp}", f"strata-split-{tp}"]
+            split_names = [f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}"]
             # Prefer unified `slenderengine[.exe] --tp N` (in-process embedded TP2/TP4).
             # Fall back to legacy standalone `slenderengine-split-*` ONLY if unified binary is absent
             # (or if explicit --bin-dir contains only standalone split binaries).

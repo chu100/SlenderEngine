@@ -1,19 +1,19 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
-#include "strata/core/expert_cache.hpp"
+#include "slender/core/expert_cache.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-#define STRATA_EC_NO_VMM 1
+// the gfx906 compat build (PR #638), which compiles this file as HIP without SLENDER_USE_HIP
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(SLENDER_GPU_METAL)
+#define SLENDER_EC_NO_VMM 1
 #endif
 
 #include <thread>
 #include <mutex>
 #include <unordered_map>
 #include <cuda_runtime.h>
-#include "strata/core/dma_batch.hpp"
-#include "strata/kernels/exl3_la.hpp"
-#if !defined(STRATA_EC_NO_VMM)
+#include "slender/core/dma_batch.hpp"
+#include "slender/kernels/exl3_la.hpp"
+#if !defined(SLENDER_EC_NO_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
 
@@ -28,7 +28,7 @@
 #include <cstring>
 
 // (not in a SYCL build: its CUDA names are a compatibility layer without the PCI ids NVML is matched by)
-#if defined(_WIN32) && !defined(STRATA_EC_NO_VMM) && !defined(SYCL_LANGUAGE_VERSION)
+#if defined(_WIN32) && !defined(SLENDER_EC_NO_VMM) && !defined(SYCL_LANGUAGE_VERSION)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -36,16 +36,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include "strata/platform/memory.hpp"
-#define STRATA_EC_NVML_FREE 1
+#include "slender/platform/memory.hpp"
+#define SLENDER_EC_NVML_FREE 1
 #endif
 
-namespace strata::core {
+namespace slender::core {
 
-#if defined(STRATA_EC_NVML_FREE)
+#if defined(SLENDER_EC_NVML_FREE)
 namespace {
 
-// STRATA_VRAM_FREE=device (default ON on Windows + NVIDIA CUDA; STRATA_VRAM_FREE=process or 0 opts out).  Under WDDM
+// SLENDER_VRAM_FREE=device (default ON on Windows + NVIDIA CUDA; SLENDER_VRAM_FREE=process or 0 opts out).  Under WDDM
 // cudaMemGetInfo answers for THIS process: memory another process holds on the card (the image encoder, a browser,
 // desktop compositor, another engine) is not in its free figure.  Measured on an RTX 5090, driver 610.88: with 6 GiB
 // written by another process, cudaMemGetInfo in a second process still read 30,994 MiB free where NVML read 24,348.
@@ -89,10 +89,10 @@ bool nvml_device_free(size_t& out) {
 #endif
 
 namespace {
-// STRATA_EXPERT_NIBBLE: a write into a sealed cache (see ExpertCache::seal).  Says which call and stops: the slots hold
+// SLENDER_EXPERT_NIBBLE: a write into a sealed cache (see ExpertCache::seal).  Says which call and stops: the slots hold
 // 4-bit codes the GGUF bytes would overwrite, or a GGUF expert where a 4-bit one is expected - a wrong reply, not an error.
 [[noreturn]] void sealed_write(const char* call, int32_t slot) {
-    std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: ExpertCache::%s(slot %d) after the cache was sealed - a GGUF "
+    std::fprintf(stderr, "slenderengine: SLENDER_EXPERT_NIBBLE: ExpertCache::%s(slot %d) after the cache was sealed - a GGUF "
                          "blob would be written into the 4-bit expert slots: stopping\n", call, (int) slot);
     std::fflush(stderr);
     std::abort();
@@ -113,7 +113,7 @@ bool dxgi_budget_active() noexcept {
 size_t device_free_bytes() {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-#if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
+#if defined(__linux__) && !defined(SLENDER_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
     static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
     bool unified_memory = false;
@@ -135,14 +135,14 @@ size_t device_free_bytes() {
             while (std::fgets(line, sizeof line, m))
                 if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
             std::fclose(m);
-            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
+            // SLENDER_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
             static const long gib = [] {
-                const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
+                const char* h = std::getenv("SLENDER_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
                 char* end = nullptr;
                 const long v = std::strtol(h, &end, 10);
                 if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
-                std::fprintf(stderr, "slenderengine: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                std::fprintf(stderr, "slenderengine: SLENDER_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
                 return 6L;
             }();
             const unsigned long long head = (unsigned long long) gib << 30;
@@ -151,9 +151,9 @@ size_t device_free_bytes() {
         }
     }
 #endif
-#if defined(STRATA_EC_NVML_FREE)
+#if defined(SLENDER_EC_NVML_FREE)
     static const bool device_wide = [] {
-        const char* v = std::getenv("STRATA_VRAM_FREE");
+        const char* v = std::getenv("SLENDER_VRAM_FREE");
         if (v == nullptr || v[0] == '\0') return true;   // default ON on Windows NVIDIA CUDA (WDDM VRAM safety)
         if (std::strcmp(v, "process") == 0 || std::strcmp(v, "0") == 0 ||
             std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)
@@ -166,20 +166,20 @@ size_t device_free_bytes() {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) {
             if (got)
-                std::fprintf(stderr, "slenderengine: STRATA_VRAM_FREE=device: free VRAM is read for the whole card "
+                std::fprintf(stderr, "slenderengine: SLENDER_VRAM_FREE=device: free VRAM is read for the whole card "
                                      "(NVML: %lld MiB now; CUDA's figure for this process alone: %lld MiB; "
-                                     "STRATA_VRAM_FREE=process opts out)\n",
+                                     "SLENDER_VRAM_FREE=process opts out)\n",
                              (long long) (nvml_b >> 20), (long long) (free_b >> 20));
             else
-                std::fprintf(stderr, "slenderengine: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
+                std::fprintf(stderr, "slenderengine: SLENDER_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
                                      "VRAM stays CUDA's figure for this process\n");
         }
         if (got) free_b = (std::min)(free_b, nvml_b);
     }
     // Windows WDDM: clamp against DXGI LOCAL budget headroom so auto expert-cache sizing never crosses the
-    // OS desktop/WDDM local VRAM budget and triggers silent VRAM->system-RAM paging (STRATA_WDDM_BUDGET=0 opts out).
+    // OS desktop/WDDM local VRAM budget and triggers silent VRAM->system-RAM paging (SLENDER_WDDM_BUDGET=0 opts out).
     static const bool wddm_budget_on = [] {
-        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        const char* v = std::getenv("SLENDER_WDDM_BUDGET");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (wddm_budget_on) {
@@ -188,13 +188,13 @@ size_t device_free_bytes() {
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             uint64_t budget = 0, usage = 0;
             std::string why;
-            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why) && budget > 0) {
+            if (slender::platform::gpu_local_memory_budget(prop.luid, budget, usage, why) && budget > 0) {
                 g_dxgi_budget_active.store(true, std::memory_order_release);
                 const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
                 static std::atomic<bool> said_dxgi{false};
                 if (!said_dxgi.exchange(true)) {
                     std::fprintf(stderr, "slenderengine: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used "
-                                         "(%lld MiB headroom; STRATA_WDDM_BUDGET=0 opts out)\n",
+                                         "(%lld MiB headroom; SLENDER_WDDM_BUDGET=0 opts out)\n",
                                  (long long) (budget >> 20), (long long) (usage >> 20),
                                  (long long) (dxgi_headroom >> 20));
                 }
@@ -205,7 +205,7 @@ size_t device_free_bytes() {
                     if (!said_dxgi_clamp.exchange(true)) {
                         std::fprintf(stderr, "slenderengine: Windows WDDM DXGI local budget clamps free VRAM by %lld MiB "
                                              "(CUDA/NVML free %lld MiB -> DXGI headroom %lld MiB of %lld MiB budget; "
-                                             "STRATA_WDDM_BUDGET=0 overrides)\n",
+                                             "SLENDER_WDDM_BUDGET=0 overrides)\n",
                                      (long long) ((before_clamp - dxgi_headroom) >> 20),
                                      (long long) (before_clamp >> 20),
                                      (long long) (dxgi_headroom >> 20),
@@ -223,9 +223,9 @@ size_t device_free_bytes() {
         g_dxgi_budget_active.store(false, std::memory_order_release);
     }
 #endif
-    // Optional VRAM budget cap (GiB), e.g. STRATA_VRAM_BUDGET_GIB=11.5 to simulate a 12 GB GPU on a 16 GB card.
+    // Optional VRAM budget cap (GiB), e.g. SLENDER_VRAM_BUDGET_GIB=11.5 to simulate a 12 GB GPU on a 16 GB card.
     static const size_t vram_budget_cap_b = []() -> size_t {
-        const char* v = std::getenv("STRATA_VRAM_BUDGET_GIB");
+        const char* v = std::getenv("SLENDER_VRAM_BUDGET_GIB");
         if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_VRAM_BUDGET_GIB");
         if (v == nullptr || v[0] == '\0') return 0;
         const double gib = std::atof(v);
@@ -236,7 +236,7 @@ size_t device_free_bytes() {
         const size_t cap_free = vram_budget_cap_b > used_b ? (vram_budget_cap_b - used_b) : 0;
         static std::atomic<bool> said_budget_cap{false};
         if (!said_budget_cap.exchange(true)) {
-            std::fprintf(stderr, "slenderengine: STRATA_VRAM_BUDGET_GIB=%.2f: clamping effective VRAM budget "
+            std::fprintf(stderr, "slenderengine: SLENDER_VRAM_BUDGET_GIB=%.2f: clamping effective VRAM budget "
                                  "(%lld MiB free -> %lld MiB under %.2f GiB cap)\n",
                          (double) vram_budget_cap_b / 1073741824.0, (long long) (free_b >> 20),
                          (long long) (cap_free >> 20), (double) vram_budget_cap_b / 1073741824.0);
@@ -389,21 +389,21 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission, bool sealed, bool batch) {
     (void) per_layer_admission;
     if (sealed || usable_slots < 2) return 0.0;
-    const char* v = std::getenv("STRATA_CACHE_RECENCY_FRAC");
+    const char* v = std::getenv("SLENDER_CACHE_RECENCY_FRAC");
     if (v != nullptr && v[0] != '\0') {
         char* end = nullptr;
         const double parsed = std::strtod(v, &end);
         if (end == v || !std::isfinite(parsed) || parsed <= 0.0) return 0.0;
         return std::clamp(parsed, 0.0, 0.30);
     }
-    // Opt-in (0.0 default). Set STRATA_CACHE_RECENCY_FRAC=0.10 to enable Segmented SLRU.
+    // Opt-in (0.0 default). Set SLENDER_CACHE_RECENCY_FRAC=0.10 to enable Segmented SLRU.
     (void) batch;
     return 0.0;
 }
 
 bool resolve_write_through_tail(bool recency_active) {
     if (!recency_active) return false;
-    const char* v = std::getenv("STRATA_WRITE_THROUGH_TAIL");
+    const char* v = std::getenv("SLENDER_WRITE_THROUGH_TAIL");
     if (v == nullptr || v[0] == '\0') return true;
     return std::atoi(v) != 0;
 }
@@ -413,7 +413,7 @@ ExpertCache::~ExpertCache() { close(); }
 // ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
 // runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
 // and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(SLENDER_EC_NO_VMM)
 namespace {
 struct Vmm {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -491,7 +491,7 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
 }  // namespace
 #endif
 
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(SLENDER_EC_NO_VMM)
 // the driver and this GPU offer the virtual memory functions the segmented arena needs (the check open_segmented makes first)
 static bool segmented_supported() {
     const Vmm& v = vmm();
@@ -503,7 +503,7 @@ static bool segmented_supported() {
 #endif
 
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
-#if defined(STRATA_EC_NO_VMM)
+#if defined(SLENDER_EC_NO_VMM)
     (void) want;
     err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
     return false;
@@ -556,7 +556,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(SLENDER_EC_NO_VMM)
     const Vmm& v = vmm();
     if (base_ != nullptr) cudaDeviceSynchronize();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
@@ -594,7 +594,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-#if defined(STRATA_EC_NO_VMM)
+#if defined(SLENDER_EC_NO_VMM)
     (void) keep_bytes;
     return false;
 #else
@@ -630,7 +630,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-#if defined(STRATA_EC_NO_VMM)
+#if defined(SLENDER_EC_NO_VMM)
     (void) want_bytes;
     return false;
 #else
@@ -656,7 +656,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #endif
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
     if (bytes <= blocking_staging_bytes_) return true;
     void* next = nullptr;
@@ -675,7 +675,7 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 namespace {
 bool g_cache_vmm = false;   // set_vmm
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
 // Pillar S02: active ExpertCache device arena table for transparent EXL3-LA H2D repack & safe D2H unpack.
 struct CacheArenaEntry {
     const ExpertCache* owner = nullptr;
@@ -723,14 +723,14 @@ CacheArenaTable& cache_arena_table() {
 }
 
 bool host_blob_needs_exl3_la(const void* host_blob, size_t nbytes) noexcept {
-    strata::kernels::Exl3ExpertHeader hdr{};
-    if (!strata::kernels::exl3_la_is_valid_blob_header(host_blob, nbytes, &hdr)) return false;
-    return (hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u;
+    slender::kernels::Exl3ExpertHeader hdr{};
+    if (!slender::kernels::exl3_la_is_valid_blob_header(host_blob, nbytes, &hdr)) return false;
+    return (hdr.flags & slender::kernels::kExl3FlagLaneAligned) == 0u;
 }
 
 cudaError_t exl3_la_dma_h2d_post(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
                                  cudaStream_t stream) {
-    if (n == 0 || !strata::kernels::exl3_la_enabled()) return cudaSuccess;
+    if (n == 0 || !slender::kernels::exl3_la_enabled()) return cudaSuccess;
     CacheArenaTable& tbl = cache_arena_table();
     std::vector<uint8_t*> rep_ptrs;
     std::vector<size_t> rep_bytes;
@@ -742,7 +742,7 @@ cudaError_t exl3_la_dma_h2d_post(void* const* dst, const void* const* src, const
     }
     if (rep_ptrs.empty()) return cudaSuccess;
     tbl.any_exl3_la.store(true, std::memory_order_release);
-    if (!strata::kernels::exl3_la_repack_blobs_inplace_gpu(rep_ptrs.data(), rep_bytes.data(), rep_ptrs.size(), stream)) {
+    if (!slender::kernels::exl3_la_repack_blobs_inplace_gpu(rep_ptrs.data(), rep_bytes.data(), rep_ptrs.size(), stream)) {
         const cudaError_t e = cudaGetLastError();
         return e != cudaSuccess ? e : cudaErrorUnknown;
     }
@@ -758,7 +758,7 @@ bool exl3_la_dma_d2h_intercept(void* const* dst, const void* const* src, const s
         if (tbl.contains(src[i])) { any_in_cache = true; break; }
     }
     if (!any_in_cache) return false;
-    if (!strata::kernels::exl3_la_d2h_unpack_blobs_gpu(dst, src, bytes, n, stream)) {
+    if (!slender::kernels::exl3_la_d2h_unpack_blobs_gpu(dst, src, bytes, n, stream)) {
         const cudaError_t e = cudaGetLastError();
         out_err = (e != cudaSuccess) ? e : cudaErrorUnknown;
         return true;
@@ -768,7 +768,7 @@ bool exl3_la_dma_d2h_intercept(void* const* dst, const void* const* src, const s
 }
 
 void ensure_exl3_la_dma_hooks() {
-    if (!strata::kernels::exl3_la_enabled()) return;
+    if (!slender::kernels::exl3_la_enabled()) return;
     static std::once_flag once;
     std::call_once(once, [] {
         dma_set_h2d_post_hook(&exl3_la_dma_h2d_post);
@@ -816,7 +816,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(SLENDER_EC_NO_VMM)
     if (seg_req_ > 0 && !segmented_supported()) {   // a driver without them: one block, the engine starts all the same
         std::fprintf(stderr, "ExpertCache: --vram-elastic is off: the driver or this GPU offers no virtual memory management; "
                              "the cache is one block\n");
@@ -859,7 +859,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {
         close();
         return false;
@@ -876,7 +876,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
     ensure_exl3_la_dma_hooks();
     cache_arena_table().add(this, base_, want);
 #endif
@@ -890,7 +890,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
-        // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
+        // SLENDER_MMQ_DIRECT guard after each blob, 0 by default)
         off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i], guard_req_);
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
@@ -901,7 +901,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {
         close();
         return false;
@@ -924,7 +924,7 @@ bool flush_queued_refill(const ExpertCache* cache, bool wait_prev, std::string& 
 }  // namespace
 
 void ExpertCache::close() {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
     cache_arena_table().remove(this);
 #endif
     // Flush any queued refill copies and destroy per-cache batch events before freeing the arena.
@@ -932,7 +932,7 @@ void ExpertCache::close() {
         std::string ignored;
         (void) flush_queued_refill(this, false, ignored, /*destroy_events=*/true);
     }
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
     blocking_staging_bytes_ = 0;
@@ -1033,7 +1033,7 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
-    if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
+    if (sealed_) return kNotResident;   // SLENDER_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
@@ -1109,10 +1109,10 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
         return false;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
+    if (slender::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
         cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
-        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
+        if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
             err = "ExpertCache::fill_slot: EXL3-LA GPU repack failed";
             return false;
         }
@@ -1125,21 +1125,21 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 void ExpertCache::note_external_fills(int64_t n) {
     const bool first_startup_fill = (fills_ == 0 && n > 0);
     fills_ += n;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!first_startup_fill || base_ == nullptr || live_slots_ <= 0 || !strata::kernels::exl3_la_enabled()) return;
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
+    if (!first_startup_fill || base_ == nullptr || live_slots_ <= 0 || !slender::kernels::exl3_la_enabled()) return;
     // Fast 64-byte probe on slot 0 to skip non-EXL3 caches (0.00 ms overhead on Q4_K / IQ4_XS).
-    strata::kernels::Exl3ExpertHeader h0{};
+    slender::kernels::Exl3ExpertHeader h0{};
     if (cudaMemcpy(&h0, device_slot(0), sizeof(h0), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
         return;
     }
     if (h0.magic[0] != 'E' || h0.magic[1] != 'X' || h0.magic[2] != 'L' || h0.magic[3] != '3' ||
-        h0.version != strata::kernels::kExl3HeaderVersion ||
-        (h0.flags & strata::kernels::kExl3FlagLaneAligned) != 0u) {
+        h0.version != slender::kernels::kExl3HeaderVersion ||
+        (h0.flags & slender::kernels::kExl3FlagLaneAligned) != 0u) {
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = strata::kernels::exl3_la_repack_cache_slots_gpu(
+    const bool ok = slender::kernels::exl3_la_repack_cache_slots_gpu(
         base_, slot_offsets(), blob_, live_slots_, nullptr);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (ok) {
@@ -1154,18 +1154,18 @@ void ExpertCache::note_external_fills(int64_t n) {
 
 namespace {
 
-// STRATA_REFILL_DMA_BATCH (default 2 on CUDA 13.4+, 1 on CUDA 13.0-13.3, 0 on HIP / CUDA < 13; falls back to
-// STRATA_DMA_BATCH when set): batches ExpertCache::fill_slot_queued() uploads into up to 128-blob
-// cudaMemcpyBatchAsync submissions via strata::core::copy_blobs() on a dedicated cudaStreamNonBlocking stream.
+// SLENDER_REFILL_DMA_BATCH (default 2 on CUDA 13.4+, 1 on CUDA 13.0-13.3, 0 on HIP / CUDA < 13; falls back to
+// SLENDER_DMA_BATCH when set): batches ExpertCache::fill_slot_queued() uploads into up to 128-blob
+// cudaMemcpyBatchAsync submissions via slender::core::copy_blobs() on a dedicated cudaStreamNonBlocking stream.
 int refill_dma_batch_mode() {
     static const int mode = [] {
-        const char* v = std::getenv("STRATA_REFILL_DMA_BATCH");
-        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_DMA_BATCH");
+        const char* v = std::getenv("SLENDER_REFILL_DMA_BATCH");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_DMA_BATCH");
         if (v != nullptr && v[0] != '\0') return std::atoi(v);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL) && \
     defined(CUDART_VERSION) && CUDART_VERSION >= 13040
         return 2;
-#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+#elif !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL) && \
     defined(CUDART_VERSION) && CUDART_VERSION >= 13000
         return 1;
 #else
@@ -1434,7 +1434,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     // Pillar A02: skip blocking_staging_ double-memcpy when the source blob is already pinned
     // (registered/page-locked host memory). Check both endpoints to guard partial-pin boundaries.
     bool already_pinned = false;
@@ -1471,10 +1471,10 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
         return false;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
+    if (slender::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
         cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
-        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, nullptr) ||
+        if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, nullptr) ||
             cudaStreamSynchronize(nullptr) != cudaSuccess) {
             err = "ExpertCache::fill_slot_blocking: EXL3-LA GPU repack failed";
             return false;
@@ -1556,10 +1556,10 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (strata::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
+    if (slender::kernels::exl3_la_enabled() && host_blob_needs_exl3_la(host_blob, n)) {
         cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
-        if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
+        if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(dst, n, stream)) {
             err = "ExpertCache::fill_slot_queued: EXL3-LA GPU repack failed";
             return false;
         }
@@ -1609,17 +1609,17 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
             return false;
         }
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (strata::kernels::exl3_la_enabled() && parts[0].at == 0 &&
-        parts[0].n >= sizeof(strata::kernels::Exl3ExpertHeader)) {
-        strata::kernels::Exl3ExpertHeader hdr{};
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(SLENDER_GPU_METAL)
+    if (slender::kernels::exl3_la_enabled() && parts[0].at == 0 &&
+        parts[0].n >= sizeof(slender::kernels::Exl3ExpertHeader)) {
+        slender::kernels::Exl3ExpertHeader hdr{};
         std::memcpy(&hdr, parts[0].p, sizeof(hdr));
         if (hdr.magic[0] == 'E' && hdr.magic[1] == 'X' && hdr.magic[2] == 'L' && hdr.magic[3] == '3' &&
-            hdr.version == strata::kernels::kExl3HeaderVersion &&
-            (hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u &&
+            hdr.version == slender::kernels::kExl3HeaderVersion &&
+            (hdr.flags & slender::kernels::kExl3FlagLaneAligned) == 0u &&
             static_cast<uint64_t>(hdr.total_bytes) <= total) {
             cache_arena_table().any_exl3_la.store(true, std::memory_order_release);
-            if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(dst, static_cast<size_t>(total), stream)) {
+            if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(dst, static_cast<size_t>(total), stream)) {
                 err = "ExpertCache::fill_slot_queued_parts: EXL3-LA GPU repack failed";
                 return false;
             }
@@ -1660,13 +1660,13 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     const uint8_t* expected_ptr = host_blob;
     std::vector<uint8_t> expected_la;
     {
-        strata::kernels::Exl3ExpertHeader got_hdr{}, host_hdr{};
-        if (strata::kernels::exl3_la_is_valid_blob_header(got.data(), (size_t) nb, &got_hdr) &&
-            strata::kernels::exl3_la_is_valid_blob_header(host_blob, (size_t) nb, &host_hdr) &&
-            (got_hdr.flags & strata::kernels::kExl3FlagLaneAligned) != 0u &&
-            (host_hdr.flags & strata::kernels::kExl3FlagLaneAligned) == 0u) {
+        slender::kernels::Exl3ExpertHeader got_hdr{}, host_hdr{};
+        if (slender::kernels::exl3_la_is_valid_blob_header(got.data(), (size_t) nb, &got_hdr) &&
+            slender::kernels::exl3_la_is_valid_blob_header(host_blob, (size_t) nb, &host_hdr) &&
+            (got_hdr.flags & slender::kernels::kExl3FlagLaneAligned) != 0u &&
+            (host_hdr.flags & slender::kernels::kExl3FlagLaneAligned) == 0u) {
             expected_la.resize((size_t) nb);
-            if (!strata::kernels::exl3_la_repack_blob_cpu(host_blob, expected_la.data(), (size_t) nb)) {
+            if (!slender::kernels::exl3_la_repack_blob_cpu(host_blob, expected_la.data(), (size_t) nb)) {
                 err = "ExpertCache::verify_slot: CPU EXL3-LA reference repack failed";
                 return false;
             }
@@ -1843,4 +1843,4 @@ void match_fetch_victims_hierarchical(const float* cand_u, const uint64_t* cand_
     }
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

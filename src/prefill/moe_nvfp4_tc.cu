@@ -5,7 +5,7 @@
 //   - Qwen3.8-Flash-Next (n_embd = 2560, n_ff = 640, type 40 NVFP4)
 //
 // Two architecture paths compiled cleanly in one translation unit (0 B register spills on sm_120a & sm_89/sm_86):
-//   1. Blackwell sm_120a/sm_121a (`STRATA_HAS_SM120A_FP4 == 1`):
+//   1. Blackwell sm_120a/sm_121a (`SLENDER_HAS_SM120A_FP4 == 1`):
 //      256 weight rows x 128 tokens (2x64) x K=128, 2-term shared-g FP4 activation decomposition (x = q0 + q1),
 //      2-stage `cp.async.cg 16B` coalesced pipeline, `ldmatrix.x4` XOR-swizzled A loads, and
 //      `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`.
@@ -15,8 +15,8 @@
 //      staged to SMEM + branchless `__byte_perm` E2M1->FP16 decode (0-ULP exact normal FP16 product), and
 //      `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (160 TFLOPS on Ada) promoted to FP32 per K-tile.
 
-#include "strata/core/emulate.hpp"
-#include "strata/prefill/moe_nvfp4_tc.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/prefill/moe_nvfp4_tc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -35,12 +35,12 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
      defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-#define STRATA_HAS_SM120A_FP4 1
+#define SLENDER_HAS_SM120A_FP4 1
 #else
-#define STRATA_HAS_SM120A_FP4 0
+#define SLENDER_HAS_SM120A_FP4 0
 #endif
 
-namespace strata::prefill::nvfp4_tc {
+namespace slender::prefill::nvfp4_tc {
 namespace {
 
 constexpr int kNvfp4Type = 40;
@@ -159,7 +159,7 @@ __device__ __forceinline__ uint8_t f32_to_ue4m3(float x) {
 #endif
 }
 
-#if !STRATA_HAS_SM120A_FP4
+#if !SLENDER_HAS_SM120A_FP4
 __device__ __forceinline__ uint32_t f32_to_e2m1_scalar(float v) {
     const uint32_t sgn = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
@@ -186,7 +186,7 @@ __device__ __forceinline__ float e2m1_mag(uint32_t c) {
 __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* w) {
     w[0] = 0u;
     w[1] = 0u;
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
@@ -509,7 +509,7 @@ __global__ __launch_bounds__(256, 5) void quantize_h_f16_tiled_kernel(
 // MMA primitives
 // ---------------------------------------------------------------------------------------------------------------
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 __device__ __forceinline__ void mma_fp4_k64(float* c, const uint32_t* a, uint32_t b0, uint32_t b1,
                                             uint32_t sfa, uint32_t sfb) {
     constexpr unsigned short kId = 0;
@@ -602,7 +602,7 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
     }
 }
 
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
 template <bool GATHER, bool SWIGLU, int ROWS>
 __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* smem, const uint8_t* a_src,
                                                  size_t tile_stride, int ntiles,
@@ -650,7 +650,7 @@ __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* sme
 // ---------------------------------------------------------------------------------------------------------------
 template <bool GATHER, bool SWIGLU, bool SCATTER_ADD>
 __global__ __launch_bounds__(kThreads, 1) void nvfp4_gemm_256_sm120_kernel(const GemmParams a) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
 
@@ -1048,7 +1048,7 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_gemm_f16_sm89_kernel(const 
 }
 
 __global__ void fp4_tc_probe_kernel(int* out) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     *out = 1;
 #else
     *out = 0;
@@ -1142,7 +1142,7 @@ void launch_quantize_h(const uint16_t* h_f16, const int32_t* bounds, const int32
 }  // namespace
 
 bool available() {
-    const char* env = std::getenv("STRATA_PF_NVFP4_TC");
+    const char* env = std::getenv("SLENDER_PF_NVFP4_TC");
     if (env != nullptr && env[0] == '0') return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -1154,11 +1154,11 @@ bool available() {
         (void) cudaGetLastError();
         return false;
     }
-    return strata::cc_major_of(major) >= 8;
+    return slender::cc_major_of(major) >= 8;
 }
 
 bool sm120_fp4_active() {
-    const char* force_f16 = std::getenv("STRATA_PF_NVFP4_TC_FORCE_F16");
+    const char* force_f16 = std::getenv("SLENDER_PF_NVFP4_TC_FORCE_F16");
     if (force_f16 != nullptr && force_f16[0] == '1') return false;
     return available() && probe_sm120a_device();
 }
@@ -1555,4 +1555,4 @@ bool run_grouped(const uint8_t* const* expert_blobs_d, int n_experts,
     }
 }
 
-}  // namespace strata::prefill::nvfp4_tc
+}  // namespace slender::prefill::nvfp4_tc

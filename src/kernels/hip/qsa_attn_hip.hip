@@ -7,10 +7,10 @@
 //   - RDNA 3/3.5/4 (gfx11xx/gfx120x): Compile-guarded native v_wmma_i32_16x16x16_iu8_w32(_gfx12) for Q*K^T
 //     + native FP16 WMMA for P*V + fused sigmoid output gate.
 
-#include "strata/kernels/hip_qsa_attn.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/hip_qsa_attn.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kHD = 256;
@@ -35,20 +35,20 @@ constexpr int kKStride = 17;    // 16 int32 words (64 B) + 1 padding word -> 0 L
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-#define STRATA_HIP_QSA_W11 1
+#define SLENDER_HIP_QSA_W11 1
 #else
-#define STRATA_HIP_QSA_W11 0
+#define SLENDER_HIP_QSA_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
-#define STRATA_HIP_QSA_W12 1
+#define SLENDER_HIP_QSA_W12 1
 #else
-#define STRATA_HIP_QSA_W12 0
+#define SLENDER_HIP_QSA_W12 0
 #endif
 
-#define STRATA_HIP_QSA_WMMA (STRATA_HIP_QSA_W11 || STRATA_HIP_QSA_W12)
+#define SLENDER_HIP_QSA_WMMA (SLENDER_HIP_QSA_W11 || SLENDER_HIP_QSA_W12)
 
 typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
 
@@ -2759,8 +2759,8 @@ qsa_prompt_attn_nvfp4_bq4_kernel(const float* __restrict__ q, QsaAttnPools p,
 // =================================================================================================
 // RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) kernel: native WMMA iu8 for Q*K^T + FP16 WMMA for P*V
 // =================================================================================================
-#if STRATA_HIP_QSA_WMMA
-#if STRATA_HIP_QSA_W11
+#if SLENDER_HIP_QSA_WMMA
+#if SLENDER_HIP_QSA_W11
 constexpr int kWmmaKL = 16;
 #define QSA_W_KOFF(half) 0
 #define QSA_W_ROW(i, half) (2 * (i) + (half))
@@ -2776,7 +2776,7 @@ typedef _Float16 wh_t __attribute__((ext_vector_type(kWmmaKL)));
 typedef float wf8_t __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ wi8_t wmma_iu8(wi4_t a, wi4_t b, wi8_t c) {
-#if STRATA_HIP_QSA_W11
+#if SLENDER_HIP_QSA_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 #else
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
@@ -2784,7 +2784,7 @@ __device__ __forceinline__ wi8_t wmma_iu8(wi4_t a, wi4_t b, wi8_t c) {
 }
 
 __device__ __forceinline__ wf8_t wmma_f16(wh_t a, wh_t b, wf8_t c) {
-#if STRATA_HIP_QSA_W11
+#if SLENDER_HIP_QSA_W11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
@@ -2962,7 +2962,7 @@ qsa_prompt_attn_wmma_iu8_kernel(const float* __restrict__ q, QsaAttnPools p,
                 if (rr >= 0) {
                     const uint32_t* ksrc = reinterpret_cast<const uint32_t*>(
                         p.k_q + rr * kHD + dim0 + kk * 16 + QSA_W_KOFF(half));
-#if STRATA_HIP_QSA_W11
+#if SLENDER_HIP_QSA_W11
                     const uint4 kv = __ldg(reinterpret_cast<const uint4*>(ksrc));
                     bfrag[0] = static_cast<int>(kv.x);
                     bfrag[1] = static_cast<int>(kv.y);
@@ -3253,7 +3253,7 @@ qsa_prompt_attn_nvfp4_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
 #pragma unroll
                 for (int j = 0; j < kWmmaKL / 4; ++j) bfrag[j] = 0;
                 if (kq != nullptr) {
-#if STRATA_HIP_QSA_W11
+#if SLENDER_HIP_QSA_W11
                     const uint32_t w0 = __ldg(kq + 2 * kk + 0);
                     const uint32_t w1 = __ldg(kq + 2 * kk + 1);
                     int k0, k1, k2, k3;
@@ -3410,7 +3410,7 @@ static int device_qsa_mode(int dev) {
     if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
         mode = 1;
     } else if (gfx_arch_is_gfx11_wmma(prop.gcnArchName) || gfx_arch_is_gfx12(prop.gcnArchName)) {
-#if STRATA_HIP_QSA_WMMA
+#if SLENDER_HIP_QSA_WMMA
         mode = 2;
 #else
         mode = 1;
@@ -3425,7 +3425,7 @@ void dispatch_qsa_g(int mode, dim3 grid, hipStream_t st,
                     const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                     int n_kv_heads, int page_size, float scale_log2, float* attn, int cap,
                     const float* qf, uint16_t* o16, int64_t ld16) {
-#if STRATA_HIP_QSA_WMMA
+#if SLENDER_HIP_QSA_WMMA
     if (mode == 2) {
         qsa_prompt_attn_wmma_iu8_kernel<G, GATE><<<grid, kThreads, 0, st>>>(
             q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
@@ -3441,7 +3441,7 @@ void dispatch_qsa_g(int mode, dim3 grid, hipStream_t st,
 }  // namespace
 
 bool hip_qsa_prompt_attn_enabled() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     const char* e = std::getenv("SLENDER_HIP_NATIVE_QSA");
@@ -3458,7 +3458,7 @@ bool hip_qsa_prompt_attn_enabled() {
 bool hip_qsa_prompt_attn_launch(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                                 const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn,
                                 int64_t n_q, void* stream, const float* qf, uint16_t* o16, int64_t ld16) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
     (void) attn; (void) n_q; (void) stream; (void) qf; (void) o16; (void) ld16;
     return false;
@@ -3534,13 +3534,13 @@ bool hip_qsa_prompt_attn_launch(const float* q, const QsaAttnPools& pools, const
 bool hip_qsa_prompt_attn_nvfp4_launch(const float* q, const QsaAttnPools& pools, const int32_t* ids,
                                       const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn,
                                       int64_t n_q, void* stream, const float* qf, uint16_t* o16, int64_t ld16) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
     (void) attn; (void) n_q; (void) stream; (void) qf; (void) o16; (void) ld16;
     return false;
 #else
     if (!hip_qsa_prompt_attn_enabled()) return false;
-    const char* nv_off = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
+    const char* nv_off = std::getenv("SLENDER_PROMPT_ATTN_NVFP4");
     if (nv_off != nullptr && nv_off[0] == '0') return false;
     if (n_q <= 0) return true;
     if (s.head_dim != kHD || s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0) return false;
@@ -3561,7 +3561,7 @@ bool hip_qsa_prompt_attn_nvfp4_launch(const float* q, const QsaAttnPools& pools,
     hipStream_t st = static_cast<hipStream_t>(stream);
     int dev = 0;
     const int dev_mode = (hipGetDevice(&dev) == hipSuccess) ? device_qsa_mode(dev) : 1;
-#if STRATA_HIP_QSA_WMMA
+#if SLENDER_HIP_QSA_WMMA
     if (dev_mode == 2) {
         const char* wmma_env = std::getenv("SLENDER_QSA_NVFP4_WMMA");
         if (wmma_env == nullptr || wmma_env[0] == '\0' || std::atoi(wmma_env) != 0) {
@@ -3736,4 +3736,4 @@ bool hip_qsa_prompt_attn_nvfp4_launch(const float* q, const QsaAttnPools& pools,
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

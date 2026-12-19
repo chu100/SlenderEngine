@@ -5,7 +5,7 @@
 #include "ink2_nvfp4.hpp"
 #include "memory/detail.hpp"
 
-#include <strata/artifact/safetensors_reader.hpp>
+#include <slender/artifact/safetensors_reader.hpp>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -33,7 +33,7 @@ __device__ __forceinline__ int ds_dp4a_sw(int a, int b, int c) {
 #define DS_DP4A(a, b, c) ds_dp4a_sw((a), (b), (c))
 #endif
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 constexpr float kDsEps = 1e-6f;
@@ -1231,7 +1231,7 @@ ds_fold_screen_2bit_kernel(const __half* __restrict__ fold_d2,
     const int lane = tid & 31;
     const int slot = tid >> 3;          // 0..31 quarter-warp index within block
     const int sub_lane = tid & 7;       // 0..7 == Q8_1 block index in 0..kFoldRowU2-1
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     // HIP has no partial-wave shuffles; the exchanges stay inside 8 lanes that share `slot`, so they loop together
     const unsigned sub_mask = 0xFFFFFFFFu;
     (void) lane;
@@ -1636,7 +1636,7 @@ struct DsparkDrafter::Impl {
     float* d_attn_partial = nullptr; // [kDsSplits][NHEADS][kDsBlock][HD + 2]
     float* d_rescore_rows = nullptr; // [kScreenTopK][NE] for non-Q8_0 target output.weight rescore
     float* d_exact_v_f32 = nullptr;  // [NE] for exact_head with non-dp4a head types (F32/F16/BF16/MXFP4)
-    float* d_exact_logits = nullptr; // optional STRATA_INK2_DSPARK_EXACT_HEAD=1
+    float* d_exact_logits = nullptr; // optional SLENDER_INK2_DSPARK_EXACT_HEAD=1
     cudaGraph_t draft_graphs[kDsMaxDrafts + 1] = {};
     cudaGraphExec_t draft_execs[kDsMaxDrafts + 1] = {};
 };
@@ -1659,9 +1659,9 @@ bool DsparkDrafter::open(const std::string& mtp_path,
         return false;
     }
 
-    std::unique_ptr<strata::SafetensorsFile> sf;
+    std::unique_ptr<slender::SafetensorsFile> sf;
     try {
-        sf = std::make_unique<strata::SafetensorsFile>(mtp_path);
+        sf = std::make_unique<slender::SafetensorsFile>(mtp_path);
     } catch (const std::exception& e) {
         err = std::string("DSpark: cannot open ") + mtp_path + ": " + e.what();
         return false;
@@ -1778,7 +1778,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
 
     static constexpr bool kLocal[kDsLayers] = {true, false, true};
     int kv_win = (std::max)(max_ctx, 512);
-    if (const char* ev = std::getenv("STRATA_INK2_DSPARK_KV_CAP")) {
+    if (const char* ev = std::getenv("SLENDER_INK2_DSPARK_KV_CAP")) {
         const int req = std::atoi(ev);
         if (req >= 256) kv_win = req;
     } else if (tight_vram && kv_win > 8192) {
@@ -1886,9 +1886,9 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     vram_bytes_ += sizeof(int32_t) * (kScreenTopK + kDsBlock + 1);
 
     // 6. Optional batched 2-bit head + precomputed fold_proxy (~16.0 MiB total VRAM, 7x less head-screen BW).
-    // Disabled via `STRATA_INK2_DSPARK_UNBATCHED_HEAD=1` or on ultra-tight 8 GB VRAM (0 extra MiB fallback!).
+    // Disabled via `SLENDER_INK2_DSPARK_UNBATCHED_HEAD=1` or on ultra-tight 8 GB VRAM (0 extra MiB fallback!).
     bool want_batched = !tight_vram;
-    if (const char* ev = std::getenv("STRATA_INK2_DSPARK_UNBATCHED_HEAD")) {
+    if (const char* ev = std::getenv("SLENDER_INK2_DSPARK_UNBATCHED_HEAD")) {
         if (ev[0] == '1') want_batched = false;
         else if (ev[0] == '0') want_batched = true;
     }
@@ -2045,9 +2045,9 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     if (n_drafts > kDsMaxDrafts) n_drafts = kDsMaxDrafts;
     cudaStream_t s = (cudaStream_t) stream;
 
-    static const bool exact_head = std::getenv("STRATA_INK2_DSPARK_EXACT_HEAD") != nullptr;
-    static const bool ds_prof = std::getenv("STRATA_INK2_DSPARK_PROF") != nullptr;
-    static const bool no_graph = std::getenv("STRATA_INK2_NO_GRAPH") != nullptr;
+    static const bool exact_head = std::getenv("SLENDER_INK2_DSPARK_EXACT_HEAD") != nullptr;
+    static const bool ds_prof = std::getenv("SLENDER_INK2_DSPARK_PROF") != nullptr;
+    static const bool no_graph = std::getenv("SLENDER_INK2_NO_GRAPH") != nullptr;
     if (exact_head && impl_->d_exact_logits == nullptr) {
         CK(cudaMalloc((void**) &impl_->d_exact_logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED));
         if (!gemv_q8_supported(impl_->head_type, NE) && impl_->d_exact_v_f32 == nullptr) {
@@ -2203,4 +2203,4 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     CK(cudaStreamSynchronize(s));
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

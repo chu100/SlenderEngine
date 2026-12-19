@@ -15,8 +15,8 @@
 // NOTE: Compiled WITHOUT --use_fast_math so exact FP32 borderline rescore matches
 //       `qsa_select.cu::block_scores_kernel` bit-for-bit (0-ULP `memcmp == 0`).
 
-#include "strata/kernels/qsa_wht_indexer.hpp"
-#include "strata/core/geometry.hpp"
+#include "slender/kernels/qsa_wht_indexer.hpp"
+#include "slender/core/geometry.hpp"
 #include "qsa_wht_indexer.cuh"
 
 #include <cuda_runtime.h>
@@ -26,14 +26,14 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
-using namespace strata::kernels::wht128;
+using namespace slender::kernels::wht128;
 
-static_assert(kDim == strata::core::kCompiledGeometry.idx_key_dim &&
-                  kHeads == strata::core::kCompiledGeometry.idx_q_heads &&
-                  kBlockR == strata::core::kCompiledGeometry.idx_block,
+static_assert(kDim == slender::core::kCompiledGeometry.idx_key_dim &&
+                  kHeads == slender::core::kCompiledGeometry.idx_q_heads &&
+                  kBlockR == slender::core::kCompiledGeometry.idx_block,
               "qsa_wht_indexer is compiled for core/geometry.hpp");
 
 constexpr int kCertCap = 520;
@@ -1197,4 +1197,4 @@ bool qsa_wht_decode_select(const QsaWhtPlane& plane, const float* pooled_fp32, c
                                                  scratch_bytes, ids, stream, stats_dev);
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -12,20 +12,20 @@ For copy-paste run recipes and presets (`examples/config.qwen4-v100.json`), see 
 
 ## Build from Source
 
-`-DSTRATA_EXPERIMENTAL_SM60=ON` is **no longer needed** for Volta (`sm_70`). Use the dedicated CMake preset with CUDA 12.8:
+`-DSLENDER_EXPERIMENTAL_SM60=ON` is **no longer needed** for Volta (`sm_70`). Use the dedicated CMake preset with CUDA 12.8:
 
 ```bash
 export PATH=/usr/local/cuda-12.8/bin:$PATH
-cmake --preset cuda-sm70-volta && cmake --build --preset cuda-sm70-volta --target strata
+cmake --preset cuda-sm70-volta && cmake --build --preset cuda-sm70-volta --target slender
 ```
 
 Manual CMake equivalent (for mixed rigs such as V100 + Ampere, set `-DCMAKE_CUDA_ARCHITECTURES="70;86"`):
 
 ```bash
 cmake -S . -B build/sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+      -DSLENDER_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
       -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
-cmake --build build/sm70 --target strata -j
+cmake --build build/sm70 --target slender -j
 ```
 
 ## Quick Run
@@ -48,7 +48,7 @@ On **V100 32 GB**, `Q8_0` runs directly and supports concurrent `--batch 4 --bat
 
 ## What Runs by Default on Volta (`sm_70`)
 
-All 19 verified Volta optimizations are **default-ON** in SlenderEngine (`SLENDER_SM70_PERF=0` or `SLENDER_NV_DEFAULTS=0` opts out; legacy `STRATA_*` env names remain accepted as aliases — run `slenderengine --help-env` for public switches):
+All 19 verified Volta optimizations are **default-ON** in SlenderEngine (`SLENDER_SM70_PERF=0` or `SLENDER_NV_DEFAULTS=0` opts out; legacy `SLENDER_*` env names remain accepted as aliases — run `slenderengine --help-env` for public switches):
 
 | Subsystem | Default `sm_70` Behavior |
 |---|---|
@@ -75,14 +75,14 @@ SlenderEngine supports mixed **Volta (`sm_70`) + Pascal (`sm_60`)** multi-GPU wo
 # Mixed sm_60 + sm_70 CUDA 12.8 fatbin (portable dp4a & guarded sm_70+ intrinsics)
 export PATH=/usr/local/cuda-12.8/bin:$PATH
 cmake -S . -B build/sm60-70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DSTRATA_ENABLE_CUDA=ON \
-      -DSTRATA_EXPERIMENTAL_SM60=ON \
+      -DSLENDER_ENABLE_CUDA=ON \
+      -DSLENDER_EXPERIMENTAL_SM60=ON \
       -DCMAKE_CUDA_ARCHITECTURES="60;70" \
       -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
-cmake --build build/sm60-70 --target strata -j
+cmake --build build/sm60-70 --target slender -j
 ```
 
-*(Single-arch Volta builds do **not** need `-DSTRATA_EXPERIMENTAL_SM60=ON`; add it only when targeting Pascal `sm_60` alongside `sm_70`.)*
+*(Single-arch Volta builds do **not** need `-DSLENDER_EXPERIMENTAL_SM60=ON`; add it only when targeting Pascal `sm_60` alongside `sm_70`.)*
 
 Key mixed-arch & dual-socket NUMA behaviors (all ON by default):
 
@@ -99,7 +99,7 @@ Key mixed-arch & dual-socket NUMA behaviors (all ON by default):
 
 ```bash
 cmake -S . -B build/sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_PARITY_PROMPT_ATTN=ON \
+      -DSLENDER_ENABLE_CUDA=ON -DSLENDER_PARITY_PROMPT_ATTN=ON \
       -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
 cmake --build build/sm70 --target qsa_prompt_attn_parity
 CUDA_VISIBLE_DEVICES=0 ./build/sm70/qsa_prompt_attn_parity 32768 2048 5

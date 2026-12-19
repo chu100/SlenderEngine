@@ -13,7 +13,7 @@
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 /// What a run may choose.  The defaults are the exact lane: fp32 activations and cache, the reference's attention kernel,
 /// g4ref's placement rule.  Each deviation is a named switch a gate can compare, never a silent change.
@@ -101,7 +101,7 @@ bool g4_topk(const G4Engine* e, int row, int k, std::vector<std::pair<int, float
 bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, long long* accepted,
                    double* accept_rate, double* avg_len);
 
-/// V1: Vision image reference returned by `g4_load_images` (matches `strata::runtime::PictureRef`).
+/// V1: Vision image reference returned by `g4_load_images` (matches `slender::runtime::PictureRef`).
 struct G4ImageRef {
     int64_t cell = 0;
     int64_t n = 0;
@@ -156,4 +156,4 @@ const char* g4_tier_line(const G4Engine* e);
 bool g4_copy_layer_states(const G4Engine* e, float* dst);
 int g4_n_embd(const G4Engine* e);
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

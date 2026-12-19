@@ -5,14 +5,14 @@
 // factory that cannot open reports it through `err` rather than throwing.
 //
 // U1 adds the second half: the manifest names the four families this build links (inkling2, minicpm5_moe, gemma4,
-// nemochonk), each with its own title, and all four register as distinct architectures - so `strata --model <file>`
+// nemochonk), each with its own title, and all four register as distinct architectures - so `slender --model <file>`
 // reaches every one of them through the same lookup and no family is reachable only by a branch of its own.  The list
-// is read from kFamilyManifest rather than from register_backends() because that function lives in strata_backends,
+// is read from kFamilyManifest rather than from register_backends() because that function lives in slender_backends,
 // which pulls in every GPU library; this test is CPU-only and links src/runtime/registry.cpp alone.  The two are kept
-// in step by hand (src/models/backends.cpp's comment names this list).  The legacy `qwen4exp` path stays in `strata`
+// in step by hand (src/models/backends.cpp's comment names this list).  The legacy `qwen4exp` path stays in `slender`
 // itself and is not a registry family.
-#include "strata/models/backends.hpp"
-#include "strata/runtime/registry.hpp"
+#include "slender/models/backends.hpp"
+#include "slender/runtime/registry.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -33,7 +33,7 @@ void check(bool ok, const char* what) {
     }
 }
 
-std::unique_ptr<strata::runtime::ModelBackend> not_openable(const strata::runtime::OpenRequest&, std::string& err) {
+std::unique_ptr<slender::runtime::ModelBackend> not_openable(const slender::runtime::OpenRequest&, std::string& err) {
     err = "test factory: not openable";
     return nullptr;
 }
@@ -41,7 +41,7 @@ std::unique_ptr<strata::runtime::ModelBackend> not_openable(const strata::runtim
 }  // namespace
 
 int main() {
-    using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
+    using namespace slender::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
     clear_backends();
     check(find_backend("inkling2") == nullptr, "an empty table finds nothing");
@@ -70,7 +70,7 @@ int main() {
     // ---- U1: the manifest names every family this build links, once each, with a title and a factory slot
     {
         std::vector<std::pair<std::string, std::string>> manifest;
-        for (const char* p = strata::models::kFamilyManifest; *p;) {
+        for (const char* p = slender::models::kFamilyManifest; *p;) {
             const std::string arch(p);
             p += arch.size() + 1;
             const std::string title(p);

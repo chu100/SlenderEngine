@@ -1,5 +1,5 @@
 // io_priority_test (#4733): on Windows a process that starts at Low I/O priority is put back to Normal; elsewhere the call does nothing.
-#include "strata/platform/io_priority.hpp"
+#include "slender/platform/io_priority.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,15 +24,15 @@ int main() {
     int bad = 0;
     // 1. started at Low: back to Normal, and the call reports what it found
     if (!set_io_prio(1)) { std::printf("io_priority_test: SKIP (cannot lower the I/O priority here)\n"); return 77; }
-    int was = strata::platform::restore_normal_io_priority(stderr);
+    int was = slender::platform::restore_normal_io_priority(stderr);
     if (was != 1 || io_prio() != 2) { std::printf("FAIL lowered: was=%d now=%lu\n", was, io_prio()); ++bad; }
     // 2. already Normal: untouched, reported as 2
-    was = strata::platform::restore_normal_io_priority(nullptr);
+    was = slender::platform::restore_normal_io_priority(nullptr);
     if (was != 2 || io_prio() != 2) { std::printf("FAIL normal: was=%d now=%lu\n", was, io_prio()); ++bad; }
-    // 3. STRATA_KEEP_IO_PRIORITY=1 leaves a low value alone
-    _putenv("STRATA_KEEP_IO_PRIORITY=1");
+    // 3. SLENDER_KEEP_IO_PRIORITY=1 leaves a low value alone
+    _putenv("SLENDER_KEEP_IO_PRIORITY=1");
     set_io_prio(1);
-    was = strata::platform::restore_normal_io_priority(nullptr);
+    was = slender::platform::restore_normal_io_priority(nullptr);
     if (was != -1 || io_prio() != 1) { std::printf("FAIL keep: was=%d now=%lu\n", was, io_prio()); ++bad; }
     std::printf(bad == 0 ? "io_priority_test: OK\n" : "io_priority_test: %d FAILED\n", bad);
     return bad == 0 ? 0 : 1;

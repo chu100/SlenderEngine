@@ -144,7 +144,7 @@ inline void destroy(const Engine*) {}
 
 #include "engine_parts.hpp"
 #include "split_pdl.cuh"
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
@@ -1024,10 +1024,10 @@ std::shared_ptr<PleP2pState> ple_ensure(const Engine* eng, const std::vector<Car
             cudaGetLastError();
             ck(cudaStreamCreateWithFlags(&st->ple_st[c], cudaStreamNonBlocking), "ple_p2p stream");
         }
-        st->d_emb_peer[c] = static_cast<float*>(strata::kernels::strata_cuda_peer_alloc(emb_bytes));
-        st->d_emb_flag[c] = static_cast<unsigned*>(strata::kernels::strata_cuda_peer_alloc(flag_bytes));
-        st->d_ple_peer[c] = static_cast<float*>(strata::kernels::strata_cuda_peer_alloc(ple_bytes));
-        st->d_ple_flag[c] = static_cast<unsigned*>(strata::kernels::strata_cuda_peer_alloc(flag_bytes));
+        st->d_emb_peer[c] = static_cast<float*>(slender::kernels::slender_cuda_peer_alloc(emb_bytes));
+        st->d_emb_flag[c] = static_cast<unsigned*>(slender::kernels::slender_cuda_peer_alloc(flag_bytes));
+        st->d_ple_peer[c] = static_cast<float*>(slender::kernels::slender_cuda_peer_alloc(ple_bytes));
+        st->d_ple_flag[c] = static_cast<unsigned*>(slender::kernels::slender_cuda_peer_alloc(flag_bytes));
         ck(cudaMalloc(&st->d_emb_seen[c], flag_bytes), "ple_p2p d_emb_seen");
         ck(cudaMemset(st->d_emb_seen[c], 0, flag_bytes), "ple_p2p d_emb_seen zero");
         if (!st->d_emb_peer[c] || !st->d_emb_flag[c] || !st->d_ple_peer[c] || !st->d_ple_flag[c]) {
@@ -1322,10 +1322,10 @@ void destroy(const Engine* eng) {
             cudaStreamSynchronize(st->ple_st[c]);
             cudaStreamDestroy(st->ple_st[c]);
         }
-        if (st->d_emb_peer[c]) strata::kernels::strata_cuda_peer_free(st->d_emb_peer[c]);
-        if (st->d_emb_flag[c]) strata::kernels::strata_cuda_peer_free(st->d_emb_flag[c]);
-        if (st->d_ple_peer[c]) strata::kernels::strata_cuda_peer_free(st->d_ple_peer[c]);
-        if (st->d_ple_flag[c]) strata::kernels::strata_cuda_peer_free(st->d_ple_flag[c]);
+        if (st->d_emb_peer[c]) slender::kernels::slender_cuda_peer_free(st->d_emb_peer[c]);
+        if (st->d_emb_flag[c]) slender::kernels::slender_cuda_peer_free(st->d_emb_flag[c]);
+        if (st->d_ple_peer[c]) slender::kernels::slender_cuda_peer_free(st->d_ple_peer[c]);
+        if (st->d_ple_flag[c]) slender::kernels::slender_cuda_peer_free(st->d_ple_flag[c]);
         if (st->d_emb_seen[c]) cudaFree(st->d_emb_seen[c]);
         for (int j = 0; j < PLE_PF_PASS; ++j) {
             if (st->ev_emb_done[c][j]) cudaEventDestroy(st->ev_emb_done[c][j]);

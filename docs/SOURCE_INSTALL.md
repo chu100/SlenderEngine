@@ -1,11 +1,11 @@
 # Build from Source (SlenderEngine CMake Presets & Build Guide)
 
 > [!IMPORTANT]
-> **Recommended SlenderEngine source build:** Use `CMakePresets.json` (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`, or `cuda-sm70-volta` with CUDA 12.8 for Tesla V100, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, `win-msvc-cuda-*`) and run `python3 tools/slender_setup.py` — see **[README.md](../README.md#quick-start)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)**.
+> **Recommended SlenderEngine source build:** Use `CMakePresets.json` (`cmake --preset cuda-native && cmake --build --preset cuda-native --target slender`, or `cuda-sm70-volta` with CUDA 12.8 for Tesla V100, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, `win-msvc-cuda-*`) and run `python3 tools/slender_setup.py` — see **[README.md](../README.md#quick-start)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)**.
 >
 > **Unified single binary + Build-Speed Pack defaults:**
-> - **Multi-GPU TP embedded by default on CUDA (Linux & Windows MSVC + WDDM):** `STRATA_BUILD_SPLIT=ON` and `STRATA_BUILD_SPLIT_EMBEDDED=ON` compile Qwen4 TP2/TP4 and Flash-Next TP2 straight into the single `slenderengine` / `slenderengine.exe` binary — zero separate `-split-*` executables needed! Pass `-DSTRATA_BUILD_SPLIT_STANDALONE=ON` only if you want legacy standalone `slenderengine-split-*` executables.
-> - **Fast builds out of the box:** `STRATA_BUILD_TESTS=OFF` (default — pass `-DSTRATA_BUILD_TESTS=ON` for `ctest`), `STRATA_FAST_BUILD=ON` (auto-enables `sccache`/`ccache`, `nvcc --threads=0` on multi-arch builds, and `mold`/`lld` on Linux), NCARD-shared split kernel libraries, and partitioned `iq_kernels.cu` / `qsa_prompt_attn.cu`.
+> - **Multi-GPU TP embedded by default on CUDA (Linux & Windows MSVC + WDDM):** `SLENDER_BUILD_SPLIT=ON` and `SLENDER_BUILD_SPLIT_EMBEDDED=ON` compile Qwen4 TP2/TP4 and Flash-Next TP2 straight into the single `slenderengine` / `slenderengine.exe` binary — zero separate `-split-*` executables needed! Pass `-DSLENDER_BUILD_SPLIT_STANDALONE=ON` only if you want legacy standalone `slenderengine-split-*` executables.
+> - **Fast builds out of the box:** `SLENDER_BUILD_TESTS=OFF` (default — pass `-DSLENDER_BUILD_TESTS=ON` for `ctest`), `SLENDER_FAST_BUILD=ON` (auto-enables `sccache`/`ccache`, `nvcc --threads=0` on multi-arch builds, and `mold`/`lld` on Linux), NCARD-shared split kernel libraries, and partitioned `iq_kernels.cu` / `qsa_prompt_attn.cu`.
 >
 > The legacy upstream `START-HERE.bat` / `./setup.sh` scripts further down are inherited from upstream `Niko1221/Strata`.
 
@@ -16,17 +16,17 @@
 ```bash
 # Single local GPU (auto-detects architecture; includes embedded TP2/TP4 in slenderengine)
 cmake --preset cuda-native
-cmake --build --preset cuda-native --target strata
+cmake --build --preset cuda-native --target slender
 
 # Mismatched multi-GPU rig (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
 cmake -S . -B build/multi-arch -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
+  -DSLENDER_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES="86;120a" \
-  -DSTRATA_SPLIT_ARCHS="86;120"
-cmake --build build/multi-arch --target strata -j
+  -DSLENDER_SPLIT_ARCHS="86;120"
+cmake --build build/multi-arch --target slender -j
 
-# Optional: include unit/parity CTests (-DSTRATA_BUILD_TESTS=ON) or standalone -split-* exes (-DSTRATA_BUILD_SPLIT_STANDALONE=ON)
-cmake --preset cuda-native -DSTRATA_BUILD_TESTS=ON
+# Optional: include unit/parity CTests (-DSLENDER_BUILD_TESTS=ON) or standalone -split-* exes (-DSLENDER_BUILD_SPLIT_STANDALONE=ON)
+cmake --preset cuda-native -DSLENDER_BUILD_TESTS=ON
 cmake --build --preset cuda-native -j
 ctest --test-dir build/cuda-native --output-on-failure
 ```
@@ -38,42 +38,42 @@ Open **"x64 Native Tools Command Prompt for VS 2022"** (C++20 workload + Ninja +
 ```bat
 :: Local GPU unified build (includes embedded TP2/TP4 in slenderengine.exe + automatic WDDM FNX_CUDA_MEMOP probe)
 cmake --preset win-msvc-cuda-native
-cmake --build --preset win-msvc-cuda-native --target strata
+cmake --build --preset win-msvc-cuda-native --target slender
 
 :: Mismatched multi-GPU rig on Windows (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
 cmake -S . -B build\win-multi-tp -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-  -DSTRATA_ENABLE_CUDA=ON ^
+  -DSLENDER_ENABLE_CUDA=ON ^
   -DCMAKE_CUDA_ARCHITECTURES="86;120a" ^
-  -DSTRATA_SPLIT_ARCHS="86;120"
-cmake --build build\win-multi-tp --target strata
+  -DSLENDER_SPLIT_ARCHS="86;120"
+cmake --build build\win-multi-tp --target slender
 ```
 
-- Output binary: `build\<preset>\slenderengine.exe` (with `strata.exe` alias).
+- Output binary: `build\<preset>\slenderengine.exe` (with `slender.exe` alias).
 - Windows WDDM multi-GPU TP uses automatic `FNX_CUDA_MEMOP=auto` live driver probing (falling back transparently to bit-exact kernel `write_u32`/`wait_u32` sync on WDDM drivers without native stream-memops; see [SPLIT_ENGINE.md](SPLIT_ENGINE.md#windows-msvc--wddm-multi-gpu-support)).
 
 ### AMD Radeon ROCm / HIP — Linux & Windows 11 (incl. RX 6600 `gfx1032`)
 
-- **`STRATA_USE_HIPBLASLT=OFF` is the default** (zero `libhipblaslt` DLL/SO dependencies — rocBLAS + Wave 1–4 native RDNA2/3/4 HIP kernels run out of the box; pass `-DSTRATA_USE_HIPBLASLT=ON` only if you specifically want hipBLASLt solution tables).
-- **Multi-arch parallel compile:** `-DSTRATA_HIP_PARALLEL_JOBS=4` (default `4`, passes Clang `-parallel-jobs=4` when multiple architectures are listed).
-- **All 5 model families + Vision on HIP (opt-in):** Add `-DSTRATA_HIP_INKLING2=ON`, `-DSTRATA_HIP_MINICPM5=ON` (auto-enables Inkling 2), `-DSTRATA_HIP_GEMMA4=ON`, and/or `-DSTRATA_HIP_VISION=ON`.
+- **`SLENDER_USE_HIPBLASLT=OFF` is the default** (zero `libhipblaslt` DLL/SO dependencies — rocBLAS + Wave 1–4 native RDNA2/3/4 HIP kernels run out of the box; pass `-DSLENDER_USE_HIPBLASLT=ON` only if you specifically want hipBLASLt solution tables).
+- **Multi-arch parallel compile:** `-DSLENDER_HIP_PARALLEL_JOBS=4` (default `4`, passes Clang `-parallel-jobs=4` when multiple architectures are listed).
+- **All 5 model families + Vision on HIP (opt-in):** Add `-DSLENDER_HIP_INKLING2=ON`, `-DSLENDER_HIP_MINICPM5=ON` (auto-enables Inkling 2), `-DSLENDER_HIP_GEMMA4=ON`, and/or `-DSLENDER_HIP_VISION=ON`.
 - **Important RX 6600 (`gfx1032`) OS difference:** `HSA_OVERRIDE_GFX_VERSION=10.3.0` is **Linux ROCr-only**. On **Windows 11 PAL/WDDM**, build and run `gfx1032` natively (`-DCMAKE_HIP_ARCHITECTURES="gfx1032"`) without setting `HSA_OVERRIDE_GFX_VERSION`.
 
 ```bash
 # Linux ROCm — RX 6600 (gfx1032), RX 6800/6900 (gfx1030), RX 7900 (gfx1100), RX 9070 (gfx1201), or Strix Halo (gfx1151)
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DSLENDER_ENABLE_HIP=ON -DSLENDER_ENABLE_CUDA=OFF \
   -DCMAKE_HIP_ARCHITECTURES="gfx1032" \
-  -DSTRATA_HIP_INKLING2=ON -DSTRATA_HIP_MINICPM5=ON \
-  -DSTRATA_HIP_GEMMA4=ON -DSTRATA_HIP_VISION=ON
-cmake --build build-hip --target strata -j
+  -DSLENDER_HIP_INKLING2=ON -DSLENDER_HIP_MINICPM5=ON \
+  -DSLENDER_HIP_GEMMA4=ON -DSLENDER_HIP_VISION=ON
+cmake --build build-hip --target slender -j
 ```
 
 ```bat
 :: Windows 11 + AMD HIP SDK (use ROCm/HIP clang++ as host + HIP compiler; see docs/AMD_HIP.md#windows)
 cmake -S . -B build-hip-win -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF ^
+  -DSLENDER_ENABLE_HIP=ON -DSLENDER_ENABLE_CUDA=OFF ^
   -DCMAKE_HIP_ARCHITECTURES="gfx1032"
-cmake --build build-hip-win --target strata
+cmake --build build-hip-win --target slender
 ```
 
 See [AMD_HIP.md](AMD_HIP.md) for full Windows 11 RX 6600 (`gfx1032`), Linux ROCm, and Strix Halo build & runtime details.
@@ -119,7 +119,7 @@ When no ready-made engine fits the PC, setup compiles one. That needs the Visual
 Visual Studio 2019 is too old (the sources are C++20). With a CUDA toolkit, CUDA 13.0 to 13.2 accept Visual Studio 2022 only, and
 Visual Studio 2026 works from CUDA 13.3. The CPU image encoder alone (no CUDA toolkit on the PC) builds with MSVC and takes any
 Visual Studio that has the C++ tools. If setup cannot find an install it could use, name the file before running it, for example
-`set STRATA_VCVARS=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`. Setup uses that file
+`set SLENDER_VCVARS=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`. Setup uses that file
 only if it exists; a wrong path is answered as no build tools at all.
 
 ## From source: Linux
@@ -144,7 +144,7 @@ nix develop -c ./setup.sh
 
 ```bash
 git clone https://github.com/Niko1221/Strata.git
-cd Strata
+cd Slender
 ./setup.sh --build --no-start
 ```
 
@@ -155,8 +155,8 @@ claiming to have tested a code change. A released engine cannot validate changes
 For a direct NVIDIA build, with the required compiler and CUDA toolkit installed:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --target strata -j8
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLENDER_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build --target slender -j8
 ```
 
 `native` builds for the GPUs in this PC. Name the card instead for another one: `75` (RTX 20), `86` (RTX 30), `89` (RTX 40),
@@ -170,7 +170,7 @@ For the Terminal monitor from a checkout:
 
 ```bash
 .venv/bin/pip install -r requirements-monitor.txt
-STRATA_PYTHON="$PWD/.venv/bin/python3" bin/strata monitor --url http://127.0.0.1:8080
+SLENDER_PYTHON="$PWD/.venv/bin/python3" bin/slender monitor --url http://127.0.0.1:8080
 ```
 
 ## From source: Mac
@@ -203,7 +203,7 @@ Source setup uses `--gpus` to select multiple cards of the same supported backen
 ```
 
 Windows equivalent: `START-HERE.bat --gpus 0,1`. The installed Terminal instead uses
-`strata launch --gpu 0,1`. Main/Helper roles, memory limits and measurements are in [MULTI_GPU.md](MULTI_GPU.md).
+`slender launch --gpu 0,1`. Main/Helper roles, memory limits and measurements are in [MULTI_GPU.md](MULTI_GPU.md).
 Several cards are not always faster than one; measure the workload you care about.
 
 ## Docker (Linux)
@@ -231,8 +231,8 @@ separately in [INSTALL.md](INSTALL.md#updating).
 
 ## Where things are stored
 
-Source setup writes model run configs (`strata-<model>.json`), launch scripts (`run-<model>.bat` / `.sh`) and
-logs in the checkout. Models, packs and draft data normally go in `Strata-data` beside it, or the location selected
+Source setup writes model run configs (`slender-<model>.json`), launch scripts (`run-<model>.bat` / `.sh`) and
+logs in the checkout. Models, packs and draft data normally go in `Slender-data` beside it, or the location selected
 with `--data-dir`. Dependencies and build products stay in the source installation.
 
 These are source paths. The desktop app and installed Terminal use the [release data locations](INSTALL.md#where-things-are-stored).
@@ -248,7 +248,7 @@ Executable defaults may differ, so select the family explicitly when that choice
 ## Tuning for your PC
 
 Use source setup's `--calibrate` only where that backend supports it. Terminal tuning instead uses
-`strata launch --tune quick` or `--tune thorough`; those are separate interfaces. Tuning can take a substantial
+`slender launch --tune quick` or `--tune thorough`; those are separate interfaces. Tuning can take a substantial
 amount of time and should use the same hardware and model configuration as the intended workload.
 
 ## Options without questions

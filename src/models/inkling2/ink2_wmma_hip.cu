@@ -17,7 +17,7 @@
 #include <cstring>
 #include <vector>
 
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
@@ -26,7 +26,7 @@
 #define INK2_GFX11 0
 #endif
 
-namespace strata::ink2wmma {
+namespace slender::ink2wmma {
 namespace {
 
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
@@ -466,12 +466,12 @@ bool reserve(int jobs, int n_embd, int n_ff, int top_k, int n_expert) {
 
 bool available() {
     static const bool on = [] {
-        const char* off = std::getenv("STRATA_INK2_NO_WMMA");
+        const char* off = std::getenv("SLENDER_INK2_NO_WMMA");
         if (off && off[0] == '1') return false;
         int dev = 0;
         hipDeviceProp_t prop{};
         return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-               strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+               slender::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
     }();
     return on;
 }
@@ -548,4 +548,4 @@ void attention(const float* q, const float* r, const float* sink, const float* r
     }
 }
 
-}  // namespace strata::ink2wmma
+}  // namespace slender::ink2wmma

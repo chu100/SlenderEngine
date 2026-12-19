@@ -35,11 +35,11 @@
 #include <unistd.h>
 #endif
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/models/backends.hpp"
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/cli.hpp"
-#include "strata/runtime/driver.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/models/backends.hpp"
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/cli.hpp"
+#include "slender/runtime/driver.hpp"
 
 #include "g4_api.hpp"
 #include "g4_bp_head.hpp"
@@ -52,14 +52,14 @@
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
 
-#if defined(STRATA_G4_HAVE_VISION)
-#include "strata/vision/encoder_cuda.hpp"
-#include "strata/vision/encoder_region.hpp"
-#include "strata/vision/mmproj.hpp"
-#include "strata/vision/preprocess.hpp"
+#if defined(SLENDER_G4_HAVE_VISION)
+#include "slender/vision/encoder_cuda.hpp"
+#include "slender/vision/encoder_region.hpp"
+#include "slender/vision/mmproj.hpp"
+#include "slender/vision/preprocess.hpp"
 #endif
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 namespace {
 
@@ -75,7 +75,7 @@ void ck(cudaError_t e, const char* what, int line) {
 
 bool g4_cpu_moe_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_G4_CPU_MOE");
+        const char* v = std::getenv("SLENDER_G4_CPU_MOE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -83,17 +83,17 @@ bool g4_cpu_moe_enabled() {
 
 bool g4_bp_head_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_G4_BP_HEAD");
+        const char* v = std::getenv("SLENDER_G4_BP_HEAD");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 }
 
-/// Auto-enable STRATA_MMQ_KQ=1 on CUDA sm_75+ before G4PrefillWorkspace / strata_kq initializes
-/// (matching Qwen4 and Qwen3.6; STRATA_MMQ_KQ=0 opts out cleanly).
+/// Auto-enable SLENDER_MMQ_KQ=1 on CUDA sm_75+ before G4PrefillWorkspace / slender_kq initializes
+/// (matching Qwen4 and Qwen3.6; SLENDER_MMQ_KQ=0 opts out cleanly).
 void g4_enable_mmq_kq_default() {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (std::getenv("STRATA_MMQ_KQ") != nullptr) return;
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906)
+    if (std::getenv("SLENDER_MMQ_KQ") != nullptr) return;
     int dev = 0, maj = 0, min = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -103,15 +103,15 @@ void g4_enable_mmq_kq_default() {
     }
     if (maj * 10 + min < 75) return;
 #if defined(_WIN32)
-    _putenv_s("STRATA_MMQ_KQ", "1");
+    _putenv_s("SLENDER_MMQ_KQ", "1");
 #else
-    setenv("STRATA_MMQ_KQ", "1", 0);
+    setenv("SLENDER_MMQ_KQ", "1", 0);
 #endif
     static bool noted = false;
     if (!noted) {
         noted = true;
-        std::fprintf(stderr, "slenderengine: auto-enabled STRATA_MMQ_KQ=1 on CUDA sm_%d%d for K-quant MoE prefill "
-                             "(STRATA_MMQ_KQ=0 opts out)\n", maj, min);
+        std::fprintf(stderr, "slenderengine: auto-enabled SLENDER_MMQ_KQ=1 on CUDA sm_%d%d for K-quant MoE prefill "
+                             "(SLENDER_MMQ_KQ=0 opts out)\n", maj, min);
     }
 #endif
 }
@@ -127,7 +127,7 @@ void proj(bool dense_dp4a, bool dense_fp32, const gpu::W& w, const float* x, con
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (!slender::block_geometry((uint32_t) type, be, bb)) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -180,7 +180,7 @@ struct G4Model {
     W embd, head;
     std::map<std::string, W> t;
     std::map<std::string, const float*> f32;
-    std::shared_ptr<strata::GgufModel> file;
+    std::shared_ptr<slender::GgufModel> file;
     std::vector<void*> owned;        // device blocks this model allocated (freed with it)
     std::vector<void*> owned_host;   // pinned host blocks this model allocated (freed via cudaFreeHost)
     double gpu_gib = 0, host_gib = 0;
@@ -198,8 +198,8 @@ struct G4Model {
     bool vision_enabled = false;
     int32_t image_token_id = 258880;   // Gemma 4 `<|image|>`
     int vision_budget = 280;           // default Gemma 4 soft-token budget per image
-#if defined(STRATA_G4_HAVE_VISION)
-    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
+#if defined(SLENDER_G4_HAVE_VISION)
+    std::unique_ptr<slender::vision::CudaEncoder> vision_enc;
 #endif
     std::vector<int> gu_type, d_type;
     std::vector<size_t> exp_bytes;
@@ -236,7 +236,7 @@ struct G4Model {
     }
     bool load(const std::string& path, const G4Opts& o, std::string& err, G4State** out_state);
     ~G4Model() {
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
         vision_enc.reset();
 #endif
         cpu_experts.reset();
@@ -250,18 +250,18 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     const auto t0 = std::chrono::steady_clock::now();
     g4_enable_mmq_kq_default();
     std::fprintf(stderr, "slenderengine: opening %s\n", path.c_str());
-    file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+    file = std::make_shared<slender::GgufModel>(slender::GgufModel::open(path));
     std::fprintf(stderr, "slenderengine: metadata parsed\n");
-    const strata::GgufModel& gm = *file;
-    const strata::GgufFile& meta = gm.meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufModel& gm = *file;
+    const slender::GgufFile& meta = gm.meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "gemma4") {
         err = "this path is for Gemma 4 (gemma4) files only";
         return false;
     }
     const std::string p = "gemma4.";
     auto num = [&](const char* k, double dflt) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         return v && v->is_num() ? v->num() : dflt;
     };
     n_layers = (int) num("block_count", 0);
@@ -284,20 +284,20 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         err = "per-layer embeddings or shared-KV layers (the E2B / E4B models) are not in this path";
         return false;
     }
-    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) n_vocab = (int) v->count;
-    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.image_token_id"); v && v->is_num()) {
+    if (const slender::MetaValue* v = meta.get("tokenizer.ggml.tokens")) n_vocab = (int) v->count;
+    if (const slender::MetaValue* v = meta.get("tokenizer.ggml.image_token_id"); v && v->is_num()) {
         image_token_id = (int32_t) v->num();
-    } else if (const strata::MetaValue* v2 = meta.get("gemma4.image_token_id"); v2 && v2->is_num()) {
+    } else if (const slender::MetaValue* v2 = meta.get("gemma4.image_token_id"); v2 && v2->is_num()) {
         image_token_id = (int32_t) v2->num();
     }
     vision_enabled = o.vision_enabled || !o.mmproj_path.empty();
     vision_budget = o.vision_budget > 0 ? o.vision_budget : 280;
 
     auto arr = [&](const char* k, int n, std::vector<int>& out) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         if (!v) return false;
         out.assign((size_t) n, 0);
-        if (v->type == strata::MetaType::ARRAY) {
+        if (v->type == slender::MetaType::ARRAY) {
             if ((int) v->items.size() < n) return false;
             for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
         } else
@@ -323,18 +323,18 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     std::fprintf(stderr, "slenderengine: geometry ok (N %d, layers %d, experts %d)\n", N, n_layers, n_expert);
     // pass 1: everything but the routed experts, on the GPU
     uint64_t bytes = 0;
-    auto is_exp = [](const strata::TensorInfo& ti) { return ti.shape.size() == 3; };
+    auto is_exp = [](const slender::TensorInfo& ti) { return ti.shape.size() == 3; };
     bool has_output_weight = false;
     for (size_t sh = 0; sh < gm.size(); ++sh)
-        for (const strata::TensorInfo& ti : gm.shard(sh).tensors())
+        for (const slender::TensorInfo& ti : gm.shard(sh).tensors())
             if (ti.name == "output.weight") has_output_weight = true;
     const bool want_bp_head = o.fast_dense_fp32 && !o.fast && !o.capture_layers && g4_bp_head_enabled();
     const std::string bp_target_name = has_output_weight ? "output.weight" : "token_embd.weight";
     for (size_t sh = 0; sh < gm.size(); ++sh) {
-        const strata::GgufFile& f = gm.shard(sh);
-        for (const strata::TensorInfo& ti : f.tensors()) {
+        const slender::GgufFile& f = gm.shard(sh);
+        for (const slender::TensorInfo& ti : f.tensors()) {
             if (is_exp(ti)) continue;
-            const uint64_t nb = strata::tensor_payload_bytes(ti);
+            const uint64_t nb = slender::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
             if (ti.shape.size() == 1) {
                 if (ti.type != gpu::T_F32) {
@@ -359,7 +359,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
                     w.type = gpu::T_Q8_0_BP422;
                     std::fprintf(stderr,
                                  "slenderengine: packed %s in-place into 6+2 FP32 bit-planes (0 MiB extra weight VRAM, "
-                                 "%.2f MiB rho2; STRATA_G4_BP_HEAD=0 opts out)\n",
+                                 "%.2f MiB rho2; SLENDER_G4_BP_HEAD=0 opts out)\n",
                                  ti.name.c_str(), (double) w.n_out * 2.0 / 1048576.0);
                 } else {
                     G4CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
@@ -452,10 +452,10 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         // The per-layer geometry first, because the tier's budgets need every layer's expert size before it can size h.
         std::vector<size_t> gu_row((size_t) n_layers, 0), d_row((size_t) n_layers, 0);
         for (int l = 0; l < n_layers; ++l) {
-            const strata::TensorInfo* tgu_ti = nullptr;
-            const strata::TensorInfo* tdn_ti = nullptr;
+            const slender::TensorInfo* tgu_ti = nullptr;
+            const slender::TensorInfo* tdn_ti = nullptr;
             for (size_t sh = 0; sh < gm.size(); ++sh)
-                for (const strata::TensorInfo& ti : gm.shard(sh).tensors()) {
+                for (const slender::TensorInfo& ti : gm.shard(sh).tensors()) {
                     if (ti.name == LN(l, "ffn_gate_up_exps.weight")) tgu_ti = &ti;
                     if (ti.name == LN(l, "ffn_down_exps.weight")) tdn_ti = &ti;
                 }
@@ -568,21 +568,21 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         std::fprintf(stderr, "slenderengine: %s\n", tier->line().c_str());
     }
     for (int l = 0; l < n_layers; ++l) {
-        std::vector<std::pair<const strata::TensorInfo*, size_t>> ex;
+        std::vector<std::pair<const slender::TensorInfo*, size_t>> ex;
         for (size_t sh = 0; sh < gm.size(); ++sh)
-            for (const strata::TensorInfo& ti : gm.shard(sh).tensors())
+            for (const slender::TensorInfo& ti : gm.shard(sh).tensors())
                 if (is_exp(ti) && ti.name.rfind(LN(l, ""), 0) == 0) ex.emplace_back(&ti, sh);
         size_t fr = 0, tot = 0;
         G4CK(cudaMemGetInfo(&fr, &tot));
-        const strata::TensorInfo* tgu_ti = nullptr;
-        const strata::TensorInfo* tdn_ti = nullptr;
+        const slender::TensorInfo* tgu_ti = nullptr;
+        const slender::TensorInfo* tdn_ti = nullptr;
         size_t sgu = 0, sdn = 0;
         for (const auto& [ti, sh] : ex) {
             if (ti->name == LN(l, "ffn_gate_up_exps.weight")) { tgu_ti = ti; sgu = sh; }
             if (ti->name == LN(l, "ffn_down_exps.weight")) { tdn_ti = ti; sdn = sh; }
         }
-        const size_t gu_e = strata::tensor_payload_bytes(*tgu_ti) / (size_t) n_expert;
-        const size_t dn_e = strata::tensor_payload_bytes(*tdn_ti) / (size_t) n_expert;
+        const size_t gu_e = slender::tensor_payload_bytes(*tgu_ti) / (size_t) n_expert;
+        const size_t dn_e = slender::tensor_payload_bytes(*tdn_ti) / (size_t) n_expert;
         const size_t gu_pad = gu_pad_v2[(size_t) l];
         const size_t st = exp_bytes[(size_t) l];
         const size_t total = st * (size_t) n_expert + 4096;
@@ -700,12 +700,12 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             const int max_t = !o.mtp_path.empty() ? gpu::kMaxVerify : 1;
             if (ce->init(*tier, n_layers, n_expert, top_k, N, n_ff_exp, max_t, gu_type, d_type, gu_pad_v2, exp_bytes,
                          ce_err)) {
-                std::fprintf(stderr, "slenderengine: cpu cold experts enabled via GPU doorbell (%s; STRATA_G4_CPU_MOE=0 opts out)\n",
+                std::fprintf(stderr, "slenderengine: cpu cold experts enabled via GPU doorbell (%s; SLENDER_G4_CPU_MOE=0 opts out)\n",
                              ce->placement_line().c_str());
                 cpu_experts = std::move(ce);
                 if (tier->slru_slots() > 0) {
                     const char* af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
-                    if (!af_env || af_env[0] == '\0') af_env = std::getenv("STRATA_G4_ADAPT_FETCH");
+                    if (!af_env || af_env[0] == '\0') af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
                     const bool af_on = !o.deterministic && !(af_env && af_env[0] == '0' && af_env[1] == '\0');
                     if (af_on) {
                         std::fprintf(stderr,
@@ -724,9 +724,9 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     // `vis->create(...)` is deferred until the first raw image arrives, so text-only turns incur 0.0 MiB VRAM delta
     // and G4Tier retains 100% of static-core and SLRU expert slots.
     if (!o.mmproj_path.empty()) {
-#if defined(STRATA_G4_HAVE_VISION)
-        auto enc = std::make_unique<strata::vision::CudaEncoder>();
-        if (strata::vision::lazy_vision_enabled()) {
+#if defined(SLENDER_G4_HAVE_VISION)
+        auto enc = std::make_unique<slender::vision::CudaEncoder>();
+        if (slender::vision::lazy_vision_enabled()) {
             int vdev = 0;
             (void) cudaGetDevice(&vdev);
             if (!enc->prepare_lazy(o.mmproj_path, "gemma4v", N, true, vdev, err)) {
@@ -739,7 +739,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
                          o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
                          enc->hp().patch, enc->hp().merge, enc->hp().merge, vision_budget);
         } else {
-            strata::vision::Mmproj mp;
+            slender::vision::Mmproj mp;
             if (!mp.open(o.mmproj_path, err, "gemma4v")) {
                 err = "slenderengine: mmproj open failed (" + o.mmproj_path + "): " + err;
                 return false;
@@ -765,7 +765,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         vision_enc = std::move(enc);
         vision_enabled = true;
 #else
-        err = "slenderengine: --mmproj requires CUDA build with strata_vision";
+        err = "slenderengine: --mmproj requires CUDA build with slender_vision";
         return false;
 #endif
     }
@@ -1008,7 +1008,7 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     deterministic = o.deterministic;
     {
         const char* af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
-        if (!af_env || af_env[0] == '\0') af_env = std::getenv("STRATA_G4_ADAPT_FETCH");
+        if (!af_env || af_env[0] == '\0') af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
         if (deterministic) {
             adapt_fetch_mode = 0;
         } else if (af_env && af_env[0] != '\0') {
@@ -1335,7 +1335,7 @@ void G4State::forward_fused_body(int n_bucket) {
                                          mm.cpu_experts->bell_dev(), mm.cpu_experts->d_layer_rang(), x, 1, N, K,
                                          mm.eps, stream);
         } else {
-            // All-VRAM (or STRATA_G4_CPU_MOE=0): fused dense FFN + zero-doorbell device router + grouped experts
+            // All-VRAM (or SLENDER_G4_CPU_MOE=0): fused dense FFN + zero-doorbell device router + grouped experts
             if (fg.type == fu.type && fg.row_bytes == fu.row_bytes && fg.n_in == fu.n_in && fg.n_out == fu.n_out) {
                 gpu::fp32_gemv_pair_geglu(fg.type, fg.d, fu.d, fg.row_bytes, h, dh, fg.n_in, fg.n_out, stream);
             } else {
@@ -2030,7 +2030,7 @@ void G4State::forward_verify_body(int T, int n_bucket, bool use_d_args) {
                                          mm.cpu_experts->bell_dev(), mm.cpu_experts->d_layer_rang(), x, T, N, K,
                                          mm.eps, stream);
         } else {
-            // All-VRAM (or STRATA_G4_CPU_MOE=0 Path A): zero host sync across all 30 layers
+            // All-VRAM (or SLENDER_G4_CPU_MOE=0 Path A): zero host sync across all 30 layers
             if (fg.type == fu.type && fg.row_bytes == fu.row_bytes && fg.n_in == fu.n_in && fg.n_out == fu.n_out) {
                 gpu::fp32_gemm_small_pair_geglu(fg.type, fg.d, fu.d, fg.row_bytes, h, dh, fg.n_in, fg.n_out, T, stream);
             } else {
@@ -2117,7 +2117,7 @@ void G4State::forward_verify(const int32_t* vtoks, int T, int32_t* preds) {
             forward_verify_body(T, pos + T, false);
         }
     } else {
-        // Fallback Tier 1 Fast Path B (only when STRATA_G4_CPU_MOE=0 and high miss): 2-stream PCIe DMA behind Dense FFN
+        // Fallback Tier 1 Fast Path B (only when SLENDER_G4_CPU_MOE=0 and high miss): 2-stream PCIe DMA behind Dense FFN
         G4CK(cudaMemcpyAsync(d_vtoks, h_vtoks, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         gpu::embed_rows_small(mm.embd, d_vtoks, T, std::sqrt((float) N), x, stream);
 
@@ -2691,7 +2691,7 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         return true;
     }
 
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
     if (!mm.vision_enc || !mm.vision_enc->available()) {
         err = "raw image input requires --mmproj <path> or --vision with mmproj-F16.gguf beside the model";
         return false;
@@ -2706,10 +2706,10 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         return false;
     }
 
-    const strata::vision::Hparams& hp = mm.vision_enc->hp();
+    const slender::vision::Hparams& hp = mm.vision_enc->hp();
     const size_t K = paths.size();
-    std::vector<strata::vision::Image> imgs(K);
-    std::vector<strata::vision::Gemma4ImagePlan> plans(K);
+    std::vector<slender::vision::Image> imgs(K);
+    std::vector<slender::vision::Gemma4ImagePlan> plans(K);
     std::vector<uint64_t> hashes(K, 0);
     int max_cells = 0;
     int total_rows = 0;
@@ -2718,15 +2718,15 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         std::vector<uint8_t> raw;
         if (!g4_read_file_bytes(paths[k], raw, err)) return false;
         std::vector<uint8_t> alpha;
-        if (!strata::vision::decode_image(raw.data(), raw.size(), imgs[k], err, strata::vision::kMaxImagePixels,
+        if (!slender::vision::decode_image(raw.data(), raw.size(), imgs[k], err, slender::vision::kMaxImagePixels,
                                           &alpha)) {
             err = paths[k] + ": " + err;
             return false;
         }
         if (!alpha.empty()) {
-            imgs[k] = strata::vision::composite_alpha_white(imgs[k], alpha);
+            imgs[k] = slender::vision::composite_alpha_white(imgs[k], alpha);
         }
-        if (!strata::vision::plan_gemma4_image(imgs[k].w, imgs[k].h, hp.patch, hp.merge, mm.vision_budget, plans[k],
+        if (!slender::vision::plan_gemma4_image(imgs[k].w, imgs[k].h, hp.patch, hp.merge, mm.vision_budget, plans[k],
                                                err)) {
             err = paths[k] + ": " + err;
             return false;
@@ -2815,14 +2815,14 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
     const size_t safety_floor = (std::min)(floor_max, (std::max)(reserve_bytes / 4u, floor_min));
     const size_t avail_b = (free_b > safety_floor) ? (free_b - safety_floor) : 0u;
 
-    strata::vision::EncoderPlan enc_plan =
-        mm.vision_enc->select_plan(max_cells, avail_b, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+    slender::vision::EncoderPlan enc_plan =
+        mm.vision_enc->select_plan(max_cells, avail_b, (int) K, slender::vision::ExecMode::Auto, 0, 0);
     if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > avail_b) {
         // Fallback: if Streaming2Slot fits above a 64 MiB hard floor on tight cards, allow it without evicting experts.
         const size_t min_floor = (size_t) (64ull << 20);
         const size_t tight_avail = (free_b > min_floor) ? (free_b - min_floor) : 0u;
         enc_plan = mm.vision_enc->select_plan(max_cells, tight_avail, (int) K,
-                                              strata::vision::ExecMode::Streaming2Slot, 0, 0);
+                                              slender::vision::ExecMode::Streaming2Slot, 0, 0);
         if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > tight_avail) {
             clear_images();
             err = "insufficient free VRAM for transient vision encoder (" +
@@ -2841,9 +2841,9 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         return false;
     }
 
-    strata::vision::EncoderRegion reg;
+    slender::vision::EncoderRegion reg;
     struct VisCleanup {
-        strata::vision::EncoderRegion* r;
+        slender::vision::EncoderRegion* r;
         void** arena;
         ~VisCleanup() {
             r->release(true);
@@ -2864,7 +2864,7 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
     for (size_t k = 0; k < K; ++k) {
         int out_rows = 0;
         float* dst = d_img_embd + row_off * (size_t) N;
-        const strata::vision::Size target{plans[k].w, plans[k].h};
+        const slender::vision::Size target{plans[k].w, plans[k].h};
         if (!mm.vision_enc->encode_rgb_to_device(imgs[k].rgb.data(), imgs[k].w, imgs[k].h, target, dst, out_rows,
                                                  stream)) {
             err = paths[k] + ": vision encode failed: " + mm.vision_enc->last_error();
@@ -2900,7 +2900,7 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
     vis_arena = nullptr;
 
     const double peak_mib = (double) enc_plan.vram_bytes / (1024.0 * 1024.0);
-    const char* mode_str = strata::vision::exec_mode_name(enc_plan.mode);
+    const char* mode_str = slender::vision::exec_mode_name(enc_plan.mode);
     vis_images_encoded += (long long) K;
     vis_total_encode_ms += enc_ms;
     vis_last_encode_ms = enc_ms;
@@ -2912,7 +2912,7 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
                  K, total_rows, enc_ms, mode_str, peak_mib, (double) embd_bytes / (1024.0 * 1024.0));
     return true;
 #else
-    err = "slenderengine: raw image encoding requires CUDA build with strata_vision";
+    err = "slenderengine: raw image encoding requires CUDA build with slender_vision";
     return false;
 #endif
 }
@@ -3010,7 +3010,7 @@ bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, lon
 bool g4_has_vision(const G4Engine* e) { return e && e->model.vision_enabled; }
 
 bool g4_has_vision_encoder(const G4Engine* e) {
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
     return e && e->model.vision_enc != nullptr && e->model.vision_enc->available();
 #else
     (void) e;
@@ -3019,7 +3019,7 @@ bool g4_has_vision_encoder(const G4Engine* e) {
 }
 
 void g4_start_vision_stage_async(G4Engine* e) {
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
     if (e && e->model.vision_enc != nullptr && !e->model.vision_enc->staged()) {
         e->model.vision_enc->start_stage_async();
     }
@@ -3032,21 +3032,21 @@ int32_t g4_image_token_id(const G4Engine* e) { return e ? e->model.image_token_i
 
 bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cells, int& out_w, int& out_h,
                         std::string& err) {
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
     if (!e || !e->model.vision_enc || !e->model.vision_enc->available()) {
         err = "slenderengine: vision projector not staged (pass --mmproj <path> or --vision)";
         return false;
     }
     std::vector<uint8_t> raw;
     if (!g4_read_file_bytes(path, raw, err)) return false;
-    strata::vision::Image img;
-    if (!strata::vision::decode_image(raw.data(), raw.size(), img, err, strata::vision::kMaxImagePixels, nullptr)) {
+    slender::vision::Image img;
+    if (!slender::vision::decode_image(raw.data(), raw.size(), img, err, slender::vision::kMaxImagePixels, nullptr)) {
         err = path + ": " + err;
         return false;
     }
-    const strata::vision::Hparams& hp = e->model.vision_enc->hp();
-    strata::vision::Gemma4ImagePlan plan;
-    if (!strata::vision::plan_gemma4_image(img.w, img.h, hp.patch, hp.merge, e->model.vision_budget, plan, err)) {
+    const slender::vision::Hparams& hp = e->model.vision_enc->hp();
+    slender::vision::Gemma4ImagePlan plan;
+    if (!slender::vision::plan_gemma4_image(img.w, img.h, hp.patch, hp.merge, e->model.vision_budget, plan, err)) {
         err = path + ": " + err;
         return false;
     }
@@ -3056,7 +3056,7 @@ bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cel
     return true;
 #else
     (void) e; (void) path; (void) out_cells; (void) out_w; (void) out_h;
-    err = "slenderengine: vision encoder requires CUDA build with strata_vision";
+    err = "slenderengine: vision encoder requires CUDA build with slender_vision";
     return false;
 #endif
 }
@@ -3185,4 +3185,4 @@ const char* g4_tier_line(const G4Engine* e) {
     return s.c_str();
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

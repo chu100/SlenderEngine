@@ -11,7 +11,7 @@
 
 #include "models/model_types.hpp"
 
-namespace strata::memory::blobcache {
+namespace slender::memory::blobcache {
 
 // ------------------------------------------------------------------------------------------------ the blob cache
 // The hybrid mode keeps every expert's blob ([gate | up | down], `stride` apart, kMmqTail after each layer) in host
@@ -21,7 +21,7 @@ namespace strata::memory::blobcache {
 // the pages are file-backed, so Windows (or Linux) can move cold experts to the standby list / page cache and read
 // them back from the SSD, like llama.cpp's mmap of the GGUF. The engine only ever reads the arena (slot copies, the
 // prompt's staging copies, the CPU pool), so the bytes and every output are the same as with the malloc'd copy.
-// STRATA_Q36_BLOB_CACHE=<path> picks the file, =0 keeps the old malloc. Default: <model>.q36blobs.
+// SLENDER_Q36_BLOB_CACHE=<path> picks the file, =0 keeps the old malloc. Default: <model>.q36blobs.
 
 struct Map {
     const uint8_t* base = nullptr;   // the arena (after the header)
@@ -29,8 +29,8 @@ struct Map {
 };
 
 /// The arena for `layers` (each L->stride * ne + kMmqTail), mapped from the cache file named after the model (or
-/// STRATA_Q36_BLOB_CACHE); false + why to keep the malloc.
-bool arena(const std::string& model, const std::vector<strata::models::Layer*>& layers, int64_t ne, size_t host,
+/// SLENDER_Q36_BLOB_CACHE); false + why to keep the malloc.
+bool arena(const std::string& model, const std::vector<slender::models::Layer*>& layers, int64_t ne, size_t host,
            Map& out, std::string& why);
 
-}  // namespace strata::memory::blobcache
+}  // namespace slender::memory::blobcache

@@ -6,8 +6,8 @@
 //      (both kExl3FlagSharedGuSuh = 0 and 1)
 //   4. native_expert_grouped_mixed across mixed-tier 4.17bpw + 2.65bpw EXL3 experts (including CUDA Graph capture)
 //   5. Microbenchmark printing us/expert for T = 1, 4, 8 on 4.17bpw and 2.65bpw Qwen4-35B-A3B experts.
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::kernels {
+namespace slender::kernels {
 void exl3_set_bench_phase(int phase) noexcept;
 }
 
@@ -108,7 +108,7 @@ bool load_golden(const std::string& path, GoldenFile& out) {
 }
 
 void cpu_fwht_128_inplace(float* x, int n) {
-    const float scale = strata::kernels::kExl3HadScale;
+    const float scale = slender::kernels::kExl3HadScale;
     for (int off = 0; off < n; off += 128) {
         float* b = x + off;
         for (int step = 1; step < 128; step <<= 1) {
@@ -133,7 +133,7 @@ std::vector<float> cpu_reconstruct_nk(const GoldenCase& c) {
     const int N = static_cast<int>(c.N);
     std::vector<float> w(static_cast<size_t>(K) * static_cast<size_t>(N));
     for (size_t i = 0; i < w.size(); ++i) {
-        w[i] = strata::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
+        w[i] = slender::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
     }
     // Right H_128 along N (rows of W[K, N])
     for (int k = 0; k < K; ++k) {
@@ -149,8 +149,8 @@ std::vector<float> cpu_reconstruct_nk(const GoldenCase& c) {
     }
     // Left H_128 along K (rows of W_nk[N, K]) + multiply by suh[k] * svh[n]
     std::vector<float> suh_f(K), svh_f(N);
-    for (int k = 0; k < K; ++k) suh_f[k] = strata::kernels::exl3_f16_bits_to_f32(c.suh[k]);
-    for (int n = 0; n < N; ++n) svh_f[n] = strata::kernels::exl3_f16_bits_to_f32(c.svh[n]);
+    for (int k = 0; k < K; ++k) suh_f[k] = slender::kernels::exl3_f16_bits_to_f32(c.suh[k]);
+    for (int n = 0; n < N; ++n) svh_f[n] = slender::kernels::exl3_f16_bits_to_f32(c.svh[n]);
     for (int n = 0; n < N; ++n) {
         float* row = w_nk.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
         cpu_fwht_128_inplace(row, K);
@@ -167,7 +167,7 @@ void cpu_exl3_matvec(const float* x, const GoldenCase& c, const std::vector<floa
     const int N = static_cast<int>(c.N);
     std::vector<float> xh(K);
     for (int k = 0; k < K; ++k) {
-        xh[k] = x[k] * strata::kernels::exl3_f16_bits_to_f32(c.suh[k]);
+        xh[k] = x[k] * slender::kernels::exl3_f16_bits_to_f32(c.suh[k]);
     }
     cpu_fwht_128_inplace(xh.data(), K);
     std::vector<float> yh(N, 0.0f);
@@ -180,7 +180,7 @@ void cpu_exl3_matvec(const float* x, const GoldenCase& c, const std::vector<floa
     }
     cpu_fwht_128_inplace(yh.data(), N);
     for (int n = 0; n < N; ++n) {
-        y[n] = yh[n] * strata::kernels::exl3_f16_bits_to_f32(c.svh[n]);
+        y[n] = yh[n] * slender::kernels::exl3_f16_bits_to_f32(c.svh[n]);
     }
 }
 
@@ -188,7 +188,7 @@ std::vector<uint8_t> pack_expert_blob(const GoldenCase& g,
                                       const GoldenCase& u,
                                       const GoldenCase& d,
                                       bool force_shared_suh) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const int64_t n_embd = static_cast<int64_t>(g.K);
     const int64_t n_ff   = static_cast<int64_t>(g.N);
     const Exl3BlobOffsets off = exl3_expert_blob_offsets(
@@ -258,7 +258,7 @@ void populate_synthetic_golden(GoldenFile& out) {
         out.cb_luts[cb].resize(65536);
         for (int s = 0; s < 65536; ++s) {
             out.cb_luts[cb][static_cast<size_t>(s)] =
-                strata::kernels::exl3_codebook_f16_bits(static_cast<uint16_t>(s), cb);
+                slender::kernels::exl3_codebook_f16_bits(static_cast<uint16_t>(s), cb);
         }
     }
     static constexpr uint16_t kScaleVals[8] = {
@@ -299,8 +299,8 @@ void populate_synthetic_golden(GoldenFile& out) {
                 const uint16_t* tp = c.trellis.data() + static_cast<size_t>(kt * nt_cnt + nt) * tile_u16;
                 const uint32_t* tp32 = reinterpret_cast<const uint32_t*>(tp);
                 for (int idx = 0; idx < 256; ++idx) {
-                    const uint16_t st = strata::kernels::exl3_extract_state(tp32, idx, static_cast<int>(bpw_x2));
-                    const uint8_t p = strata::kernels::kExl3TensorCorePerm[idx];
+                    const uint16_t st = slender::kernels::exl3_extract_state(tp32, idx, static_cast<int>(bpw_x2));
+                    const uint8_t p = slender::kernels::kExl3TensorCorePerm[idx];
                     const int k = kt * 16 + (p >> 4);
                     const int n = nt * 16 + (p & 15);
                     c.w_inner_16[static_cast<size_t>(k) * N + static_cast<size_t>(n)] =
@@ -311,7 +311,7 @@ void populate_synthetic_golden(GoldenFile& out) {
         // Compute reference y_f32 = (svh * H_128((H_128(suh * x)) @ W_inner))
         std::vector<float> xr(K);
         for (uint32_t k = 0; k < K; ++k) {
-            xr[k] = c.x_f32[k] * strata::kernels::exl3_f16_bits_to_f32(c.suh[k]);
+            xr[k] = c.x_f32[k] * slender::kernels::exl3_f16_bits_to_f32(c.suh[k]);
         }
         cpu_fwht_128_inplace(xr.data(), static_cast<int>(K));
         c.y_f32.assign(N, 0.0f);
@@ -319,12 +319,12 @@ void populate_synthetic_golden(GoldenFile& out) {
             const float xk = xr[k];
             const uint16_t* wr = c.w_inner_16.data() + static_cast<size_t>(k) * N;
             for (uint32_t n = 0; n < N; ++n) {
-                c.y_f32[n] += xk * strata::kernels::exl3_f16_bits_to_f32(wr[n]);
+                c.y_f32[n] += xk * slender::kernels::exl3_f16_bits_to_f32(wr[n]);
             }
         }
         cpu_fwht_128_inplace(c.y_f32.data(), static_cast<int>(N));
         for (uint32_t n = 0; n < N; ++n) {
-            c.y_f32[n] *= strata::kernels::exl3_f16_bits_to_f32(c.svh[n]);
+            c.y_f32[n] *= slender::kernels::exl3_f16_bits_to_f32(c.svh[n]);
         }
         out.cases.push_back(std::move(c));
     };
@@ -334,12 +334,12 @@ void populate_synthetic_golden(GoldenFile& out) {
             make_case("synth_b" + std::to_string(b) + "_cb" + std::to_string(cb), cb, b, 128u, 128u);
         }
     }
-    make_case("real_417_4bpw_gate_proj", strata::kernels::kExl3CbMul1, 8u, 2048u, 512u);
-    make_case("real_417_4bpw_up_proj",   strata::kernels::kExl3CbMul1, 8u, 2048u, 512u);
-    make_case("real_417_4bpw_down_proj", strata::kernels::kExl3CbMul1, 8u, 512u,  2048u);
-    make_case("real_265_2p5bpw_gate_proj", strata::kernels::kExl3CbMul1, 5u, 2048u, 512u);
-    make_case("real_265_2p5bpw_up_proj",   strata::kernels::kExl3CbMul1, 5u, 2048u, 512u);
-    make_case("real_265_2p5bpw_down_proj", strata::kernels::kExl3CbMul1, 5u, 512u,  2048u);
+    make_case("real_417_4bpw_gate_proj", slender::kernels::kExl3CbMul1, 8u, 2048u, 512u);
+    make_case("real_417_4bpw_up_proj",   slender::kernels::kExl3CbMul1, 8u, 2048u, 512u);
+    make_case("real_417_4bpw_down_proj", slender::kernels::kExl3CbMul1, 8u, 512u,  2048u);
+    make_case("real_265_2p5bpw_gate_proj", slender::kernels::kExl3CbMul1, 5u, 2048u, 512u);
+    make_case("real_265_2p5bpw_up_proj",   slender::kernels::kExl3CbMul1, 5u, 2048u, 512u);
+    make_case("real_265_2p5bpw_down_proj", slender::kernels::kExl3CbMul1, 5u, 512u,  2048u);
 }
 
 }  // namespace
@@ -394,7 +394,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_suh, c.suh.data(), c.suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_svh, c.svh.data(), c.svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
 
-        strata::kernels::exl3_reconstruct_matrix_f16(
+        slender::kernels::exl3_reconstruct_matrix_f16(
             d_trellis, d_suh, d_svh, c.K, c.N, static_cast<int>(c.bpw_x2),
             static_cast<uint8_t>(c.cb_id), d_dst, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
 
         std::vector<float> w_gpu(h_dst.size());
         for (size_t i = 0; i < h_dst.size(); ++i) {
-            w_gpu[i] = strata::kernels::exl3_f16_bits_to_f32(h_dst[i]);
+            w_gpu[i] = slender::kernels::exl3_f16_bits_to_f32(h_dst[i]);
         }
         const std::vector<float> w_ref = cpu_reconstruct_nk(c);
         const float rec_rel = max_rel_err(w_gpu.data(), w_ref.data(), w_ref.size());
@@ -459,8 +459,8 @@ int main(int argc, char** argv) {
     const int64_t n_embd = static_cast<int64_t>(g417->K);
     const int64_t n_ff   = static_cast<int64_t>(g417->N);
 
-    if (!strata::kernels::native_expert_supported(
-            strata::kernels::kExl3_4_0, strata::kernels::kExl3_4_0, strata::kernels::kExl3_4_0, n_embd, n_ff)) {
+    if (!slender::kernels::native_expert_supported(
+            slender::kernels::kExl3_4_0, slender::kernels::kExl3_4_0, slender::kernels::kExl3_4_0, n_embd, n_ff)) {
         std::fprintf(stderr, "FAIL: native_expert_supported(EXL3_4_0) returned false on %s\n", prop.name);
         return 1;
     }
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
     // Precompute inner FP32 matrices for fast CPU reference on real blobs
     auto inner_f32 = [](const GoldenCase& c) {
         std::vector<float> out(c.w_inner_16.size());
-        for (size_t i = 0; i < out.size(); ++i) out[i] = strata::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = slender::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
         return out;
     };
     const auto wi_g417 = inner_f32(*g417);
@@ -516,9 +516,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_u, gu_elems * sizeof(uint16_t)));
         CUDA_CHECK(cudaMalloc(&d_d, gu_elems * sizeof(uint16_t)));
 
-        strata::kernels::exl3_reconstruct_gu_interleaved_f16(d_blob417, n_embd, n_ff, d_gu_il, nullptr);
-        strata::kernels::exl3_reconstruct_gu_f16(d_blob417, n_embd, n_ff, d_g, d_u, nullptr);
-        strata::kernels::exl3_reconstruct_down_f16(d_blob417, n_embd, n_ff, d_d, nullptr);
+        slender::kernels::exl3_reconstruct_gu_interleaved_f16(d_blob417, n_embd, n_ff, d_gu_il, nullptr);
+        slender::kernels::exl3_reconstruct_gu_f16(d_blob417, n_embd, n_ff, d_g, d_u, nullptr);
+        slender::kernels::exl3_reconstruct_down_f16(d_blob417, n_embd, n_ff, d_d, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         std::vector<uint16_t> h_il(2 * gu_elems), h_g(gu_elems), h_u(gu_elems), h_d(gu_elems);
@@ -540,7 +540,7 @@ int main(int argc, char** argv) {
             }
         }
         std::vector<float> wd_gpu(gu_elems);
-        for (size_t i = 0; i < gu_elems; ++i) wd_gpu[i] = strata::kernels::exl3_f16_bits_to_f32(h_d[i]);
+        for (size_t i = 0; i < gu_elems; ++i) wd_gpu[i] = slender::kernels::exl3_f16_bits_to_f32(h_d[i]);
         const std::vector<float> wd_ref = cpu_reconstruct_nk(*d417);
         const float d_rel = max_rel_err(wd_gpu.data(), wd_ref.data(), gu_elems);
         if (d_rel >= 2e-3f) {
@@ -574,9 +574,9 @@ int main(int argc, char** argv) {
         bool shared_suh;
     };
     const BlobSpec specs[] = {
-        {"4.17bpw (distinct suh)", d_blob417,        strata::kernels::kExl3_4_0, g417, u417, d417, &wi_g417, &wi_u417, &wi_d417, false},
-        {"4.17bpw (shared suh)",   d_blob417_shared, strata::kernels::kExl3_4_0, g417, u417, d417, &wi_g417, &wi_u417, &wi_d417, true},
-        {"2.65bpw (distinct suh)", d_blob265,        strata::kernels::kExl3_2_5, g265, u265, d265, &wi_g265, &wi_u265, &wi_d265, false},
+        {"4.17bpw (distinct suh)", d_blob417,        slender::kernels::kExl3_4_0, g417, u417, d417, &wi_g417, &wi_u417, &wi_d417, false},
+        {"4.17bpw (shared suh)",   d_blob417_shared, slender::kernels::kExl3_4_0, g417, u417, d417, &wi_g417, &wi_u417, &wi_d417, true},
+        {"2.65bpw (distinct suh)", d_blob265,        slender::kernels::kExl3_2_5, g265, u265, d265, &wi_g265, &wi_u265, &wi_d265, false},
     };
 
     const int max_T = 24;
@@ -593,7 +593,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
     CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(max_total_e) * static_cast<size_t>(n_embd) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_scratch, strata::kernels::native_expert_scratch_bytes(max_total_e, n_ff)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, slender::kernels::native_expert_scratch_bytes(max_total_e, n_ff)));
     CUDA_CHECK(cudaMalloc(&d_grp_ptr, 16 * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&d_grp_start, 17 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_n_groups, sizeof(int32_t)));
@@ -601,7 +601,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_ent_tok, static_cast<size_t>(max_total_e) * sizeof(int32_t)));
 
     for (const auto& sp : specs) {
-        const auto L = strata::kernels::native_expert_layout(sp.exl3_type, sp.exl3_type, sp.exl3_type, n_embd, n_ff);
+        const auto L = slender::kernels::native_expert_layout(sp.exl3_type, sp.exl3_type, sp.exl3_type, n_embd, n_ff);
         // Precompute CPU reference for all 24 tokens once per blob spec
         std::vector<float> cpu_ref(static_cast<size_t>(max_T) * static_cast<size_t>(n_embd));
         for (int t = 0; t < max_T; ++t) {
@@ -626,7 +626,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMemcpy(d_ent_tok, tok.data(), static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemset(d_out, 0, static_cast<size_t>(T) * static_cast<size_t>(n_embd) * sizeof(float)));
 
-            strata::kernels::native_expert_grouped(
+            slender::kernels::native_expert_grouped(
                 L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                 1, T, nullptr, d_scratch, d_out, nullptr, 0, d_x);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -649,9 +649,9 @@ int main(int argc, char** argv) {
     {
         const int T = 8;
         const int n_entries = T * 2;
-        const strata::kernels::NativeExpertLayout tiers[2] = {
-            strata::kernels::native_expert_layout(strata::kernels::kExl3_4_0, strata::kernels::kExl3_4_0, strata::kernels::kExl3_4_0, n_embd, n_ff),
-            strata::kernels::native_expert_layout(strata::kernels::kExl3_2_5, strata::kernels::kExl3_2_5, strata::kernels::kExl3_2_5, n_embd, n_ff),
+        const slender::kernels::NativeExpertLayout tiers[2] = {
+            slender::kernels::native_expert_layout(slender::kernels::kExl3_4_0, slender::kernels::kExl3_4_0, slender::kernels::kExl3_4_0, n_embd, n_ff),
+            slender::kernels::native_expert_layout(slender::kernels::kExl3_2_5, slender::kernels::kExl3_2_5, slender::kernels::kExl3_2_5, n_embd, n_ff),
         };
         const uint8_t h_tier[4] = {0, 1, 0, 1};
         const unsigned long long h_ptrs[2] = {
@@ -677,7 +677,7 @@ int main(int argc, char** argv) {
         void* d_bscratch = nullptr;
         CUDA_CHECK(cudaMalloc(&d_tier, sizeof(h_tier)));
         CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_bscratch, strata::kernels::native_expert_mixed_bucket_bytes(2, n_entries)));
+        CUDA_CHECK(cudaMalloc(&d_bscratch, slender::kernels::native_expert_mixed_bucket_bytes(2, n_entries)));
         CUDA_CHECK(cudaMemcpy(d_tier, h_tier, sizeof(h_tier), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_grp_ptr, h_ptrs, sizeof(h_ptrs), cudaMemcpyHostToDevice));
@@ -698,7 +698,7 @@ int main(int argc, char** argv) {
 #else
         CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
 #endif
-        strata::kernels::native_expert_grouped_mixed(
+        slender::kernels::native_expert_grouped_mixed(
             tiers, 2, d_tier, d_ids,
             d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
             2, n_entries, nullptr, d_scratch, d_bscratch, d_out, st, 0, d_x);
@@ -754,14 +754,14 @@ int main(int argc, char** argv) {
             int exl3_type;
         };
         const BenchSpec bspecs[] = {
-            {"4.17bpw (EXL3_4_0)", &blob417, strata::kernels::kExl3_4_0},
-            {"2.65bpw (EXL3_2_5)", &blob265, strata::kernels::kExl3_2_5},
+            {"4.17bpw (EXL3_4_0)", &blob417, slender::kernels::kExl3_4_0},
+            {"2.65bpw (EXL3_2_5)", &blob265, slender::kernels::kExl3_2_5},
         };
 
         float* d_bout = nullptr;
         void* d_bscr = nullptr;
         CUDA_CHECK(cudaMalloc(&d_bout, static_cast<size_t>(kNumExp * 8) * static_cast<size_t>(n_embd) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_bscr, strata::kernels::native_expert_scratch_bytes(kNumExp * 8, n_ff)));
+        CUDA_CHECK(cudaMalloc(&d_bscr, slender::kernels::native_expert_scratch_bytes(kNumExp * 8, n_ff)));
 
         unsigned long long* d_ptr_sets = nullptr;
         CUDA_CHECK(cudaMalloc(&d_ptr_sets, static_cast<size_t>(kPoolSets) * static_cast<size_t>(kNumExp) * sizeof(unsigned long long)));
@@ -771,11 +771,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventCreate(&ev1));
 
         for (const auto& bs : bspecs) {
-            const auto L = strata::kernels::native_expert_layout(bs.exl3_type, bs.exl3_type, bs.exl3_type, n_embd, n_ff);
+            const auto L = slender::kernels::native_expert_layout(bs.exl3_type, bs.exl3_type, bs.exl3_type, n_embd, n_ff);
             const size_t blob_bytes = bs.host_blob->size();
-            const size_t gu_bytes   = 2u * strata::kernels::exl3_trellis_bytes(n_embd, n_ff, strata::kernels::exl3_bpw_x2(bs.exl3_type)) +
+            const size_t gu_bytes   = 2u * slender::kernels::exl3_trellis_bytes(n_embd, n_ff, slender::kernels::exl3_bpw_x2(bs.exl3_type)) +
                                       2u * static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
-            const size_t down_bytes = strata::kernels::exl3_trellis_bytes(n_ff, n_embd, strata::kernels::exl3_bpw_x2(bs.exl3_type)) +
+            const size_t down_bytes = slender::kernels::exl3_trellis_bytes(n_ff, n_embd, slender::kernels::exl3_bpw_x2(bs.exl3_type)) +
                                       static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
 
             uint8_t* d_pool = nullptr;
@@ -815,10 +815,10 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok.data(), h_tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
                 auto bench_phase = [&](int phase, bool cold) -> double {
-                    strata::kernels::exl3_set_bench_phase(phase);
+                    slender::kernels::exl3_set_bench_phase(phase);
                     for (int i = 0; i < kWarmup; ++i) {
                         const unsigned long long* p = cold ? (d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp)) : d_ptr_sets;
-                        strata::kernels::exl3_expert_grouped(
+                        slender::kernels::exl3_expert_grouped(
                             L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                             kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
                     }
@@ -826,7 +826,7 @@ int main(int argc, char** argv) {
                     CUDA_CHECK(cudaEventRecord(ev0));
                     for (int i = 0; i < kIters; ++i) {
                         const unsigned long long* p = cold ? (d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp)) : d_ptr_sets;
-                        strata::kernels::exl3_expert_grouped(
+                        slender::kernels::exl3_expert_grouped(
                             L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                             kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
                     }
@@ -841,7 +841,7 @@ int main(int argc, char** argv) {
                 const double us_dn_cold   = bench_phase(2, true);
                 const double us_tot_cold  = bench_phase(0, true);
                 const double us_tot_warm  = bench_phase(0, false);
-                strata::kernels::exl3_set_bench_phase(0);
+                slender::kernels::exl3_set_bench_phase(0);
 
                 // Also measure CUDA/HIP Graph replay (8 disjoint sets inside 1 captured graph)
                 double us_graph_cold = 0.0;
@@ -857,7 +857,7 @@ int main(int argc, char** argv) {
 #endif
                     for (int set_i = 0; set_i < kPoolSets; ++set_i) {
                         const unsigned long long* p = d_ptr_sets + static_cast<size_t>(set_i * kNumExp);
-                        strata::kernels::exl3_expert_grouped(
+                        slender::kernels::exl3_expert_grouped(
                             L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                             kNumExp, total_e, d_x, d_bscr, d_bout, gst, 0);
                     }
@@ -891,15 +891,15 @@ int main(int argc, char** argv) {
 
         // Reference comparison: Q4_K (GGML type 12) DRAM-cold 8 experts on same shape
         constexpr int kGgmlQ4K = 12;
-        if (strata::kernels::native_expert_supported(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff)) {
-            const auto Lq = strata::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
+        if (slender::kernels::native_expert_supported(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff)) {
+            const auto Lq = slender::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
             const size_t q_bytes = Lq.bytes;
             uint8_t* d_qpool = nullptr;
             void* d_xq8 = nullptr;
             CUDA_CHECK(cudaMalloc(&d_qpool, static_cast<size_t>(kPoolExp) * q_bytes));
             CUDA_CHECK(cudaMemset(d_qpool, 0x11, static_cast<size_t>(kPoolExp) * q_bytes));
             CUDA_CHECK(cudaMalloc(&d_xq8, static_cast<size_t>(8) * static_cast<size_t>(n_embd / 32) * 36u));
-            strata::kernels::quantize_q8_1_rows(d_x, 8, n_embd, d_xq8, nullptr);
+            slender::kernels::quantize_q8_1_rows(d_x, 8, n_embd, d_xq8, nullptr);
 
             std::vector<unsigned long long> h_qptrs(static_cast<size_t>(kPoolExp));
             for (int i = 0; i < kPoolExp; ++i) {
@@ -931,7 +931,7 @@ int main(int argc, char** argv) {
 
                 for (int i = 0; i < kWarmup; ++i) {
                     const unsigned long long* p = d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp);
-                    strata::kernels::native_expert_grouped(
+                    slender::kernels::native_expert_grouped(
                         Lq, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                         kNumExp, total_e, d_xq8, d_bscr, d_bout, nullptr, 0, d_x);
                 }
@@ -939,7 +939,7 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaEventRecord(ev0));
                 for (int i = 0; i < kIters; ++i) {
                     const unsigned long long* p = d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp);
-                    strata::kernels::native_expert_grouped(
+                    slender::kernels::native_expert_grouped(
                         Lq, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                         kNumExp, total_e, d_xq8, d_bscr, d_bout, nullptr, 0, d_x);
                 }
@@ -997,17 +997,17 @@ int main(int argc, char** argv) {
             int exl3_type;
         };
         const RecSpec rspecs[] = {
-            {"4.17bpw (EXL3_4_0)", &blob417, strata::kernels::kExl3_4_0},
-            {"2.65bpw (EXL3_2_5)", &blob265, strata::kernels::kExl3_2_5},
+            {"4.17bpw (EXL3_4_0)", &blob417, slender::kernels::kExl3_4_0},
+            {"2.65bpw (EXL3_2_5)", &blob265, slender::kernels::kExl3_2_5},
         };
 
         for (const auto& rs : rspecs) {
             const size_t blob_bytes = rs.host_blob->size();
-            const size_t gu_in_bytes = 2u * strata::kernels::exl3_trellis_bytes(
-                n_embd, n_ff, strata::kernels::exl3_bpw_x2(rs.exl3_type)) +
+            const size_t gu_in_bytes = 2u * slender::kernels::exl3_trellis_bytes(
+                n_embd, n_ff, slender::kernels::exl3_bpw_x2(rs.exl3_type)) +
                 2u * static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
-            const size_t dn_in_bytes = strata::kernels::exl3_trellis_bytes(
-                n_ff, n_embd, strata::kernels::exl3_bpw_x2(rs.exl3_type)) +
+            const size_t dn_in_bytes = slender::kernels::exl3_trellis_bytes(
+                n_ff, n_embd, slender::kernels::exl3_bpw_x2(rs.exl3_type)) +
                 static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
 
             uint8_t* d_pool = nullptr;
@@ -1030,8 +1030,8 @@ int main(int argc, char** argv) {
                         const uint8_t* b = d_pool + static_cast<size_t>(i % kPoolExp) * blob_bytes;
                         uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
                         uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
-                        if (which != 2) strata::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
-                        if (which != 1) strata::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
+                        if (which != 2) slender::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
+                        if (which != 1) slender::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
                     }
                     CUDA_CHECK(cudaDeviceSynchronize());
                     CUDA_CHECK(cudaEventRecord(ev0));
@@ -1039,8 +1039,8 @@ int main(int argc, char** argv) {
                         const uint8_t* b = d_pool + static_cast<size_t>(i % kPoolExp) * blob_bytes;
                         uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
                         uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
-                        if (which != 2) strata::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
-                        if (which != 1) strata::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
+                        if (which != 2) slender::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
+                        if (which != 1) slender::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
                     }
                     CUDA_CHECK(cudaEventRecord(ev1));
                     CUDA_CHECK(cudaEventSynchronize(ev1));
@@ -1065,8 +1065,8 @@ int main(int argc, char** argv) {
 
         // Reference comparison: Q4_K iq_dequant_gu_f16 + iq_dequant_f16
         constexpr int kGgmlQ4K = 12;
-        if (strata::kernels::iq_supported(kGgmlQ4K)) {
-            const auto Lq = strata::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
+        if (slender::kernels::iq_supported(kGgmlQ4K)) {
+            const auto Lq = slender::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
             const size_t q_bytes = Lq.bytes;
             uint8_t* d_qpool = nullptr;
             CUDA_CHECK(cudaMalloc(&d_qpool, static_cast<size_t>(kPoolExp) * q_bytes));
@@ -1081,8 +1081,8 @@ int main(int argc, char** argv) {
                         const uint8_t* b = d_qpool + static_cast<size_t>(i % kPoolExp) * q_bytes;
                         uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
                         uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
-                        if (which != 2) strata::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
-                        if (which != 1) strata::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
+                        if (which != 2) slender::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
+                        if (which != 1) slender::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
                     }
                     CUDA_CHECK(cudaDeviceSynchronize());
                     CUDA_CHECK(cudaEventRecord(ev0));
@@ -1090,8 +1090,8 @@ int main(int argc, char** argv) {
                         const uint8_t* b = d_qpool + static_cast<size_t>(i % kPoolExp) * q_bytes;
                         uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
                         uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
-                        if (which != 2) strata::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
-                        if (which != 1) strata::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
+                        if (which != 2) slender::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
+                        if (which != 1) slender::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
                     }
                     CUDA_CHECK(cudaEventRecord(ev1));
                     CUDA_CHECK(cudaEventSynchronize(ev1));
@@ -1124,7 +1124,7 @@ int main(int argc, char** argv) {
     //   mixed bpw_g != bpw_u, varied ne = {1, 3, 7, 16, 31, 32, 64, 129, 256},
     //   SwiGLU & GeGLU, indirect src & contiguous, sub-batching.
     // -----------------------------------------------------------------------
-    if (strata::kernels::exl3_prefill_fused_supported(128, 128)) {
+    if (slender::kernels::exl3_prefill_fused_supported(128, 128)) {
         std::printf("\n[Test 6] Fused Grouped EXL3 Prefill Parity (mixed bpw, mul1/mcg, varied ne)\n");
         const int ne_list[] = {1, 3, 7, 16, 31, 32, 64, 129, 256};
         constexpr int kNumTestExp = 9;
@@ -1136,15 +1136,15 @@ int main(int argc, char** argv) {
             bool shared_suh;
         };
         const ExpSpec specs[kNumTestExp] = {
-            {5,  5,  5,  strata::kernels::kExl3CbMul1, true},   // 2.5 bpw mul1 shared
-            {6,  6,  6,  strata::kernels::kExl3CbMul1, true},   // 3.0 bpw mul1 shared
-            {7,  7,  7,  strata::kernels::kExl3CbMul1, false},  // 3.5 bpw mul1 distinct suh
-            {8,  8,  8,  strata::kernels::kExl3CbMul1, true},   // 4.0 bpw mul1 shared
-            {10, 10, 10, strata::kernels::kExl3CbMul1, true},   // 5.0 bpw mul1 shared
-            {12, 12, 12, strata::kernels::kExl3CbMul1, false},  // 6.0 bpw mul1 distinct suh
-            {8,  5,  6,  strata::kernels::kExl3CbMul1, true},   // mixed bpw_g != bpw_u != bpw_d
-            {8,  8,  8,  strata::kernels::kExl3CbMcg,  true},   // 4.0 bpw mcg shared
-            {6,  10, 7,  strata::kernels::kExl3CbMcg,  false},  // mixed bpw mcg distinct suh
+            {5,  5,  5,  slender::kernels::kExl3CbMul1, true},   // 2.5 bpw mul1 shared
+            {6,  6,  6,  slender::kernels::kExl3CbMul1, true},   // 3.0 bpw mul1 shared
+            {7,  7,  7,  slender::kernels::kExl3CbMul1, false},  // 3.5 bpw mul1 distinct suh
+            {8,  8,  8,  slender::kernels::kExl3CbMul1, true},   // 4.0 bpw mul1 shared
+            {10, 10, 10, slender::kernels::kExl3CbMul1, true},   // 5.0 bpw mul1 shared
+            {12, 12, 12, slender::kernels::kExl3CbMul1, false},  // 6.0 bpw mul1 distinct suh
+            {8,  5,  6,  slender::kernels::kExl3CbMul1, true},   // mixed bpw_g != bpw_u != bpw_d
+            {8,  8,  8,  slender::kernels::kExl3CbMcg,  true},   // 4.0 bpw mcg shared
+            {6,  10, 7,  slender::kernels::kExl3CbMcg,  false},  // mixed bpw mcg distinct suh
         };
 
         auto find_128_case = [&](int bpw_x2, uint8_t cb_id) -> const GoldenCase* {
@@ -1196,12 +1196,12 @@ int main(int argc, char** argv) {
                     const uint32_t* tp32 = reinterpret_cast<const uint32_t*>(
                         c.trellis.data() + static_cast<size_t>(kt * 8 + nt) * tile_u16);
                     for (int idx = 0; idx < 256; ++idx) {
-                        const uint16_t st = strata::kernels::exl3_extract_state(tp32, idx, bpw_x2);
-                        const uint8_t p = strata::kernels::kExl3TensorCorePerm[idx];
+                        const uint16_t st = slender::kernels::exl3_extract_state(tp32, idx, bpw_x2);
+                        const uint8_t p = slender::kernels::kExl3TensorCorePerm[idx];
                         const int k = kt * 16 + (p >> 4);
                         const int n = nt * 16 + (p & 15);
                         c.w_inner_16[static_cast<size_t>(k) * 128u + static_cast<size_t>(n)] =
-                            strata::kernels::exl3_codebook_f16_bits(st, cb_id);
+                            slender::kernels::exl3_codebook_f16_bits(st, cb_id);
                     }
                 }
             }
@@ -1229,9 +1229,9 @@ int main(int argc, char** argv) {
             exps[e].wu_f32.resize(128u * 128u);
             exps[e].wd_f32.resize(128u * 128u);
             for (size_t i = 0; i < 128u * 128u; ++i) {
-                exps[e].wg_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].g.w_inner_16[i]);
-                exps[e].wu_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].u.w_inner_16[i]);
-                exps[e].wd_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].d.w_inner_16[i]);
+                exps[e].wg_f32[i] = slender::kernels::exl3_f16_bits_to_f32(exps[e].g.w_inner_16[i]);
+                exps[e].wu_f32[i] = slender::kernels::exl3_f16_bits_to_f32(exps[e].u.w_inner_16[i]);
+                exps[e].wd_f32[i] = slender::kernels::exl3_f16_bits_to_f32(exps[e].d.w_inner_16[i]);
             }
             CUDA_CHECK(cudaMalloc(&exps[e].d_blob, exps[e].blob.size()));
             CUDA_CHECK(cudaMemcpy(exps[e].d_blob, exps[e].blob.data(), exps[e].blob.size(), cudaMemcpyHostToDevice));
@@ -1247,7 +1247,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < h_x16.size(); ++i) {
             const float v = det_val(0xBEEF0000ULL + i) * 0.5f;
             h_x16[i] = f32_to_f16_bits_host(v);
-            h_xf32[i] = strata::kernels::exl3_f16_bits_to_f32(h_x16[i]);
+            h_xf32[i] = slender::kernels::exl3_f16_bits_to_f32(h_x16[i]);
         }
         std::vector<int32_t> h_src(total_rows);
         for (int r = 0; r < total_rows; ++r) {
@@ -1260,7 +1260,7 @@ int main(int argc, char** argv) {
         int32_t* d_bnd = nullptr;
         int32_t* d_src_pf = nullptr;
         void* d_tbl = nullptr;
-        const size_t tbl_bytes = strata::kernels::exl3_prefill_group_bytes(total_rows, kNumTestExp);
+        const size_t tbl_bytes = slender::kernels::exl3_prefill_group_bytes(total_rows, kNumTestExp);
         CUDA_CHECK(cudaMalloc(&d_x16, h_x16.size() * sizeof(uint16_t)));
         CUDA_CHECK(cudaMalloc(&d_h16, static_cast<size_t>(total_rows) * 128u * sizeof(uint16_t)));
         CUDA_CHECK(cudaMalloc(&d_dm, static_cast<size_t>(total_rows) * 128u * sizeof(float)));
@@ -1271,21 +1271,21 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_bnd, h_bounds.data(), h_bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_src_pf, h_src.data(), h_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-        strata::kernels::exl3_prefill_group_bounds(d_bnd, kNumTestExp, d_tbl, nullptr);
+        slender::kernels::exl3_prefill_group_bounds(d_bnd, kNumTestExp, d_tbl, nullptr);
 
         // Test both SwiGLU (act=0) and GeGLU (act=1), and split into 2 sub-batches [0,4) and [4,9)!
         float worst_pf_rel = 0.0f;
         for (int act : {0, 1}) {
             CUDA_CHECK(cudaMemset(d_dm, 0, static_cast<size_t>(total_rows) * 128u * sizeof(float)));
-            strata::kernels::Exl3PrefillBatch b0{}, b1{};
+            slender::kernels::Exl3PrefillBatch b0{}, b1{};
             b0.e0 = 0; b0.e1 = 4;
             for (int e = 0; e < 4; ++e) b0.blob[e] = exps[e].d_blob;
             b1.e0 = 4; b1.e1 = kNumTestExp;
             for (int e = 4; e < kNumTestExp; ++e) b1.blob[e - 4] = exps[e].d_blob;
 
-            strata::kernels::exl3_prefill_experts(b0, kNumTestExp, total_rows, 128, 128, act,
+            slender::kernels::exl3_prefill_experts(b0, kNumTestExp, total_rows, 128, 128, act,
                                                   d_tbl, d_x16, d_src_pf, d_h16, d_dm, nullptr);
-            strata::kernels::exl3_prefill_experts(b1, kNumTestExp, total_rows, 128, 128, act,
+            slender::kernels::exl3_prefill_experts(b1, kNumTestExp, total_rows, 128, 128, act,
                                                   d_tbl, d_x16, d_src_pf, d_h16, d_dm, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1304,7 +1304,7 @@ int main(int argc, char** argv) {
                             ? (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * gv * (1.0f + 0.044715f * gv * gv))) * u_ref[i])
                             : ((gv / (1.0f + std::exp(-gv))) * u_ref[i]);
                         // FP16 rounding of H matches m.Hh storage
-                        h_ref[i] = strata::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(act_v));
+                        h_ref[i] = slender::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(act_v));
                     }
                     cpu_exl3_matvec(h_ref.data(), exps[e].d, exps[e].wd_f32, y_ref.data());
                     const bool pf_f16acc = [] {
@@ -1328,7 +1328,7 @@ int main(int argc, char** argv) {
                     worst_pf_rel);
 
         // Test 6b: Full Qwen4-35B-A3B shape (n_embd=2048, n_ff=512) with GPU exl3_prefill_group + real blobs (4.17bpw + 2.65bpw)
-        if (strata::kernels::exl3_prefill_fused_supported(n_embd, n_ff)) {
+        if (slender::kernels::exl3_prefill_fused_supported(n_embd, n_ff)) {
             constexpr int kNE6b = 4;
             constexpr int kT6b = 140;
             constexpr int kK6b = 2;
@@ -1343,7 +1343,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < h_x6b.size(); ++i) {
                 const float v = det_val(0xCAFE0000ULL + i) * 0.25f;
                 h_x6b[i] = f32_to_f16_bits_host(v);
-                h_xf6b[i] = strata::kernels::exl3_f16_bits_to_f32(h_x6b[i]);
+                h_xf6b[i] = slender::kernels::exl3_f16_bits_to_f32(h_x6b[i]);
             }
             int32_t *d_ids6b = nullptr, *d_slot6b = nullptr, *d_src6b = nullptr;
             uint16_t *d_x6b = nullptr, *d_h6b = nullptr;
@@ -1355,18 +1355,18 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMalloc(&d_x6b, h_x6b.size() * sizeof(uint16_t)));
             CUDA_CHECK(cudaMalloc(&d_h6b, static_cast<size_t>(n_rows6b) * static_cast<size_t>(n_ff) * sizeof(uint16_t)));
             CUDA_CHECK(cudaMalloc(&d_dm6b, static_cast<size_t>(n_rows6b) * static_cast<size_t>(n_embd) * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_tbl6b, strata::kernels::exl3_prefill_group_bytes(n_rows6b, kNE6b)));
+            CUDA_CHECK(cudaMalloc(&d_tbl6b, slender::kernels::exl3_prefill_group_bytes(n_rows6b, kNE6b)));
             CUDA_CHECK(cudaMemcpy(d_ids6b, h_ids6b.data(), h_ids6b.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_x6b, h_x6b.data(), h_x6b.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
 
-            strata::kernels::exl3_prefill_group(d_ids6b, n_rows6b, kK6b, kNE6b, d_tbl6b, d_slot6b, d_src6b, nullptr);
-            strata::kernels::Exl3PrefillBatch b6b{};
+            slender::kernels::exl3_prefill_group(d_ids6b, n_rows6b, kK6b, kNE6b, d_tbl6b, d_slot6b, d_src6b, nullptr);
+            slender::kernels::Exl3PrefillBatch b6b{};
             b6b.e0 = 0; b6b.e1 = kNE6b;
             b6b.blob[0] = d_blob417;
             b6b.blob[1] = d_blob417_shared;
             b6b.blob[2] = d_blob265;
             b6b.blob[3] = d_blob417_shared;
-            strata::kernels::exl3_prefill_experts(b6b, kNE6b, n_rows6b, n_embd, n_ff, 0,
+            slender::kernels::exl3_prefill_experts(b6b, kNE6b, n_rows6b, n_embd, n_ff, 0,
                                                   d_tbl6b, d_x6b, d_src6b, d_h6b, d_dm6b, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1378,7 +1378,7 @@ int main(int argc, char** argv) {
             // Spot-check 24 routed pairs across all 4 experts against exact CPU FP32 matvec
             auto make_w_f32 = [](const GoldenCase& c) {
                 std::vector<float> w(c.w_inner_16.size());
-                for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
+                for (size_t i = 0; i < w.size(); ++i) w[i] = slender::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
                 return w;
             };
             const auto wg417 = make_w_f32(*g417), wu417 = make_w_f32(*u417), wd417 = make_w_f32(*d417);
@@ -1403,7 +1403,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < n_ff; ++i) {
                     const float gv = g_r[static_cast<size_t>(i)];
                     const float sv = (gv / (1.0f + std::exp(-gv))) * u_r[static_cast<size_t>(i)];
-                    h_r[static_cast<size_t>(i)] = strata::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(sv));
+                    h_r[static_cast<size_t>(i)] = slender::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(sv));
                 }
                 if (e == 2) cpu_exl3_matvec(h_r.data(), *d265, wd265, y_r.data());
                 else        cpu_exl3_matvec(h_r.data(), *d417, wd417, y_r.data());
@@ -1436,15 +1436,15 @@ int main(int argc, char** argv) {
                 uint16_t* db_h = nullptr;
                 float* db_dm = nullptr;
                 CUDA_CHECK(cudaMalloc(&db_bnd, hb_bnd.size() * sizeof(int32_t)));
-                CUDA_CHECK(cudaMalloc(&db_tbl, strata::kernels::exl3_prefill_group_bytes(n_rows_b, kNEb)));
+                CUDA_CHECK(cudaMalloc(&db_tbl, slender::kernels::exl3_prefill_group_bytes(n_rows_b, kNEb)));
                 CUDA_CHECK(cudaMalloc(&db_x, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(uint16_t)));
                 CUDA_CHECK(cudaMalloc(&db_h, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_ff) * sizeof(uint16_t)));
                 CUDA_CHECK(cudaMalloc(&db_dm, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(float)));
                 CUDA_CHECK(cudaMemcpy(db_bnd, hb_bnd.data(), hb_bnd.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemset(db_x, 0x38, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(uint16_t)));
-                strata::kernels::exl3_prefill_group_bounds(db_bnd, kNEb, db_tbl, nullptr);
+                slender::kernels::exl3_prefill_group_bounds(db_bnd, kNEb, db_tbl, nullptr);
 
-                strata::kernels::Exl3PrefillBatch bb{};
+                slender::kernels::Exl3PrefillBatch bb{};
                 bb.e0 = 0; bb.e1 = kNEb;
                 for (int i = 0; i < kNEb; ++i) bb.blob[i] = d_blob417_shared;
 
@@ -1452,20 +1452,20 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaEventCreate(&pe0));
                 CUDA_CHECK(cudaEventCreate(&pe1));
                 auto bench_pf = [&](int phase) -> double {
-                    strata::kernels::exl3_set_bench_phase(phase);
+                    slender::kernels::exl3_set_bench_phase(phase);
                     for (int w = 0; w < 2; ++w)
-                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                        slender::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
                                                               db_tbl, db_x, nullptr, db_h, db_dm, nullptr);
                     CUDA_CHECK(cudaDeviceSynchronize());
                     CUDA_CHECK(cudaEventRecord(pe0));
                     for (int it = 0; it < 5; ++it)
-                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                        slender::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
                                                               db_tbl, db_x, nullptr, db_h, db_dm, nullptr);
                     CUDA_CHECK(cudaEventRecord(pe1));
                     CUDA_CHECK(cudaEventSynchronize(pe1));
                     float ms = 0.0f;
                     CUDA_CHECK(cudaEventElapsedTime(&ms, pe0, pe1));
-                    strata::kernels::exl3_set_bench_phase(0);
+                    slender::kernels::exl3_set_bench_phase(0);
                     return static_cast<double>(ms) / 5.0;
                 };
                 const double ms_gu = bench_pf(1);
@@ -1487,20 +1487,20 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMalloc(&db_src, hb_src.size() * sizeof(int32_t)));
                 CUDA_CHECK(cudaMemcpy(db_src, hb_src.data(), hb_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 auto bench_pf_real = [&](int phase) -> double {
-                    strata::kernels::exl3_set_bench_phase(phase);
+                    slender::kernels::exl3_set_bench_phase(phase);
                     for (int w = 0; w < 2; ++w)
-                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                        slender::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
                                                               db_tbl, db_x, db_src, db_h, db_dm, nullptr);
                     CUDA_CHECK(cudaDeviceSynchronize());
                     CUDA_CHECK(cudaEventRecord(pe0));
                     for (int it = 0; it < 5; ++it)
-                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                        slender::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
                                                               db_tbl, db_x, db_src, db_h, db_dm, nullptr);
                     CUDA_CHECK(cudaEventRecord(pe1));
                     CUDA_CHECK(cudaEventSynchronize(pe1));
                     float ms = 0.0f;
                     CUDA_CHECK(cudaEventElapsedTime(&ms, pe0, pe1));
-                    strata::kernels::exl3_set_bench_phase(0);
+                    slender::kernels::exl3_set_bench_phase(0);
                     return static_cast<double>(ms) / 5.0;
                 };
                 const double ms_gu_r = bench_pf_real(1);

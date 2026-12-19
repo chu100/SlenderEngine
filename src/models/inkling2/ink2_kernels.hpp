@@ -32,7 +32,7 @@
 // measured it).  So every value that changes between two steps of one captured decode is data in a device buffer:
 // `StepArgs` holds the position, and the kernels that used to take `base` as a host argument read it from there when
 // (and only when) the caller passes the pointer.  The eager path passes `nullptr` and its host value exactly as before,
-// so prefill, the MR-6/MR-7b gates and `STRATA_INK2_NO_GRAPH=1` are untouched - the two paths compute the same `pos`.
+// so prefill, the MR-6/MR-7b gates and `SLENDER_INK2_NO_GRAPH=1` are untouched - the two paths compute the same `pos`.
 //
 // The position is not the only thing a captured body cannot ask the host: `attention_n` used to size the single-pass
 // kernel's shared memory from a host read-back of the position, which is illegal inside a capture (a
@@ -44,12 +44,12 @@
 #include <cstddef>
 #include <cstdint>
 
-#if !defined(STRATA_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
+#if !defined(SLENDER_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 #endif
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shapes and constants, mirroring namespace ink2's.
@@ -115,14 +115,14 @@ int block_elems(int ggml_type) noexcept;
 void set_acc_double(bool on);
 bool acc_double();
 
-/// MR-7b.2 P2: `STRATA_INK2_SCALAR_GEMV=1` keeps the exact per-element `row_at` loop in the single-token GEMV and the
+/// MR-7b.2 P2: `SLENDER_INK2_SCALAR_GEMV=1` keeps the exact per-element `row_at` loop in the single-token GEMV and the
 /// routed-expert kernels, i.e. the path before P2 vectorized the decoders.  Default off (the vectorized decoders run).
 /// It exists so a parity gate can compare the two on the same binary, and so a type whose vectorized body is ever
 /// doubted has a reference one env switch away.  The scalar loop remains the fallback for any type without a vector
 /// body either way, so no type is ever left uncovered.
 void set_scalar_gemv(bool on);
 bool scalar_gemv();
-/// MR-7c P8: `STRATA_INK2_NVFP4_REF=1` forces the unfused FP32 reference decode path (Q-STD oracle).
+/// MR-7c P8: `SLENDER_INK2_NVFP4_REF=1` forces the unfused FP32 reference decode path (Q-STD oracle).
 void set_nvfp4_ref(bool on);
 bool nvfp4_ref();
 
@@ -135,7 +135,7 @@ size_t kv_row_bytes(int mode, int rows) noexcept;
 size_t kv_bytes(int mode, int rows, int cap) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
-// M2: the launch counter behind STRATA_INK2_PROFILE=1.
+// M2: the launch counter behind SLENDER_INK2_PROFILE=1.
 //
 // The ledger needs the *exact* number of kernel launches a decode step issues, and a hand-kept tally at the call sites
 // would drift the first time someone adds a kernel.  Instead every launcher in ink2_kernels.cu bumps this counter at
@@ -151,7 +151,7 @@ uint64_t ink2_launch_count() noexcept;
 /// node count - and the eager launches outside the graphs (the pinned layers, the prelude) from this counter's delta.
 /// One add per launch, no clock, no allocation.
 uint64_t ink2_launch_total() noexcept;
-/// called once at open from the env (STRATA_INK2_PROFILE); the launchers read the same flag
+/// called once at open from the env (SLENDER_INK2_PROFILE); the launchers read the same flag
 void set_ink2_profile(bool on);
 bool ink2_profile() noexcept;
 
@@ -212,7 +212,7 @@ size_t q8_1_bytes(int n_in, int ncols);
 void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
 void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, int n_out, int ncols, void* stream);
 /// MR-7c P7a: the dp4a decode.  `quantize_q8_1` writes llama.cpp's q8_1 block (fp16 d, fp16 sum, 32 int8), which is the
-/// activation contract of BOTH `strata::kernels::iq_mmvq` (NVFP4, type 40) and `strata::kernels::native_mmvq` (Q8_0 /
+/// activation contract of BOTH `slender::kernels::iq_mmvq` (NVFP4, type 40) and `slender::kernels::native_mmvq` (Q8_0 /
 /// Q5_0 / K-quants / IQ4_XS).  `gemv_q8` is the launcher over those two existing public kernels: it decodes each
 /// weight value once per 4-value dp4a instead of once per FP32 multiply-add, so the decode products stop being
 /// arithmetic-bound.  Its summation order is the dp4a chain's, not `gemv_f32`'s, so a gate that compares the two is
@@ -298,7 +298,7 @@ constexpr int kAttnTile = 1024;
 // sink's denominator term, and a split's own accumulator starts empty (m = -inf, l = 0).
 //
 // Summation order changes (a split's keys are summed by lane and the splits are merged by log-sum-exp), so the result
-// is the tiled kernel's to rounding, not bit for bit: `STRATA_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the
+// is the tiled kernel's to rounding, not bit for bit: `SLENDER_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the
 // same binary as the oracle a parity gate compares against.
 // ---------------------------------------------------------------------------------------------------------------
 /// the keys one split covers (a decode's 32K is 32 splits; 1.5K is 2 splits)
@@ -375,8 +375,8 @@ void mix_states(const float* const* bank, int depth_bank, const float* cur, cons
 // MR-7b.2 P1a: the exact oracle's BF16 conversions for the prompt path's tensor-core GEMMs.
 //
 // Both decode with THIS file's `row_at`, so the value a GEMM multiplies is the value `gemv_f32` multiplies; the layout
-// written is `[n_out][n_in]` row-major, the order `strata::prefill::Gemm::bf16` takes.  Neither allocates nor waits.
-// `STRATA_INK2_GEMV_PREFILL=1` keeps the GEMV path for every width, so these run only for a chunk of 8+ columns.
+// written is `[n_out][n_in]` row-major, the order `slender::prefill::Gemm::bf16` takes.  Neither allocates nor waits.
+// `SLENDER_INK2_GEMV_PREFILL=1` keeps the GEMV path for every width, so these run only for a chunk of 8+ columns.
 // ---------------------------------------------------------------------------------------------------------------
 /// `n_out` rows of `n_in` values of `ggml_type` (raw GGUF blocks, `W[out][in]`) -> `n_out * n_in` BF16.
 /// `scale` (optional, device): `n_out` per-row factors applied after the decode (an expert's s_gu / s_dn).
@@ -594,4 +594,4 @@ void kv_store_q8_vec(const float* k_in, const float* v_in,
                      void* k_dst, void* v_dst, int ncols, int kv_dim,
                      int64_t pos0, int64_t cap, bool ring, cudaStream_t s);
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

@@ -681,7 +681,7 @@ async def test_exl3_pack_quant_ux_console_and_status(tmp_path: Path):
     pack_uniform = tmp_path / "packs" / "qwen4-exl3-4bpw"
     pack_uniform.mkdir(parents=True)
     (pack_uniform / "native_experts.txt").write_text(
-        "# strata native experts v8: layer gu_type d_type offset blob (n_expert 256)\n"
+        "# slender native experts v8: layer gu_type d_type offset blob (n_expert 256)\n"
         "0 244 244 0 1581312\n"
         "1 244 244 404815872 1581312\n",
         encoding="utf-8",
@@ -693,7 +693,7 @@ async def test_exl3_pack_quant_ux_console_and_status(tmp_path: Path):
     pack_asym = tmp_path / "packs" / "qwen4-exl3-asym"
     pack_asym.mkdir(parents=True)
     (pack_asym / "native_experts.txt").write_text(
-        "# strata native experts v8: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...] (n_expert 256)\n"
+        "# slender native experts v8: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...] (n_expert 256)\n"
         "0 244 244 0 1581312 241 241 991488 240 240 794880\n"
         "1 243,244 244 350000000 1483008 241 241 991488\n",
         encoding="utf-8",

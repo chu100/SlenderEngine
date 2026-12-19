@@ -1,31 +1,31 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
-#include "strata/core/expert_source.hpp"
-#include "strata/core/dma_batch.hpp"
-#include "strata/core/expert_nibble.hpp"
-#include "strata/core/foresight_swap.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/core/lora.hpp"
-#include "strata/core/on_device.hpp"
-#include "strata/core/ple_residency.hpp"
-#include "strata/platform/aux_cpus.hpp"
-#include "strata/platform/thread_name.hpp"
-#include "strata/core/remote_experts.hpp"
-#include "strata/core/coproc_client.hpp"
-#include "strata/core/peer_experts.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/window_limits.hpp"
-#include "strata/artifact/gguf_reader.hpp"
+#include "slender/core/expert_source.hpp"
+#include "slender/core/dma_batch.hpp"
+#include "slender/core/expert_nibble.hpp"
+#include "slender/core/foresight_swap.hpp"
+#include "slender/core/layer.hpp"
+#include "slender/core/lora.hpp"
+#include "slender/core/on_device.hpp"
+#include "slender/core/ple_residency.hpp"
+#include "slender/platform/aux_cpus.hpp"
+#include "slender/platform/thread_name.hpp"
+#include "slender/core/remote_experts.hpp"
+#include "slender/core/coproc_client.hpp"
+#include "slender/core/peer_experts.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/window_limits.hpp"
+#include "slender/artifact/gguf_reader.hpp"
 
-#include "strata/core/pinned.hpp"
-#include "strata/core/pin_budget.hpp"
-#include "strata/platform/memory.hpp"
-#include "strata/platform/slender_env.hpp"
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/cpu/kq_avx1.hpp"
-#include "strata/kernels/cpu/kq_avx2.hpp"
-#include "strata/kernels/cpu/pool.hpp"
+#include "slender/core/pinned.hpp"
+#include "slender/core/pin_budget.hpp"
+#include "slender/platform/memory.hpp"
+#include "slender/platform/slender_env.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_expert_grouped.hpp"
+#include "slender/kernels/cpu/kq_avx1.hpp"
+#include "slender/kernels/cpu/kq_avx2.hpp"
+#include "slender/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -62,7 +62,7 @@
 #include <malloc.h>
 #include <windows.h>
 
-#include "strata/platform/commit.hpp"   // after windows.h: it keeps WIN32_LEAN_AND_MEAN
+#include "slender/platform/commit.hpp"   // after windows.h: it keeps WIN32_LEAN_AND_MEAN
 #else
 #include <fcntl.h>
 #if defined(__APPLE__)
@@ -80,22 +80,22 @@
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
-#ifndef STRATA_FSEEK64
+#ifndef SLENDER_FSEEK64
 #ifdef _WIN32
-#define STRATA_FSEEK64(f, o) _fseeki64((f), (long long) (o), SEEK_SET)
+#define SLENDER_FSEEK64(f, o) _fseeki64((f), (long long) (o), SEEK_SET)
 #else
-#define STRATA_FSEEK64(f, o) fseeko((f), (off_t) (o), SEEK_SET)
+#define SLENDER_FSEEK64(f, o) fseeko((f), (off_t) (o), SEEK_SET)
 #endif
 #endif
 
-// STRATA_AHEAD_TRACE=<path> (measurement only, strata/core/ahead_trace.hpp): every g_atr test below is off when it's unset.  The hooks read
-// engine state and copy it out; nothing the engine decides reads anything back.  STRATA_AHEAD_TRACE_SHADOW=1: the predictor runs and
+// SLENDER_AHEAD_TRACE=<path> (measurement only, slender/core/ahead_trace.hpp): every g_atr test below is off when it's unset.  The hooks read
+// engine state and copy it out; nothing the engine decides reads anything back.  SLENDER_AHEAD_TRACE_SHADOW=1: the predictor runs and
 // its guesses are recorded, nothing is read ahead (generate.cpp starts the predictor for it).
-#include "strata/core/ahead_trace.hpp"
-namespace atrace = strata::core::ahead_trace;
+#include "slender/core/ahead_trace.hpp"
+namespace atrace = slender::core::ahead_trace;
 namespace {
 atrace::Trace* const g_atr = atrace::Trace::open_from_env();
-const bool g_atr_shadow = g_atr != nullptr && [] { const char* v = std::getenv("STRATA_AHEAD_TRACE_SHADOW"); return v != nullptr && v[0] == '1'; }();
+const bool g_atr_shadow = g_atr != nullptr && [] { const char* v = std::getenv("SLENDER_AHEAD_TRACE_SHADOW"); return v != nullptr && v[0] == '1'; }();
 thread_local uint64_t tl_atr_batch = 0;   // set around a tagged read_direct, so its records join its blobs'
 thread_local uint8_t tl_atr_origin = atrace::kOriginOther;
 
@@ -162,7 +162,7 @@ static bool arena_pid_alive(uint64_t pid) {
 #endif
 }
 
-namespace strata::core {
+namespace slender::core {
 
 namespace detail {
 
@@ -294,8 +294,8 @@ std::string page_cache_hint(const std::string& meminfo_text) {
     std::snprintf(msg, sizeof msg,
                   "; %.1f GiB of the RAM is file cache (earlier runs' model files, which Linux gives back on demand - "
                   "'free' showing little is normal). If the start still fails, free it with: "
-                  "sync; echo 1 | sudo tee /proc/sys/vm/drop_caches   (or start strata serve with "
-                  "STRATA_DROP_CACHE_ON_EXIT=1 so it releases its model files when it stops)",
+                  "sync; echo 1 | sudo tee /proc/sys/vm/drop_caches   (or start slender serve with "
+                  "SLENDER_DROP_CACHE_ON_EXIT=1 so it releases its model files when it stops)",
                   (double) cache / 1073741824.0);
     return msg;
 }
@@ -549,8 +549,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     m.available = (uint64_t) status.ullAvailPhys;
     // #5742: with the room the page files may still grow by (the DeepSeek engine's rule, ds4_os.hpp); the clamp of a RAM
     // budget and the arena read this
-    m.commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
-                                                  strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
+    m.commit = slender::platform::commit_available((uint64_t) status.ullAvailPageFile,
+                                                  slender::platform::commit_growth((uint64_t) status.ullTotalPhys));
     return m.available > 0;
 #elif defined(__linux__)
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
@@ -704,7 +704,7 @@ void log_complement_memory(const char* stage, uint64_t requested) {
                          "(limit %.2f GiB; the page files may grow by %.2f GiB more), available virtual address space %.2f GiB\n",
                  stage, (double) requested / 1073741824.0, (double) status.ullAvailPhys / 1073741824.0,
                  (double) status.ullAvailPageFile / 1073741824.0, (double) status.ullTotalPageFile / 1073741824.0,
-                 (double) strata::platform::commit_growth((uint64_t) status.ullTotalPhys) / 1073741824.0,
+                 (double) slender::platform::commit_growth((uint64_t) status.ullTotalPhys) / 1073741824.0,
                  (double) status.ullAvailVirtual / 1073741824.0);
 #else
     (void) stage;
@@ -713,7 +713,7 @@ void log_complement_memory(const char* stage, uint64_t requested) {
 }
 
 #if defined(__linux__)
-/// STRATA_NUMA_SPLIT step B: each NUMA slice of every complement slot (numa_slice_ranges) is first-touched by a helper
+/// SLENDER_NUMA_SPLIT step B: each NUMA slice of every complement slot (numa_slice_ranges) is first-touched by a helper
 /// thread pinned to one core of that slice's node, so the default local policy puts its pages there (no mbind: ~113k
 /// ranges would split the arena into more VMAs than vm.max_map_count allows).  Inactive (`place` false) unless the
 /// live pool split on real nodes; then the paced fault loop hands it each step to touch.
@@ -761,7 +761,7 @@ struct NumaComplementPlacement {
     void init(const std::vector<uint64_t>& offsets, int64_t n_expert, const std::vector<uint64_t>& blob_bytes,
               const std::vector<uint64_t>& role_bytes) {
         // relies on the pool being built first (generate.cpp: the ExpertPool at ~5632, the complement at ~7690)
-        const auto& plan = strata::kernels::cpu::active_numa_split();
+        const auto& plan = slender::kernels::cpu::active_numa_split();
         if (!plan.on || plan.test) return;
         free_before = node_free();
         const char* why = nullptr;
@@ -1050,15 +1050,15 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
 /// #286/#577: whether the file tier reads its `read_bytes` unbuffered, beside `arena_bytes` of RAM copy still to be
 /// taken.  Windows times probe reads too (experts_unbuffered); on Linux the same rule as its `cache_counts = false`
 /// arm decides: whether the file cache could keep those bytes at all, from MemAvailable and the tightest cgroup
-/// limit (host_available_memory).  STRATA_UNBUFFERED_LOAD=1 / 0 forces it either way, as on Windows.
+/// limit (host_available_memory).  SLENDER_UNBUFFERED_LOAD=1 / 0 forces it either way, as on Windows.
 bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_bytes, uint64_t read_bytes,
                           std::string& why) {
 #if defined(_WIN32)
     return experts_unbuffered(paths, arena_bytes, why, /*cache_counts=*/false, read_bytes);
 #elif defined(__linux__)
     (void) paths;
-    if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
-        why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
+    if (const char* env = std::getenv("SLENDER_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
+        why = std::string("SLENDER_UNBUFFERED_LOAD=") + env;
         return env[0] != '0';
     }
     uint64_t avail = 0;
@@ -1072,15 +1072,15 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
     // #1752 (KevinX8): ROCm queues are suspended while the kernel reclaims around the process's HMM-tracked arena
     // (#1691) on an MI50 (gfx906): the cached reads churn the page cache and reclaim unmaps the arena, so the gfx906
     // backend keeps the old room >= read_bytes rule.  Other HIP cards (gfx1201 measured: not affected) keep the new
-    // rule; STRATA_FILE_CACHE_OLD_RULE=1 / 0 forces the old rule on / off on any Linux build.
+    // rule; SLENDER_FILE_CACHE_OLD_RULE=1 / 0 forces the old rule on / off on any Linux build.
     bool old_rule = false;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     old_rule = true;
 #endif
-    if (const char* r = std::getenv("STRATA_FILE_CACHE_OLD_RULE"); r != nullptr && r[0] != '\0') old_rule = r[0] != '0';
+    if (const char* r = std::getenv("SLENDER_FILE_CACHE_OLD_RULE"); r != nullptr && r[0] != '\0') old_rule = r[0] != '0';
     const bool keepable = old_rule
-        ? strata::platform::file_cache_keeps(avail, arena_bytes, read_bytes)
-        : strata::platform::file_cache_keeps(avail, arena_bytes, read_bytes, 1ull << 30, 0.05, 3ull << 29);
+        ? slender::platform::file_cache_keeps(avail, arena_bytes, read_bytes)
+        : slender::platform::file_cache_keeps(avail, arena_bytes, read_bytes, 1ull << 30, 0.05, 3ull << 29);
     char msg[256];
     std::snprintf(msg, sizeof msg, "%.1f GiB available, %.1f GiB of it still to be taken by the RAM copy, %.1f GiB "
                   "of experts read from the files: the file cache %s keep the ones that come back",
@@ -1091,9 +1091,9 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
     // set, whether it pays depends on the drive: on a PCIe 5 NVMe (8 GB/s direct) the cached path read prompts at half
     // the speed and decoded 3-4x slower than unbuffered reads, on a 1.7-2.5 GB/s NVMe the cache decodes faster.  So time
     // both paths once at start and read unbuffered only when the drive is fast and serves direct reads clearly faster
-    // (platform::file_tier_prefers_direct).  STRATA_FILE_TIER_PROBE=0 keeps the room rule alone.
+    // (platform::file_tier_prefers_direct).  SLENDER_FILE_TIER_PROBE=0 keeps the room rule alone.
     if (keepable && !old_rule && read_bytes > 0) {
-        const char* pe = std::getenv("STRATA_FILE_TIER_PROBE");
+        const char* pe = std::getenv("SLENDER_FILE_TIER_PROBE");
         const uint64_t margin = 1ull << 30;
         const double room = avail > arena_bytes + margin ? (double) (avail - arena_bytes - margin) : 0.0;
         const double held = room / (double) read_bytes;
@@ -1101,7 +1101,7 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
             double d = 0, c = 0;
             char pm[256];
             if (file_tier_probe(paths, d, c)) {
-                const bool direct = strata::platform::file_tier_prefers_direct(held, d, c);
+                const bool direct = slender::platform::file_tier_prefers_direct(held, d, c);
                 std::snprintf(pm, sizeof pm, "; the cache holds %.0f%% of the read set, direct reads %.2f GB/s, cached-path reads "
                               "%.2f GB/s (%.2fx): %s", held * 100.0, d / 1e9, c / 1e9, d / c,
                               direct ? "the file tier reads unbuffered" : "the file cache stays");
@@ -1234,8 +1234,8 @@ FileExpertSource::IoCounters FileExpertSource::io_counters() const {
     return c;
 }
 
-// 149-prefetch: the speculative bytes a decode window may read ahead.  Fixed (STRATA_IO_PF_BUDGET_MB), or what the workers
-// measured they can read in one window (one worker's rate x the workers x the window's time) times STRATA_IO_PF_BUDGET_FRAC;
+// 149-prefetch: the speculative bytes a decode window may read ahead.  Fixed (SLENDER_IO_PF_BUDGET_MB), or what the workers
+// measured they can read in one window (one worker's rate x the workers x the window's time) times SLENDER_IO_PF_BUDGET_FRAC;
 // 256 MB until both rates are known.
 uint64_t FileExpertSource::io_budget_now() const {
     if (io_budget_fixed_ > 0) return io_budget_fixed_;
@@ -1254,7 +1254,7 @@ void FileExpertSource::io_window_tick() {
     io_win_t0_ = now;
     io_win_bytes_ = 0;
     // feedback: the share of the read-ahead bytes that a layer then used (the used count lags the reads by a window or
-    // so; an EWMA over windows evens that out).  Below STRATA_IO_PF_TARGET the budget shrinks (x0.7 a window, to 1/20),
+    // so; an EWMA over windows evens that out).  Below SLENDER_IO_PF_TARGET the budget shrinks (x0.7 a window, to 1/20),
     // above it it grows back (x1.1, to 1): a box whose page cache cannot hold what is read ahead stops paying for it.
     const uint64_t pf = io_pf_bytes_.load(std::memory_order_relaxed), used = io_pf_used_bytes_.load(std::memory_order_relaxed);
     const uint64_t dpf = pf - io_prev_pf_, du = used - io_prev_used_;
@@ -1325,26 +1325,26 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     }
     if (!warm_stamp_) warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
     io_threads_ = threads > 0 ? threads : 8;
-    if (const char* v = std::getenv("STRATA_IO_PF_AHEAD")) io_ahead_ = std::atoi(v) != 0;
-    {   // experts.bin: fill the page cache from the workers and let the kernels read the mapping (STRATA_IO_PF_STAGE=1: stage)
-        const char* v = std::getenv("STRATA_IO_PF_STAGE");
+    if (const char* v = std::getenv("SLENDER_IO_PF_AHEAD")) io_ahead_ = std::atoi(v) != 0;
+    {   // experts.bin: fill the page cache from the workers and let the kernels read the mapping (SLENDER_IO_PF_STAGE=1: stage)
+        const char* v = std::getenv("SLENDER_IO_PF_STAGE");
         io_fill_ = role_ptr_.empty() && !(v != nullptr && std::atoi(v) != 0);
     }
     io_pf_ = true;
     io_stats_ = true;
     io_quit_ = false;
-    {   // 149-prefetch: STRATA_IO_PF_SCHED=1 - deadlines, confidence admission and a per-window byte budget (off: as before)
-        const char* v = std::getenv("STRATA_IO_PF_SCHED");
+    {   // 149-prefetch: SLENDER_IO_PF_SCHED=1 - deadlines, confidence admission and a per-window byte budget (off: as before)
+        const char* v = std::getenv("SLENDER_IO_PF_SCHED");
         io_sched_ = v != nullptr && std::atoi(v) != 0;
-        if (const char* m = std::getenv("STRATA_IO_PF_MINCONF")) io_minconf_ = (float) std::clamp(std::atof(m), 0.0, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_MB")) io_budget_fixed_ = (uint64_t) std::max(0.0, std::atof(m) * 1048576.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_FRAC")) io_budget_frac_ = std::clamp(std::atof(m), 0.01, 4.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_TARGET")) io_target_ = std::clamp(std::atof(m), 0.0, 1.0);
-        gate_on_ = true;   // 0.2.0: the decode gate comes with io prefetch; STRATA_IO_PF_GATE=0 turns it off
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE"); m != nullptr && m[0] != '\0') gate_on_ = std::atoi(m) != 0;
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_LO")) gate_lo_ = std::clamp(std::atof(m), 0.0, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_HI")) gate_hi_ = std::clamp(std::atof(m), gate_lo_, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(std::atof(m), 0.0, 1.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_MINCONF")) io_minconf_ = (float) std::clamp(std::atof(m), 0.0, 1.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_BUDGET_MB")) io_budget_fixed_ = (uint64_t) std::max(0.0, std::atof(m) * 1048576.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_BUDGET_FRAC")) io_budget_frac_ = std::clamp(std::atof(m), 0.01, 4.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_TARGET")) io_target_ = std::clamp(std::atof(m), 0.0, 1.0);
+        gate_on_ = true;   // 0.2.0: the decode gate comes with io prefetch; SLENDER_IO_PF_GATE=0 turns it off
+        if (const char* m = std::getenv("SLENDER_IO_PF_GATE"); m != nullptr && m[0] != '\0') gate_on_ = std::atoi(m) != 0;
+        if (const char* m = std::getenv("SLENDER_IO_PF_GATE_LO")) gate_lo_ = std::clamp(std::atof(m), 0.0, 1.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_GATE_HI")) gate_hi_ = std::clamp(std::atof(m), gate_lo_, 1.0);
+        if (const char* m = std::getenv("SLENDER_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(std::atof(m), 0.0, 1.0);
     }
     if (!pf_mark_) {
         pf_mark_.reset(new std::atomic<uint8_t>[(size_t) (n_layers_ * n_expert_)]);
@@ -1391,7 +1391,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // A read-ahead worker: takes a predicted (layer, expert), skips it when its pages are cached or it is already
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
-    strata::platform::name_this_thread("slender-io");
+    slender::platform::name_this_thread("slender-io");
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
@@ -1550,7 +1550,7 @@ void FileExpertSource::set_ssd_stripe_dirs(const std::vector<std::string>& dirs)
 bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
     if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
-    const auto& layout = strata::kernels::cpu::expert_layout();
+    const auto& layout = slender::kernels::cpu::expert_layout();
     if (layout.n_layers != n_layers || layout.n_expert != n_expert) {
         err = "FileExpertSource: the requested geometry does not match the loaded expert layout";
         return false;
@@ -1573,16 +1573,16 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         return false;
     }
     if (!layout.native) {
-        if (blob_count > std::numeric_limits<uint64_t>::max() / (uint64_t) strata::kernels::cpu::BLOB) {
+        if (blob_count > std::numeric_limits<uint64_t>::max() / (uint64_t) slender::kernels::cpu::BLOB) {
             err = "FileExpertSource: the canonical expert size overflows";
             return false;
         }
-        const uint64_t canonical_size = blob_count * (uint64_t) strata::kernels::cpu::BLOB;
+        const uint64_t canonical_size = blob_count * (uint64_t) slender::kernels::cpu::BLOB;
         if (want != canonical_size) {
             err = "FileExpertSource: the canonical expert layout has an inconsistent size";
             return false;
         }
-        const uint64_t bytes = (uint64_t) strata::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) slender::kernels::cpu::BLOB;
         const uint64_t layer_bytes = (uint64_t) n_expert * bytes;
         for (int64_t layer = 0; layer < n_layers; ++layer) {
             layer_offsets[(size_t) layer] = (uint64_t) layer * layer_bytes;
@@ -1642,7 +1642,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     // 64 GB of DDR5 and `L9` measured the CPU path at 44.14 GB/s from DRAM.  `FILE_FLAG_RANDOM_ACCESS` tells
     // the cache manager the opposite: it disables read-ahead AND it lets the manager drop the pages again
     // quickly, on the assumption that a large randomly-accessed file will not be re-read.  Measured, on
-    // `strata generate --max-new 24`: **1.93 GB/s** - disk speed, 344 ms/token, and it never warmed up over 25
+    // `slender generate --max-new 24`: **1.93 GB/s** - disk speed, 344 ms/token, and it never warmed up over 25
     // tokens, because the pages were being evicted as fast as they were faulted in.
     //
     // The correct flag is NO flag.  The access pattern IS random (10 of 512 experts per layer, a different 10
@@ -1795,13 +1795,13 @@ void FileExpertSource::close() {
     direct_ahead_stop();
     inputs_.clear();
     if (complement_arena_ != nullptr) {
-        if (complement_host_ != nullptr) strata::core::dma_unregister_host_range(complement_host_);
+        if (complement_host_ != nullptr) slender::core::dma_unregister_host_range(complement_host_);
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
-            if (complement_registered_) (void) strata::core::pin_unregister(complement_arena_);
-            strata::core::win_hip_release_alias_claims(complement_alias_claims_);
+            if (complement_registered_) (void) slender::core::pin_unregister(complement_arena_);
+            slender::core::win_hip_release_alias_claims(complement_alias_claims_);
             if (complement_locked_ > 0)
-                strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+                slender::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
 #if defined(_WIN32)
             _aligned_free(complement_arena_);
 #else
@@ -1809,9 +1809,9 @@ void FileExpertSource::close() {
 #endif
         }
     }
-    strata::core::win_hip_release_alias_claims(complement_alias_claims_);
+    slender::core::win_hip_release_alias_claims(complement_alias_claims_);
     if (xstage_ != nullptr) {
-        strata::core::dma_unregister_host_range(xstage_);
+        slender::core::dma_unregister_host_range(xstage_);
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
     }
@@ -1932,7 +1932,7 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
-    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
+    std::memcpy(dst, b, (size_t) slender::kernels::cpu::expert_layout().blob_bytes(layer, expert));
     return true;
 }
 
@@ -1950,7 +1950,7 @@ bool ExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uin
 // blob is assembled when it is asked for (`blob`, into a small pool of buffers) or copied where it is needed
 // (`copy_blob`: the RAM copy, the prompt path's pinned stager buffers).
 bool FileExpertSource::open_gguf(std::string& err) {
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     if (!check_experts_gguf(gguf_, lay, err)) { err = "FileExpertSource: " + err; return false; }
     const size_t cut = gguf_.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf_.substr(0, cut + 1);
@@ -2161,7 +2161,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     return true;
 }
 
-// Pinned stage buffers (PR 1237): opt-in (STRATA_STAGE_PIN=1).  On by default they corrupted IQ3_S decode after a 4096-token
+// Pinned stage buffers (PR 1237): opt-in (SLENDER_STAGE_PIN=1).  On by default they corrupted IQ3_S decode after a 4096-token
 // prompt in the 0.1.41 release gate (48 tokens of id 0; off = identical to 0.1.40.4): with page-locked buffers the cache-fill
 // copy is truly asynchronous, so a recycled stage buffer can be overwritten before its copy finishes.  Off until that is fixed.
 #define STAGE_PIN_DEFAULT 0
@@ -2181,11 +2181,11 @@ void FileExpertSource::StageBufFree::operator()(uint8_t* p) const noexcept {
 //
 // `claim_stage` finds or reserves the buffer of `key` (stage_mu_ held): true when the blob is already there (or
 // being filled by another thread - the caller then waits), false when the caller must fill buffer `v`.
-// STRATA_RAM_THROUGH=1 (opt-in): a missed expert's read lands straight in the RAM place of the layer's least used expert that isn't
-// routed this layer, so admitting it costs no copy.  Replaces the STRATA_RAM_ADAPT moves.  The tier's places are padded and 4 KiB
-// aligned, as an unbuffered read needs, and a read never touches a neighbour.  STRATA_RAM_THROUGH_VERIFY=N: every N admits, the
+// SLENDER_RAM_THROUGH=1 (opt-in): a missed expert's read lands straight in the RAM place of the layer's least used expert that isn't
+// routed this layer, so admitting it costs no copy.  Replaces the SLENDER_RAM_ADAPT moves.  The tier's places are padded and 4 KiB
+// aligned, as an unbuffered read needs, and a read never touches a neighbour.  SLENDER_RAM_THROUGH_VERIFY=N: every N admits, the
 // whole tier against the file.
-namespace { bool ram_through_env() { static const bool on = [] { const char* v = std::getenv("STRATA_RAM_THROUGH"); return v != nullptr && v[0] == '1'; }(); return on; } }
+namespace { bool ram_through_env() { static const bool on = [] { const char* v = std::getenv("SLENDER_RAM_THROUGH"); return v != nullptr && v[0] == '1'; }(); return on; } }
 
 bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahead) {
     constexpr uint64_t kStageSeq = 256;
@@ -2215,10 +2215,10 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
         // and a pageable source is staged through the driver's bounce buffer - an extra copy at a fraction of
         // the transfer rate, on the calling thread.  A failure falls back to pageable for this buffer.
-        // STRATA_STAGE_PIN: 0 keeps them pageable (as before 0.1.41), 1 always tries to pin, unset (the default) pins while
+        // SLENDER_STAGE_PIN: 0 keeps them pageable (as before 0.1.41), 1 always tries to pin, unset (the default) pins while
         // the host has kStagePinFloor of RAM to spare beside this buffer (the pool grows to ~257 buffers, 0.4-0.6 GiB):
         // a low-RAM box keeps pageable ones instead of paying for the pinning (recommend, never force).
-        static const int pin_mode = [] { const char* v = std::getenv("STRATA_STAGE_PIN"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
+        static const int pin_mode = [] { const char* v = std::getenv("SLENDER_STAGE_PIN"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
         bool want_pin = pin_mode != 0;
         if (pin_mode < 0) {
             uint64_t avail = 0;
@@ -2231,7 +2231,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         if (!pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
         bool aligned = false;
 #if defined(_WIN32)
-        static const bool in_place_on = [] { const char* v = std::getenv("STRATA_DIRECT_IN_PLACE"); return v == nullptr || std::atoi(v) != 0; }();
+        static const bool in_place_on = [] { const char* v = std::getenv("SLENDER_DIRECT_IN_PLACE"); return v == nullptr || std::atoi(v) != 0; }();
         aligned = !pinned && in_place_on && role_ptr_.empty() && !direct_.empty();
 #endif
         uint8_t* raw = pinned ? (uint8_t*) p : nullptr;
@@ -2307,7 +2307,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     return false;
 }
 
-// 149 STRATA_IO_PF_GATE: whether this thread reads for the decode (the dispatch's thread, and the fetch threads it starts)
+// 149 SLENDER_IO_PF_GATE: whether this thread reads for the decode (the dispatch's thread, and the fetch threads it starts)
 namespace { thread_local bool tl_decode = false; }
 FileExpertSource::DecodeScope::DecodeScope() : prev(tl_decode) { tl_decode = true; }
 FileExpertSource::DecodeScope::~DecodeScope() { tl_decode = prev; }
@@ -2392,7 +2392,7 @@ void FileExpertSource::gate_capacity() {
     if (total == 0 || room == 0) return;   // unknown: the state stays
     gate_ratio_ = (double) room / (double) total;
     // and the read-ahead must pay: the share of its bytes a layer then used, over these 16 windows (64 MB at least read
-    // ahead to judge).  Below STRATA_IO_PF_GATE_USEFUL (0.10) it closes (a RAM tier holds what it would read: an 18 GiB
+    // ahead to judge).  Below SLENDER_IO_PF_GATE_USEFUL (0.10) it closes (a RAM tier holds what it would read: an 18 GiB
     // RAM tier, 0% used, -9..-15% decode); closed for that reason, it opens again for a probe every 256 windows.
     const uint64_t pf = io_pf_bytes_.load(std::memory_order_relaxed), used = io_pf_used_bytes_.load(std::memory_order_relaxed);
     const uint64_t dpf = pf - gate_prev_pf_, dused = used - gate_prev_used_;
@@ -2541,8 +2541,8 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     // the mapping (its three tensors' rows), not assembled into a stage buffer first.  Decided here, before the lock.
     zc_keys_.clear();
     std::vector<char> zc_ok;
-    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&
-        strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
+    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && slender::kernels::cpu::expert_layout().native &&
+        slender::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
         zc_ok.assign((size_t) n, 0);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = experts[i];
@@ -2608,12 +2608,12 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
 
 namespace {
 bool cold_kept_readers() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_COLD_KEPT_READERS"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_COLD_KEPT_READERS"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 }  // namespace
 
-// 149-cold STRATA_COLD_OVERLAP=1: the claimed blobs are read on background threads (the decode thread computes the
+// 149-cold SLENDER_COLD_OVERLAP=1: the claimed blobs are read on background threads (the decode thread computes the
 // ready experts meanwhile); the same reads as fill_many, on as many threads, each blob published as it lands.
 int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) {
     for (int64_t i = 0; i < n; ++i) pending[i] = 0;
@@ -2627,7 +2627,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     async_todo_.clear();
     async_fill_us_ = 0;
     static const int mode_env = [] {   // as the dispatch reads it (0.2.0: unset = 4 for the GGUF read in place on Linux)
-        const char* v = std::getenv("STRATA_COLD_OVERLAP");
+        const char* v = std::getenv("SLENDER_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
     }();
     const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
@@ -2654,9 +2654,9 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     async_end_ns_.store(0, std::memory_order_relaxed);
     const bool direct = !direct_.empty();
     const bool dec = tl_decode;
-    // STRATA_DIRECT_BATCH=N (opt-in, 1-64, default 16): how many blobs a reader reads and publishes together.
+    // SLENDER_DIRECT_BATCH=N (opt-in, 1-64, default 16): how many blobs a reader reads and publishes together.
     static const size_t direct_batch = [] {
-        const char* v = std::getenv("STRATA_DIRECT_BATCH");
+        const char* v = std::getenv("SLENDER_DIRECT_BATCH");
         const int b = v != nullptr ? std::atoi(v) : 16;
         return (size_t) (b >= 1 && b <= 64 ? b : 16);
     }();
@@ -2766,7 +2766,7 @@ void FileExpertSource::through_retarget(int64_t layer) {
     }
     if (through_admits_ - through_said_ >= 32768) {
         through_said_ = through_admits_;
-        std::fprintf(stderr, "strata ram through: %llu reads landed straight in the RAM tier\n", (unsigned long long) through_admits_);
+        std::fprintf(stderr, "slender ram through: %llu reads landed straight in the RAM tier\n", (unsigned long long) through_admits_);
     }
 }
 
@@ -2791,7 +2791,7 @@ void FileExpertSource::through_purge() {
         }
         through_live_.clear();
     }
-    static const uint64_t every = [] { const char* v = std::getenv("STRATA_RAM_THROUGH_VERIFY"); return v != nullptr ? (uint64_t) std::atoll(v) : (uint64_t) 0; }();
+    static const uint64_t every = [] { const char* v = std::getenv("SLENDER_RAM_THROUGH_VERIFY"); return v != nullptr ? (uint64_t) std::atoll(v) : (uint64_t) 0; }();
     if (every > 0 && through_admits_ - through_checked_at_ >= every && staged_.empty()) {
         through_checked_at_ = through_admits_;
         through_verify();
@@ -2809,20 +2809,20 @@ void FileExpertSource::through_verify() {
             const uint64_t at = complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e];
             if (at == kNoComplement) continue;
             const Fill f{0, l, e, file.data(), false};
-            if (!read_direct(&f, 1)) { std::fprintf(stderr, "strata ram through verify: read of layer %lld expert %lld failed\n", (long long) l, (long long) e); continue; }
+            if (!read_direct(&f, 1)) { std::fprintf(stderr, "slender ram through verify: read of layer %lld expert %lld failed\n", (long long) l, (long long) e); continue; }
             ++checked;
             if (at >= kLendBase) ++lent;
             if (std::memcmp(place_host(at), file.data(), (size_t) blob) != 0) {
-                if (differ < 8) std::fprintf(stderr, "strata ram through verify: layer %lld expert %lld differs from the file\n", (long long) l, (long long) e);
+                if (differ < 8) std::fprintf(stderr, "slender ram through verify: layer %lld expert %lld differs from the file\n", (long long) l, (long long) e);
                 ++differ;
                 if (at >= kLendBase) ++lent_differ;
             }
         }
     }
-    std::fprintf(stderr, "strata ram through verify: %llu admits so far, %llu blobs checked, %llu differ, %.1f s\n", (unsigned long long) through_admits_,
+    std::fprintf(stderr, "slender ram through verify: %llu admits so far, %llu blobs checked, %llu differ, %.1f s\n", (unsigned long long) through_admits_,
                  (unsigned long long) checked, (unsigned long long) differ, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     if (!lend_arrays_.empty())
-        std::fprintf(stderr, "strata kv lend verify: %llu of them in lent K/V places, %llu of those differ\n", (unsigned long long) lent,
+        std::fprintf(stderr, "slender kv lend verify: %llu of them in lent K/V places, %llu of those differ\n", (unsigned long long) lent,
                      (unsigned long long) lent_differ);
 }
 
@@ -2864,13 +2864,13 @@ void FileExpertSource::KeptReaders::wait() {
 }
 
 void FileExpertSource::KeptReaders::loop(int idx) {
-    strata::platform::name_this_thread("slender-cold", idx);
-    static const int base_cpu = [] { const char* v = std::getenv("STRATA_COLD_READER_CPU"); return v != nullptr ? std::atoi(v) : -1; }();
-    if (base_cpu >= 0) (void) strata::kernels::cpu::pin_current_thread(base_cpu + idx);
-    // STRATA_COLD_READER_CPUS=a,b,c,d: the readers' logical processors one by one, instead of base + idx
+    slender::platform::name_this_thread("slender-cold", idx);
+    static const int base_cpu = [] { const char* v = std::getenv("SLENDER_COLD_READER_CPU"); return v != nullptr ? std::atoi(v) : -1; }();
+    if (base_cpu >= 0) (void) slender::kernels::cpu::pin_current_thread(base_cpu + idx);
+    // SLENDER_COLD_READER_CPUS=a,b,c,d: the readers' logical processors one by one, instead of base + idx
     static const std::vector<int> cpu_list = [] {
         std::vector<int> l;
-        if (const char* v = std::getenv("STRATA_COLD_READER_CPUS"))
+        if (const char* v = std::getenv("SLENDER_COLD_READER_CPUS"))
             for (const char* p = v; *p != 0;) {
                 l.push_back(std::atoi(p));
                 while (*p != 0 && *p != ',') ++p;
@@ -2878,7 +2878,7 @@ void FileExpertSource::KeptReaders::loop(int idx) {
             }
         return l;
     }();
-    if (idx < (int) cpu_list.size()) (void) strata::kernels::cpu::pin_current_thread(cpu_list[(size_t) idx]);
+    if (idx < (int) cpu_list.size()) (void) slender::kernels::cpu::pin_current_thread(cpu_list[(size_t) idx]);
     uint64_t seen = 0;
     for (;;) {
         // the first reader waits actively between the layers of a window, about 2 ms, then sleeps as the others do
@@ -2986,17 +2986,17 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 }
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
-    if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
+    if (base_ == nullptr || unmapped_ || !direct_.empty() || !slender::platform::read_ahead_enabled()) return false;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            if (const uint8_t* b = mapped_blob(l, e)) strata::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
+            if (const uint8_t* b = mapped_blob(l, e)) slender::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
             continue;
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
-            strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_bytes_[k]), role_bytes_[k]);
+            slender::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_bytes_[k]), role_bytes_[k]);
         }
     }
     return true;
@@ -3032,11 +3032,11 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
 #if defined(_WIN32)
     // One PrefetchVirtualMemory call for every slice about to be copied: the memory manager reads them in large
     // requests, all queued at once, where the copies' page faults would read a few clusters each.  The copies below
-    // then find the pages resident (or in flight).  STRATA_FETCH_PVM=0 is the A/B arm.
+    // then find the pages resident (or in flight).  SLENDER_FETCH_PVM=0 is the A/B arm.
     {
         using Pvm = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
         static const Pvm pvm = [] {
-            const char* v = std::getenv("STRATA_FETCH_PVM");
+            const char* v = std::getenv("SLENDER_FETCH_PVM");
             if (v != nullptr && std::atoi(v) == 0) return (Pvm) nullptr;
             return (Pvm) (void*) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
         }();
@@ -3091,9 +3091,9 @@ bool FileExpertSource::open_direct(std::string& why) {
         }
         direct_.push_back(h);
     }
-    // STRATA_EXPERTS_MIRROR=<path>: the same experts.bin on a second drive.  A blob's read is mostly transfer time and a
+    // SLENDER_EXPERTS_MIRROR=<path>: the same experts.bin on a second drive.  A blob's read is mostly transfer time and a
     // layer rarely needs two, so each read is split in half, one half from each drive.  Only the size is checked here.
-    if (const char* mp = std::getenv("STRATA_EXPERTS_MIRROR");
+    if (const char* mp = std::getenv("SLENDER_EXPERTS_MIRROR");
         mp != nullptr && *mp != 0 && role_ptr_.empty() && direct_.size() == 1 && direct_mirror_ == nullptr) {
         const int wide = MultiByteToWideChar(CP_UTF8, 0, mp, -1, nullptr, 0);
         std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
@@ -3106,7 +3106,7 @@ bool FileExpertSource::open_direct(std::string& why) {
             std::fprintf(stderr, "FileExpertSource: reads split between %s and %s\n", paths_[0].c_str(), mp);
         } else {
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-            std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_MIRROR %s cannot be opened or differs in size: one drive only\n", mp);
+            std::fprintf(stderr, "FileExpertSource: SLENDER_EXPERTS_MIRROR %s cannot be opened or differs in size: one drive only\n", mp);
         }
     }
     if (role_ptr_.empty()) {   // experts.bin: blob() now assembles into the stage buffers, sized for the largest blob
@@ -3180,8 +3180,8 @@ bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why) {
 
 bool FileExpertSource::recheck_unbuffered(std::string& why) {
 #if defined(_WIN32) || defined(__linux__)
-    if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
-        why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
+    if (const char* env = std::getenv("SLENDER_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
+        why = std::string("SLENDER_UNBUFFERED_LOAD=") + env;
         return !direct_.empty();
     }
     if (base_ == nullptr || paths_.empty()) {
@@ -3247,9 +3247,9 @@ bool FileExpertSource::drop_mapping(std::string& why) {
     why = "every expert outside RAM and VRAM is read unbuffered";
     return true;
 #else
-    // Linux's page cache has no such lock: only the tests close the GGUF views (STRATA_TEST_UNMAP_GGUF=1), to run the
+    // Linux's page cache has no such lock: only the tests close the GGUF views (SLENDER_TEST_UNMAP_GGUF=1), to run the
     // unmapped path the Windows file tier takes
-    const char* t = std::getenv("STRATA_TEST_UNMAP_GGUF");
+    const char* t = std::getenv("SLENDER_TEST_UNMAP_GGUF");
     if (t == nullptr || t[0] == '\0' || std::atoi(t) == 0 || role_ptr_.empty()) { why = "not Windows"; return false; }
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
     if (unmapped_) { why = "already closed"; return true; }
@@ -3261,15 +3261,15 @@ bool FileExpertSource::drop_mapping(std::string& why) {
         m.fd = -1;
     }
     unmapped_ = true;
-    why = std::to_string(maps_.size()) + " GGUF shard(s) unmapped (STRATA_TEST_UNMAP_GGUF); every expert outside RAM and VRAM is read unbuffered";
+    why = std::to_string(maps_.size()) + " GGUF shard(s) unmapped (SLENDER_TEST_UNMAP_GGUF); every expert outside RAM and VRAM is read unbuffered";
     return true;
 #endif
 }
 
 bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
 #if defined(_WIN32)
-    if (const char* v = std::getenv("STRATA_STARTUP_UNBUFFERED"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) {
-        why = "STRATA_STARTUP_UNBUFFERED=0";
+    if (const char* v = std::getenv("SLENDER_STARTUP_UNBUFFERED"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) {
+        why = "SLENDER_STARTUP_UNBUFFERED=0";
         return false;
     }
     const bool gguf_shards = (!role_ptr_.empty() && !maps_.empty() && maps_.size() == paths_.size());
@@ -3603,10 +3603,10 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         const Req& r = sc.req[q];
         uint8_t* to = r.out != nullptr ? r.out : sc.buf + r.pos;
         constexpr uint64_t kSplitMin = 256ull << 10;
-        // STRATA_EXPERTS_MIRROR_SHARE (default 0.5): the mirror's part of each read.  Two unequal drives finish together
+        // SLENDER_EXPERTS_MIRROR_SHARE (default 0.5): the mirror's part of each read.  Two unequal drives finish together
         // when it matches the mirror's share of their combined speed (a 7.1 + 3.5 GB/s pair: 0.33); at 0.5 the slower one paces both.
         static const double mirror_share = [] {
-            const char* e = std::getenv("STRATA_EXPERTS_MIRROR_SHARE");
+            const char* e = std::getenv("SLENDER_EXPERTS_MIRROR_SHARE");
             return e != nullptr ? std::clamp(std::atof(e), 0.05, 0.95) : 0.5;
         }();
         if (direct_mirror_ != nullptr && r.size >= kSplitMin) {
@@ -3623,8 +3623,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         sc.ev.push_back(e);
     }
     sc.ov.assign(sc.io.size(), OVERLAPPED{});
-    // STRATA_READ_TRACE=1 (measurement only): watches each request finish, so it spins on this reader while it does
-    static const bool read_trace = [] { const char* v = std::getenv("STRATA_READ_TRACE"); return v != nullptr && v[0] == '1'; }();
+    // SLENDER_READ_TRACE=1 (measurement only): watches each request finish, so it spins on this reader while it does
+    static const bool read_trace = [] { const char* v = std::getenv("SLENDER_READ_TRACE"); return v != nullptr && v[0] == '1'; }();
     const auto trace_t0 = read_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // every request in flight before the first wait: the drive sees the whole batch as one queue
     size_t issued = 0;
@@ -3677,7 +3677,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         tr_size[n <= 1 ? 0 : n == 2 ? 1 : n == 3 ? 2 : n == 4 ? 3 : n <= 8 ? 4 : 5].fetch_add(1, std::memory_order_relaxed);
         const uint64_t b = tr_batches.fetch_add(1, std::memory_order_relaxed) + 1;
         if (b % 2048 == 0)
-            std::fprintf(stderr, "strata read trace: %llu batches, %llu blobs; blobs per batch 1:%llu 2:%llu 3:%llu 4:%llu 5-8:%llu 9+:%llu; per batch issue %.0f us, first done %.0f us, last done %.0f us; "
+            std::fprintf(stderr, "slender read trace: %llu batches, %llu blobs; blobs per batch 1:%llu 2:%llu 3:%llu 4:%llu 5-8:%llu 9+:%llu; per batch issue %.0f us, first done %.0f us, last done %.0f us; "
                                  "a finished blob waits %.0f us for its batch\n",
                          (unsigned long long) b, (unsigned long long) tr_blobs.load(), (unsigned long long) tr_size[0].load(), (unsigned long long) tr_size[1].load(),
                          (unsigned long long) tr_size[2].load(), (unsigned long long) tr_size[3].load(), (unsigned long long) tr_size[4].load(), (unsigned long long) tr_size[5].load(),
@@ -3721,8 +3721,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     std::vector<DWORD>& got = sc.got;
     got.assign(sc.req.size(), 0);
-    // STRATA_DIRECT_POLL=1 (opt-in): watch for the completion rather than sleep on its event, as a read is a few hundred microseconds
-    static const bool direct_poll = [] { const char* v = std::getenv("STRATA_DIRECT_POLL"); return v != nullptr && v[0] == '1'; }();
+    // SLENDER_DIRECT_POLL=1 (opt-in): watch for the completion rather than sleep on its event, as a read is a few hundred microseconds
+    static const bool direct_poll = [] { const char* v = std::getenv("SLENDER_DIRECT_POLL"); return v != nullptr && v[0] == '1'; }();
     for (size_t q = 0; q < issued; ++q) {
         DWORD one = 0;
         if (direct_poll) {
@@ -3958,7 +3958,7 @@ void FileExpertSource::direct_ahead_stop() {
 }
 
 void FileExpertSource::direct_ahead_run() {
-    strata::platform::name_this_thread("slender-ra");
+    slender::platform::name_this_thread("slender-ra");
     constexpr size_t kBatch = 16;   // as fill_many's overlapped batches
     std::vector<AheadItem> items;
     std::vector<Fill> todo;
@@ -4143,8 +4143,8 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
     thread_ = std::thread([this] {
-        strata::platform::name_this_thread("slender-la");
-        strata::aux_cpus::pin_current_thread();
+        slender::platform::name_this_thread("slender-la");
+        slender::aux_cpus::pin_current_thread();
         run();
     });
     return true;
@@ -4240,7 +4240,7 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
     if (layer == (int64_t) routers_.size() - 1 && (++st_windows_ % 100) == 0) {
         const uint64_t scored = st_layers_ - st_nopred_;
-        std::fprintf(stderr, "strata lookahead stats: %llu windows, %llu layers scored, %llu without a prediction (%.1f%%); "
+        std::fprintf(stderr, "slender lookahead stats: %llu windows, %llu layers scored, %llu without a prediction (%.1f%%); "
                      "%.2f actual non-resident experts/layer;",
                      (unsigned long long) st_windows_, (unsigned long long) scored, (unsigned long long) st_nopred_,
                      st_layers_ ? 100.0 * (double) st_nopred_ / (double) st_layers_ : 0.0,
@@ -4300,7 +4300,7 @@ void RouterLookahead::run() {
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;
     std::vector<float> wconf;   // 149-prefetch: per wanted expert, its best rank's confidence (warm_scored)
-    std::vector<uint8_t> atr_rank;   // STRATA_AHEAD_TRACE: per wanted expert, its best rank among the tokens
+    std::vector<uint8_t> atr_rank;   // SLENDER_AHEAD_TRACE: per wanted expert, its best rank among the tokens
     for (;;) {
         int64_t layer, nt;
         const int32_t* host_res;
@@ -4333,18 +4333,18 @@ void RouterLookahead::run() {
         const bool scored = src_->wants_scores();
         const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();
         // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
-        // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
+        // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Slender_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
-#if defined(__aarch64__) && !defined(STRATA_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
-        strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
+#if defined(__aarch64__) && !defined(SLENDER_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
+        slender::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                   x_.data(), (int) nt, logits.data());
 #else
-        if (strata::kernels::cpu::cpu_avx2_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
+        if (slender::kernels::cpu::cpu_avx2_ok()) {
+            slender::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                       x_.data(), (int) nt, logits.data());
-        } else if (strata::kernels::cpu::cpu_avx1_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,
+        } else if (slender::kernels::cpu::cpu_avx1_ok()) {
+            slender::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,
                                                            (int) n_embd_, x_.data(), (int) nt, logits.data());
         } else {
             // a mul and an add, not std::fma: without an FMA instruction that is a libm call per element (74x
@@ -4505,12 +4505,12 @@ double FileExpertSource::cached_share(int64_t samples) const {
 }
 
 uint64_t FileExpertSource::expert_blob_bytes(int64_t layer, int64_t expert) const {
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     return lay.mixed_experts ? lay.blob_bytes(layer, expert) : layer_blob_bytes_[(size_t) layer];
 }
 
 uint64_t FileExpertSource::expert_file_offset(int64_t layer, int64_t expert) const {
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     return lay.mixed_experts ? lay.blob_offset(layer, expert)
                              : layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
 }
@@ -4587,7 +4587,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     return true;
 }
 
-// PF-STAGE (STRATA_STAGER_IN_PLACE=1): the prompt path's stager hands a 4 KiB-aligned pinned buffer; the blob is read
+// PF-STAGE (SLENDER_STAGER_IN_PLACE=1): the prompt path's stager hands a 4 KiB-aligned pinned buffer; the blob is read
 // unbuffered straight into it at its sector offset, so the stager thread copies nothing and goes back to its drive queue.
 // A blob the RAM copy holds, a GGUF read in place, or no unbuffered handle: copy_blob at offset 0, as before.
 int64_t FileExpertSource::copy_blob_aligned(int64_t layer, int64_t expert, uint8_t* buf) {
@@ -4624,7 +4624,7 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #if defined(_WIN32)
     static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_FILE_RELEASE");
+        const char* v = std::getenv("SLENDER_FILE_RELEASE");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     if (!enabled || base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
@@ -4747,7 +4747,7 @@ bool FileExpertSource::start_cache_complement_async(
         std::string tmp_err;
         if (detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, snap.primary_gpu_pairs,
                                                additional_gpu_pairs, tmp_off, est_bytes, tmp_err)) {
-            if (strata::kernels::cpu::expert_layout().mixed_experts) {
+            if (slender::kernels::cpu::expert_layout().mixed_experts) {
                 uint64_t mb = 0;
                 for (int64_t layer = 0; layer < n_layers_; ++layer) {
                     for (int64_t expert = 0; expert < n_expert_; ++expert) {
@@ -4832,13 +4832,13 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         constexpr uint64_t kPostComplementPinReserve = 2ull << 30;
         constexpr uint64_t kPinCapGranularity = 256ull << 20;
         const bool partial_on = [] {
-            const char* v = std::getenv("STRATA_PARTIAL_PIN");
+            const char* v = std::getenv("SLENDER_PARTIAL_PIN");
             return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
         }();
         bool explicit_pin_cap = false;
         uint64_t pin_cap = 24ull << 30;
         {
-            const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
+            const char* v = std::getenv("SLENDER_PARTIAL_PIN_GIB");
             const bool is_auto = v == nullptr || v[0] == '\0' ||
                                  std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0;
             if (!is_auto) {
@@ -4850,9 +4850,9 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
                 }
             }
         }
-        const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
-        const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
-        const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+        const uint64_t kv_host_cur = slender::core::qsa_kv_host_bytes();
+        const uint64_t kv_host_rsv = slender::core::qsa_kv_host_reserved_bytes();
+        const uint64_t total_ram_bytes = slender::platform::total_physical_memory();
         const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
         const uint64_t kv_lazy_reserve = detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
         const uint64_t kv_host_capped_total = kv_host_cur + kv_lazy_reserve;
@@ -4864,7 +4864,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
             uint64_t dxgi_budget = 0, dxgi_usage = 0;
             std::string dxgi_err = "no CUDA device properties";
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
+                slender::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
                 const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
                 const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 uint64_t cap = avail_wddm > wddm_deduct ? avail_wddm - wddm_deduct : 0;
@@ -4919,7 +4919,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
             if (w == 0) break;
             void* alias = nullptr;
             std::string alias_why;
-            if (strata::core::win_hip_register_safe(
+            if (slender::core::win_hip_register_safe(
                     p.arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
                     alias_claims, &alias_why, &alias) == cudaSuccess) {
                 device = (const uint8_t*) alias;
@@ -4945,16 +4945,16 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         if (lock_off < p.bytes) {
 #if defined(_WIN32)
             const bool skip_win_lock = partial_on && [] {
-                const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
+                const char* v = std::getenv("SLENDER_WIN_LOCK_TAIL");
                 return v != nullptr && v[0] == '0';
             }();
             if (skip_win_lock) {
-                note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (STRATA_WIN_LOCK_TAIL=0)");
+                note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (SLENDER_WIN_LOCK_TAIL=0)");
             } else
 #endif
             {
-                const strata::platform::LockResult lr =
-                    strata::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
+                const slender::platform::LockResult lr =
+                    slender::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
                 locked = lr.locked_bytes;
 #if defined(_WIN32)
                 if (partial_on && !lr.ok && lr.note.find("error 1314") != std::string::npos) {
@@ -4986,7 +4986,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         through_padded_ = p.through_padded;
         complement_ready_.store(true, std::memory_order_release);
         if (complement_pinned_ && complement_host_ != nullptr && complement_device_ != nullptr && complement_pin_limit_ > 0)
-            strata::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
+            slender::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
     }
 
     // Defer page-cache release until AFTER complement_ready_ is true (GPU and foreground decode are idle).
@@ -5067,7 +5067,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     auto compact_mixed_plan = [&]() {
-        if (!strata::kernels::cpu::expert_layout().mixed_experts) return;
+        if (!slender::kernels::cpu::expert_layout().mixed_experts) return;
         uint64_t mb = 0;
         for (int64_t layer = 0; layer < n_layers_; ++layer) {
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
@@ -5104,10 +5104,10 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
-    const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
-    const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
+    const uint64_t kv_host_cur = slender::core::qsa_kv_host_bytes();
+    const uint64_t kv_host_rsv = slender::core::qsa_kv_host_reserved_bytes();
     const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
-    const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+    const uint64_t total_ram_bytes = slender::platform::total_physical_memory();
     const uint64_t kv_lazy_reserve = detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
     const uint64_t kv_host_capped_total = kv_host_cur + kv_lazy_reserve;
     const uint64_t post_complement_reserve = detail::compute_post_complement_reserve(
@@ -5177,7 +5177,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
         uint64_t at = 0;
         int64_t held = 0;
-        // STRATA_RAM_THROUGH: each place 4 KiB aligned with the sectors around its blob, so a read can land in it; the blob sits at its file offset's remainder
+        // SLENDER_RAM_THROUGH: each place 4 KiB aligned with the sectors around its blob, so a read can land in it; the blob sits at its file offset's remainder
         const bool through_pad = ram_through_env() && role_ptr_.empty();
         const auto place_bytes = [&](uint64_t b) { return through_pad ? (b + 8192 + 4095) / 4096 * 4096 : b; };
         const auto place_at = [&](int64_t layer, int64_t expert, uint64_t /*b*/, uint64_t a) {
@@ -5259,7 +5259,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         lend_from_slot = -1;
         through_pad_chosen = through_pad;
         if (!bg_mode) through_padded_ = through_pad;
-        if (through_pad) std::fprintf(stderr, "strata ram through: the tier's %lld places are padded and aligned, reads land in them\n", (long long) held);
+        if (through_pad) std::fprintf(stderr, "slender ram through: the tier's %lld places are padded and aligned, reads land in them\n", (long long) held);
     }
 
     const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty();
@@ -5357,18 +5357,18 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     std::string note;
     std::vector<void*> alias_claims;
 #if defined(__linux__)
-    NumaComplementPlacement numa;   ///< STRATA_NUMA_SPLIT step B; inert unless the live pool split on real nodes
+    NumaComplementPlacement numa;   ///< SLENDER_NUMA_SPLIT step B; inert unless the live pool split on real nodes
 #endif
     auto release = [&]() {
         if (arena == nullptr) {
-            strata::core::win_hip_release_alias_claims(alias_claims);
+            slender::core::win_hip_release_alias_claims(alias_claims);
             return;
         }
         if (pinned_ok) (void) cudaFreeHost(arena);
         else {
-            if (partial_pin > 0) (void) strata::core::pin_unregister(arena);
-            strata::core::win_hip_release_alias_claims(alias_claims);
-            if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+            if (partial_pin > 0) (void) slender::core::pin_unregister(arena);
+            slender::core::win_hip_release_alias_claims(alias_claims);
+            if (locked > 0) slender::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
 #if defined(_WIN32)
             _aligned_free(arena);
 #else
@@ -5400,7 +5400,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     };
 #endif
     const uint64_t pace_reserve = [&] {
-        const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
+        const char* v = std::getenv("SLENDER_PIN_RESERVE_GIB");
         return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
                                                  : (std::max<uint64_t>)(headroom_bytes, 2ull << 30);
     }();
@@ -5457,17 +5457,17 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         std::fflush(stderr);
         // #1250: check MemAvailable (not MemFree!) and NEVER drop the GGUF shards' page cache BEFORE copying
         // from them — dropping cached pages before copying forced a full cold NVMe re-read on warm Linux starts!
-        // When available RAM is genuinely low under STRATA_PIN_GUARD=1, page-lock in steps and release each
+        // When available RAM is genuinely low under SLENDER_PIN_GUARD=1, page-lock in steps and release each
         // copied layer's byte range via posix_fadvise(POSIX_FADV_DONTNEED) *after* copying it.
 #if defined(__linux__)
         if (pin) {
             static const int guard = [] {
-                const char* v = std::getenv("STRATA_PIN_GUARD");
+                const char* v = std::getenv("SLENDER_PIN_GUARD");
                 return v == nullptr ? 1 : std::atoi(v);
             }();
             pin_guard_val = guard;
             uint64_t avail_now = 0;
-            numa.init(offsets, n_expert_, layer_blob_bytes_, role_bytes_);   // STRATA_NUMA_SPLIT: placed by the paced loop
+            numa.init(offsets, n_expert_, layer_blob_bytes_, role_bytes_);   // SLENDER_NUMA_SPLIT: placed by the paced loop
             if (numa.place) {
                 drop_file_cache();
                 numa.free_after = NumaComplementPlacement::node_free();
@@ -5476,14 +5476,14 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                              NumaComplementPlacement::free_text(numa.free_after).c_str());
                 numa.check_room(pace_reserve / 2);
                 if (guard == 0)
-                    std::fprintf(stderr, "FileExpertSource: STRATA_PIN_GUARD=0 overridden: NUMA placement needs the "
+                    std::fprintf(stderr, "FileExpertSource: SLENDER_PIN_GUARD=0 overridden: NUMA placement needs the "
                                          "paced path\n");
             }
             if (guard == 2 || numa.place) {
                 paced = true;
                 low_avail_guard = (guard != 0);
                 std::fprintf(stderr, "FileExpertSource: %s: page-locking the complement in steps\n",
-                             guard == 2 ? "STRATA_PIN_GUARD=2" : "STRATA_NUMA_SPLIT");
+                             guard == 2 ? "SLENDER_PIN_GUARD=2" : "SLENDER_NUMA_SPLIT");
             } else if (guard != 0 && available_memory_bytes(avail_now) &&
                        detail::pin_depends_on_reclaim(avail_now, bytes, pace_reserve)) {
                 low_avail_guard = true;
@@ -5493,7 +5493,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                              (double) avail_now / 1073741824.0, (double) bytes / 1073741824.0,
                              (double) pace_reserve / 1073741824.0);
             }
-        } else if (strata::kernels::cpu::active_numa_split().on && !strata::kernels::cpu::active_numa_split().test) {
+        } else if (slender::kernels::cpu::active_numa_split().on && !slender::kernels::cpu::active_numa_split().test) {
             std::fprintf(stderr, "FileExpertSource: WARNING: NUMA placement FAILED: the complement is not page-locked, "
                                  "nothing placed\n");
         }
@@ -5501,13 +5501,13 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         constexpr uint64_t kPostComplementPinReserve = 2ull << 30;
         constexpr uint64_t kPinCapGranularity = 256ull << 20;
         const bool partial_on = [] {
-            const char* v = std::getenv("STRATA_PARTIAL_PIN");
+            const char* v = std::getenv("SLENDER_PARTIAL_PIN");
             return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
         }();
         bool explicit_pin_cap = false;
         uint64_t pin_cap = 24ull << 30;
         {
-            const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
+            const char* v = std::getenv("SLENDER_PARTIAL_PIN_GIB");
             const bool is_auto = v == nullptr || v[0] == '\0' ||
                                  std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0;
             if (!is_auto) {
@@ -5535,7 +5535,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             uint64_t dxgi_budget = 0, dxgi_usage = 0;
             std::string dxgi_err = "no CUDA device properties";
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
+                slender::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
                 const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
                 const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 uint64_t cap = avail_wddm > wddm_deduct ? avail_wddm - wddm_deduct : 0;
@@ -5604,7 +5604,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             }
             if (safe_cap < pin_cap) {
                 safe_cap = (safe_cap / kPinCapGranularity) * kPinCapGranularity;
-                std::fprintf(stderr, "FileExpertSource: clamping STRATA_PARTIAL_PIN_GIB %.2f -> %.2f GiB to guard "
+                std::fprintf(stderr, "FileExpertSource: clamping SLENDER_PARTIAL_PIN_GIB %.2f -> %.2f GiB to guard "
                                      "%.2f GiB KV host ceiling + 2.00 GiB reserve\n",
                              (double) pin_cap / 1073741824.0, (double) safe_cap / 1073741824.0,
                              (double) kv_host_total_bytes / 1073741824.0);
@@ -5622,7 +5622,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             std::snprintf(skip_buf, sizeof skip_buf,
                           "WDDM hybrid partial-pin: skipping full %.2f GiB cudaHostAlloc (%s %.2f GiB%s%s)",
                           (double) bytes / 1073741824.0,
-                          explicit_pin_cap ? "STRATA_PARTIAL_PIN_GIB" : "auto pin cap",
+                          explicit_pin_cap ? "SLENDER_PARTIAL_PIN_GIB" : "auto pin cap",
                           (double) pin_cap / 1073741824.0,
                           auto_pin_why.empty() ? "" : ": ", auto_pin_why.c_str());
             note = skip_buf;
@@ -5687,8 +5687,8 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 for (unsigned t = 1; t < kTouchThr; ++t) tpool.emplace_back(touch_fn, t);
                 touch_fn(0);
                 for (auto& th : tpool) th.join();
-                if (std::getenv("STRATA_TRACE") != nullptr)
-                    std::fprintf(stderr, "strata trace: parallel pre-touch of %.2f GiB in %.2f s\n",
+                if (std::getenv("SLENDER_TRACE") != nullptr)
+                    std::fprintf(stderr, "slender trace: parallel pre-touch of %.2f GiB in %.2f s\n",
                                  (double) alloc_bytes / 1073741824.0,
                                  std::chrono::duration<double>(std::chrono::steady_clock::now() - touch_t0).count());
             }
@@ -5701,7 +5701,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             }
 #endif
 #if defined(__linux__)
-            // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
+            // SLENDER_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
             // takes 4 KiB pages (one call, no VMA split)
             if (paced && arena != nullptr && numa.place) {
                 if (madvise(arena, (size_t) alloc_bytes, MADV_NOHUGEPAGE) != 0)
@@ -5734,7 +5734,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                     uint64_t pace_limit = bytes;
                     if (explicit_pin_cap) pace_limit = std::min(pace_limit, pin_cap);
                     if (kv_host_bytes > 0) {
-                        const uint64_t total_ram = strata::platform::total_physical_memory();
+                        const uint64_t total_ram = slender::platform::total_physical_memory();
                         if (total_ram > 0) {
                             const uint64_t kv_deduct = kv_host_bytes + kPostComplementPinReserve;
                             const uint64_t total_cap = total_ram > kv_deduct ? total_ram - kv_deduct : 0;
@@ -5746,7 +5746,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                     while (got < bytes) {
                         if (is_cancelled()) { err = "cancelled"; release(); return false; }
                         if (got >= pace_limit) {
-                            stop = explicit_pin_cap ? "STRATA_PARTIAL_PIN_GIB cap reached"
+                            stop = explicit_pin_cap ? "SLENDER_PARTIAL_PIN_GIB cap reached"
                                                     : "KV host + 2 GiB pinned reserve";
                             break;
                         }
@@ -5793,7 +5793,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                     if (w > 0) {
                         void* alias = nullptr;
                         std::string alias_why;
-                        if (strata::core::win_hip_register_safe(
+                        if (slender::core::win_hip_register_safe(
                                 arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
                                 alias_claims, &alias_why, &alias) == cudaSuccess) {
                             device = (const uint8_t*) alias;
@@ -5840,7 +5840,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                         if (w == 0) break;
                         void* alias = nullptr;
                         std::string alias_why;
-                        if (strata::core::win_hip_register_safe(
+                        if (slender::core::win_hip_register_safe(
                                 arena, w, cudaHostRegisterMapped | cudaHostRegisterPortable,
                                 alias_claims, &alias_why, &alias) == cudaSuccess) {
                             device = (const uint8_t*) alias;
@@ -5865,18 +5865,18 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 // working-set locks do not compete with the shared adapter pool or emit error 1314 warnings.
 #if defined(_WIN32)
                 const bool skip_win_tail_lock = partial_on && [] {
-                    const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
+                    const char* v = std::getenv("SLENDER_WIN_LOCK_TAIL");
                     return v != nullptr && v[0] == '0';
                 }();
                 if (lock_off < bytes && skip_win_tail_lock) {
                     locked = 0;
-                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (STRATA_WIN_LOCK_TAIL=0)");
+                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (SLENDER_WIN_LOCK_TAIL=0)");
                 } else
 #endif
                 {
-                    const strata::platform::LockResult lr =
-                        lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                         : strata::platform::LockResult{true, 0, ""};
+                    const slender::platform::LockResult lr =
+                        lock_off < bytes ? slender::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
+                                         : slender::platform::LockResult{true, 0, ""};
                     locked = lr.locked_bytes;
 #if defined(_WIN32)
                     const bool priv_1314 = partial_on && !lr.ok && lr.note.find("error 1314") != std::string::npos;
@@ -6046,7 +6046,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
 #if !defined(_WIN32)
             if (!bg_mode && role_ptr_.empty()) {   // experts.bin: release layer's cached pages AFTER copying it
                 const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-                const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
+                const uint64_t layer_bytes = slender::kernels::cpu::expert_layout().layer_total_bytes(layer);
                 const uint64_t layer_end = layer_offset + layer_bytes;
                 const uint64_t page = (uint64_t) page_size;
                 const uint64_t advice_start = layer_offset - layer_offset % page;
@@ -6138,7 +6138,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
     }
 #endif
-    if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr && host != nullptr && bytes > 0) {
+    if (std::getenv("SLENDER_VERIFY_COMPLEMENT") != nullptr && host != nullptr && bytes > 0) {
         // tests: the copy's checksum (FNV-1a of each 1 GiB piece on its own thread, then of those), any reader
         constexpr uint64_t kPiece = 1ull << 30;
         const size_t pieces = (size_t) ((bytes + kPiece - 1) / kPiece);
@@ -6211,7 +6211,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         complement_full_ = full_complement;
         complement_ready_.store(true, std::memory_order_release);
         if (complement_pinned_ && complement_host_ != nullptr && complement_device_ != nullptr && complement_pin_limit_ > 0)
-            strata::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
+            slender::core::dma_register_host_range(complement_host_, complement_device_, (size_t) complement_pin_limit_);
     }
     const double pin_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.1f s%s%s\n",
@@ -6239,7 +6239,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                              "during a long prompt; expect a slower prompt read on 50K+ token prompts (one measurement: 18%% uncovered "
                              "cost 26%%). %s and restart; the line above should read N of N.\n", missing, lendable,
                      100.0 * (double) missing / (double) std::max<long long>(1, lendable),
-                     lend ? "Free RAM or lower STRATA_RESIDENT_HEADROOM_GIB (now the RAM left free at start)"
+                     lend ? "Free RAM or lower SLENDER_RESIDENT_HEADROOM_GIB (now the RAM left free at start)"
                           : "Raise --resident-budget-gib (the lend region comes after the ranked experts)");
     }
     if (!stage_lend_regions_.empty()) {
@@ -6267,7 +6267,7 @@ const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     return place_host(complement_offsets_[index]);
 }
 
-// ---- DEC-KV-TAIL (STRATA_KV_LEND=1): lent places in the K/V host copy's tails
+// ---- DEC-KV-TAIL (SLENDER_KV_LEND=1): lent places in the K/V host copy's tails
 uint8_t* FileExpertSource::place_host(uint64_t at) const {
     if (at < kLendBase) return (uint8_t*) complement_host_ + (size_t) at;
     const uint64_t v = at - kLendBase;
@@ -6295,10 +6295,10 @@ bool FileExpertSource::place_fits(uint64_t at, uint64_t bytes) const {
 bool FileExpertSource::kv_lend_setup(const std::vector<KvLendArray>& arrays, std::string& err) {
     err.clear();
     if (!complement_ready_ || complement_host_ == nullptr) err = "the RAM tier (--resident-budget-gib) is not ready";
-    else if (!through_padded_) err = "it needs read-through's padded places (STRATA_RAM_THROUGH=1)";
+    else if (!through_padded_) err = "it needs read-through's padded places (SLENDER_RAM_THROUGH=1)";
     else if (!role_ptr_.empty()) err = "not with the experts read from the GGUF shards in place";
-    else if (exchange_storage_.active() || [] { const char* v = std::getenv("STRATA_EXCHANGE_ROTATE"); return v != nullptr && std::strcmp(v, "1") == 0; }())
-        err = "not with STRATA_EXCHANGE_ROTATE";
+    else if (exchange_storage_.active() || [] { const char* v = std::getenv("SLENDER_EXCHANGE_ROTATE"); return v != nullptr && std::strcmp(v, "1") == 0; }())
+        err = "not with SLENDER_EXCHANGE_ROTATE";
     else if (fs_swap_.load(std::memory_order_acquire) != nullptr) err = "not with Foresight swaps";
     else if (arrays.empty()) err = "no streamed K/V host copy to lend from (--kv-resident, --kv int8)";
     else if (arrays.size() > (size_t) ((~0ull - kLendBase) / kLendStride)) err = "too many K/V arrays";
@@ -6331,7 +6331,7 @@ bool FileExpertSource::kv_lend_setup(const std::vector<KvLendArray>& arrays, std
     lend_weight_.assign((size_t) n_layers_, 0);
     for (size_t i = 0; i < complement_offsets_.size(); ++i)
         if (complement_offsets_[i] != kNoComplement) ++lend_weight_[i / (size_t) n_expert_];
-    std::fprintf(stderr, "FileExpertSource: STRATA_KV_LEND: %zu K/V arrays of %lld blocks can lend their tails to the RAM tier "
+    std::fprintf(stderr, "FileExpertSource: SLENDER_KV_LEND: %zu K/V arrays of %lld blocks can lend their tails to the RAM tier "
                          "(nothing lent until a request reserves its cells)\n", lend_arrays_.size(), (long long) blocks);
     return true;
 }
@@ -6387,7 +6387,7 @@ int64_t FileExpertSource::kv_lend_set(int64_t first_block) {
                 ++loose;
             }
         if (loose > 0)
-            std::fprintf(stderr, "strata kv lend: WARNING: %lld stage entries still pointed into places taken back (cut loose)\n",
+            std::fprintf(stderr, "slender kv lend: WARNING: %lld stage entries still pointed into places taken back (cut loose)\n",
                          (long long) loose);
         for (size_t i = 0; i < complement_offsets_.size(); ++i) {
             const uint64_t at = complement_offsets_[i];
@@ -6433,7 +6433,7 @@ int64_t FileExpertSource::kv_lend_set(int64_t first_block) {
     lend_first_block_ = first_block;
     lend_dropped_ += (uint64_t) dropped;
     if (!gone.empty() || carved > 0)
-        std::fprintf(stderr, "strata kv lend: the K/V keeps %lld of %lld blocks; %zu places lent (%.2f GiB, %lld empty), %zu taken back "
+        std::fprintf(stderr, "slender kv lend: the K/V keeps %lld of %lld blocks; %zu places lent (%.2f GiB, %lld empty), %zu taken back "
                              "(%lld experts back to the SSD tier), %lld new\n", (long long) first_block, (long long) lend_blocks_,
                      lend_places_.size(), (double) kv_lend_bytes() / 1073741824.0, (long long) kv_lend_free(), gone.size(),
                      (long long) dropped, (long long) carved);
@@ -6470,7 +6470,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     for (const uint64_t b : layer_blob_bytes_) blob = std::max(blob, b);
     if (blob == 0 || n <= 0) { err = "FileExpertSource: no expert geometry for the exchange buffers"; return false; }
     if (xstage_ != nullptr) {
-        strata::core::dma_unregister_host_range(xstage_);
+        slender::core::dma_unregister_host_range(xstage_);
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
@@ -6479,24 +6479,24 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {
         err = "FileExpertSource: exchange allocation size overflow"; return false;
     }
-    const char* rotate_env = std::getenv("STRATA_EXCHANGE_ROTATE");
+    const char* rotate_env = std::getenv("SLENDER_EXCHANGE_ROTATE");
     const bool rotate_explicit = rotate_env != nullptr && rotate_env[0] != '\0';
-    // Default ON on fully pinned/mapped resident complements (opt-out STRATA_EXCHANGE_ROTATE=0), guarded against
+    // Default ON on fully pinned/mapped resident complements (opt-out SLENDER_EXCHANGE_ROTATE=0), guarded against
     // partial pin, NUMA split, RAM read-through, and explicitly enabled incompatible features.
     const bool requested = rotate_explicit ? (std::strcmp(rotate_env, "0") != 0) : true;
     const bool auto_blocked = !rotate_explicit && ([] {
-        const char* ra = std::getenv("STRATA_RAM_ADAPT");
+        const char* ra = std::getenv("SLENDER_RAM_ADAPT");
         if (ra != nullptr && std::atoi(ra) > 0) return true;
-        const char* kv = std::getenv("STRATA_KV_LEND");
+        const char* kv = std::getenv("SLENDER_KV_LEND");
         if (kv != nullptr && kv[0] == '1') return true;
-        const char* aor = std::getenv("STRATA_ADAPT_OVERLAP_RESIDENT");
+        const char* aor = std::getenv("SLENDER_ADAPT_OVERLAP_RESIDENT");
         if (aor != nullptr && aor[0] == '1') return true;
         return false;
     }());
     // layers of several block sizes (a GGUF's mixed i-quants or mixed v8 per-expert tiers): spares of every distinct
     // per-expert blob size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
-    const bool is_mixed_exp = strata::kernels::cpu::expert_layout().mixed_experts;
+    const bool is_mixed_exp = slender::kernels::cpu::expert_layout().mixed_experts;
     std::vector<uint64_t> distinct_sizes;
     if (is_mixed_exp && n_layers_ > 0 && n_expert_ > 0) {
         distinct_sizes.reserve((size_t) n_layers_ * 4u);
@@ -6509,7 +6509,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     const bool eligible = requested && !auto_blocked &&
                           rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
                           complement_pinned_ && !complement_partial_ && !through_padded_ &&
-                          !strata::kernels::cpu::active_numa_split().on &&
+                          !slender::kernels::cpu::active_numa_split().on &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t plain_total = (size_t) n * (size_t) blob;
     size_t total = eligible ? (size_t) rotate_total : plain_total;
@@ -6534,7 +6534,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     if (xstage_pinned_) {
         void* xd = nullptr;
         if (cudaHostGetDevicePointer(&xd, p, 0) == cudaSuccess && xd != nullptr)
-            strata::core::dma_register_host_range(p, xd, total);
+            slender::core::dma_register_host_range(p, xd, total);
         else (void) cudaGetLastError();
     }
     if (requested && (rotate_explicit || eligible)) {
@@ -6883,7 +6883,7 @@ bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
         static const size_t cap = [] {
-            const char* v = std::getenv("STRATA_RAM_ADAPT_QUEUE");
+            const char* v = std::getenv("SLENDER_RAM_ADAPT_QUEUE");
             return v != nullptr ? (size_t) std::max(1, std::atoi(v)) : (size_t) 64;
         }();
         if (ram_jobs_.size() >= cap) return false;
@@ -6909,7 +6909,7 @@ bool FileExpertSource::ram_queued(int64_t layer, int64_t expert) const {
 }
 
 void FileExpertSource::ram_worker() {
-    strata::platform::name_this_thread("slender-ram");
+    slender::platform::name_this_thread("slender-ram");
     for (;;) {
         RamJob* job = nullptr;
         {
@@ -6990,7 +6990,7 @@ int FileExpertSource::tier_of(int64_t layer, int64_t expert) const {
 
 void FileExpertSource::commit_copies() {
     fs_hold_staged(true);   // #2134: held until commit_flip has pointed `out` at its new place
-    if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
+    if (exchange_storage_.active()) return;   // SLENDER_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
         const uint64_t at = complement_offsets_[x.in];
@@ -7004,7 +7004,7 @@ int64_t FileExpertSource::commit_flip() {
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_[x.out];
-        if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
+        if (exchange_storage_.active()) {   // SLENDER_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
             if (!exchange_storage_.commit(x.in, x.out, (size_t) x.q, src, (size_t) x.bytes)) {
                 std::fprintf(stderr, "FileExpertSource: invalid exchange rotation commit; refusing corrupt residency\n");
                 std::abort();
@@ -7037,7 +7037,7 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
         expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size()) return nullptr;
-    return resident_blob(index);   // through the rotation's ownership table when STRATA_EXCHANGE_ROTATE is on
+    return resident_blob(index);   // through the rotation's ownership table when SLENDER_EXCHANGE_ROTATE is on
 }
 
 const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
@@ -7055,7 +7055,7 @@ const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
 
 int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
-    // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
+    // reads, a closed mapping and the I/O prefetch (SLENDER_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
     // of the mapping would fault in one page at a time) keep going through blob(), which knows them
     if (role_ptr_.empty() || !direct_.empty() || io_pf_ || unmapped_ || base_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_)
@@ -7097,7 +7097,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             if (result != nullptr) {
                 file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
 #if defined(__linux__)
-                if (io_stats_) {   // STRATA_IO_STATS=1: what the page cache held when the kernels were handed the blob
+                if (io_stats_) {   // SLENDER_IO_STATS=1: what the page cache held when the kernels were handed the blob
                     uint64_t total = 0;
                     const uint64_t c = cached_bytes(layer, expert, total);
                     io_cached_.fetch_add(c, std::memory_order_relaxed);
@@ -7158,7 +7158,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
 
-    using namespace strata::kernels::cpu;
+    using namespace slender::kernels::cpu;
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
     // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
@@ -7283,31 +7283,31 @@ namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
-constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : (strata::kernels::kWindowMaxT <= 16 ? 256 : (strata::kernels::kWindowMaxT <= 32 ? 512 : 1024));
-static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+constexpr int64_t kMaxWindowEntries = slender::kernels::kWindowMaxT <= 8 ? 128 : (slender::kernels::kWindowMaxT <= 16 ? 256 : (slender::kernels::kWindowMaxT <= 32 ? 512 : 1024));
+static_assert(slender::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 // Formats whose CPU multi-token kernels handle up to cpu::MAXT (16) tokens per job without splitting:
 // Q8_0 (8), Q4_K (12), Q5_1 (7), Q5_K (13), Q6_K (14) use kq256 (tiled by 4 / MAXT=16) or the scalar
 // ggml_vec_dot loop. Other formats (S2, Q2_0, IQ*, NVFP4, trellis) stay capped at 8 tokens/job.
 inline bool cpu_type_supports_wide_nt(int t) noexcept {
     return t == 8 || t == 12 || t == 7 || t == 13 || t == 14;
 }
-inline int cpu_job_max_t(bool native, const strata::kernels::cpu::NativeFmt* f) noexcept {
+inline int cpu_job_max_t(bool native, const slender::kernels::cpu::NativeFmt* f) noexcept {
     if (native && f != nullptr && cpu_type_supports_wide_nt(f->gu_type) &&
         cpu_type_supports_wide_nt(f->eff_up_type()) && cpu_type_supports_wide_nt(f->d_type))
-        return strata::kernels::cpu::MAXT;
+        return slender::kernels::cpu::MAXT;
     return 8;
 }
 }  // namespace
 
 namespace {
-// STRATA_ROUTE_TAIL_SKIP: the rank from which a missed expert that every token of the window routes that low is skipped.  An
+// SLENDER_ROUTE_TAIL_SKIP: the rank from which a missed expert that every token of the window routes that low is skipped.  An
 // explicit environment value is read once; the serve start-up (generate.cpp) sets the CUDA default where it applies.
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
 }  // namespace
 int tail_skip_rank() {
     int r = g_tail_skip_rank.load(std::memory_order_relaxed);
     if (r < 0) {
-        const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP");
+        const char* v = std::getenv("SLENDER_ROUTE_TAIL_SKIP");
         r = v != nullptr ? std::atoi(v) : 0;
         r = r > 0 && r < 10 ? r : 0;
         g_tail_skip_rank.store(r, std::memory_order_relaxed);
@@ -7317,15 +7317,15 @@ int tail_skip_rank() {
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
 namespace {
-// Q6-TAILQ STRATA_TAIL_ALT=R (opt-in, 1-9, changes the output): a missed expert that EVERY token of the window routes only at
+// Q6-TAILQ SLENDER_TAIL_ALT=R (opt-in, 1-9, changes the output): a missed expert that EVERY token of the window routes only at
 // rank >= R, and that would be read from the file (not in VRAM, not in the RAM tier), is computed from a second, smaller
 // pack's copy of the same expert instead of read at the main pack's precision.  The router's weight is kept.
-// STRATA_TAIL_ALT_PACK = that pack's folder (its native_experts.txt); STRATA_TAIL_ALT_FILES = its experts.bin copies,
+// SLENDER_TAIL_ALT_PACK = that pack's folder (its native_experts.txt); SLENDER_TAIL_ALT_FILES = its experts.bin copies,
 // ';'-separated (reads alternate between them by expert), default <pack>/experts.bin.  Native packs only; Windows only.
 constexpr int kTailAltMax = 128;   // alternate experts per layer-window; more keep the main pack
 struct TailAlt {
     int rank = 0;
-    std::vector<strata::kernels::cpu::NativeFmt> fmt;
+    std::vector<slender::kernels::cpu::NativeFmt> fmt;
     std::vector<uint64_t> off, bytes;
     uint64_t max_blob = 0;
     std::atomic<long long> used{0};
@@ -7377,22 +7377,22 @@ struct TailAlt {
 };
 TailAlt* tail_alt() {
     static TailAlt* t = []() -> TailAlt* {
-        using namespace strata::kernels::cpu;
-        const char* rv = std::getenv("STRATA_TAIL_ALT");
+        using namespace slender::kernels::cpu;
+        const char* rv = std::getenv("SLENDER_TAIL_ALT");
         int rank = rv != nullptr ? std::atoi(rv) : 0;
-        // MIX-REAP: STRATA_TAIL_ALT=all = every missed file read, rank 0 included (Q6 in VRAM / RAM, the alternate pack for misses)
+        // MIX-REAP: SLENDER_TAIL_ALT=all = every missed file read, rank 0 included (Q6 in VRAM / RAM, the alternate pack for misses)
         const bool all_ranks = rv != nullptr && std::strcmp(rv, "all") == 0;
         if (all_ranks) rank = 0;
         else if (rank < 1 || rank > 9) return nullptr;
         auto fail = [](const std::string& why) -> TailAlt* {
-            std::fprintf(stderr, "slenderengine: STRATA_TAIL_ALT is off: %s\n", why.c_str());
+            std::fprintf(stderr, "slenderengine: SLENDER_TAIL_ALT is off: %s\n", why.c_str());
             return nullptr;
         };
 #if !defined(_WIN32)
         return fail("Windows only");
 #else
-        const char* pv = std::getenv("STRATA_TAIL_ALT_PACK");
-        if (pv == nullptr || *pv == 0) return fail("STRATA_TAIL_ALT_PACK is not set");
+        const char* pv = std::getenv("SLENDER_TAIL_ALT_PACK");
+        if (pv == nullptr || *pv == 0) return fail("SLENDER_TAIL_ALT_PACK is not set");
         const std::string pack = pv;
         const ExpertLayout& main = expert_layout();
         if (!main.native) return fail("the main pack is not a native pack");
@@ -7429,7 +7429,7 @@ TailAlt* tail_alt() {
         for (size_t l = 0; l < nl; ++l)
             if (a->bytes[l] == 0) return fail("layer " + std::to_string(l) + " is missing from the alternate pack");
         std::string list;
-        if (const char* fv = std::getenv("STRATA_TAIL_ALT_FILES"); fv != nullptr && *fv != 0) list = fv;
+        if (const char* fv = std::getenv("SLENDER_TAIL_ALT_FILES"); fv != nullptr && *fv != 0) list = fv;
         else list = pack + "/experts.bin";
         for (size_t from = 0; from <= list.size();) {
             size_t semi = list.find(';', from);
@@ -7452,7 +7452,7 @@ TailAlt* tail_alt() {
             a->req[j].ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
             if (a->req[j].buf == nullptr || a->req[j].ev == nullptr) return fail("buffers");
         }
-        std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT=%d is ON (changes the output): a missed file read routed at rank %d or "
+        std::fprintf(stderr, "slenderengine serve: SLENDER_TAIL_ALT=%d is ON (changes the output): a missed file read routed at rank %d or "
                              "lower by every token of a window is computed from %s (%zu file%s, blobs up to %llu B)\n",
                      rank, rank, pack.c_str(), a->files.size(), a->files.size() == 1 ? "" : "s", (unsigned long long) a->max_blob);
         return a;
@@ -7463,7 +7463,7 @@ TailAlt* tail_alt() {
 
 float adapt_usage_tail_weight() {
     static const float w = [] {
-        const char* v = std::getenv("STRATA_ADAPT_TAIL_WEIGHT");
+        const char* v = std::getenv("SLENDER_ADAPT_TAIL_WEIGHT");
         return v != nullptr ? (float) std::atof(v) : 1.0f;
     }();
     return w;
@@ -7509,10 +7509,10 @@ void ExpertDispatch::tally_committed_usage(int64_t n_committed, int64_t k_per_to
 }
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
-                                float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
-    using namespace strata::kernels::cpu;
+                                float* out, slender::kernels::cpu::NativeArithmetic arithmetic) {
+    using namespace slender::kernels::cpu;
     if (d.failed) return;
-    if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
+    if (n_tok < 1 || n_tok > slender::kernels::kWindowMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
         d.fail_layer = d.layers;
@@ -7521,7 +7521,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (g_atr != nullptr) {   // the router has decided this layer
         if (d.layers == 0 && g_atr->next_window() == 1) {
             g_atr->emit(atrace::kMeta, -1, d.n_expert, 0, 0, atrace::kFormatVersion);
-            g_atr->request_pin(+[] { strata::aux_cpus::pin_current_thread(); });
+            g_atr->request_pin(+[] { slender::aux_cpus::pin_current_thread(); });
         }
         g_atr->emit(atrace::kLayerBegin, d.layers, n_tok, g_atr->window(), 0, (uint16_t) k);
     }
@@ -7538,33 +7538,33 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
-    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) strata::kernels::kWindowMaxT);
+    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) slender::kernels::kWindowMaxT);
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
-        d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+    if (native && d.nact_multi.size() < (size_t) slender::kernels::kWindowMaxT * kNativeActBytes)
+        d.nact_multi.resize((size_t) slender::kernels::kWindowMaxT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
-    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (strata::kernels::kWindowMaxT * k));
-    static const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
+    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (slender::kernels::kWindowMaxT * k));
+    static const bool ptrace = std::getenv("SLENDER_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
     };
     const auto c0 = std::chrono::steady_clock::now();
-    const FileExpertSource::DecodeScope decode_scope;   // 149 STRATA_IO_PF_GATE: this thread reads for the decode
-    // 149-cold STRATA_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
+    const FileExpertSource::DecodeScope decode_scope;   // 149 SLENDER_IO_PF_GATE: this thread reads for the decode
+    // 149-cold SLENDER_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
     // 0.2.0: unset, 4 for the GGUF read in place on Linux (zero-copy needs the page cache's residency query), else 0
     static const int cold_env = [] {
-        const char* v = std::getenv("STRATA_COLD_OVERLAP");
+        const char* v = std::getenv("SLENDER_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::clamp(std::atoi(v), 0, 4);
     }();
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    // STRATA_ROUTE_TRACE=<path> (measurement only): the routing as it happens, one record per layer-window:
+    // SLENDER_ROUTE_TRACE=<path> (measurement only): the routing as it happens, one record per layer-window:
     // int64 microseconds, int32 layer, int32 rows, int32 experts per row, then rows x experts int32 ids
     static std::FILE* route_trace = [] {
-        const char* v = std::getenv("STRATA_ROUTE_TRACE");
+        const char* v = std::getenv("SLENDER_ROUTE_TRACE");
         return v != nullptr && *v != 0 ? std::fopen(v, "ab") : nullptr;
     }();
     if (route_trace != nullptr) {
@@ -7577,8 +7577,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         std::fwrite(ids, sizeof(int32_t), (size_t) (n_tok * k), route_trace);
         if (d.layers == 0) std::fflush(route_trace);
     }
-    // STRATA_ADAPT_TAIL_WEIGHT=W (opt-in, default 1): what a route at the skip rank or lower counts for the caches.  Missed there it
-    // costs nothing (STRATA_ROUTE_TAIL_SKIP), so a slot it holds saves no CPU time.  Below 1 changes the output, as the skip does.
+    // SLENDER_ADAPT_TAIL_WEIGHT=W (opt-in, default 1): what a route at the skip rank or lower counts for the caches.  Missed there it
+    // costs nothing (SLENDER_ROUTE_TAIL_SKIP), so a slot it holds saves no CPU time.  Below 1 changes the output, as the skip does.
     const float usage_tail_w = adapt_usage_tail_weight();
     if (d.layers == 0 && d.slru_enabled()) {
         ++d.slru_tick;
@@ -7604,7 +7604,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, -2 skipped, -3 the alternate pack (STRATA_TAIL_ALT)
+    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, -2 skipped, -3 the alternate pack (SLENDER_TAIL_ALT)
     TailAlt* const ta = native ? tail_alt() : nullptr;
     const int64_t h_dim = (ta != nullptr && d.layers >= 0 && (size_t) d.layers < ta->fmt.size() && ta->fmt[(size_t) d.layers].n_embd > 0)
                               ? ta->fmt[(size_t) d.layers].n_embd
@@ -7671,16 +7671,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (e >= 0 && e < d.n_expert) seen[(size_t) e] = -1;
             }
         }
-        // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
+        // SLENDER_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
         // zero, without renormalisation (the others keep the weight the router gave them).  Less PCIe and CPU work.
         const int tail_rank = tail_skip_rank();
-        // STRATA_ROUTE_TAIL_SKIP_FILE=R (opt-in, 1-9, changes the output): the same skip from rank R up, but only for an expert that
-        // would be read from the file.  One in the RAM tier keeps the STRATA_ROUTE_TAIL_SKIP rank.  Needs that skip on.
+        // SLENDER_ROUTE_TAIL_SKIP_FILE=R (opt-in, 1-9, changes the output): the same skip from rank R up, but only for an expert that
+        // would be read from the file.  One in the RAM tier keeps the SLENDER_ROUTE_TAIL_SKIP rank.  Needs that skip on.
         static const int tail_file_rank = [] {
-            const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_FILE");
+            const char* v = std::getenv("SLENDER_ROUTE_TAIL_SKIP_FILE");
             const int r = v != nullptr ? std::atoi(v) : 0;
-            if (r > 0 && r < 10) std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP_FILE=%d is on: a file read routed at rank %d or lower by every token of a window is skipped\n", r, r);
+            if (r > 0 && r < 10) std::fprintf(stderr, "slenderengine serve: SLENDER_ROUTE_TAIL_SKIP_FILE=%d is on: a file read routed at rank %d or lower by every token of a window is skipped\n", r, r);
             return r > 0 && r < 10 ? r : 0;
         }();
         const int tail_low = tail_file_rank > 0 && tail_file_rank < tail_rank ? tail_file_rank : tail_rank;
@@ -7698,12 +7698,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_low) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
                 if (d.coproc != nullptr && d.coproc->has(d.layers, e)) continue;   // resident on co-processor GPU
-                if (minr[q] < tail_rank && d.src->in_ram_tier(d.layers, e)) continue;   // STRATA_ROUTE_TAIL_SKIP_FILE: in RAM, so kept
-                // BND-2 STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=a-b[,c-d] (opt-in): the file skip's lower rank only in these layers;
-                // the other layers keep the STRATA_ROUTE_TAIL_SKIP rank (protected layers).  Unset: every layer.
+                if (minr[q] < tail_rank && d.src->in_ram_tier(d.layers, e)) continue;   // SLENDER_ROUTE_TAIL_SKIP_FILE: in RAM, so kept
+                // BND-2 SLENDER_ROUTE_TAIL_SKIP_FILE_LAYERS=a-b[,c-d] (opt-in): the file skip's lower rank only in these layers;
+                // the other layers keep the SLENDER_ROUTE_TAIL_SKIP rank (protected layers).  Unset: every layer.
                 static const std::vector<uint8_t> file_layers = [] {
                     std::vector<uint8_t> m;
-                    const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS");
+                    const char* v = std::getenv("SLENDER_ROUTE_TAIL_SKIP_FILE_LAYERS");
                     if (v == nullptr || *v == 0) return m;
                     m.assign(256, 0);
                     std::string s = v;
@@ -7717,7 +7717,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
                         for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
                     }
-                    std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=%s: the file skip's rank applies only in these layers\n", v);
+                    std::fprintf(stderr, "slenderengine serve: SLENDER_ROUTE_TAIL_SKIP_FILE_LAYERS=%s: the file skip's rank applies only in these layers\n", v);
                     return m;
                 }();
                 if (minr[q] < tail_rank && !file_layers.empty() && (d.layers >= (int64_t) file_layers.size() || !file_layers[(size_t) d.layers])) continue;
@@ -7726,7 +7726,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++d.tail_experts;
             }
         }
-        // Q6-TAILQ STRATA_TAIL_ALT: tail experts that would be file reads come from the alternate pack instead
+        // Q6-TAILQ SLENDER_TAIL_ALT: tail experts that would be file reads come from the alternate pack instead
         bool alt_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) alt_d[q] = false;
         if (ta != nullptr && d.peer == nullptr && d.remote_count == 0) {
@@ -7736,12 +7736,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int q = q_of[i];
                 minr[q] = std::min(minr[q], (int) (i % k));
             }
-            // IQ-UP STRATA_TAIL_ALT_FORCE_LAYERS=a-b[,c-d] (opt-in, quality screen only): in these layers EVERY routed expert, resident
+            // IQ-UP SLENDER_TAIL_ALT_FORCE_LAYERS=a-b[,c-d] (opt-in, quality screen only): in these layers EVERY routed expert, resident
             // or not, is computed from the alternate pack (a hybrid pack's numbers for those layers, without building one; slow: the
             // VRAM and RAM copies are bypassed there); the other layers use no alternate at all.  Unset: the rank rule above.
             static const std::vector<uint8_t> force_layers = [] {
                 std::vector<uint8_t> m;
-                const char* v = std::getenv("STRATA_TAIL_ALT_FORCE_LAYERS");
+                const char* v = std::getenv("SLENDER_TAIL_ALT_FORCE_LAYERS");
                 if (v == nullptr || *v == 0) return m;
                 m.assign(256, 0);
                 const std::string s = v;
@@ -7755,7 +7755,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
                     for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
                 }
-                std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT_FORCE_LAYERS=%s: every expert of these layers from the alternate pack\n", v);
+                std::fprintf(stderr, "slenderengine serve: SLENDER_TAIL_ALT_FORCE_LAYERS=%s: every expert of these layers from the alternate pack\n", v);
                 return m;
             }();
             const bool forced = !force_layers.empty() && d.layers < (int64_t) force_layers.size() && force_layers[(size_t) d.layers];
@@ -7763,17 +7763,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];
                 if (skip_d[q] || e < 0 || e >= d.n_expert) continue;
                 const bool resident = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0;
-                // ROUTE70 STRATA_TAIL_ALT_TOP=r (opt-in, quality screen only): instead of the tail rule, an expert that some token of the
+                // ROUTE70 SLENDER_TAIL_ALT_TOP=r (opt-in, quality screen only): instead of the tail rule, an expert that some token of the
                 // window routes at rank <= r is computed on the CPU from the alternate pack, resident or not (Q6 for the top entries)
                 static const int alt_top = [] {
-                    const char* v = std::getenv("STRATA_TAIL_ALT_TOP");
+                    const char* v = std::getenv("SLENDER_TAIL_ALT_TOP");
                     if (v == nullptr || *v == 0) return -1;
                     const int r = std::atoi(v);
-                    std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT_TOP=%d: experts routed at rank <= %d by any token of a window from the alternate pack\n", r, r);
+                    std::fprintf(stderr, "slenderengine serve: SLENDER_TAIL_ALT_TOP=%d: experts routed at rank <= %d by any token of a window from the alternate pack\n", r, r);
                     return r;
                 }();
-                // STRATA_TAIL_ALT_TOP_NONRES=1: only experts not resident in VRAM (those already on the CPU path)
-                static const bool alt_top_nonres = [] { const char* v = std::getenv("STRATA_TAIL_ALT_TOP_NONRES"); return v != nullptr && v[0] == '1'; }();
+                // SLENDER_TAIL_ALT_TOP_NONRES=1: only experts not resident in VRAM (those already on the CPU path)
+                static const bool alt_top_nonres = [] { const char* v = std::getenv("SLENDER_TAIL_ALT_TOP_NONRES"); return v != nullptr && v[0] == '1'; }();
                 if (alt_top >= 0 && !forced) {
                     if (minr[q] > alt_top) continue;
                     if (alt_top_nonres && resident) continue;
@@ -7790,10 +7790,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (n_alt > 0) {
                 const long long u = ta->used.fetch_add(n_alt, std::memory_order_relaxed) + n_alt;
                 if (u / 200000 != (u - n_alt) / 200000)
-                    std::fprintf(stderr, "slenderengine: STRATA_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
+                    std::fprintf(stderr, "slenderengine: SLENDER_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
             }
         }
-        // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share.
+        // SLENDER_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share.
         // Otherwise use a rounded/dithered cross-layer fractional accumulator (strictly 0 when d.pcie_num == 0) so small
         // miss counts do not floor-to-zero every layer.
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
@@ -7803,11 +7803,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             fixed = std::clamp((acc + 128) >> 8, 0, nmiss);
             d.pcie_err = std::clamp(acc - fixed * 256, -128, 127);
         }
-        // STRATA_PCIE_MIN1 (default ON, opt-out =0): when calibrated PcieModel is ready, use exact min-makespan
+        // SLENDER_PCIE_MIN1 (default ON, opt-out =0): when calibrated PcieModel is ready, use exact min-makespan
         // p* = argmin_p max(T_cpu(nmiss - p), T_pcie_exposed(p)) and drop forced min-1 whenever
         // T_cpu(nmiss) < T_pcie_exposed(1) (with a lightweight 1-in-64 probe so calibration stays fresh).
         static const bool pcie_min1 = [] {
-            const char* v = std::getenv("STRATA_PCIE_MIN1");
+            const char* v = std::getenv("SLENDER_PCIE_MIN1");
             return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
         }();
         const bool fetch_can_l = d.fetch_can(d.layers);
@@ -7883,11 +7883,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (skip_d[q]) {                       // SLENDER_ROUTE_TAIL_SKIP: neither copied nor computed
                 for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = -2;
                 continue;
             }
-            if (alt_d[q]) {                        // STRATA_TAIL_ALT: the CPU, from the alternate pack's blob
+            if (alt_d[q]) {                        // SLENDER_TAIL_ALT: the CPU, from the alternate pack's blob
                 for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = -3;
                 continue;
             }
@@ -7921,7 +7921,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ++groups;
         }
-        // Smart pinned-miss selection: under STRATA_ADAPT_FETCH, prioritize the layer's most-routed pinned misses
+        // Smart pinned-miss selection: under SLENDER_ADAPT_FETCH, prioritize the layer's most-routed pinned misses
         // (`usage` descending, tie-broken by current-window token count `nt` descending) so hot misses cross PCIe
         // and admit into evicted VRAM slots. Otherwise (Wave 6 W6-B), prioritize highest-`nt` (`nt=4,3,2`) pinned
         // misses FIRST: PCIe blob transfer cost is independent of `nt` while CPU compute scales with `nt`.
@@ -8145,9 +8145,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         pt("fetch", fetches);
         if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
         if (all_gpu_pcie && g_atr == nullptr) {
-            static const bool dec_batch_fp = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-            static const bool device_plan_fp = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
-            static const bool has_layer_trace = [] { const char* v = std::getenv("STRATA_LAYER_TRACE"); return v != nullptr && *v != 0; }();
+            static const bool dec_batch_fp = [] { const char* v = std::getenv("SLENDER_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool device_plan_fp = [] { const char* v = std::getenv("SLENDER_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
+            static const bool has_layer_trace = [] { const char* v = std::getenv("SLENDER_LAYER_TRACE"); return v != nullptr && *v != 0; }();
             if (dec_batch_fp && !device_plan_fp && !has_layer_trace) {
                 d.cache_hits += vram_entries;
                 d.offload_entries += (entries - vram_entries);
@@ -8198,10 +8198,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN's
+    static const bool dec_batch = [] { const char* v = std::getenv("SLENDER_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); SLENDER_VERIFY_DEVICE_PLAN's
     // copy_or_zero_from_mapped copies every row, so there the host still zeroes them
-    static const bool device_plan = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool device_plan = [] { const char* v = std::getenv("SLENDER_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
     uint64_t tok_used = 0, tok_alt = 0;
     bool any_cpu = false;
@@ -8215,8 +8215,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int64_t t = i / k;
             if (t < 64) { tok_used |= 1ull << t; tok_alt |= 1ull << t; }
         }
-    }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
-    if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
+    }   // -2: skipped (SLENDER_ROUTE_TAIL_SKIP), no work
+    if (d.dres_check != nullptr && any_cpu) {   // SLENDER_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
             published = ids[i] < 0 || ids[i] >= d.n_expert ||
@@ -8229,7 +8229,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t t = 0; t < n_tok; ++t) {
             if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
             if (native && !lay.fmt[(size_t) d.layers].mixed_gu() &&
-                strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
+                slender::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, d.nact_multi.data() + (size_t) t * kNativeActBytes);
@@ -8237,8 +8237,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 act_quant_q8_1(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
         }
     }
-    static thread_local std::vector<uint8_t> tier_act[strata::kernels::cpu::kMaxExpertTiers];
-    uint8_t tier_diff_act[strata::kernels::cpu::kMaxExpertTiers] = {};
+    static thread_local std::vector<uint8_t> tier_act[slender::kernels::cpu::kMaxExpertTiers];
+    uint8_t tier_diff_act[slender::kernels::cpu::kMaxExpertTiers] = {};
     if (native && lay.mixed_experts) {
         const auto& f0 = lay.fmt[(size_t) d.layers];
         const int nt = lay.num_tiers(d.layers);
@@ -8247,8 +8247,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ft.gu_act != f0.gu_act || ft.eff_up_act() != f0.eff_up_act()) {
                 tier_diff_act[ti] = 1;
                 if (any_cpu) {
-                    if (tier_act[ti].size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
-                        tier_act[ti].resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+                    if (tier_act[ti].size() < (size_t) slender::kernels::kWindowMaxT * kNativeActBytes)
+                        tier_act[ti].resize((size_t) slender::kernels::kWindowMaxT * kNativeActBytes);
                     for (int64_t t = 0; t < n_tok; ++t) {
                         if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
                         native_quant_act(ft, x_f + (size_t) t * (size_t) h_dim,
@@ -8258,17 +8258,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     }
-    static thread_local std::vector<uint8_t> alt_act;   // STRATA_TAIL_ALT: the activations in the alternate layer's format
+    static thread_local std::vector<uint8_t> alt_act;   // SLENDER_TAIL_ALT: the activations in the alternate layer's format
     if (n_alt > 0) {
-        if (alt_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
-            alt_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+        if (alt_act.size() < (size_t) slender::kernels::kWindowMaxT * kNativeActBytes)
+            alt_act.resize((size_t) slender::kernels::kWindowMaxT * kNativeActBytes);
         for (int64_t t = 0; t < n_tok; ++t) {
             if (t < 64 && ((tok_alt >> t) & 1ull) == 0) continue;
             native_quant_act(ta->fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, alt_act.data() + (size_t) t * kNativeActBytes);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
-    // 149-cold STRATA_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
+    // 149-cold SLENDER_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
     // them in the background and computes the ready ones first, then each read one as it lands; every expert keeps
     // its own token rows (the pool splits rows, never a row's sum), and the weighted sum over a token's experts is
     // the GPU's, after the dispatch - so the result is the same bits in any batch order.  The stage buffers stay
@@ -8372,7 +8372,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_expert = e;
                 return;
             }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
+            if (kind[i] == -2) {            // SLENDER_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
                 std::memset(row, 0, (size_t) h_dim * sizeof(float));
                 ++d.tail_skipped;
                 continue;
@@ -8391,7 +8391,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     std::memset(row, 0, (size_t) h_dim * sizeof(float));
                 continue;
             }
-            if (kind[i] == -3) continue;    // STRATA_TAIL_ALT: computed after the others (below), its reads overlapping them
+            if (kind[i] == -3) continue;    // SLENDER_TAIL_ALT: computed after the others (below), its reads overlapping them
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
@@ -8415,7 +8415,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.moe_lora = layer_moe_lora;
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
-                    strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
+                    slender::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
                     f = lay.expert_fmt(d.layers, e);
                     f.up_off = (size_t) ((uintptr_t) zp[1] - (uintptr_t) zp[0]);     // modular: the tensors' order
                     f.down_off = (size_t) ((uintptr_t) zp[2] - (uintptr_t) zp[0]);   // in the file does not matter
@@ -8501,17 +8501,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ms_jobs -= run_ms_extra;
     }
     const auto c3 = std::chrono::steady_clock::now();
-    if (d.plan != nullptr) d.plan->cpu_jobs = njobs + n_alt;   // (STRATA_TAIL_ALT jobs run after, below)
+    if (d.plan != nullptr) d.plan->cpu_jobs = njobs + n_alt;   // (SLENDER_TAIL_ALT jobs run after, below)
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
-    if (n_alt > 0) {   // MIX-REAP STRATA_TAIL_ALT: the alternate experts last, so their reads ran beside the work above
+    if (n_alt > 0) {   // MIX-REAP SLENDER_TAIL_ALT: the alternate experts last, so their reads ran beside the work above
         for (int j = 0; j < n_alt; ++j)
             if (!ta->wait(j)) {
                 d.failed = true;
-                d.fail = "STRATA_TAIL_ALT: an alternate expert read failed";
+                d.fail = "SLENDER_TAIL_ALT: an alternate expert read failed";
                 d.fail_layer = d.layers;
                 d.fail_expert = alt_e[j];
                 return;
@@ -8591,11 +8591,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c4 = std::chrono::steady_clock::now();
     if (g_atr != nullptr) g_atr->emit(atrace::kLayerEnd, d.layers, npend, (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(c4 - c0).count());
     pt("ran");
-    // STRATA_LAYER_TRACE=<path> (measurement only): one line per layer of a window, for offline scheduling models:
+    // SLENDER_LAYER_TRACE=<path> (measurement only): one line per layer of a window, for offline scheduling models:
     // layer tokens experts start_us host_us cold_read_us cold_wait_us cold_landed_us, then per distinct expert id:kind:tier:entries:best_rank
     // kind 0 VRAM, 1 PCIe, 2 another GPU, -1 CPU, -2 skipped; tier V VRAM, R RAM, F file
     static std::FILE* layer_trace = [] {
-        const char* v = std::getenv("STRATA_LAYER_TRACE");
+        const char* v = std::getenv("SLENDER_LAYER_TRACE");
         std::FILE* f = v != nullptr && *v != 0 ? std::fopen(v, "w") : nullptr;
         if (f != nullptr) std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
         return f;
@@ -8648,12 +8648,12 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         d.hit_pending = false;
         if (!d.hits_ready() || ids == nullptr || k <= 0) return;
         if ((int64_t) d.is_hit.size() < k) d.is_hit.resize((size_t) k);
-        // STRATA_EXPERT_NIBBLE=1: this split computes a resident expert with the GGUF-block kernels and admits + fills
+        // SLENDER_EXPERT_NIBBLE=1: this split computes a resident expert with the GGUF-block kernels and admits + fills
         // a missed one with its GGUF blob - neither may meet a layer whose slots hold 4-bit codes (a native pack's
         // experts run in the verify windows, so this is the backstop, never the path)
-#if STRATA_EXPERT_NIBBLE_BUILT   // compiled out of every other build: nothing is added to the hit split there
-        if (strata::core::nibble::layer(d.layers).on)
-            strata::core::nibble::fatal(d.layers, "the expert source's hit split (expert_hit_run)",
+#if SLENDER_EXPERT_NIBBLE_BUILT   // compiled out of every other build: nothing is added to the hit split there
+        if (slender::core::nibble::layer(d.layers).on)
+            slender::core::nibble::fatal(d.layers, "the expert source's hit split (expert_hit_run)",
                                         "it computes resident experts as GGUF blocks and fills slots with GGUF blobs");
 #endif
 
@@ -8678,7 +8678,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e))) {
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) slender::kernels::cpu::expert_layout().blob_bytes(d.layers, e))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
@@ -8725,18 +8725,18 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales (R4.2h)";
             return;
         }
-        const auto& lay = strata::kernels::cpu::expert_layout();
+        const auto& lay = slender::kernels::cpu::expert_layout();
         const int64_t h_dim = (lay.native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() && lay.fmt[(size_t) d.layers].n_embd > 0)
                                   ? lay.fmt[(size_t) d.layers].n_embd
                                   : ((k > 0 && d.parts_elems > 0 && d.parts_elems % k == 0) ? (d.parts_elems / k)
-                                                                                            : (int64_t) strata::kernels::cpu::H);
-        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, h_dim,
+                                                                                            : (int64_t) slender::kernels::cpu::H);
+        slender::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, h_dim,
                                               cs);
         if (d.hit_cpu_order)
-            strata::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,
+            slender::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,
                 d.cache_blob, d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         else
-            strata::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
+            slender::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         d.hit_pending = true;
         if (d.hit_done != nullptr) cudaEventRecord((cudaEvent_t) d.hit_done, cs);
@@ -8756,7 +8756,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         if (cudaEventQuery((cudaEvent_t) d.hit_done) == cudaSuccess) ++d.hit_ready;
         else ++d.hit_late;
     }
-    strata::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
+    slender::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
 }
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================
@@ -8827,10 +8827,10 @@ bool hash_sampled_file(const std::filesystem::path& path, uint64_t& h, std::stri
 }
 
 bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& experts_path,
-                            const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay,
+                            const std::string& gguf, const slender::kernels::cpu::ExpertLayout& lay,
                             uint64_t& out, std::string& err) {
     uint64_t h = 1469598103934665603ull;
-    hash_text(h, "strata-shared-expert-arena-pack-v1");
+    hash_text(h, "slender-shared-expert-arena-pack-v1");
     hash_u64(h, (uint64_t) lay.n_layers);
     hash_u64(h, (uint64_t) lay.n_expert);
     hash_u64(h, lay.total);
@@ -8869,7 +8869,7 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
 namespace {
 /// The GGUF file that holds role `r` (0 gate, 1 up, 2 down) of layer `l`: a name beside the --native shard
 /// (native_experts.txt v3 per layer, v4 per role), or the --native shard itself.
-std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, int64_t l, int r) {
+std::string expert_gguf_file(const std::string& gguf, const slender::kernels::cpu::ExpertLayout& lay, int64_t l, int r) {
     const size_t i = (size_t) (3 * l + r);
     if (lay.gguf_file.size() <= i || lay.gguf_file[i].empty()) return gguf;
     const size_t cut = gguf.find_last_of("/\\");
@@ -8878,7 +8878,7 @@ std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu
 }  // namespace
 
 void ExpertSource::record_inputs(const std::string& pack_experts, const std::string& gguf,
-                                 const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf) {
+                                 const slender::kernels::cpu::ExpertLayout& lay, bool from_gguf) {
     static const char* roles[3] = {"gate", "up", "down"};
     inputs_.clear();
     if (!from_gguf) { inputs_.push_back({"pack experts.bin", pack_experts}); return; }
@@ -8888,14 +8888,14 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
 }
 
-bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+bool check_experts_gguf(const std::string& gguf, const slender::kernels::cpu::ExpertLayout& lay, std::string& err) {
     static const char* roles[3] = {"gate", "up", "down"};
     if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
         err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
         return false;
     }
     try {
-        std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
+        std::map<std::string, std::unique_ptr<slender::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
@@ -8903,9 +8903,9 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
             for (int r = 0; r < 3; ++r) {
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
-                if (!f) f = std::make_unique<strata::GgufFile>(path);
+                if (!f) f = std::make_unique<slender::GgufFile>(path);
                 const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
-                const strata::TensorInfo* t = f->find(name);
+                const slender::TensorInfo* t = f->find(name);
                 const uint64_t want_type = (uint64_t) (r == 0 ? fm.gu_type : (r == 1 ? fm.eff_up_type() : fm.d_type));
                 // GGUF order: dim 0 is the row (the input), dim 1 the rows, dim 2 the experts
                 const uint64_t cols = (uint64_t) (r < 2 ? fm.n_embd : fm.n_ff);
@@ -8920,7 +8920,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
                          t->shape[2] != (uint64_t) lay.n_expert)
                     why = "is not [" + std::to_string(cols) + ", " + std::to_string(rows) + ", " +
                           std::to_string(lay.n_expert) + "]";
-                else if (strata::tensor_payload_bytes(*t) != bytes)
+                else if (slender::tensor_payload_bytes(*t) != bytes)
                     why = "is not " + std::to_string(per[r]) + " B per expert";
                 else if (f->data_start() + t->offset != lay.gguf_off[(size_t) (3 * l + r)])
                     why = "starts at byte " + std::to_string(f->data_start() + t->offset) + ", the pack says " +
@@ -8948,7 +8948,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // #255, gopinath87607).  The caller checks the spans first (check_experts_gguf).
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
-LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
+LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const slender::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
@@ -9091,7 +9091,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 for (uint64_t done = 0; done < total; done += chunk) {
                     const uint64_t n = std::min<uint64_t>(chunk, total - done);
                     // 64-bit seek: a shard is tens of GB
-                    if (STRATA_FSEEK64(f, src + done) != 0) { bad = true; return; }
+                    if (SLENDER_FSEEK64(f, src + done) != 0) { bad = true; return; }
                     if (std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) { bad = true; return; }
                     for (uint64_t k = 0; k < n / per[r]; ++k) {
                         const uint64_t e = done / per[r] + k;
@@ -9124,7 +9124,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     close();
     const std::string path = pack_dir + "/experts.bin";
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
-    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const slender::kernels::cpu::ExpertLayout& lay = slender::kernels::cpu::expert_layout();
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
         err = "ArenaExpertSource: the expert layout was loaded for a different geometry";
         return false;
@@ -9145,7 +9145,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const uint64_t got = (uint64_t) f.tellg();
-        if (got != want && got != want + (uint64_t) blob) {   // + one blob: STRATA_ARENA_MMAP's padded file
+        if (got != want && got != want + (uint64_t) blob) {   // + one blob: SLENDER_ARENA_MMAP's padded file
             char buf[400];
             std::snprintf(buf, sizeof buf,
                           "ArenaExpertSource: %s is %llu B but %lld layers x %lld experts (blobs up to %lld B) "
@@ -9157,7 +9157,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         }
     }
 
-    // STRATA_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin
+    // SLENDER_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin
     // mapped READ-ONLY - not locked, not pinned.  The page cache keeps what the CPU pool and the prompt path
     // actually read (the experts no VRAM cache holds) and gives back the rest under memory pressure; a page
     // dropped is re-read from the file, so a result never depends on what is resident.  The GPUs then get no
@@ -9166,7 +9166,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(_WIN32)
     static const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
-    static const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
+    static const bool arena_mmap = [] { const char* v = std::getenv("SLENDER_ARENA_MMAP"); return v && v[0] == '1'; }();
     if (arena_mmap) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
@@ -9189,7 +9189,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             blobs_ = n_layers * n_expert;
             n_expert_ = n_expert;
             reads_ = 0;
-            note_ = "mapped read-only from " + path + " (STRATA_ARENA_MMAP: not locked, not pinned)";
+            note_ = "mapped read-only from " + path + " (SLENDER_ARENA_MMAP: not locked, not pinned)";
             gib_per_s_ = 0.0;
             load_seconds_ = load_read_s_ = load_copy_s_ = 0.0;
             record_inputs(path, gguf_, lay, from_gguf);   // session files: the mapped experts.bin is a model input
@@ -9235,11 +9235,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         }
         if (hm.available < need) {
             // #4051: the shortfall is often an engine that was still exiting (the code's own example), a few seconds
-            // from giving its RAM back: wait for it, not for ever, and say so.  STRATA_ARENA_RAM_WAIT_S changes the
+            // from giving its RAM back: wait for it, not for ever, and say so.  SLENDER_ARENA_RAM_WAIT_S changes the
             // seconds (0 loads at once, as before this wait).  Still short after it (and after the give-back below): the caller's
             // --mmap-experts fallback (#4846) when it asked for one, otherwise the load goes on and only warns.
             double wait_s = 20.0;
-            if (const char* w = std::getenv("STRATA_ARENA_RAM_WAIT_S"); w != nullptr && w[0] != '\0') {
+            if (const char* w = std::getenv("SLENDER_ARENA_RAM_WAIT_S"); w != nullptr && w[0] != '\0') {
                 char* end = nullptr;
                 const double v = std::strtod(w, &end);
                 if (end != w && *end == '\0' && v >= 0.0 && v <= 3600.0) wait_s = v;
@@ -9254,7 +9254,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                     [&](double w, uint64_t a) {
                         std::fprintf(stderr, "slenderengine: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
                                              "available; waiting up to %.0f s for it (another engine still exiting?) - "
-                                             "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
+                                             "%.0f s so far (SLENDER_ARENA_RAM_WAIT_S changes this)\n",
                                      (double) need / gib, keep_note, (double) a / gib, wait_s, w);
                     },
                     waited, avail);
@@ -9319,7 +9319,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     bounds.push_back(want);
     // Pin by need: the arena gets a page-aligned blob STRIDE (blob rounded up to 4 KiB, ~+0.15 %), so every blob starts
     // on a page and any set of blobs can be registered exactly (a canonical blob is 337.5 pages: packed, an isolated
-    // blob could never be registered without its neighbours' bytes).  Not with the mapped arena file (STRATA_ARENA_MMAP
+    // blob could never be registered without its neighbours' bytes).  Not with the mapped arena file (SLENDER_ARENA_MMAP
     // writes experts.bin from the arena) or per-expert mixed packs (variable blob sizes within a layer).  The file offsets
     // (loff) stay packed; only the destination moves.
     padded_ = false;
@@ -9370,12 +9370,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     // #285: on Windows the per-layer registration runs on a thread ahead of the readers, which wait for their
     // layer's slice (the whole arena registered before the load cost ~2.5 s at 33 GiB of 4 KB pages, not hidden).
-    // Only where the whole arena would be registered: no cap (STRATA_ARENA_PIN_GIB, multi-GPU), no shared arena.
-    // Linux keeps the whole-arena pin (#253). OPT-IN (STRATA_DEFERRED_REGISTER=1): on the RTX 5070 / Windows the
+    // Only where the whole arena would be registered: no cap (SLENDER_ARENA_PIN_GIB, multi-GPU), no shared arena.
+    // Linux keeps the whole-arena pin (#253). OPT-IN (SLENDER_DEFERRED_REGISTER=1): on the RTX 5070 / Windows the
     // arena registered per layer before it is filled decoded ~10% slower than the old order (whole-arena try, sliced
     // fallback after the load) with identical output; the start-time gain does not pay for that.
 #ifdef _WIN32
-    const char* defer_env = std::getenv("STRATA_DEFERRED_REGISTER");
+    const char* defer_env = std::getenv("SLENDER_DEFERRED_REGISTER");
     const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
 #else
@@ -9486,7 +9486,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         return false;
     }
     if (arena_leader) arena_state->store(kArenaFilled, std::memory_order_release);   // the others may use (and skip reading) it
-    if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
+    if (std::getenv("SLENDER_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
         std::fprintf(stderr, "slenderengine: expert arena checksum %016llx (%.2f GiB)\n",
                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
     }
@@ -9497,7 +9497,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
     if (arena_mmap && from_gguf && !room)
-        std::fprintf(stderr, "slenderengine: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
+        std::fprintf(stderr, "slenderengine: SLENDER_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
     if (arena_mmap && from_gguf && room) {
@@ -9511,7 +9511,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
         if (!ok) std::remove(tmp.c_str());
-        std::fprintf(stderr, "slenderengine: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
+        std::fprintf(stderr, "slenderengine: SLENDER_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
     arena_ = a;
@@ -9536,10 +9536,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             pin_start_.push_back(r.first);
             pin_end_.push_back(r.first + r.second);
             pin_dev_.push_back((const uint8_t*) d);
-            strata::core::dma_register_host_range(base_ + r.first, d, (size_t) r.second);
+            slender::core::dma_register_host_range(base_ + r.first, d, (size_t) r.second);
         }
         if (!ranges_) {
-            for (uint64_t off : pin_start_) strata::core::dma_unregister_host_range(base_ + off);
+            for (uint64_t off : pin_start_) slender::core::dma_unregister_host_range(base_ + off);
             pin_start_.clear(); pin_end_.clear(); pin_dev_.clear();
             pinned_bytes_ = 0;
         } else {
@@ -9557,14 +9557,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 for (size_t k = 0; k < dev_slice_.size(); ++k)
-                    strata::core::dma_unregister_host_range(base_ + starts[k]);
+                    slender::core::dma_unregister_host_range(base_ + starts[k]);
                 dev_slice_.clear();
                 break;
             }
             dev_slice_.push_back((const uint8_t*) d);
             const uint64_t len = (si + 1 < starts.size()) ? (starts[si + 1] - off)
                                                           : (a->registered_bytes > off ? a->registered_bytes - off : 0);
-            if (len > 0) strata::core::dma_register_host_range(base_ + off, d, (size_t) len);
+            if (len > 0) slender::core::dma_register_host_range(base_ + off, d, (size_t) len);
         }
     }
     blobs_ = n_layers * n_expert;
@@ -9581,13 +9581,13 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
 void ArenaExpertSource::close() {
     if (base_ != nullptr) {
-        for (uint64_t off : pin_start_) strata::core::dma_unregister_host_range(base_ + off);
+        for (uint64_t off : pin_start_) slender::core::dma_unregister_host_range(base_ + off);
         if (arena_ != nullptr) {
             const auto* a = (const PinnedArena*) arena_;
             if (a->slice_bytes > 0) {
-                for (uint64_t off : a->slice_starts) strata::core::dma_unregister_host_range(base_ + off);
+                for (uint64_t off : a->slice_starts) slender::core::dma_unregister_host_range(base_ + off);
             } else {
-                strata::core::dma_unregister_host_range(base_);
+                slender::core::dma_unregister_host_range(base_);
             }
         }
     }
@@ -9611,7 +9611,7 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     (void) layer; (void) expert;
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     const uint64_t off = lay.blob_offset(layer, expert) & ~(uint64_t) 4095;
     const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert);
     madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_WILLNEED);
@@ -9630,7 +9630,7 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     return 0;
 #else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
     const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert)) & ~(uint64_t) 4095;
     if (end <= off) return 0;
@@ -9649,7 +9649,7 @@ int64_t ArenaExpertSource::pin_range_of(uint64_t off, uint64_t len) const {
 }
 
 uint64_t ArenaExpertSource::arena_off(int64_t layer, int64_t expert) const {
-    return padded_ ? pad_.blob_off(layer, expert) : strata::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return padded_ ? pad_.blob_off(layer, expert) : slender::kernels::cpu::expert_layout().blob_offset(layer, expert);
 }
 
 bool ArenaExpertSource::pcie_layer(int64_t layer) const {
@@ -9659,7 +9659,7 @@ bool ArenaExpertSource::pcie_layer(int64_t layer) const {
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer, expert)) >= 0;   // the whole blob inside ONE registered range
     return lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert) <= pinned_bytes_;
 }
@@ -9667,13 +9667,13 @@ bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (ranges_) {   // pin by need: the range's device base + the blob's offset inside it
         if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
-        const auto& rl = strata::kernels::cpu::expert_layout();
+        const auto& rl = slender::kernels::cpu::expert_layout();
         const uint64_t off = arena_off(layer, expert);
         const int64_t i = pin_range_of(off, rl.blob_bytes(layer, expert));
         return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
@@ -9798,7 +9798,7 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
     std::vector<Entry> core_cand, core_vict, tail_cand, tail_vict;
     std::vector<uint8_t> promoted_in_core;
     const size_t layer_stride = (size_t) cfg.n_expert;
-    const auto& lay_slru = strata::kernels::cpu::expert_layout();
+    const auto& lay_slru = slender::kernels::cpu::expert_layout();
 
     for (const int32_t l : *pool.layers) {
         const size_t base = (size_t) l * layer_stride;
@@ -9930,10 +9930,10 @@ void slru_merge_swaps(std::vector<SlruSwap>& core_swaps, std::vector<SlruSwap>& 
     for (size_t i = 0; i < core_take + core_extra; ++i) out_swaps.push_back(core_swaps[i]);
 }
 
-}  // namespace strata::core
+}  // namespace slender::core
 
-// ---- Foresight swap space (see include/strata/core/foresight_swap.hpp) ------------------------------------------
-namespace strata::core {
+// ---- Foresight swap space (see include/slender/core/foresight_swap.hpp) ------------------------------------------
+namespace slender::core {
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
@@ -9952,7 +9952,7 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
     card_mem.assign(devices.size(), nullptr);
     card_round.assign(devices.size(), ~0ull);
     card_used.assign(devices.size(), 0);
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     for (size_t c = 0; c < devices.size(); ++c) {
         uint64_t bytes = 0;
         for (int64_t l = 0; l < layers; ++l)
@@ -10011,7 +10011,7 @@ ForesightSwap::~ForesightSwap() {
 }
 
 void ForesightSwap::fill_loop() {
-    strata::platform::name_this_thread("slender-fill");
+    slender::platform::name_this_thread("slender-fill");
     int cur_dev = -1;
     for (;;) {
         int64_t idx;
@@ -10172,20 +10172,20 @@ std::string ForesightSwap::report() const {
 
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                                        const std::vector<int>& devices) {
-    const char* v = std::getenv("STRATA_FS_SLOTS");
+    const char* v = std::getenv("SLENDER_FS_SLOTS");
     const int slots = v ? std::atoi(v) : 0;
     if (slots <= 0) return nullptr;
-    if (const char* dp = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); dp && std::atoi(dp) != 0) {
-        std::fprintf(stderr, "slenderengine serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN (the device would plan "
+    if (const char* dp = std::getenv("SLENDER_VERIFY_DEVICE_PLAN"); dp && std::atoi(dp) != 0) {
+        std::fprintf(stderr, "slenderengine serve: foresight swap: off beside SLENDER_VERIFY_DEVICE_PLAN (the device would plan "
                              "resident layers without the host)\n");
         return nullptr;
     }
     auto* f = new ForesightSwap();
     auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
-    f->budget = env_int("STRATA_FS_BUDGET", 32, 1);
-    f->admit = env_int("STRATA_FS_ADMIT", 1, 1);
-    f->depth = env_int("STRATA_FS_DEPTH", 4, 2);
-    f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
+    f->budget = env_int("SLENDER_FS_BUDGET", 32, 1);
+    f->admit = env_int("SLENDER_FS_ADMIT", 1, 1);
+    f->depth = env_int("SLENDER_FS_DEPTH", 4, 2);
+    f->verify = env_int("SLENDER_FS_VERIFY", 0, 0) != 0;
     std::string err;
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
         std::fprintf(stderr, "slenderengine serve: foresight swap: %s - swap space off\n", err.c_str());
@@ -10198,4 +10198,4 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

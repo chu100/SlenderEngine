@@ -24,7 +24,7 @@
 
 namespace {
 
-using namespace strata::models::gemma4;
+using namespace slender::models::gemma4;
 
 #define TCK(call)                                                                                                      \
     do {                                                                                                               \

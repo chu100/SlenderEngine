@@ -4,11 +4,11 @@
 //   - AMD RDNA2 (gfx1032) HIP: Wave32 v_dot2_f32_f16 fused FWHT + trellis decode consuming the exact same
 //     kExl3TensorCorePerm layout in-register with zero weight shuffles.
 //   - Fused 2D H_128 FP16 reconstruction kernel (warp-FWHT, only 2 __syncthreads per 128x128 block).
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/exl3_la.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/platform/slender_env.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/exl3_la.hpp"
+#include "slender/kernels/q8_1_finite.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,7 +20,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 void exl3_check(const char* what) {
@@ -1554,12 +1554,12 @@ exl3_gu_t1_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_tok   = ent_tok_;
-    const float*              STRATA_PDL_RESTRICT x_f32     = x_f32_;
-    float*                    STRATA_PDL_RESTRICT gate_out  = gate_out_;
-    float*                    STRATA_PDL_RESTRICT up_out    = up_out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_tok   = ent_tok_;
+    const float*              SLENDER_PDL_RESTRICT x_f32     = x_f32_;
+    float*                    SLENDER_PDL_RESTRICT gate_out  = gate_out_;
+    float*                    SLENDER_PDL_RESTRICT up_out    = up_out_;
 
     constexpr int kSuper = 16;  // 2048 FP16 = 4,096 B SMEM (covers full n_embd=2048 in 1 shot!)
     union SmemT1Gu {
@@ -1748,12 +1748,12 @@ exl3_down_t1_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_dst   = ent_dst_;
-    const float*              STRATA_PDL_RESTRICT gate_in   = gate_in_;
-    const float*              STRATA_PDL_RESTRICT up_in     = up_in_;
-    float*                    STRATA_PDL_RESTRICT out       = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_dst   = ent_dst_;
+    const float*              SLENDER_PDL_RESTRICT gate_in   = gate_in_;
+    const float*              SLENDER_PDL_RESTRICT up_in     = up_in_;
+    float*                    SLENDER_PDL_RESTRICT out       = out_;
 
     constexpr int kSuper = 8;  // 1024 FP16 = 2,048 B SMEM (covers full n_ff=512 and 1024 in 1 shot!)
     union SmemT1Down {
@@ -1898,7 +1898,7 @@ exl3_down_t1_kernel(const unsigned long long* grp_ptr_,
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated CUDA T=1 Direct SIMT FP32-Acc Decode Kernels (Default ON; STRATA_EXL3_T1_SIMT=0 opts out)
+// Dedicated CUDA T=1 Direct SIMT FP32-Acc Decode Kernels (Default ON; SLENDER_EXL3_T1_SIMT=0 opts out)
 //   - Replaces half-rate mma.m16n8k16 (64 cyc/tile/subp wasting 15/16 rows) with full-rate SIMT FP32 FMA
 //     (__half22float2 + fmaf: 16 cyc/tile/subp = 4x math ceiling, 1,480+ GB/s on sm_89/sm_120!)
 //   - Keeps xrot / hrot in exact FP32 in SMEM (strictly MORE accurate than FP16-rounded xrot!)
@@ -2087,12 +2087,12 @@ exl3_gu_t1_simt_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_tok   = ent_tok_;
-    const float*              STRATA_PDL_RESTRICT x_f32     = x_f32_;
-    float*                    STRATA_PDL_RESTRICT gate_out  = gate_out_;
-    float*                    STRATA_PDL_RESTRICT up_out    = up_out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_tok   = ent_tok_;
+    const float*              SLENDER_PDL_RESTRICT x_f32     = x_f32_;
+    float*                    SLENDER_PDL_RESTRICT gate_out  = gate_out_;
+    float*                    SLENDER_PDL_RESTRICT up_out    = up_out_;
 
     constexpr int kSuper = 16;  // 2048 FP32 = 8,192 B SMEM (covers full n_embd=2048 in 1 shot, exact FP32!)
     union SmemT1GuSimt {
@@ -2266,12 +2266,12 @@ exl3_down_t1_simt_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_dst   = ent_dst_;
-    const float*              STRATA_PDL_RESTRICT gate_in   = gate_in_;
-    const float*              STRATA_PDL_RESTRICT up_in     = up_in_;
-    float*                    STRATA_PDL_RESTRICT out       = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_dst   = ent_dst_;
+    const float*              SLENDER_PDL_RESTRICT gate_in   = gate_in_;
+    const float*              SLENDER_PDL_RESTRICT up_in     = up_in_;
+    float*                    SLENDER_PDL_RESTRICT out       = out_;
 
     constexpr int kSuper = 8;  // 1024 FP32 = 4,096 B SMEM (covers full n_ff=512 and 1024 in 1 shot, exact FP32!)
     union SmemT1DownSimt {
@@ -2951,12 +2951,12 @@ exl3_gu_t1_la_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_tok   = ent_tok_;
-    const float*              STRATA_PDL_RESTRICT x_f32     = x_f32_;
-    float*                    STRATA_PDL_RESTRICT gate_out  = gate_out_;
-    float*                    STRATA_PDL_RESTRICT up_out    = up_out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_tok   = ent_tok_;
+    const float*              SLENDER_PDL_RESTRICT x_f32     = x_f32_;
+    float*                    SLENDER_PDL_RESTRICT gate_out  = gate_out_;
+    float*                    SLENDER_PDL_RESTRICT up_out    = up_out_;
 
     constexpr int kSuper = 16;  // 2048 FP32 = 8,192 B SMEM
     union SmemT1GuLa {
@@ -3137,12 +3137,12 @@ exl3_down_t1_la_kernel(const unsigned long long* grp_ptr_,
     const int ng = *n_groups_;
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_dst   = ent_dst_;
-    const float*              STRATA_PDL_RESTRICT gate_in   = gate_in_;
-    const float*              STRATA_PDL_RESTRICT up_in     = up_in_;
-    float*                    STRATA_PDL_RESTRICT out       = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_dst   = ent_dst_;
+    const float*              SLENDER_PDL_RESTRICT gate_in   = gate_in_;
+    const float*              SLENDER_PDL_RESTRICT up_in     = up_in_;
+    float*                    SLENDER_PDL_RESTRICT out       = out_;
 
     constexpr int kSuper = 8;  // 1024 FP32 = 4,096 B SMEM
     union SmemT1DownLa {
@@ -3417,9 +3417,9 @@ exl3_sh9_gu_kernel(const unsigned long long* grp_ptr_,
 
     if (bid < 16) {
         // Disjoint Q8_0 shared expert branch (tiles 0..15): 0-ULP bit-exact to shared_expert_q8_0_gu_swiglu_q8_1_kernel<1>.
-        const float* STRATA_PDL_RESTRICT x_f32 = x_f32_;
-        const Exl3ShQ81Block* STRATA_PDL_RESTRICT x_q8_1 = x_q8_1_;
-        Exl3ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
+        const float* SLENDER_PDL_RESTRICT x_f32 = x_f32_;
+        const Exl3ShQ81Block* SLENDER_PDL_RESTRICT x_q8_1 = x_q8_1_;
+        Exl3ShQ81Block* SLENDER_PDL_RESTRICT sh_hq = sh_hq_;
         constexpr int xb = 64;
         constexpr int kWarps = 16;
         if (x_q8_1 != nullptr) {
@@ -3511,10 +3511,10 @@ exl3_sh9_gu_kernel(const unsigned long long* grp_ptr_,
     const int nt_loc = warp & 7;
     const int tid_g  = lane & 3;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_tok   = ent_tok_;
-    const float*              STRATA_PDL_RESTRICT x_f32     = x_f32_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_tok   = ent_tok_;
+    const float*              SLENDER_PDL_RESTRICT x_f32     = x_f32_;
 
     const int e0 = grp_start[g];
     const int e1 = grp_start[g + 1];
@@ -3633,8 +3633,8 @@ exl3_sh9_down_kernel(const unsigned long long* grp_ptr_,
 
     if (bid < 64) {
         // Disjoint Q8_0 shared expert Down branch (tiles 0..63): 0-ULP bit-exact to shared_expert_q8_0_down_kernel<1>.
-        const Exl3ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
-        float* STRATA_PDL_RESTRICT sh_out = sh_out_;
+        const Exl3ShQ81Block* SLENDER_PDL_RESTRICT sh_hq = sh_hq_;
+        float* SLENDER_PDL_RESTRICT sh_out = sh_out_;
         {
             const int* src = reinterpret_cast<const int*>(sh_hq);
             int* dst = reinterpret_cast<int*>(sm.s_hq);
@@ -3682,12 +3682,12 @@ exl3_sh9_down_kernel(const unsigned long long* grp_ptr_,
     const int n_blk = rt & 15;
     const int tid_g = lane & 3;
 
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr   = grp_ptr_;
-    const int32_t*            STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t*            STRATA_PDL_RESTRICT ent_dst   = ent_dst_;
-    const float*              STRATA_PDL_RESTRICT gate_in   = gate_in_;
-    const float*              STRATA_PDL_RESTRICT up_in     = up_in_;
-    float*                    STRATA_PDL_RESTRICT out       = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr   = grp_ptr_;
+    const int32_t*            SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t*            SLENDER_PDL_RESTRICT ent_dst   = ent_dst_;
+    const float*              SLENDER_PDL_RESTRICT gate_in   = gate_in_;
+    const float*              SLENDER_PDL_RESTRICT up_in     = up_in_;
+    float*                    SLENDER_PDL_RESTRICT out       = out_;
 
     const int e0 = grp_start[g];
     const int e1 = grp_start[g + 1];
@@ -7139,11 +7139,11 @@ void exl3_hip_dispatch_grouped(int64_t n_embd, int64_t n_ff, int act,
 }
 #endif
 
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
 #include "exl3_prefill_fused.cuh"
 #endif
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 // ---------------------------------------------------------------------------
 // AMD RDNA2/3/4 (gfx10xx / gfx11xx / gfx12xx) Native Wave32 fdot2 Fused EXL3 Prefill
 //   - Zero-spill __launch_bounds__(256, 2) (128 VGPRs/thread -> 0 scratch bytes!)
@@ -7671,7 +7671,7 @@ exl3_prefill_down_hip_kernel(Exl3PrefillBatch b,
         __syncthreads();
     }
 }
-#endif  // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#endif  // defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 
 bool exl3_device_ok() noexcept {
 #if defined(__HIPCC__)
@@ -8114,7 +8114,7 @@ void exl3_reconstruct_down_f16(const void* blob,
 }
 
 bool exl3_prefill_fused_supported(int64_t n_embd, int64_t n_ff) noexcept {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) n_embd; (void) n_ff;
     return false;
 #elif defined(__HIPCC__)
@@ -8147,7 +8147,7 @@ size_t exl3_prefill_group_bytes(int64_t n_rows, int n_expert) noexcept {
     const size_t head = ((static_cast<size_t>(4 * e + 2) * 4u) + 15u) & ~static_cast<size_t>(15u);
     const size_t max_tiles = static_cast<size_t>((n_rows > 0 ? (n_rows / kExl3PrefillTileRows) : 0) + e);
     const size_t tiles_b = max_tiles * sizeof(int2);
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     const size_t part_b = static_cast<size_t>(kExl3PfMaxCountBlocks) * static_cast<size_t>(e) * sizeof(int32_t);
     return head + ((tiles_b > part_b) ? tiles_b : part_b);
 #else
@@ -8163,7 +8163,7 @@ void exl3_prefill_group(const int32_t* ids,
                         int32_t* slot,
                         int32_t* src,
                         void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) ids; (void) n_rows; (void) k; (void) n_expert;
     (void) scratch; (void) slot; (void) src; (void) stream;
 #else
@@ -8188,7 +8188,7 @@ void exl3_prefill_group_bounds(const int32_t* bounds,
                                int n_expert,
                                void* scratch,
                                void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) bounds; (void) n_expert; (void) scratch; (void) stream;
 #else
     if (n_expert <= 0) return;
@@ -8213,7 +8213,7 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
                           uint16_t* h_f16,
                           float* dm_f32,
                           void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) b; (void) n_expert; (void) n_rows; (void) n_embd; (void) n_ff;
     (void) act; (void) scratch; (void) x_f16; (void) src; (void) h_f16; (void) dm_f32; (void) stream;
 #elif defined(__HIPCC__)
@@ -8433,4 +8433,4 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

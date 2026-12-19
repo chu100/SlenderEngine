@@ -31,13 +31,13 @@ inline bool parse_number(const char* s, double& x) {
     return *end == '\0' && end != s && errno != ERANGE && std::isfinite(x);
 }
 
-// Lookup helper: checks SLENDER_<suffix> first when name starts with FNX_ or STRATA_, falling back to name.
+// Lookup helper: checks SLENDER_<suffix> first when name starts with FNX_ or SLENDER_, falling back to name.
 inline const char* env_raw(const char* name) {
     if (!name) return nullptr;
     if (std::strncmp(name, "FNX_", 4) == 0) {
         std::string alt = std::string("SLENDER_") + (name + 4);
         if (const char* v = std::getenv(alt.c_str()); v != nullptr && v[0] != '\0') return v;
-    } else if (std::strncmp(name, "STRATA_", 7) == 0) {
+    } else if (std::strncmp(name, "SLENDER_", 7) == 0) {
         std::string alt = std::string("SLENDER_") + (name + 7);
         if (const char* v = std::getenv(alt.c_str()); v != nullptr && v[0] != '\0') return v;
     }

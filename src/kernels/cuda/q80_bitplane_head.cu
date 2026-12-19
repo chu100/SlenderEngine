@@ -1,4 +1,4 @@
-// src/kernels/cuda/q80_bitplane_head.cu - see include/strata/kernels/q80_bitplane_head.hpp.
+// src/kernels/cuda/q80_bitplane_head.cu - see include/slender/kernels/q80_bitplane_head.hpp.
 //
 // Compile with --use_fast_math (same as native_mmvq.cu) so Stage-2 and full-logits Q8_0 x Q8_1
 // dot products match native_q8_0_mmvq / native_mmvq_il bit-for-bit (0-ULP) on sm_86, sm_89, and sm_120.
@@ -6,7 +6,7 @@
 // Contiguous 3-plane progressive 4+2+2 bit-plane layout (ZERO extra permanent weight VRAM, ZERO stride holes):
 //   hi_plane (n_out * NB * 26 B = 76.47% of Q8_0):
 //     Plane 0 (n_out * NB * 18 B = 52.94% of Q8_0):
-//       [hi4_tiled : n_full_tiles * NB * 256 B]  (uint2[n_full_tiles * NB * 32], Strata 16-row tile layout)
+//       [hi4_tiled : n_full_tiles * NB * 256 B]  (uint2[n_full_tiles * NB * 32], Slender 16-row tile layout)
 //       [tail_hi4  : rem          * NB *  16 B]  (uint32_t[rem * NB * 4])
 //       [d_tiled   : n_full_tiles * NB *  32 B]  (uint16_t[n_full_tiles * NB * 16])
 //       [tail_d    : rem          * NB *   2 B]  (uint16_t[rem * NB])
@@ -18,12 +18,12 @@
 //       [lo2_tiled : n_full_tiles * NB * 128 B]  (uint32_t[n_full_tiles * NB * 32], matching mid2_tiled)
 //       [tail_lo2  : rem          * NB *   8 B]  (uint16_t[rem * NB * 4])
 //   Total = 18 + 8 + 8 = 34 B/block == exact GGUF Q8_0 allocation for EVERY n_out > 0.
-#include "strata/core/emulate.hpp"
-#include "strata/core/tc_sm75.hpp"
-#include "strata/kernels/q80_bitplane_head.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/pdl.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/tc_sm75.hpp"
+#include "slender/kernels/q80_bitplane_head.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -43,12 +43,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int WARP = 32;
 constexpr int WPB_FULL = 8;        // 256 threads/CTA for full exact mmvq
-constexpr int kFullChunkCols = 4;  // legacy opt-out chunk size (STRATA_Q80_BP_WIDE_FULL=0)
+constexpr int kFullChunkCols = 4;  // legacy opt-out chunk size (SLENDER_Q80_BP_WIDE_FULL=0)
 constexpr int kMaxNb = 80;         // NB=64 (N=2048) or NB=80 (N=2560)
 constexpr int kRhoGroups = 8;      // 8-group Cauchy-Schwarz residual bounds (8 or 10 blocks/group)
 constexpr int kWhtMaxCols = 8;     // Max columns handled by Stage-0 WHT 2b+1b progressive screen (T=1..8)
@@ -66,7 +66,7 @@ __device__ __forceinline__ T ld_stream(const T* p) { return __ldg(p); }
 // 1-cycle wave-uniform lane broadcast via v_readlane_b32 (eliminates LDS-backed ds_bpermute_b32).
 template <typename T>
 __device__ __forceinline__ T bp_shfl_lane(T val, int src_lane) {
-#if defined(STRATA_HIP_DPP_WAVE32) && STRATA_HIP_DPP_WAVE32
+#if defined(SLENDER_HIP_DPP_WAVE32) && SLENDER_HIP_DPP_WAVE32
     if constexpr (std::is_same_v<T, bool>) {
         return __builtin_amdgcn_readlane(val ? 1 : 0, src_lane) != 0;
     } else if constexpr (sizeof(T) == 4) {
@@ -86,7 +86,7 @@ __device__ __forceinline__ T bp_shfl_lane(T val, int src_lane) {
 
 // 1-cycle DPP / permlanex16 XOR shuffle for FP64 (splits into two 32-bit DPP halves; 0 ds_bpermute_b32!).
 __device__ __forceinline__ double bp_shfl_xor_f64(double val, int lane_mask) {
-#if defined(STRATA_HIP_DPP_WAVE32) && STRATA_HIP_DPP_WAVE32
+#if defined(SLENDER_HIP_DPP_WAVE32) && SLENDER_HIP_DPP_WAVE32
     uint64_t u = 0u;
     __builtin_memcpy(&u, &val, 8);
     const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(u & 0xffffffffu), lane_mask);
@@ -113,10 +113,10 @@ __device__ __forceinline__ double bp_shfl_xor_f64(double val, int lane_mask) {
 }
 #endif
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
-#define STRATA_Q80_BP_SM80 1
+#if !defined(SLENDER_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+#define SLENDER_Q80_BP_SM80 1
 #else
-#define STRATA_Q80_BP_SM80 0
+#define SLENDER_Q80_BP_SM80 0
 #endif
 
 struct Q80Block {
@@ -414,7 +414,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 __device__ __forceinline__ float warp_sum_hip_order(float x) {
     x += __shfl_xor_sync(0xffffffffu, x, 1, WARP);
     x += __shfl_xor_sync(0xffffffffu, x, 2, WARP);
@@ -482,7 +482,7 @@ __device__ __forceinline__ uint16_t f32_to_f16_round_up(float v) {
 }
 
 __device__ __forceinline__ unsigned sum_abs_i8x4(int v) {
-#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610)
+#if !defined(SLENDER_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610)
     return __dp4a(static_cast<unsigned>(__vabs4(static_cast<unsigned>(v))), 0x01010101u, 0u);
 #else
     unsigned s = 0u;
@@ -556,7 +556,7 @@ __device__ __forceinline__ int recombine_q8x4_422(uint16_t hp, uint8_t mp, uint8
     return static_cast<int>(h | m | l);
 }
 
-#if STRATA_Q80_BP_SM80
+#if SLENDER_Q80_BP_SM80
 __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -1034,7 +1034,7 @@ __device__ __forceinline__ float exact_q80_row_dot_1col(
     const int use_y = p >> 1;
     const int byte_shift = (use_y * 2 + upper_half) * 8;
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     // Exact hip_q8_0_gemv_kernel (dense_gemv_hip.hip) accumulation & wave32 DPP reduction order:
     // b0_blk = 0, 8, ..., NB-8, kbx = b0_blk + b0, fmaf(d0 * dx, float(sumi), acc), XOR 1,2,4,8,16.
     float out = 0.0f;
@@ -1047,8 +1047,8 @@ __device__ __forceinline__ float exact_q80_row_dot_1col(
             hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
             row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
         const int4 e = xe[kbx * 4 + p];
-        int sumi = STRATA_DP4A(v0, e.x, 0);
-        sumi = STRATA_DP4A(v1, e.y, sumi);
+        int sumi = SLENDER_DP4A(v0, e.x, 0);
+        sumi = SLENDER_DP4A(v1, e.y, sumi);
         out = fmaf(d0 * __int_as_float(e.z), float(sumi), out);
     }
     return warp_sum_hip_order(out);
@@ -1069,8 +1069,8 @@ __device__ __forceinline__ float exact_q80_row_dot_1col(
                     hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
                     row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
                 const int4 e = xe[kbx * 4 + p];
-                int sumi = STRATA_DP4A(v0, e.x, 0);
-                sumi = STRATA_DP4A(v1, e.y, sumi);
+                int sumi = SLENDER_DP4A(v0, e.x, 0);
+                sumi = SLENDER_DP4A(v1, e.y, sumi);
                 sv += d0 * __int_as_float(e.z) * float(sumi);
             }
         }
@@ -1104,7 +1104,7 @@ __device__ __forceinline__ float exact_q80_row_dot_compact(
     const int use_y = p >> 1;
     const int byte_shift = (use_y * 2 + upper_half) * 8;
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     float out = 0.0f;
 #pragma unroll
     for (int b0_blk = 0; b0_blk < NB; b0_blk += 8) {
@@ -1115,8 +1115,8 @@ __device__ __forceinline__ float exact_q80_row_dot_compact(
             hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
             row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
         const int2 e = s_xq[kbx * 4 + p];
-        int sumi = STRATA_DP4A(v0, e.x, 0);
-        sumi = STRATA_DP4A(v1, e.y, sumi);
+        int sumi = SLENDER_DP4A(v0, e.x, 0);
+        sumi = SLENDER_DP4A(v1, e.y, sumi);
         out = fmaf(d0 * s_xd[kbx], float(sumi), out);
     }
     return warp_sum_hip_order(out);
@@ -1136,8 +1136,8 @@ __device__ __forceinline__ float exact_q80_row_dot_compact(
                     hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
                     row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
                 const int2 e = s_xq[kbx * 4 + p];
-                int sumi = STRATA_DP4A(v0, e.x, 0);
-                sumi = STRATA_DP4A(v1, e.y, sumi);
+                int sumi = SLENDER_DP4A(v0, e.x, 0);
+                sumi = SLENDER_DP4A(v1, e.y, sumi);
                 sv += d0 * s_xd[kbx] * float(sumi);
             }
         }
@@ -1171,7 +1171,7 @@ __device__ __forceinline__ float exact_q80_row_dot_compact_cold(
     const int use_y = p >> 1;
     const int byte_shift = (use_y * 2 + upper_half) * 8;
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     float out = 0.0f;
 #pragma unroll 1
     for (int b0_blk = 0; b0_blk < NB; b0_blk += 8) {
@@ -1182,8 +1182,8 @@ __device__ __forceinline__ float exact_q80_row_dot_compact_cold(
             hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
             row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
         const int2 e = s_xq[kbx * 4 + p];
-        int sumi = STRATA_DP4A(v0, e.x, 0);
-        sumi = STRATA_DP4A(v1, e.y, sumi);
+        int sumi = SLENDER_DP4A(v0, e.x, 0);
+        sumi = SLENDER_DP4A(v1, e.y, sumi);
         out = fmaf(d0 * s_xd[kbx], float(sumi), out);
     }
     return warp_sum_hip_order(out);
@@ -1203,8 +1203,8 @@ __device__ __forceinline__ float exact_q80_row_dot_compact_cold(
                     hi_base, lo_base, raw_q80, row, n_out, n_full_tiles, tile, is_full,
                     row_in_tile, g, upper_half, p, tig0, tig1, use_y, byte_shift, kbx, v0, v1, d0);
                 const int2 e = s_xq[kbx * 4 + p];
-                int sumi = STRATA_DP4A(v0, e.x, 0);
-                sumi = STRATA_DP4A(v1, e.y, sumi);
+                int sumi = SLENDER_DP4A(v0, e.x, 0);
+                sumi = SLENDER_DP4A(v1, e.y, sumi);
                 sv += d0 * s_xd[kbx] * float(sumi);
             }
         }
@@ -1240,9 +1240,9 @@ __global__ void __launch_bounds__(128) q80_bp_prep_kernel(
     const Q81Block* x_, int ncols, BpScratchHdr* hdr_,
     uint32_t* d_svd_tile_mask_, int n_mask_words) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    uint32_t* STRATA_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    uint32_t* SLENDER_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
     pdl_wait();
     pdl_trigger();
 
@@ -1307,8 +1307,8 @@ __global__ void __launch_bounds__(128) q80_bp_prep_kernel(
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int v = __ldg(q + k);
-            sum = STRATA_DP4A(v, 0x01010101, sum);
-            q_sq = STRATA_DP4A(v, v, q_sq);
+            sum = SLENDER_DP4A(v, 0x01010101, sum);
+            q_sq = SLENDER_DP4A(v, v, q_sq);
             sabs += sum_abs_i8x4(v);
         }
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
@@ -1395,9 +1395,9 @@ __global__ void __launch_bounds__(256) q80_bp_wht_prep_seed_kernel(
     BpScratchHdr* hdr_,
     int8_t* d_xh_q_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    int8_t* STRATA_PDL_RESTRICT d_xh_q = d_xh_q_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    int8_t* SLENDER_PDL_RESTRICT d_xh_q = d_xh_q_;
     pdl_wait();
     pdl_trigger();
 
@@ -1611,10 +1611,10 @@ __global__ void __launch_bounds__(128, (NB == 64) ? 10 : 8) q80_bp_wht_screen_hi
     const int8_t* d_xh_q_,
     float* d_wht_s2_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const int8_t* STRATA_PDL_RESTRICT d_xh_q = d_xh_q_;
-    float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const int8_t* SLENDER_PDL_RESTRICT d_xh_q = d_xh_q_;
+    float* SLENDER_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
     pdl_wait();
     pdl_trigger();
 
@@ -1681,22 +1681,22 @@ __global__ void __launch_bounds__(128, (NB == 64) ? 10 : 8) q80_bp_wht_screen_hi
             int sum_hi2 = 0;
             if constexpr (kChunks == 32) {
                 const uint4 wq = ld_stream(row_hi2 + lane);
-                sum_hi2 = STRATA_DP4A(static_cast<int>(wq.x & 0x03030303u), rx0.x, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), rx0.y, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), rx0.z, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), rx0.w, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>(wq.y & 0x03030303u), rx1.x, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), rx1.y, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), rx1.z, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), rx1.w, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>(wq.z & 0x03030303u), rx2.x, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), rx2.y, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), rx2.z, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), rx2.w, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>(wq.w & 0x03030303u), rx3.x, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), rx3.y, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), rx3.z, sum_hi2);
-                sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), rx3.w, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.x & 0x03030303u), rx0.x, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), rx0.y, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), rx0.z, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), rx0.w, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.y & 0x03030303u), rx1.x, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), rx1.y, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), rx1.z, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), rx1.w, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.z & 0x03030303u), rx2.x, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), rx2.y, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), rx2.z, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), rx2.w, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.w & 0x03030303u), rx3.x, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), rx3.y, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), rx3.z, sum_hi2);
+                sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), rx3.w, sum_hi2);
             } else {
 #pragma unroll
                 for (int ch = lane; ch < kChunks; ch += 32) {
@@ -1705,22 +1705,22 @@ __global__ void __launch_bounds__(128, (NB == 64) ? 10 : 8) q80_bp_wht_screen_hi
                     const int4 x1 = smem.xh_q4[1][ch];
                     const int4 x2 = smem.xh_q4[2][ch];
                     const int4 x3 = smem.xh_q4[3][ch];
-                    sum_hi2 = STRATA_DP4A(static_cast<int>(wq.x & 0x03030303u), x0.x, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), x0.y, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), x0.z, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), x0.w, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>(wq.y & 0x03030303u), x1.x, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), x1.y, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), x1.z, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), x1.w, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>(wq.z & 0x03030303u), x2.x, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), x2.y, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), x2.z, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), x2.w, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>(wq.w & 0x03030303u), x3.x, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), x3.y, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), x3.z, sum_hi2);
-                    sum_hi2 = STRATA_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), x3.w, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.x & 0x03030303u), x0.x, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), x0.y, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), x0.z, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), x0.w, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.y & 0x03030303u), x1.x, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), x1.y, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), x1.z, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), x1.w, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.z & 0x03030303u), x2.x, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), x2.y, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), x2.z, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), x2.w, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>(wq.w & 0x03030303u), x3.x, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), x3.y, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), x3.z, sum_hi2);
+                    sum_hi2 = SLENDER_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), x3.w, sum_hi2);
                 }
             }
 #pragma unroll
@@ -1813,7 +1813,7 @@ __global__ void __launch_bounds__(128, (NB == 64) ? 10 : 8) q80_bp_wht_screen_hi
     }
 }
 
-#if STRATA_Q80_BP_SM80
+#if SLENDER_Q80_BP_SM80
 // Launch 2B (T=2..8, CUDA sm_75+/sm_80+): Direct 1-Pass INT8 Tensor Core (mma.sync.aligned.m16n8k32)
 // WHT-256 Screen (2-bit when !HAS_LO1, full 3-bit (hi2<<1|lo1) when HAS_LO1!) + Fused Last-CTA 8-Seed Eval.
 // 0 B stack / 0 B local (kills the STACK:352 spill in legacy wht_screen_hi2_multi_kernel!).
@@ -1832,10 +1832,10 @@ __global__ void __launch_bounds__(128) q80_bp_wht_screen_mma_kernel(
     const int8_t* d_xh_q_,
     float* d_wht_s2_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const int8_t* STRATA_PDL_RESTRICT d_xh_q = d_xh_q_;
-    float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const int8_t* SLENDER_PDL_RESTRICT d_xh_q = d_xh_q_;
+    float* SLENDER_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
     pdl_wait();
     pdl_trigger();
 
@@ -2148,10 +2148,10 @@ __global__ void __launch_bounds__(128) q80_bp_wht_screen_dp4a_multi_kernel(
     const int8_t* d_xh_q_,
     float* d_wht_s2_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const int8_t* STRATA_PDL_RESTRICT d_xh_q = d_xh_q_;
-    float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const int8_t* SLENDER_PDL_RESTRICT d_xh_q = d_xh_q_;
+    float* SLENDER_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
 
     constexpr int N = NB * 32;
     constexpr int kChunks = N / 64;
@@ -2264,22 +2264,22 @@ __global__ void __launch_bounds__(128) q80_bp_wht_screen_dp4a_multi_kernel(
             for (int t = 0; t < ncols; ++t) {
                 if (s_bad[t] != 0u) continue;
                 const int* xp = &smem.xh_q[t][0][lane];
-                int s = STRATA_DP4A(w0, xp[0 * kChunks], 0);
-                s = STRATA_DP4A(w1, xp[1 * kChunks], s);
-                s = STRATA_DP4A(w2, xp[2 * kChunks], s);
-                s = STRATA_DP4A(w3, xp[3 * kChunks], s);
-                s = STRATA_DP4A(w4, xp[4 * kChunks], s);
-                s = STRATA_DP4A(w5, xp[5 * kChunks], s);
-                s = STRATA_DP4A(w6, xp[6 * kChunks], s);
-                s = STRATA_DP4A(w7, xp[7 * kChunks], s);
-                s = STRATA_DP4A(w8, xp[8 * kChunks], s);
-                s = STRATA_DP4A(w9, xp[9 * kChunks], s);
-                s = STRATA_DP4A(w10, xp[10 * kChunks], s);
-                s = STRATA_DP4A(w11, xp[11 * kChunks], s);
-                s = STRATA_DP4A(w12, xp[12 * kChunks], s);
-                s = STRATA_DP4A(w13, xp[13 * kChunks], s);
-                s = STRATA_DP4A(w14, xp[14 * kChunks], s);
-                s = STRATA_DP4A(w15, xp[15 * kChunks], s);
+                int s = SLENDER_DP4A(w0, xp[0 * kChunks], 0);
+                s = SLENDER_DP4A(w1, xp[1 * kChunks], s);
+                s = SLENDER_DP4A(w2, xp[2 * kChunks], s);
+                s = SLENDER_DP4A(w3, xp[3 * kChunks], s);
+                s = SLENDER_DP4A(w4, xp[4 * kChunks], s);
+                s = SLENDER_DP4A(w5, xp[5 * kChunks], s);
+                s = SLENDER_DP4A(w6, xp[6 * kChunks], s);
+                s = SLENDER_DP4A(w7, xp[7 * kChunks], s);
+                s = SLENDER_DP4A(w8, xp[8 * kChunks], s);
+                s = SLENDER_DP4A(w9, xp[9 * kChunks], s);
+                s = SLENDER_DP4A(w10, xp[10 * kChunks], s);
+                s = SLENDER_DP4A(w11, xp[11 * kChunks], s);
+                s = SLENDER_DP4A(w12, xp[12 * kChunks], s);
+                s = SLENDER_DP4A(w13, xp[13 * kChunks], s);
+                s = SLENDER_DP4A(w14, xp[14 * kChunks], s);
+                s = SLENDER_DP4A(w15, xp[15 * kChunks], s);
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
                 if (lane == 0) {
@@ -2308,39 +2308,39 @@ __global__ void __launch_bounds__(128) q80_bp_wht_screen_dp4a_multi_kernel(
             }
             auto dot_chunk = [&](const uint4& wq, const uint2& lq, const int* xp, int s) -> int {
                 if constexpr (HAS_LO1) {
-                    s = STRATA_DP4A(static_cast<int>(((wq.x & 0x03030303u) << 1) | (lq.x & 0x01010101u)), xp[0 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.x >> 2) & 0x03030303u) << 1) | ((lq.x >> 1) & 0x01010101u)), xp[1 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.x >> 4) & 0x03030303u) << 1) | ((lq.x >> 2) & 0x01010101u)), xp[2 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.x >> 6) & 0x03030303u) << 1) | ((lq.x >> 3) & 0x01010101u)), xp[3 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(((wq.y & 0x03030303u) << 1) | ((lq.x >> 4) & 0x01010101u)), xp[4 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.y >> 2) & 0x03030303u) << 1) | ((lq.x >> 5) & 0x01010101u)), xp[5 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.y >> 4) & 0x03030303u) << 1) | ((lq.x >> 6) & 0x01010101u)), xp[6 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.y >> 6) & 0x03030303u) << 1) | ((lq.x >> 7) & 0x01010101u)), xp[7 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(((wq.z & 0x03030303u) << 1) | (lq.y & 0x01010101u)), xp[8 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.z >> 2) & 0x03030303u) << 1) | ((lq.y >> 1) & 0x01010101u)), xp[9 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.z >> 4) & 0x03030303u) << 1) | ((lq.y >> 2) & 0x01010101u)), xp[10 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.z >> 6) & 0x03030303u) << 1) | ((lq.y >> 3) & 0x01010101u)), xp[11 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(((wq.w & 0x03030303u) << 1) | ((lq.y >> 4) & 0x01010101u)), xp[12 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.w >> 2) & 0x03030303u) << 1) | ((lq.y >> 5) & 0x01010101u)), xp[13 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.w >> 4) & 0x03030303u) << 1) | ((lq.y >> 6) & 0x01010101u)), xp[14 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((((wq.w >> 6) & 0x03030303u) << 1) | ((lq.y >> 7) & 0x01010101u)), xp[15 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(((wq.x & 0x03030303u) << 1) | (lq.x & 0x01010101u)), xp[0 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.x >> 2) & 0x03030303u) << 1) | ((lq.x >> 1) & 0x01010101u)), xp[1 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.x >> 4) & 0x03030303u) << 1) | ((lq.x >> 2) & 0x01010101u)), xp[2 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.x >> 6) & 0x03030303u) << 1) | ((lq.x >> 3) & 0x01010101u)), xp[3 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(((wq.y & 0x03030303u) << 1) | ((lq.x >> 4) & 0x01010101u)), xp[4 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.y >> 2) & 0x03030303u) << 1) | ((lq.x >> 5) & 0x01010101u)), xp[5 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.y >> 4) & 0x03030303u) << 1) | ((lq.x >> 6) & 0x01010101u)), xp[6 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.y >> 6) & 0x03030303u) << 1) | ((lq.x >> 7) & 0x01010101u)), xp[7 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(((wq.z & 0x03030303u) << 1) | (lq.y & 0x01010101u)), xp[8 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.z >> 2) & 0x03030303u) << 1) | ((lq.y >> 1) & 0x01010101u)), xp[9 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.z >> 4) & 0x03030303u) << 1) | ((lq.y >> 2) & 0x01010101u)), xp[10 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.z >> 6) & 0x03030303u) << 1) | ((lq.y >> 3) & 0x01010101u)), xp[11 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(((wq.w & 0x03030303u) << 1) | ((lq.y >> 4) & 0x01010101u)), xp[12 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.w >> 2) & 0x03030303u) << 1) | ((lq.y >> 5) & 0x01010101u)), xp[13 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.w >> 4) & 0x03030303u) << 1) | ((lq.y >> 6) & 0x01010101u)), xp[14 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((((wq.w >> 6) & 0x03030303u) << 1) | ((lq.y >> 7) & 0x01010101u)), xp[15 * kChunks], s);
                 } else {
-                    s = STRATA_DP4A(static_cast<int>(wq.x & 0x03030303u), xp[0 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), xp[1 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), xp[2 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), xp[3 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(wq.y & 0x03030303u), xp[4 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), xp[5 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), xp[6 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), xp[7 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(wq.z & 0x03030303u), xp[8 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), xp[9 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), xp[10 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), xp[11 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>(wq.w & 0x03030303u), xp[12 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), xp[13 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), xp[14 * kChunks], s);
-                    s = STRATA_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), xp[15 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(wq.x & 0x03030303u), xp[0 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.x >> 2) & 0x03030303u), xp[1 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.x >> 4) & 0x03030303u), xp[2 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.x >> 6) & 0x03030303u), xp[3 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(wq.y & 0x03030303u), xp[4 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.y >> 2) & 0x03030303u), xp[5 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.y >> 4) & 0x03030303u), xp[6 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.y >> 6) & 0x03030303u), xp[7 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(wq.z & 0x03030303u), xp[8 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.z >> 2) & 0x03030303u), xp[9 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.z >> 4) & 0x03030303u), xp[10 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.z >> 6) & 0x03030303u), xp[11 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>(wq.w & 0x03030303u), xp[12 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.w >> 2) & 0x03030303u), xp[13 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.w >> 4) & 0x03030303u), xp[14 * kChunks], s);
+                    s = SLENDER_DP4A(static_cast<int>((wq.w >> 6) & 0x03030303u), xp[15 * kChunks], s);
                 }
                 return s;
             };
@@ -2454,12 +2454,12 @@ __global__ void __launch_bounds__(128, 8) q80_bp_wht_filter_refine_t1_kernel(
     uint32_t* d_surv2_row_,
     half* d_surv2_ub_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const int8_t* STRATA_PDL_RESTRICT d_xh_q = d_xh_q_;
-    const float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
-    uint32_t* STRATA_PDL_RESTRICT d_surv2_row = d_surv2_row_;
-    half* STRATA_PDL_RESTRICT d_surv2_ub = d_surv2_ub_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const int8_t* SLENDER_PDL_RESTRICT d_xh_q = d_xh_q_;
+    const float* SLENDER_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    uint32_t* SLENDER_PDL_RESTRICT d_surv2_row = d_surv2_row_;
+    half* SLENDER_PDL_RESTRICT d_surv2_ub = d_surv2_ub_;
     pdl_wait();
     pdl_trigger();
 
@@ -2562,22 +2562,22 @@ __global__ void __launch_bounds__(128, 8) q80_bp_wht_filter_refine_t1_kernel(
                     int sum_lo1 = 0;
                     if constexpr (kChunks == 32) {
                         const uint2 lq = ld_stream(row_lo1 + lane);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>(lq.x & 0x01010101u), rx0.x, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 1) & 0x01010101u), rx0.y, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 2) & 0x01010101u), rx0.z, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 3) & 0x01010101u), rx0.w, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 4) & 0x01010101u), rx1.x, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 5) & 0x01010101u), rx1.y, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 6) & 0x01010101u), rx1.z, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 7) & 0x01010101u), rx1.w, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>(lq.y & 0x01010101u), rx2.x, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 1) & 0x01010101u), rx2.y, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 2) & 0x01010101u), rx2.z, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 3) & 0x01010101u), rx2.w, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 4) & 0x01010101u), rx3.x, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 5) & 0x01010101u), rx3.y, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 6) & 0x01010101u), rx3.z, sum_lo1);
-                        sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 7) & 0x01010101u), rx3.w, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>(lq.x & 0x01010101u), rx0.x, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 1) & 0x01010101u), rx0.y, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 2) & 0x01010101u), rx0.z, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 3) & 0x01010101u), rx0.w, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 4) & 0x01010101u), rx1.x, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 5) & 0x01010101u), rx1.y, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 6) & 0x01010101u), rx1.z, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 7) & 0x01010101u), rx1.w, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>(lq.y & 0x01010101u), rx2.x, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 1) & 0x01010101u), rx2.y, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 2) & 0x01010101u), rx2.z, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 3) & 0x01010101u), rx2.w, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 4) & 0x01010101u), rx3.x, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 5) & 0x01010101u), rx3.y, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 6) & 0x01010101u), rx3.z, sum_lo1);
+                        sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 7) & 0x01010101u), rx3.w, sum_lo1);
                     } else {
 #pragma unroll
                         for (int ch = lane; ch < kChunks; ch += 32) {
@@ -2586,22 +2586,22 @@ __global__ void __launch_bounds__(128, 8) q80_bp_wht_filter_refine_t1_kernel(
                             const int4 x1 = smem.xh_q4[1][ch];
                             const int4 x2 = smem.xh_q4[2][ch];
                             const int4 x3 = smem.xh_q4[3][ch];
-                            sum_lo1 = STRATA_DP4A(static_cast<int>(lq.x & 0x01010101u), x0.x, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 1) & 0x01010101u), x0.y, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 2) & 0x01010101u), x0.z, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 3) & 0x01010101u), x0.w, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 4) & 0x01010101u), x1.x, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 5) & 0x01010101u), x1.y, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 6) & 0x01010101u), x1.z, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.x >> 7) & 0x01010101u), x1.w, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>(lq.y & 0x01010101u), x2.x, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 1) & 0x01010101u), x2.y, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 2) & 0x01010101u), x2.z, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 3) & 0x01010101u), x2.w, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 4) & 0x01010101u), x3.x, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 5) & 0x01010101u), x3.y, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 6) & 0x01010101u), x3.z, sum_lo1);
-                            sum_lo1 = STRATA_DP4A(static_cast<int>((lq.y >> 7) & 0x01010101u), x3.w, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>(lq.x & 0x01010101u), x0.x, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 1) & 0x01010101u), x0.y, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 2) & 0x01010101u), x0.z, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 3) & 0x01010101u), x0.w, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 4) & 0x01010101u), x1.x, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 5) & 0x01010101u), x1.y, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 6) & 0x01010101u), x1.z, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.x >> 7) & 0x01010101u), x1.w, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>(lq.y & 0x01010101u), x2.x, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 1) & 0x01010101u), x2.y, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 2) & 0x01010101u), x2.z, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 3) & 0x01010101u), x2.w, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 4) & 0x01010101u), x3.x, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 5) & 0x01010101u), x3.y, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 6) & 0x01010101u), x3.z, sum_lo1);
+                            sum_lo1 = SLENDER_DP4A(static_cast<int>((lq.y >> 7) & 0x01010101u), x3.w, sum_lo1);
                         }
                     }
 #pragma unroll
@@ -2717,9 +2717,9 @@ __global__ void __launch_bounds__(256) q80_bp_wht_filter_union_kernel(
     const float* d_wht_s2_,
     uint32_t* d_surv2_packed_) {
 
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
-    uint32_t* STRATA_PDL_RESTRICT d_surv2_packed = d_surv2_packed_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_wht_s2 = d_wht_s2_;
+    uint32_t* SLENDER_PDL_RESTRICT d_surv2_packed = d_surv2_packed_;
     pdl_wait();
     pdl_trigger();
 
@@ -2795,13 +2795,13 @@ __global__ void __launch_bounds__(128, 2) q80_bp_wht_stage2_exact_t1_kernel(
     uint32_t* out_nonfinite_,
     int nonfinite_stride) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const uint32_t* STRATA_PDL_RESTRICT d_surv2_row = d_surv2_row_;
-    const half* STRATA_PDL_RESTRICT d_surv2_ub = d_surv2_ub_;
-    int32_t* STRATA_PDL_RESTRICT out_ids = out_ids_;
-    float* STRATA_PDL_RESTRICT out_logits = out_logits_;
-    uint32_t* STRATA_PDL_RESTRICT out_nonfinite = out_nonfinite_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_surv2_row = d_surv2_row_;
+    const half* SLENDER_PDL_RESTRICT d_surv2_ub = d_surv2_ub_;
+    int32_t* SLENDER_PDL_RESTRICT out_ids = out_ids_;
+    float* SLENDER_PDL_RESTRICT out_logits = out_logits_;
+    uint32_t* SLENDER_PDL_RESTRICT out_nonfinite = out_nonfinite_;
     pdl_wait();
     pdl_trigger();
 
@@ -2964,12 +2964,12 @@ __global__ void __launch_bounds__(128, 2) q80_bp_wht_stage2_exact_union_kernel(
     uint32_t* out_nonfinite_,
     int nonfinite_stride) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const uint32_t* STRATA_PDL_RESTRICT d_surv2_packed = d_surv2_packed_;
-    int32_t* STRATA_PDL_RESTRICT out_ids = out_ids_;
-    float* STRATA_PDL_RESTRICT out_logits = out_logits_;
-    uint32_t* STRATA_PDL_RESTRICT out_nonfinite = out_nonfinite_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_surv2_packed = d_surv2_packed_;
+    int32_t* SLENDER_PDL_RESTRICT out_ids = out_ids_;
+    float* SLENDER_PDL_RESTRICT out_logits = out_logits_;
+    uint32_t* SLENDER_PDL_RESTRICT out_nonfinite = out_nonfinite_;
     pdl_wait();
     pdl_trigger();
 
@@ -3151,12 +3151,12 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_t1_kernel(
     const uint32_t* d_svd_tile_mask_,
     uint32_t* d_s1_tiles_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
-    uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
 
     pdl_wait();
     pdl_trigger();
@@ -3235,10 +3235,10 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_t1_kernel(
                 const float dx16 = 16.0f * __low2float(*reinterpret_cast<const half2*>(&dsb));
                 const float xs_lane = (tig == 0) ? (7.5f * __ldg(&hdr->x_sum[kb])) : 0.0f;
 
-                int p0 = STRATA_DP4A(static_cast<int>(a0), xb0, 0);
-                p0 = STRATA_DP4A(static_cast<int>(a2), xb1, p0);
-                int p1 = STRATA_DP4A(static_cast<int>(a1), xb0, 0);
-                p1 = STRATA_DP4A(static_cast<int>(a3), xb1, p1);
+                int p0 = SLENDER_DP4A(static_cast<int>(a0), xb0, 0);
+                p0 = SLENDER_DP4A(static_cast<int>(a2), xb1, p0);
+                int p1 = SLENDER_DP4A(static_cast<int>(a1), xb0, 0);
+                p1 = SLENDER_DP4A(static_cast<int>(a3), xb1, p1);
 
                 acc0 = fmaf(dw0, fmaf(dx16, float(p0), xs_lane), acc0);
                 acc1 = fmaf(dw1, fmaf(dx16, float(p1), xs_lane), acc1);
@@ -3280,10 +3280,10 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_t1_kernel(
                 const float dx16 = 16.0f * __low2float(*reinterpret_cast<const half2*>(&dsb));
                 const float xs_lane = (tig == 0) ? (7.5f * __ldg(&hdr->x_sum[kb])) : 0.0f;
 
-                int p0 = STRATA_DP4A(static_cast<int>(a0), xb0, 0);
-                p0 = STRATA_DP4A(static_cast<int>(a2), xb1, p0);
-                int p1 = STRATA_DP4A(static_cast<int>(a1), xb0, 0);
-                p1 = STRATA_DP4A(static_cast<int>(a3), xb1, p1);
+                int p0 = SLENDER_DP4A(static_cast<int>(a0), xb0, 0);
+                p0 = SLENDER_DP4A(static_cast<int>(a2), xb1, p0);
+                int p1 = SLENDER_DP4A(static_cast<int>(a1), xb0, 0);
+                p1 = SLENDER_DP4A(static_cast<int>(a3), xb1, p1);
 
                 acc0 = fmaf(dw0, fmaf(dx16, float(p0), xs_lane), acc0);
                 acc1 = fmaf(dw1, fmaf(dx16, float(p1), xs_lane), acc1);
@@ -3425,9 +3425,9 @@ __global__ void __launch_bounds__(256) q80_bp_compact_s1_tiles_kernel(
     const float* d_tile_hi4_,
     uint32_t* d_s1_tiles_) {
 
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
     pdl_wait();
     pdl_trigger();
 
@@ -3492,13 +3492,13 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_t1_kernel(
     const uint32_t* d_s1_tiles_,
     uint32_t* d_s15_tiles_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    float* STRATA_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
-    uint32_t* STRATA_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
 
     pdl_wait();
     pdl_trigger();
@@ -3578,10 +3578,10 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_t1_kernel(
                 const float dx4 = 4.0f * __low2float(*reinterpret_cast<const half2*>(&dsb));
                 const float xs_lane = (tig == 0) ? (-6.0f * __ldg(&hdr->x_sum[kb])) : 0.0f;
 
-                int p0 = STRATA_DP4A(static_cast<int>(a0), xb0, 0);
-                p0 = STRATA_DP4A(static_cast<int>(a2), xb1, p0);
-                int p1 = STRATA_DP4A(static_cast<int>(a1), xb0, 0);
-                p1 = STRATA_DP4A(static_cast<int>(a3), xb1, p1);
+                int p0 = SLENDER_DP4A(static_cast<int>(a0), xb0, 0);
+                p0 = SLENDER_DP4A(static_cast<int>(a2), xb1, p0);
+                int p1 = SLENDER_DP4A(static_cast<int>(a1), xb0, 0);
+                p1 = SLENDER_DP4A(static_cast<int>(a3), xb1, p1);
 
                 delta0 = fmaf(dw0, fmaf(dx4, float(p0), xs_lane), delta0);
                 delta1 = fmaf(dw1, fmaf(dx4, float(p1), xs_lane), delta1);
@@ -3620,10 +3620,10 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_t1_kernel(
                 const float dx4 = 4.0f * __low2float(*reinterpret_cast<const half2*>(&dsb));
                 const float xs_lane = (tig == 0) ? (-6.0f * __ldg(&hdr->x_sum[kb])) : 0.0f;
 
-                int p0 = STRATA_DP4A(static_cast<int>(a0), xb0, 0);
-                p0 = STRATA_DP4A(static_cast<int>(a2), xb1, p0);
-                int p1 = STRATA_DP4A(static_cast<int>(a1), xb0, 0);
-                p1 = STRATA_DP4A(static_cast<int>(a3), xb1, p1);
+                int p0 = SLENDER_DP4A(static_cast<int>(a0), xb0, 0);
+                p0 = SLENDER_DP4A(static_cast<int>(a2), xb1, p0);
+                int p1 = SLENDER_DP4A(static_cast<int>(a1), xb0, 0);
+                p1 = SLENDER_DP4A(static_cast<int>(a3), xb1, p1);
 
                 delta0 = fmaf(dw0, fmaf(dx4, float(p0), xs_lane), delta0);
                 delta1 = fmaf(dw1, fmaf(dx4, float(p1), xs_lane), delta1);
@@ -3709,13 +3709,13 @@ __global__ void __launch_bounds__(128) q80_bp_screen_tc_kernel(
     half* d_row_buf_,
     const uint32_t* d_svd_tile_mask_,
     uint32_t* d_s1_tiles_) {
-#if STRATA_Q80_BP_SM80
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
-    uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+#if SLENDER_Q80_BP_SM80
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
     pdl_wait();
     pdl_trigger();
 
@@ -4027,14 +4027,14 @@ __global__ void __launch_bounds__(128) q80_bp_refine_tc_kernel(
     half* d_row_buf_,
     const uint32_t* d_s1_tiles_,
     uint32_t* d_s15_tiles_) {
-#if STRATA_Q80_BP_SM80
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    float* STRATA_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
-    uint32_t* STRATA_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
+#if SLENDER_Q80_BP_SM80
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
     pdl_wait();
     pdl_trigger();
 
@@ -4296,12 +4296,12 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_kernel(
     const uint32_t* d_svd_tile_mask_,
     uint32_t* d_s1_tiles_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
-    uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_svd_tile_mask = d_svd_tile_mask_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
     pdl_wait();
     pdl_trigger();
 
@@ -4459,10 +4459,10 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_kernel(
                                 if (tc < ncols) {
                                     const int b0 = *reinterpret_cast<const int*>(s_xq + (tc * 8 + b) * 32 + tig * 4);
                                     const int b1 = *reinterpret_cast<const int*>(s_xq + (tc * 8 + b) * 32 + 16 + tig * 4);
-                                    int p0 = STRATA_DP4A(static_cast<int>(a0), b0, 0);
-                                    p0 = STRATA_DP4A(static_cast<int>(a2), b1, p0);
-                                    int p1 = STRATA_DP4A(static_cast<int>(a1), b0, 0);
-                                    p1 = STRATA_DP4A(static_cast<int>(a3), b1, p1);
+                                    int p0 = SLENDER_DP4A(static_cast<int>(a0), b0, 0);
+                                    p0 = SLENDER_DP4A(static_cast<int>(a2), b1, p0);
+                                    int p1 = SLENDER_DP4A(static_cast<int>(a1), b0, 0);
+                                    p1 = SLENDER_DP4A(static_cast<int>(a3), b1, p1);
                                     p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
                                     p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
                                     p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
@@ -4604,13 +4604,13 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_kernel(
     const uint32_t* d_s1_tiles_,
     uint32_t* d_s15_tiles_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    float* STRATA_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
-    half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
-    uint32_t* STRATA_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    float* SLENDER_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
+    half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_s1_tiles = d_s1_tiles_;
+    uint32_t* SLENDER_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
     pdl_wait();
     pdl_trigger();
 
@@ -4754,10 +4754,10 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_kernel(
                                 if (tc < ncols) {
                                     const int b0 = *reinterpret_cast<const int*>(s_xq + (tc * 8 + b) * 32 + tig * 4);
                                     const int b1 = *reinterpret_cast<const int*>(s_xq + (tc * 8 + b) * 32 + 16 + tig * 4);
-                                    int p0 = STRATA_DP4A(static_cast<int>(a0), b0, 0);
-                                    p0 = STRATA_DP4A(static_cast<int>(a2), b1, p0);
-                                    int p1 = STRATA_DP4A(static_cast<int>(a1), b0, 0);
-                                    p1 = STRATA_DP4A(static_cast<int>(a3), b1, p1);
+                                    int p0 = SLENDER_DP4A(static_cast<int>(a0), b0, 0);
+                                    p0 = SLENDER_DP4A(static_cast<int>(a2), b1, p0);
+                                    int p1 = SLENDER_DP4A(static_cast<int>(a1), b0, 0);
+                                    p1 = SLENDER_DP4A(static_cast<int>(a3), b1, p1);
                                     p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
                                     p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
                                     p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
@@ -4857,8 +4857,8 @@ __global__ void __launch_bounds__(32) q80_bp_eval_seed_kernel(
     const Q81Block* x_, int n_out,
     BpScratchHdr* hdr_) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
     pdl_wait();
     pdl_trigger();
 
@@ -4916,15 +4916,15 @@ __global__ void __launch_bounds__(128, 2) q80_bp_exact_argmax_kernel(
     uint32_t* out_nonfinite_,
     int nonfinite_stride) {
 
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;
-    BpScratchHdr* STRATA_PDL_RESTRICT hdr = hdr_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
-    const float* STRATA_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
-    const half* STRATA_PDL_RESTRICT d_row_buf = d_row_buf_;
-    const uint32_t* STRATA_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
-    int32_t* STRATA_PDL_RESTRICT out_ids = out_ids_;
-    float* STRATA_PDL_RESTRICT out_logits = out_logits_;
-    uint32_t* STRATA_PDL_RESTRICT out_nonfinite = out_nonfinite_;
+    const Q81Block* SLENDER_PDL_RESTRICT x = x_;
+    BpScratchHdr* SLENDER_PDL_RESTRICT hdr = hdr_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi4 = d_tile_hi4_;
+    const float* SLENDER_PDL_RESTRICT d_tile_hi6 = d_tile_hi6_;
+    const half* SLENDER_PDL_RESTRICT d_row_buf = d_row_buf_;
+    const uint32_t* SLENDER_PDL_RESTRICT d_s15_tiles = d_s15_tiles_;
+    int32_t* SLENDER_PDL_RESTRICT out_ids = out_ids_;
+    float* SLENDER_PDL_RESTRICT out_logits = out_logits_;
+    uint32_t* SLENDER_PDL_RESTRICT out_nonfinite = out_nonfinite_;
     pdl_wait();
     pdl_trigger();
 
@@ -5163,7 +5163,7 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
 #pragma unroll
             for (int c = 0; c < MAX_NC; ++c) { out0[c] = 0.0f; out1[c] = 0.0f; }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 #pragma unroll
             for (int b0_blk = 0; b0_blk < NB; b0_blk += 8) {
                 const int kbx = b0_blk + b0;
@@ -5198,11 +5198,11 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
                     if (EXACT || c < nc) {
                         const int2 e = xq[c][kbx * 4 + p];
                         const float dx = xdx[c][kbx];
-                        int sumi0 = STRATA_DP4A(r0_v0, e.x, 0);
-                        sumi0 = STRATA_DP4A(r0_v1, e.y, sumi0);
+                        int sumi0 = SLENDER_DP4A(r0_v0, e.x, 0);
+                        sumi0 = SLENDER_DP4A(r0_v1, e.y, sumi0);
                         out0[c] = fmaf(d0 * dx, float(sumi0), out0[c]);
-                        int sumi1 = STRATA_DP4A(r1_v0, e.x, 0);
-                        sumi1 = STRATA_DP4A(r1_v1, e.y, sumi1);
+                        int sumi1 = SLENDER_DP4A(r1_v0, e.x, 0);
+                        sumi1 = SLENDER_DP4A(r1_v1, e.y, sumi1);
                         out1[c] = fmaf(d1 * dx, float(sumi1), out1[c]);
                     }
                 }
@@ -5263,11 +5263,11 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
                             if (EXACT || c < nc) {
                                 const int2 e = xq[c][kbx * 4 + p];
                                 const float dx = xdx[c][kbx];
-                                int sumi0 = STRATA_DP4A(r0_v0, e.x, 0);
-                                sumi0 = STRATA_DP4A(r0_v1, e.y, sumi0);
+                                int sumi0 = SLENDER_DP4A(r0_v0, e.x, 0);
+                                sumi0 = SLENDER_DP4A(r0_v1, e.y, sumi0);
                                 sv0[c] += d0 * dx * float(sumi0);
-                                int sumi1 = STRATA_DP4A(r1_v0, e.x, 0);
-                                sumi1 = STRATA_DP4A(r1_v1, e.y, sumi1);
+                                int sumi1 = SLENDER_DP4A(r1_v0, e.x, 0);
+                                sumi1 = SLENDER_DP4A(r1_v1, e.y, sumi1);
                                 sv1[c] += d1 * dx * float(sumi1);
                             }
                         }
@@ -5305,7 +5305,7 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
                 float out[MAX_NC];
 #pragma unroll
                 for (int c = 0; c < MAX_NC; ++c) out[c] = 0.0f;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 #pragma unroll
                 for (int b0_blk = 0; b0_blk < NB; b0_blk += 8) {
                     const int kbx = b0_blk + b0;
@@ -5330,8 +5330,8 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
                         if (EXACT || c < nc) {
                             const int2 e = xq[c][kbx * 4 + p];
                             const float dx = xdx[c][kbx];
-                            int sumi = STRATA_DP4A(v0, e.x, 0);
-                            sumi = STRATA_DP4A(v1, e.y, sumi);
+                            int sumi = SLENDER_DP4A(v0, e.x, 0);
+                            sumi = SLENDER_DP4A(v1, e.y, sumi);
                             out[c] = fmaf(d0 * dx, float(sumi), out[c]);
                         }
                     }
@@ -5377,8 +5377,8 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_m
                                 if (EXACT || c < nc) {
                                     const int2 e = xq[c][kbx * 4 + p];
                                     const float dx = xdx[c][kbx];
-                                    int sumi = STRATA_DP4A(v0, e.x, 0);
-                                    sumi = STRATA_DP4A(v1, e.y, sumi);
+                                    int sumi = SLENDER_DP4A(v0, e.x, 0);
+                                    sumi = SLENDER_DP4A(v1, e.y, sumi);
                                     sv[c] += d0 * dx * float(sumi);
                                 }
                             }
@@ -5430,7 +5430,7 @@ void check_cuda(const char* what) {
 }
 
 int current_cc() {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(SLENDER_USE_HIP) || defined(__HIPCC__)
     return 0;
 #else
     int dev = 0;
@@ -5444,24 +5444,24 @@ int current_cc() {
         (void) cudaGetLastError();
         return 0;
     }
-    return strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
+    return slender::cc_major_of(mj) * 10 + slender::cc_minor_of(mn);
 #endif
 }
 
 bool use_tc_screen() {
     static const int env = []() -> int {
-        const char* v = std::getenv("STRATA_Q80_BP_TC");
+        const char* v = std::getenv("SLENDER_Q80_BP_TC");
         if (v == nullptr || v[0] == '\0') return 1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
-    if (env == 0 || strata::core::tc_disabled_by_env()) return false;
+    if (env == 0 || slender::core::tc_disabled_by_env()) return false;
     const int cc = current_cc();
     if (cc >= 80) return true;
     if (cc == 75) {
         int dev = 0;
         cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            return !strata::core::is_turing_non_tc_name(prop.name);
+            return !slender::core::is_turing_non_tc_name(prop.name);
         }
         (void) cudaGetLastError();
     }
@@ -5742,7 +5742,7 @@ void try_build_wht_from_q80(const uint8_t* raw_q80, const void* cache_key, int n
         return;
     }
 
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
     // Pillar A08: Tight-VRAM / 8 GB Windows HIP WHT auto-budgeting (when not explicitly overridden or
     // pre-planned by exact ledger). Prevents unplanned 186 MiB Stage-0 2b+1b allocation from eating
     // ~175 expert slots / WDDM safety headroom when post-cache free VRAM < 350 MiB (or on 8 GB Windows).
@@ -6138,7 +6138,7 @@ void dispatch_argmax_nb(const uint8_t* hi_base, const uint8_t* lo_base,
             // Launch 2: 1-pass INT8 Tensor Core mma.m16n8k32 screen (full 3-bit when wht_3b, 2-bit when wht_2b)
             // + fused last-CTA 8-seed exact eval!
             const unsigned grid_filt = static_cast<unsigned>(std::max(1, std::min((n_out + 255) / 256, sms * 4)));
-#if STRATA_Q80_BP_SM80
+#if SLENDER_Q80_BP_SM80
             const unsigned grid_tc = static_cast<unsigned>(std::max(1, std::min((n_tiles + 3) / 4, sms * 8)));
             if (wht_3b) {
                 q80_bp_launch(q80_bp_wht_screen_mma_kernel<NB, true, USE_RAW_Q80>,
@@ -6284,7 +6284,7 @@ void dispatch_argmax_nb(const uint8_t* hi_base, const uint8_t* lo_base,
 
 bool wide_full_mmvq_on() {
     static const bool on = []() -> bool {
-        const char* v = std::getenv("STRATA_Q80_BP_WIDE_FULL");
+        const char* v = std::getenv("SLENDER_Q80_BP_WIDE_FULL");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -6664,7 +6664,7 @@ int q80_bp_planned_wht_bits() noexcept {
     return g_planned_wht_bits.load(std::memory_order_acquire);
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+#if !defined(SLENDER_USE_HIP) && !defined(__HIPCC__) && !defined(SLENDER_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 namespace {
 
 __global__ void __launch_bounds__(32) k_while_t1_init_kernel(uint32_t* d_state) {
@@ -6752,4 +6752,4 @@ void while_t1_launch_step_and_poll(const int32_t*, const uint32_t*, const uint32
                                    uint32_t, unsigned long long, uint64_t, void*) {}
 #endif
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

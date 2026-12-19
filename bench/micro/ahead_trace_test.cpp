@@ -1,11 +1,11 @@
-// STRATA_AHEAD_TRACE's ring: no record lost or torn under several producers, drops counted when full, and what a record costs here.
+// SLENDER_AHEAD_TRACE's ring: no record lost or torn under several producers, drops counted when full, and what a record costs here.
 // No GPU and no engine.  cl /std:c++17 /O2 /EHsc /I include bench\micro\ahead_trace_test.cpp /Fe:ahead_trace_test.exe
-#include "strata/core/ahead_trace.hpp"
+#include "slender/core/ahead_trace.hpp"
 
 #include <cstdio>
 #include <vector>
 
-using namespace strata::core::ahead_trace;
+using namespace slender::core::ahead_trace;
 
 static int fail(const char* what) {
     std::printf("FAIL: %s\n", what);

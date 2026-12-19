@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace strata::kernels::wht128 {
+namespace slender::kernels::wht128 {
 
 constexpr int kDim = 128;
 constexpr int kHeads = 4;
@@ -311,4 +311,4 @@ __device__ __forceinline__ float exact_fp32_score_warp(const float* __restrict__
     return score;
 }
 
-}  // namespace strata::kernels::wht128
+}  // namespace slender::kernels::wht128

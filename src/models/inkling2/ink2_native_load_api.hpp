@@ -2,7 +2,7 @@
 //
 // A declared-here/documented-there split, from the same "declare where both sides see it" rule the rest of the tree
 // follows: the engine's factory and the diagnostic tools include THIS header, and the implementation lives in
-// ink2_native_load.cpp.  The GPU build links it through strata_inkling2; the CPU-only tools link it directly with no
+// ink2_native_load.cpp.  The GPU build links it through slender_inkling2; the CPU-only tools link it directly with no
 // CUDA, because the loader reads files and repacks bytes and touches no device.
 #pragma once
 
@@ -12,14 +12,14 @@
 #include <string>
 #include <vector>
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "slender/artifact/gguf_reader.hpp"
 
-namespace strata::inkling2native {
+namespace slender::inkling2native {
 
 /// Convert the native (safetensors NVFP4) checkpoint at `dir` into the tensors a GGUF pack carries, in the engine's
 /// types, assembled as one in-memory model.  `dense_bf16` keeps the trunk BF16 (the parity oracle) instead of the
 /// default Q8_0.  nullptr with `err` on any failure; every refusal names the tensor and the reason.
-std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense_bf16, std::string& err);
+std::shared_ptr<const slender::GgufModel> open(const std::string& dir, bool dense_bf16, std::string& err);
 
 /// Read EOS / end-of-turn token IDs for a native Inkling-2 checkpoint (`dir` or shard path inside it) from
 /// `config.json` (`eos_token_id` scalar or array), `generation_config.json`, `tokenizer_config.json`, or
@@ -43,9 +43,9 @@ public:
     bool dense_bf16() const;
     const std::string& mx_layers() const;
 
-    const strata::MetaValue* get_meta(const std::string& key) const;
-    const std::vector<strata::TensorInfo>& tensors() const;
-    const strata::TensorInfo* find(const std::string& name) const;
+    const slender::MetaValue* get_meta(const std::string& key) const;
+    const std::vector<slender::TensorInfo>& tensors() const;
+    const slender::TensorInfo* find(const std::string& name) const;
 
     /// Exact byte size of tensor `name` in the converted engine format (0 if not found).
     size_t tensor_bytes(const std::string& name) const;
@@ -53,11 +53,11 @@ public:
     /// Convert tensor `name` directly into caller-owned `[dst, dst + dst_bytes)`.
     /// Works for all non-expert tensors (embeddings, LM head, dense projections, norms, convs, scales).
     bool read_tensor_into(const std::string& name, void* dst, size_t dst_bytes,
-                          strata::TensorInfo* out_info, std::string& err) const;
+                          slender::TensorInfo* out_info, std::string& err) const;
 
     /// Convenience wrapper that resizes `dst` and converts tensor `name` into it.
     bool read_tensor(const std::string& name, std::vector<uint8_t>& dst,
-                     strata::TensorInfo* out_info, std::string& err) const;
+                     slender::TensorInfo* out_info, std::string& err) const;
 
     /// Pack or requantize physical layer `phys`'s gate|up expert matrix directly into `[dst, dst + dst_bytes)`.
     bool pack_layer_experts_gu(int phys, uint8_t* dst, size_t dst_bytes, std::string& err) const;
@@ -78,4 +78,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace strata::inkling2native
+}  // namespace slender::inkling2native

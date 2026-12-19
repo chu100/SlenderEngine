@@ -1,23 +1,23 @@
-// src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
-#include "strata/core/emulate.hpp"
-#include "strata/platform/slender_env.hpp"
-#include "strata/prefill/gemm.hpp"
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/hip_dense_gemm.hpp"
+// src/prefill/gemm.cu - see include/slender/prefill/gemm.hpp.
+#include "slender/core/emulate.hpp"
+#include "slender/platform/slender_env.hpp"
+#include "slender/prefill/gemm.hpp"
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/hip_dense_gemm.hpp"
 #endif
-#include "strata/kernels/dequant_bf16.hpp"
-#include "strata/kernels/fp8_block_gemm.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/q8_tc_gemm.hpp"
+#include "slender/kernels/dequant_bf16.hpp"
+#include "slender/kernels/fp8_block_gemm.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/q8_tc_gemm.hpp"
 #if !defined(__HIPCC__)
 #include "pf_imma_dense.cuh"
 #endif
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
-#include "strata/prefill/moe_mmq.hpp"
+#if defined(SLENDER_PREFILL_MMQ) && defined(__HIPCC__)
+#include "slender/prefill/moe_mmq.hpp"
 #endif
 
-#ifdef STRATA_USE_HIP
+#ifdef SLENDER_USE_HIP
 #include "wmma_gemm.h"
 #endif
 
@@ -28,8 +28,8 @@
 #include <algorithm>
 #include <atomic>
 
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-// The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
+// The HIP compatibility shim maps CUDA shuffle spellings to Slender helpers.
 // hipBLASLt's public headers declare native HIP shuffle functions, so keep
 // those declarations from being macro-expanded in this translation unit.
 #undef __shfl_xor_sync
@@ -46,7 +46,7 @@
 #include <cstring>
 #include <memory>
 
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -66,9 +66,9 @@
 #include <set>
 #include <tuple>
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_ROCBLAS_AVAILABLE)
 #include "rocblas_tuning.hpp"
-#include "strata/core/amd_community.hpp"
+#include "slender/core/amd_community.hpp"
 #include <hip/hip_runtime_api.h>
 #include <rocblas/rocblas.h>
 #include <filesystem>
@@ -82,10 +82,10 @@
 #include <hip/hip_fp16.h>
 #endif
 
-namespace strata::prefill {
+namespace slender::prefill {
 namespace {
 #if defined(__HIPCC__)
-// STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
+// SLENDER_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
 // an output rocBLAS wrote as FP16 is Inf there, not saturated).  As the activation counter in kernels.cu.
 __device__ int g_f16_range_on_g = 0;
@@ -100,7 +100,7 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
 // Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
 // Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
 // registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
-// STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
+// SLENDER_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
 __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
@@ -176,9 +176,9 @@ void absorb_hipblas_sticky(const char* what) {
     std::fprintf(stderr, "prefill gemm: %s left %s\n", what, hipGetErrorString(sticky));
     std::exit(1);
 }
-#define STRATA_ABSORB_HIPBLAS_STICKY(what) absorb_hipblas_sticky(what)
+#define SLENDER_ABSORB_HIPBLAS_STICKY(what) absorb_hipblas_sticky(what)
 #else
-#define STRATA_ABSORB_HIPBLAS_STICKY(what) ((void) 0)
+#define SLENDER_ABSORB_HIPBLAS_STICKY(what) ((void) 0)
 #endif
 
 // A setup call whose failure the engine survives (the handle keeps its defaults), as before #240 - but said.
@@ -186,9 +186,9 @@ void note(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
 }
 
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
 struct HipLtCallKey {
-    strata::prefill::hipblaslt::InputType type;
+    slender::prefill::hipblaslt::InputType type;
     int t;
     int n;
     int k;
@@ -211,20 +211,20 @@ struct HipLtState {
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
-    strata::prefill::hipblaslt::TuningTable table;
+    slender::prefill::hipblaslt::TuningTable table;
     std::map<HipLtCallKey, HipLtCachedAlgo> cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
-    std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
+    std::set<std::tuple<slender::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
 
     ~HipLtState() {
-        if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
+        if (std::getenv("SLENDER_HIPBLASLT_VERBOSE")) {
             std::fprintf(stderr, "prefill gemm: hipBLASLt summary launches=%llu fallbacks=%llu unique_fallback_shapes=%zu\n",
                          (unsigned long long) lt_launches, (unsigned long long) fallbacks, fallback_shapes.size());
             for (const auto& shape : fallback_shapes) {
                 const auto type = std::get<0>(shape);
                 std::fprintf(stderr, "prefill gemm: fallback shape dtype=%s T=%d N=%d K=%d ldy=%d\n",
-                             type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
+                             type == slender::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
                              std::get<1>(shape), std::get<2>(shape), std::get<3>(shape), std::get<4>(shape));
             }
         }
@@ -264,7 +264,7 @@ struct HipLtDescriptors {
 
 // The engine package's own tuning folder (<engine folder>/tuning), for a start that did not come through the launcher (a hand-made
 // config, a CLI run): without a table the prompt GEMMs fall back to plain hipBLAS and a Strix Halo reads prompts at half speed
-// (340 against 690 tok/s, IQ3_S 4K).  The launcher sets STRATA_HIPBLASLT_TUNING itself; this is the same table found by the engine.
+// (340 against 690 tok/s, IQ3_S 4K).  The launcher sets SLENDER_HIPBLASLT_TUNING itself; this is the same table found by the engine.
 std::string own_tuning_dir() {
 #if defined(_WIN32)
     char p[4096] = {};
@@ -283,10 +283,10 @@ std::string own_tuning_dir() {
 
 std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
     std::string path_own;
-    const char* path = std::getenv("STRATA_HIPBLASLT_TUNING");
+    const char* path = std::getenv("SLENDER_HIPBLASLT_TUNING");
     bool from_package = false;
     if (!path || !*path) {
-        const char* sw = std::getenv("STRATA_HIPBLASLT_TABLE");     // the launcher's switch: off / 0 / false = never the packaged table
+        const char* sw = std::getenv("SLENDER_HIPBLASLT_TABLE");     // the launcher's switch: off / 0 / false = never the packaged table
         if (sw != nullptr && (std::strcmp(sw, "off") == 0 || std::strcmp(sw, "0") == 0 || std::strcmp(sw, "false") == 0)) return nullptr;
         from_package = true;                                          // the file is found below, once the card and the version are known
     }
@@ -333,7 +333,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     return state;
 }
 
-HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipblaslt::InputType type, int t,
+HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, slender::prefill::hipblaslt::InputType type, int t,
                                        int n, int k, int ldy, float beta) {
     uint32_t beta_bits = 0;
     static_assert(sizeof(beta_bits) == sizeof(beta));
@@ -343,18 +343,18 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     if (cached != state.cache.end()) return cached->second;
 
     HipLtCachedAlgo resolved;
-    const bool verbose = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
+    const bool verbose = std::getenv("SLENDER_HIPBLASLT_VERBOSE") != nullptr;
     const auto* row = state.table.closest(type, n, k, ldy, t);
     if (!row) {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d\n",
-                         type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
+                         type == slender::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
         }
         return state.cache.emplace(key, resolved).first->second;
     }
 
     HipLtDescriptors desc;
-    const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
+    const hipDataType input_type = type == slender::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
     if (!desc.init(input_type, t, n, k, ldy)) {
         return state.cache.emplace(key, resolved).first->second;
     }
@@ -389,14 +389,14 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     if (verbose) {
         std::fprintf(stderr,
                      "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
-                     row->solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
+                     row->solution_id, type == slender::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
                      k, ldy, beta, required_workspace);
     }
     return state.cache.emplace(key, resolved).first->second;
 }
 
 // the hipBLASLt solution index the tuning table gives this call (-1: none / unsupported)
-int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
+int hipblaslt_solution_for(void* opaque_state, slender::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
                            int64_t ldy, float beta) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n) return -1;
@@ -406,7 +406,7 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
     return hipblaslt_ext::getIndexFromAlgo(algo);
 }
 
-bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType type, const uint16_t* x,
+bool try_hipblaslt(void* opaque_state, slender::prefill::hipblaslt::InputType type, const uint16_t* x,
                    const uint16_t* w, float* y, int64_t t, int64_t n, int64_t k, int64_t ldy, float beta,
                    void* stream, int64_t ldx = 0) {
     auto* state = static_cast<HipLtState*>(opaque_state);
@@ -423,7 +423,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     if (resolved.workspace_bytes > state->workspace_bytes) {
         ++state->fallbacks;
         state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
-        if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
+        if (std::getenv("SLENDER_HIPBLASLT_VERBOSE")) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; solution needs %zu workspace bytes, have %zu\n",
                          resolved.workspace_bytes, state->workspace_bytes);
         }
@@ -431,7 +431,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     }
 
     HipLtDescriptors desc;
-    const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
+    const hipDataType input_type = type == slender::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
     if (!desc.init(input_type, (int) t, (int) n, (int) k, (int) ldy, (int) ldx)) return false;
     const float alpha = 1.0f;
     const hipblasStatus_t status = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta, y,
@@ -458,20 +458,20 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 }
 #endif
 
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
-// The rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING: a table file, or a directory holding
+#if defined(__HIPCC__) && defined(SLENDER_ROCBLAS_AVAILABLE)
+// The rocBLAS solution table of f16_inplace (SLENDER_ROCBLAS_TUNING: a table file, or a directory holding
 // <arch>-rocblas-<version>.txt for this card and rocBLAS build; src/prefill/rocblas_tuning.hpp).  rocBLAS's own
 // pick for some shapes is up to 6x slower than the best kernel it holds for them (gfx1030: tools/hip/tune_rocblas.cpp).
 struct RocBlasState {
     rocblas_handle handle = nullptr;
-    strata::prefill::rocblas_tuning::Table table;
+    slender::prefill::rocblas_tuning::Table table;
     struct Pick { bool tuned = false; int solution = 0; int refusals = 0; };
     std::map<std::tuple<int, int, int, int>, Pick> cache;   // (T, N, K, ldy) -> the solution to run, or the default
     uint64_t tuned_launches = 0;
     uint64_t fallbacks = 0;
 
     ~RocBlasState() {
-        if (std::getenv("STRATA_ROCBLAS_VERBOSE")) {
+        if (std::getenv("SLENDER_ROCBLAS_VERBOSE")) {
             std::fprintf(stderr, "prefill gemm: rocBLAS tuning summary tuned_launches=%llu fallbacks=%llu\n",
                          (unsigned long long) tuned_launches, (unsigned long long) fallbacks);
         }
@@ -480,7 +480,7 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
-    const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
+    const char* path = std::getenv("SLENDER_ROCBLAS_TUNING");
     if (!path || !*path) return nullptr;
     auto state = std::make_unique<RocBlasState>();
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
@@ -509,9 +509,9 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
         while (!tag.empty() && tag.back() == '.') tag.pop_back();
         file /= arch + "-rocblas-" + tag + ".txt";
     }
-    // The community-made tables (strata/core/amd_community.hpp) load only with STRATA_AMD_COMMUNITY_TUNING on (the default).
-    if (!strata::amd_community::rocblas_table_allowed(arch, version)) {
-        std::fprintf(stderr, "prefill gemm: the rocBLAS table for %s / %s is community-made and STRATA_AMD_COMMUNITY_TUNING=0; "
+    // The community-made tables (slender/core/amd_community.hpp) load only with SLENDER_AMD_COMMUNITY_TUNING on (the default).
+    if (!slender::amd_community::rocblas_table_allowed(arch, version)) {
+        std::fprintf(stderr, "prefill gemm: the rocBLAS table for %s / %s is community-made and SLENDER_AMD_COMMUNITY_TUNING=0; "
                              "rocBLAS's default kernels run\n", arch.c_str(), version);
         return nullptr;
     }
@@ -567,13 +567,13 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
                 rocblas_gemm_algo_solution_index, pick.solution, rocblas_gemm_flags_check_solution_index);
             if (q != rocblas_status_success) {
                 pick.tuned = false;
-                if (std::getenv("STRATA_ROCBLAS_VERBOSE"))
+                if (std::getenv("SLENDER_ROCBLAS_VERBOSE"))
                     std::fprintf(stderr, "prefill gemm: rocBLAS solution %d cannot run T=%lld N=%lld K=%lld ldy=%lld "
                                          "(status %d); the default kernel\n", pick.solution, (long long) T, (long long) N,
                                  (long long) K, (long long) ldy, (int) q);
             }
         }
-        if (std::getenv("STRATA_ROCBLAS_VERBOSE")) {
+        if (std::getenv("SLENDER_ROCBLAS_VERBOSE")) {
             if (pick.tuned)
                 std::fprintf(stderr, "prefill gemm: rocBLAS solution %d for T=%lld N=%lld K=%lld ldy=%lld\n",
                              pick.solution, (long long) T, (long long) N, (long long) K, (long long) ldy);
@@ -603,7 +603,7 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
                              "three times; the default kernel runs for this shape\n", it->second.solution, (int) status,
                      (long long) T, (long long) N, (long long) K, (long long) ldy);
         it->second.tuned = false;
-    } else if (std::getenv("STRATA_ROCBLAS_VERBOSE")) {
+    } else if (std::getenv("SLENDER_ROCBLAS_VERBOSE")) {
         std::fprintf(stderr, "prefill gemm: rocBLAS solution %d refused (status %d) for T=%lld N=%lld K=%lld ldy=%lld; "
                              "the default kernel this time\n", it->second.solution, (int) status, (long long) T,
                      (long long) N, (long long) K, (long long) ldy);
@@ -612,7 +612,7 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 }
 #endif
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 // ========================================================================================================
 // Pillar A12: Direct Lossless Compressed-Weight Dense Prefill GEMM on HIP (RDNA2/3/3.5/4)
 //   - Eliminates dequant_f16 -> HBM -> hip_dense_gemm roundtrip completely!
@@ -628,19 +628,19 @@ namespace hip_direct_dense {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-#define STRATA_HIP_DD_W11 1
+#define SLENDER_HIP_DD_W11 1
 #else
-#define STRATA_HIP_DD_W11 0
+#define SLENDER_HIP_DD_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
-#define STRATA_HIP_DD_W12 1
+#define SLENDER_HIP_DD_W12 1
 #else
-#define STRATA_HIP_DD_W12 0
+#define SLENDER_HIP_DD_W12 0
 #endif
 
-#define STRATA_HIP_DD_WMMA (STRATA_HIP_DD_W11 || STRATA_HIP_DD_W12)
+#define SLENDER_HIP_DD_WMMA (SLENDER_HIP_DD_W11 || SLENDER_HIP_DD_W12)
 
 typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
 
@@ -1405,8 +1405,8 @@ hip_direct_dense_64x64_kernel(const uint16_t* __restrict__ X, MultiArgs args, in
 // ========================================================================================================
 // RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) Native FP16 WMMA Direct Compressed-Weight GEMM (64x128x32)
 // ========================================================================================================
-#if STRATA_HIP_DD_WMMA
-#if STRATA_HIP_DD_W11
+#if SLENDER_HIP_DD_WMMA
+#if SLENDER_HIP_DD_W11
 constexpr int kDdWmmaKL = 16;
 #define DD_W_KOFF(hi) 0
 #define DD_W_ROW(i, hi) (2 * (i) + (hi))
@@ -1423,7 +1423,7 @@ __device__ __forceinline__ dd_wf8_t dd_wmma_f16(const uint16_t* a_ptr, const uin
     dd_wh_t af, bf;
     __builtin_memcpy(&af, a_ptr, sizeof(af));
     __builtin_memcpy(&bf, b_ptr, sizeof(bf));
-#if STRATA_HIP_DD_W11
+#if SLENDER_HIP_DD_W11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
@@ -1575,9 +1575,9 @@ static DdDevInfo dev_info() {
     if (prop.warpSize == 32) {
         if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
             mode = 1;
-        } else if (strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ||
-                   strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
-#if STRATA_HIP_DD_WMMA
+        } else if (slender::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ||
+                   slender::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
+#if SLENDER_HIP_DD_WMMA
             mode = 2;
 #else
             mode = 1;
@@ -1625,7 +1625,7 @@ static size_t row_bytes_of(int ty, int64_t K) {
 template <int TY, bool X_IS_BF16>
 static bool dispatch_typed(const uint16_t* X, const MultiArgs& args_in, int T, int K, int64_t ldx,
                            float beta, const DdDevInfo& info, hipStream_t st) {
-#if STRATA_HIP_DD_WMMA
+#if SLENDER_HIP_DD_WMMA
     if (info.mode == 2 && T >= 16) {
         MultiArgs a = args_in;
         int nb_acc = 0;
@@ -1702,8 +1702,8 @@ static bool try_launch_multi(const uint16_t* X, int ggml_type, const NativeMulti
         const int64_t ldy_eff = (segs[s].ldy > 0) ? segs[s].ldy : segs[s].N;
         if (ldy_eff < segs[s].N) return false;
         if (ggml_type == 8) {
-            strata::kernels::Q8SoaView soa{};
-            if (strata::kernels::native_q8_0_soa_lookup(segs[s].W_blocks, soa) &&
+            slender::kernels::Q8SoaView soa{};
+            if (slender::kernels::native_q8_0_soa_lookup(segs[s].W_blocks, soa) &&
                 soa.n_in == static_cast<int>(K) && soa.n_out == static_cast<int>(segs[s].N)) {
                 a.w_ptr[s] = reinterpret_cast<const uint8_t*>(soa.qs);
                 a.w_d[s] = soa.d;
@@ -1757,21 +1757,21 @@ bool prompt_f16() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
-    // Opt-in (#835): only STRATA_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of
+    // Opt-in (#835): only SLENDER_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of
     // each 16-bit GEMM's output), so no card gets it unasked.  On gfx103x it is ~2x faster, so we say so once.
-    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
+    const char* e = std::getenv("SLENDER_HIP_PROMPT_F16");
     const bool on = e != nullptr && e[0] == '1';
     hipDeviceProp_t p{};
     if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); p.gcnArchName[0] = 0; }
-    if (on) std::fprintf(stderr, "slenderengine prefill: HIP device %d%s%s - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out "
+    if (on) std::fprintf(stderr, "slenderengine prefill: HIP device %d%s%s - SLENDER_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out "
                                  "(rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)%s",
                          dev, p.gcnArchName[0] ? " " : "", p.gcnArchName, "\n");
     else if (e == nullptr && std::strncmp(p.gcnArchName, "gfx103", 6) == 0
-#if !defined(STRATA_HIP_GFX906)
-             && !strata::kernels::hip_dense_gemm_enabled()
+#if !defined(SLENDER_HIP_GFX906)
+             && !slender::kernels::hip_dense_gemm_enabled()
 #endif
     )
-        std::fprintf(stderr, "slenderengine prefill: HIP device %d %s - tip: STRATA_HIP_PROMPT_F16=1 reads long prompts about 2x faster here "
+        std::fprintf(stderr, "slenderengine prefill: HIP device %d %s - tip: SLENDER_HIP_PROMPT_F16=1 reads long prompts about 2x faster here "
                              "(FP16 prompt GEMMs, rocBLAS is tuned only for FP16 on gfx103x; the numbers differ slightly, see docs/AMD_HIP.md)%s",
                      dev, p.gcnArchName, "\n");
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
@@ -1782,7 +1782,7 @@ bool prompt_f16() {
 }
 
 // A padded X (ldx > K) no kernel took: its rows copied to a contiguous FP16 buffer of stride K.  Grown, never shrunk
-// (one buffer per Gemm; a padded X only arrives from STRATA_PF_PAD's producers).  One 2-D copy: the same values, and
+// (one buffer per Gemm; a padded X only arrives from SLENDER_PF_PAD's producers).  One 2-D copy: the same values, and
 // the ordinary paths below then read them exactly as if the producer had written them unpadded.
 const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx) {
     if (X == nullptr || T <= 0 || K <= 0 || ldx <= K) return nullptr;
@@ -1807,7 +1807,7 @@ bool gemm_dequant_side() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_DEQUANT_SIDE"); return v && v[0] == '1'; }();
     return on;
 #endif
 }
@@ -1819,14 +1819,14 @@ Gemm::~Gemm() {
     for (void* e : side_free_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
-    delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
+#if defined(SLENDER_PREFILL_MMQ) && defined(__HIPCC__)
+    delete static_cast<slender::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
 #endif
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
     delete static_cast<HipLtState*>(hipblaslt_state_);
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_ROCBLAS_AVAILABLE)
     delete static_cast<RocBlasState*>(rocblas_state_);
 #endif
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
@@ -1856,17 +1856,17 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     invalidate_act_cache();
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_ROCBLAS_AVAILABLE)
     rocblas_state_ = create_rocblas_state(stream).release();
 #endif
     return true;
 }
 
 void* Gemm::cublas_handle() const {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(__APPLE__)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP) || defined(__APPLE__)
     return nullptr;
 #else
     return handle_;
@@ -1874,7 +1874,7 @@ void* Gemm::cublas_handle() const {
 }
 
 bool Gemm::warm_cublas(int device) {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(__APPLE__)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(SLENDER_GPU_METAL) || defined(__APPLE__)
     (void) device;
     return false;
 #else
@@ -1896,7 +1896,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     workspace_ = workspace;
     invalidate_act_cache();
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
         state->workspace = workspace_;
@@ -1956,10 +1956,10 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     }
     note(cublasSetWorkspace(h, workspace_, ws), "cublasSetWorkspace");
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_ROCBLAS_AVAILABLE)
     rocblas_state_ = create_rocblas_state(stream).release();
 #endif
     if (scratch_elems > 0) {
@@ -1971,14 +1971,14 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     }
     scratch_elems_ = scratch_elems;
     invalidate_act_cache();
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && !defined(SLENDER_EXPERIMENTAL_SM60)
     // Warm up cuBLAS's BF16 kernel heuristic/module table at init time (mirrors rocBLAS's startup warmup above)
     // so the first prompt's Layer-0 GDN alpha/beta BF16 GEMM never eats ~80-95 ms of one-time cuBLAS lazy init.
     if (scratch_ != nullptr && scratch_elems_ >= 3 * 64 * 64) {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(major) >= 8) {
+            slender::cc_major_of(major) >= 8) {
             const float one = 1.0f, zero = 0.0f;
             (void) cudaMemsetAsync(scratch_, 0, (size_t) (3 * 64 * 64) * 2, (cudaStream_t) stream_);
             (void) cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, scratch_, CUDA_R_16BF, 64,
@@ -2001,10 +2001,10 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // activations sit there.  With the FP16 path, the weight is converted once per call and the activations in row
 // slices, into the instance's own buffers, and the product runs as the FP16 GEMM (fp32 accumulate) on the tensor
 // cores.  Finite values beyond FP16's range are clamped to +-65504 (#540) instead of becoming Inf.  A beta = 1
-// product (STRATA_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
-//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental STRATA_EXPERIMENTAL_SM60 build runs
+// product (SLENDER_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
+//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental SLENDER_EXPERIMENTAL_SM60 build runs
 //   there), OFF for 7.5 (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has
-//   been gated).  STRATA_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
+//   been gated).  SLENDER_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
@@ -2021,7 +2021,7 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) 
     if (n <= 0) return;
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
+#if defined(SLENDER_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
@@ -2045,7 +2045,7 @@ int current_cc() {
             cudaGetLastError();
             return 0;
         }
-        v = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
+        v = 10 * slender::cc_major_of(major) + slender::cc_minor_of(minor);
         cc[dev].store(v, std::memory_order_relaxed);
     }
     return v;
@@ -2053,7 +2053,7 @@ int current_cc() {
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
     static const int forced = [] {
-        const char* v = std::getenv("STRATA_BF16_TC");
+        const char* v = std::getenv("SLENDER_BF16_TC");
         return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
     }();
     const int cc = current_cc();
@@ -2074,8 +2074,8 @@ bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-by
 }
 constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
-// ---- Pascal, opt-in (STRATA_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
+#if defined(SLENDER_EXPERIMENTAL_SM60)
+// ---- Pascal, opt-in (SLENDER_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
 // Measured on a Tesla P40 (sm_61) with cuBLAS 12.4.5.8 (bench/results/2026-10-12-p40-sm61-kernels).  For FP16
 // operands with FP32 sums cuBLAS has two Maxwell kernels there, maxwell_sgemm_fp16_64x64 and _32x128, and picks the
 // slow one for most chunk sizes: the 10240 x 2560 qkv projection runs at 7.6 TFLOPS for T 7030-7040 and at 4.3 from
@@ -2098,10 +2098,10 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
     f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
-int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
+int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = SLENDER_DENSE_F32
 bool dense_f32_on() {
     static const bool env = [] {
-        const char* v = std::getenv("STRATA_DENSE_F32");
+        const char* v = std::getenv("SLENDER_DENSE_F32");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (g_dense_f32 >= 0) return g_dense_f32 != 0;
@@ -2126,32 +2126,32 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
 #endif
 }  // namespace
 #endif
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && defined(SLENDER_EXPERIMENTAL_SM60)
 void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 #else
 void gemm_set_dense_f32(int) {}
 #endif
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
     if (!hipblaslt_state_ || N != 320 || K != 10240 || T < 1) {
         if (N == 320 && K == 10240 && !told.exchange(true))
-            std::fprintf(stderr, "slenderengine: STRATA_HCD_EXACT: no hipBLASLt tuning table is loaded, so the exact kernel has nothing to match: "
+            std::fprintf(stderr, "slenderengine: SLENDER_HCD_EXACT: no hipBLASLt tuning table is loaded, so the exact kernel has nothing to match: "
                                  "the hyper-connection down projection stays on hipBLAS\n");
         return false;
     }
     // The kernel copies hipBLASLt solution 1176 / 1177's summation order, which is only true of the library build the
     // table was calibrated with: take it only when the table makes hipBLASLt pick one of those two for this T.
-    const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
+    const int id = hipblaslt_solution_for(hipblaslt_state_, slender::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
     if (id != 1176 && id != 1177) {
         if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
-            std::fprintf(stderr, "slenderengine: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
+            std::fprintf(stderr, "slenderengine: SLENDER_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
                                  "solution %d at T %lld, not 1176 / 1177: hipBLASLt runs it (a changed table or library; "
                                  "tools/hip/gfx1151-hipblaslt-100401.txt is the one measured)\n",
                          id, (long long) T);
         return false;
     }
-    return strata_pf_hcdown_exact_bf16(X, ldx, W, Y, T, N, K, stream_);
+    return slender_pf_hcdown_exact_bf16(X, ldx, W, Y, T, N, K, stream_);
 #else
     (void) X; (void) ldx; (void) W; (void) Y; (void) T; (void) N; (void) K;
     return false;
@@ -2170,7 +2170,7 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 // same up to summation order.  The weight is widened once per call, the activations in slices of up to 128 MiB of
 // FP32 (an 8,192-token chunk at K = 2560 is one slice).  Small N (< 64: routers, gates) keeps the native call:
 // there the widening costs more than the GEMM gains.  If the FP32 buffers cannot be allocated, the native call runs.
-//   OPT-IN here: STRATA_RDNA2_SGEMM=1 turns it on for gfx103x devices (other cards keep the native call, also in a
+//   OPT-IN here: SLENDER_RDNA2_SGEMM=1 turns it on for gfx103x devices (other cards keep the native call, also in a
 //   mixed layer split); =all turns it on for every AMD card (A/B arms, tests); unset or 0 is the native path.  The
 //   author ran it as the gfx103x default (RX 6800 343 -> 534 tok/s); it is not bit-identical to the native call.
 namespace {
@@ -2191,7 +2191,7 @@ void rdna2_widen(const uint16_t* in, float* out, int64_t n, bool bf16, cudaStrea
 // whether this GEMM runs as an SGEMM (see above)
 bool rdna2_sgemm_on(int64_t N) {
     static const int mode = [] {   // 0 off (unset), 1 gfx103x devices, 2 every AMD device
-        const char* v = std::getenv("STRATA_RDNA2_SGEMM");
+        const char* v = std::getenv("SLENDER_RDNA2_SGEMM");
         if (v == nullptr || v[0] == '\0') return 0;
         if (std::strcmp(v, "all") == 0) return 2;
         return std::atoi(v) > 0 ? 1 : 0;
@@ -2250,7 +2250,7 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__) || defined(SLENDER_EXPERIMENTAL_SM60)
     return false;
 #else
     return bf16_path() == 1;
@@ -2482,7 +2482,7 @@ bf16_thin_multi_kernel(const uint16_t* __restrict__ X, ThinMultiSegs sg, int T, 
 
 bool bf16_thin_multi_supported() {
     static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_PF_BF16_MULTI");
+        const char* v = std::getenv("SLENDER_PF_BF16_MULTI");
         if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_PF_BF16_MULTI");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
@@ -2494,7 +2494,7 @@ bool bf16_thin_multi_supported() {
         int maj = 0;
         cudaFuncAttributes fa{};
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(maj) >= 8 &&
+            slender::cc_major_of(maj) >= 8 &&
             cudaFuncGetAttributes(&fa, bf16_thin_multi_kernel) == cudaSuccess &&
             fa.binaryVersion >= 80 &&
             cudaFuncSetAttribute(bf16_thin_multi_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM) == cudaSuccess) {
@@ -2513,21 +2513,21 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
-#ifdef STRATA_USE_HIP
-    // opt-in STRATA_PF_BF16_SMALL=1 / SLENDER_PF_BF16_SMALL=1 (gfx11): the prompt's narrow BF16 products (router, gates:
+#ifdef SLENDER_USE_HIP
+    // opt-in SLENDER_PF_BF16_SMALL=1 / SLENDER_PF_BF16_SMALL=1 (gfx11): the prompt's narrow BF16 products (router, gates:
     // N 1..512, K >= 64) on the matrix cores, through the hyper-connection down kernel with no inject half.  The library
     // kernels take about 1.2 ms each for these on a Strix Halo.  FP32 accumulation in another k order: rounding-level.
     static const bool small_on = [] { const char* v = slender::env_get("PF_BF16_SMALL"); return v && v[0] == '1'; }();
     if (small_on && !f16_io_ && !x_f16 && beta == 0.0f && ldy == N && N <= 512 && K >= 64 &&
-        strata_pf_hcdown_bf16(X, ldx ? ldx : K, W, W, N, 0, Y, Y, T, K, stream_)) {
+        slender_pf_hcdown_bf16(X, ldx ? ldx : K, W, W, N, 0, Y, Y, T, K, stream_)) {
         return;
     }
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
+    // #313 (opt-in SLENDER_WMMA_GEMM=1; SLENDER_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
-    static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
+    static const bool wmma_on = [] { const char* v = std::getenv("SLENDER_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const bool bf16_on = [] { const char* v = std::getenv("SLENDER_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
     if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+        slender_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
@@ -2547,23 +2547,23 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
     const float alpha = 1.0f;
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
+    if (try_hipblaslt(hipblaslt_state_, slender::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
                       beta, stream_, ldx)) {
-        STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt bf16");
+        SLENDER_ABSORB_HIPBLAS_STICKY("hipBLASLt bf16");
         return;
     }
 #endif
 #if defined(__HIPCC__)
     // Native RDNA wave32 BF16 -> FP32 dense prefill GEMM + skinny N=1..8 DPP GEMV (opt-out: SLENDER_HIP_NATIVE_GEMM=0).
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_dense_gemm_bf16(X, W, Y, T, N, K, ldx, ldy, beta, stream_)) return;
+#if !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_dense_gemm_bf16(X, W, Y, T, N, K, ldx, ldy, beta, stream_)) return;
 #endif
-    // a padded X (STRATA_PF_PAD, ldx > K) keeps the native call: the widening copies contiguous rows
+    // a padded X (SLENDER_PF_PAD, ldx > K) keeps the native call: the widening copies contiguous rows
     if (ldx == 0 && rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true)) return;
 #endif
 #if !defined(__HIPCC__)
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SLENDER_EXPERIMENTAL_SM60)
     constexpr bool kPascalPath = true;
 #else
     constexpr bool kPascalPath = false;
@@ -2596,7 +2596,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             for (int64_t n0 = 0; n0 < N; n0 += w_rows) {
                 const int64_t nn = std::min<int64_t>(w_rows, N - n0);
                 if (path == 2) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SLENDER_EXPERIMENTAL_SM60)
                     float* const wf = reinterpret_cast<float*>(tc_w_);
                     float* const xf = reinterpret_cast<float*>(tc_x_);
                     bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
@@ -2643,7 +2643,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
 #if !defined(__HIPCC__)
     static const bool skinny_bf16_on = [] {
-        const char* v = std::getenv("STRATA_PF_SKINNY_BF16");
+        const char* v = std::getenv("SLENDER_PF_SKINNY_BF16");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     const int64_t ldx_eff = ldx ? ldx : K;
@@ -2658,7 +2658,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
-    STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+    SLENDER_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
 void Gemm::bf16_multi(const uint16_t* X, const BF16MultiSeg* segs, int num_segs, int64_t T, int64_t K, float beta) {
@@ -2704,14 +2704,14 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-#ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
-    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+#ifdef SLENDER_USE_HIP
+    // #313 (opt-in SLENDER_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
+    static const bool wmma_on = [] { const char* v = std::getenv("SLENDER_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const bool pf_on = [] { const char* v = std::getenv("SLENDER_PF_GEMM"); return v && v[0] == '1'; }();
+    static const int64_t pf_min_t = [] { const char* v = std::getenv("SLENDER_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    if (pf_on && T >= pf_min_t && slender_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
     if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+        slender_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
@@ -2719,15 +2719,15 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
 #endif
     const float alpha = 1.0f;
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
+#if defined(__HIPCC__) && defined(SLENDER_HIPBLASLT_AVAILABLE)
+    if (try_hipblaslt(hipblaslt_state_, slender::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
-        STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
+        SLENDER_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
     }
 #endif
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
+#if !defined(__HIPCC__) && defined(SLENDER_EXPERIMENTAL_SM60)
+    // Pascal, SLENDER_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
         const int64_t x_rows = (T + n_sl - 1) / n_sl;
@@ -2738,7 +2738,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
             if (!said) {
                 said = true;
                 std::fprintf(stderr, "prefill gemm: the dense projections' FP16 GEMMs run as cublasSgemm on FP32 copies "
-                                     "(STRATA_DENSE_F32=1; gemm_f32_parity checks the bits against this cuBLAS)\n");
+                                     "(SLENDER_DENSE_F32=1; gemm_f32_parity checks the bits against this cuBLAS)\n");
             }
             float* const wf = reinterpret_cast<float*>(tc_w_);
             float* const xf = reinterpret_cast<float*>(tc_x_);
@@ -2748,7 +2748,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                 f16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
                 ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf, (int) K,
                                xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-                   "cublasSgemm (FP16 operands, STRATA_DENSE_F32)");
+                   "cublasSgemm (FP16 operands, SLENDER_DENSE_F32)");
             }
             return;
         }
@@ -2757,8 +2757,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
 #if defined(__HIPCC__)
     // Native RDNA wave32 FP16 -> FP32 dense prefill GEMM using v_dot2_f32_f16 / WMMA (opt-out: SLENDER_HIP_NATIVE_GEMM=0).
-#if !defined(STRATA_HIP_GFX906)
-    if (strata::kernels::hip_dense_gemm_f16(X, W, Y, T, N, K, 0, ldy, beta, stream_)) return;
+#if !defined(SLENDER_HIP_GFX906)
+    if (slender::kernels::hip_dense_gemm_f16(X, W, Y, T, N, K, 0, ldy, beta, stream_)) return;
 #endif
     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
 #endif
@@ -2788,16 +2788,16 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx f16");
 #endif
-    STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
+    SLENDER_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(SLENDER_PREFILL_MMQ) && defined(__HIPCC__)
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
                       int64_t ldy) {
-    namespace mmq = strata::prefill::mmq;
+    namespace mmq = slender::prefill::mmq;
     constexpr int64_t kRows = 1024, kMaxK = 8192;
     static const bool enabled = [] {
-        const char* e = std::getenv("STRATA_DENSE_MMQ");
+        const char* e = std::getenv("SLENDER_DENSE_MMQ");
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
@@ -2825,7 +2825,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         }
         mmq_ctx_ = new mmq::Context();
         mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), kRows, stream_);
-        std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
+        std::fprintf(stderr, "prefill gemm: dense MMQ on (SLENDER_DENSE_MMQ=1)\n");
     }
     void* xq = mmq_buf_;
     const int32_t* ident = (const int32_t*) ((uint8_t*) mmq_buf_ + ident_off);
@@ -2862,7 +2862,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #if defined(__HIPCC__)
     const float one = 1.0f, zero = 0.0f;
     bool done = false;
-#if defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(SLENDER_ROCBLAS_AVAILABLE)
     done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
 #endif
     if (!done) {
@@ -2871,13 +2871,13 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
            "cublasGemmEx f16 out");
     }
-    static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+    static const bool dbg_nan = std::getenv("SLENDER_DBG_NAN") != nullptr;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
         unsigned long long bad = 0, zero_count = 0;
         (void) hipStreamSynchronize((hipStream_t) stream_);
         if (hipMemcpyFromSymbol(&bad, HIP_SYMBOL(g_f16_nonfinite), sizeof bad) == hipSuccess && bad != 0) {
-            std::fprintf(stderr, "slenderengine prefill: STRATA_DBG_NAN: %llu non-finite FP16 GEMM outputs (T=%lld N=%lld K=%lld; FP16 ends at 65504)%s",
+            std::fprintf(stderr, "slenderengine prefill: SLENDER_DBG_NAN: %llu non-finite FP16 GEMM outputs (T=%lld N=%lld K=%lld; FP16 ends at 65504)%s",
                          bad, (long long) T, (long long) N, (long long) K, "\n");
             (void) hipMemcpyToSymbol(HIP_SYMBOL(g_f16_nonfinite), &zero_count, sizeof zero_count);
         }
@@ -3079,7 +3079,7 @@ bool pf_imma_2pass_force_all() { return pf_imma_2pass_mode() >= 2; }
 bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy, int64_t ldx) {
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     if (T <= 0 || N <= 0) return true;
     const NativeMultiSeg seg{8, W_q8_0, Y, N, ldy > 0 ? ldy : N};
     // When f16_io_ is true (gfx103x set_act_f16), X_bf16 already holds FP16 activations!
@@ -3102,14 +3102,14 @@ bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64
     }
     const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
     const bool q8tc_covers = (K >= 256 && (K % 256) == 0 &&
-                              scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K) &&
-                              strata::kernels::q8tc::available());
+                              scratch_bytes >= slender::kernels::q8tc::act_bytes(1, (int) K) &&
+                              slender::kernels::q8tc::available());
     // F04: 16-bit-exact 2-pass IMMA (full lossless when forced, or auto for non-256-aligned K like hc_up K=320!).
     if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_covers)) &&
         scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
         invalidate_act_cache();
-        strata::kernels::Q8SoaView soa{};
-        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
+        slender::kernels::Q8SoaView soa{};
+        const bool is_soa = slender::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
                             soa.n_in == (int) K && soa.n_out == (int) N;
         auto run_chunk = [&](int64_t t0, int64_t chunk) {
             const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
@@ -3150,27 +3150,27 @@ bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64
         return true;
     }
     if (K < 256 || (K % 256) != 0 ||
-        scratch_bytes < strata::kernels::q8tc::act_bytes(1, (int) K) ||
-        !strata::kernels::q8tc::available()) {
+        scratch_bytes < slender::kernels::q8tc::act_bytes(1, (int) K) ||
+        !slender::kernels::q8tc::available()) {
         return false;
     }
     invalidate_act_cache();
-    const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+    const size_t need_all = slender::kernels::q8tc::act_bytes((int) T, (int) K);
     if (need_all <= scratch_bytes) {
         launch_quantize_act_bf16(X_bf16, scratch_, (int) T, (int) K, (int) ldx_eff, stream_);
-        strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
+        slender::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
     } else {
         const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
         int64_t max_t = (int64_t) (scratch_bytes / per_tok);
         if (max_t > T) max_t = T;
-        while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+        while (max_t > 1 && slender::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
         if (max_t >= 128) max_t = (max_t / 128) * 128;
         else if (max_t >= 64) max_t = (max_t / 64) * 64;
         if (max_t < 1) max_t = 1;
         for (int64_t t0 = 0; t0 < T; t0 += max_t) {
             const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
             launch_quantize_act_bf16(X_bf16 + t0 * ldx_eff, scratch_, (int) chunk, (int) K, (int) ldx_eff, stream_);
-            strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
+            slender::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
                                              (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
         }
     }
@@ -3183,7 +3183,7 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
                                  float* Y_inj, int64_t T, int64_t N, int64_t N_inj, int64_t K, int64_t ldy,
                                  int64_t ldy_inj, int64_t ldx) {
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     if (T <= 0) return true;
     if (N > 0 && W_q8_0 != nullptr && Y != nullptr && W_inj_bf16 != nullptr && Y_inj != nullptr && N_inj >= 1 && N_inj <= 8) {
         const NativeMultiSeg seg{8, W_q8_0, Y, N, ldy > 0 ? ldy : N};
@@ -3192,7 +3192,7 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
             : hip_direct_dense::try_launch_multi<true>(X_bf16, 8, &seg, 1, T, K, ldx, 0.0f, stream_);
         if (launched) {
             const int64_t ldy_inj_eff = ldy_inj > 0 ? ldy_inj : N_inj;
-            if (f16_io_ || !strata::kernels::hip_dense_gemm_bf16(X_bf16, W_inj_bf16, Y_inj, T, N_inj, K, ldx, ldy_inj_eff, 0.0f, stream_)) {
+            if (f16_io_ || !slender::kernels::hip_dense_gemm_bf16(X_bf16, W_inj_bf16, Y_inj, T, N_inj, K, ldx, ldy_inj_eff, 0.0f, stream_)) {
                 bf16(X_bf16, W_inj_bf16, Y_inj, T, N_inj, K, ldy_inj_eff, 0.0f, ldx, false);
             }
             return true;
@@ -3204,7 +3204,7 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
     return false;
 #else
     static const bool fused_inject_on = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_INJECT");
+        const char* v = std::getenv("SLENDER_PF_FUSED_INJECT");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (!fused_inject_on) return false;
@@ -3221,14 +3221,14 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
     }
     const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
     const bool q8tc_covers = (K >= 256 && (K % 256) == 0 &&
-                              scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K) &&
-                              strata::kernels::q8tc::available());
+                              scratch_bytes >= slender::kernels::q8tc::act_bytes(1, (int) K) &&
+                              slender::kernels::q8tc::available());
     // F04: 16-bit-exact 2-pass IMMA + fused 1-pass BF16 inject dot product.
     if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_covers)) &&
         scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
         invalidate_act_cache();
-        strata::kernels::Q8SoaView soa{};
-        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
+        slender::kernels::Q8SoaView soa{};
+        const bool is_soa = slender::kernels::native_q8_0_soa_lookup(W_q8_0, soa) &&
                             soa.n_in == (int) K && soa.n_out == (int) N;
         auto run_chunk = [&](int64_t t0, int64_t chunk) {
             const imma_dense::Act2Pass act = imma_dense::act_view(scratch_, (int) chunk, (int) K, false);
@@ -3270,21 +3270,21 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
         return true;
     }
     if (K < 256 || (K % 256) != 0 ||
-        scratch_bytes < strata::kernels::q8tc::act_bytes(1, (int) K) ||
-        !strata::kernels::q8tc::available()) {
+        scratch_bytes < slender::kernels::q8tc::act_bytes(1, (int) K) ||
+        !slender::kernels::q8tc::available()) {
         return false;
     }
     invalidate_act_cache();
-    const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+    const size_t need_all = slender::kernels::q8tc::act_bytes((int) T, (int) K);
     if (need_all <= scratch_bytes) {
         launch_quantize_act_bf16_inject(X_bf16, scratch_, W_inj_bf16, Y_inj, (int) T, (int) N_inj, (int) K,
                                         (int) ldx_eff, (int) ldy_inj_eff, stream_);
-        strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
+        slender::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
     } else {
         const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
         int64_t max_t = (int64_t) (scratch_bytes / per_tok);
         if (max_t > T) max_t = T;
-        while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+        while (max_t > 1 && slender::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
         if (max_t >= 128) max_t = (max_t / 128) * 128;
         else if (max_t >= 64) max_t = (max_t / 64) * 64;
         if (max_t < 1) max_t = 1;
@@ -3293,7 +3293,7 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
             launch_quantize_act_bf16_inject(X_bf16 + t0 * ldx_eff, scratch_, W_inj_bf16, Y_inj + t0 * ldy_inj_eff,
                                             (int) chunk, (int) N_inj, (int) K, (int) ldx_eff, (int) ldy_inj_eff,
                                             stream_);
-            strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
+            slender::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
                                              (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
         }
     }
@@ -3304,7 +3304,7 @@ bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, flo
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
-    if (ggml_type == strata::kernels::fp8blk::kGgmlTypeFp8Block) {
+    if (ggml_type == slender::kernels::fp8blk::kGgmlTypeFp8Block) {
         if (T <= 0 || N <= 0 || K <= 0) return;
         if (ldx > 0 && ldx != K) {
             const uint16_t* Xu = unpad_x(X, T, K, ldx);
@@ -3320,7 +3320,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         std::fprintf(stderr, "prefill gemm: Block-FP8 (F8_E4M3) GEMM is CUDA-only in this build\n");
         std::exit(1);
 #else
-        const auto* desc = static_cast<const strata::kernels::fp8blk::BlockFp8Weight*>(W_blocks);
+        const auto* desc = static_cast<const slender::kernels::fp8blk::BlockFp8Weight*>(W_blocks);
         if (desc == nullptr || desc->w_fp8 == nullptr || desc->scale_inv == nullptr || desc->block_n <= 0 ||
             desc->block_k <= 0 || N > INT_MAX || K > INT_MAX) {
             std::fprintf(stderr, "prefill gemm: invalid BlockFp8Weight descriptor (N=%lld K=%lld)\n", (long long) N,
@@ -3329,8 +3329,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         const int64_t ldy_eff = ldy > 0 ? ldy : N;
         // Direct 0-spill decode GEMV for small T <= 8 (reads 1 B/weight, zero scratch & zero persistent VRAM).
-        if (T <= 8 && ldy_eff <= INT_MAX && strata::kernels::fp8blk::available()) {
-            strata::kernels::fp8blk::gemv_fp8_block_f16(desc->w_fp8, desc->scale_inv, X, Y, (int) T, (int) N, (int) K,
+        if (T <= 8 && ldy_eff <= INT_MAX && slender::kernels::fp8blk::available()) {
+            slender::kernels::fp8blk::gemv_fp8_block_f16(desc->w_fp8, desc->scale_inv, X, Y, (int) T, (int) N, (int) K,
                                                         (int) ldy_eff, beta, desc->block_n, desc->block_k, stream_);
             return;
         }
@@ -3349,7 +3349,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = (N - r0 < rows) ? (N - r0) : rows;
-                strata::kernels::fp8blk::dequant_fp8_block_rows_to_f16(
+                slender::kernels::fp8blk::dequant_fp8_block_rows_to_f16(
                     desc->w_fp8, desc->scale_inv, scratch_, (int) r0, (int) n, (int) N, (int) K, desc->block_n,
                     desc->block_k, stream_);
                 f16(X, scratch_, Y + r0, T, n, K, ldy_eff, beta);
@@ -3360,7 +3360,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (side_scratch_) {
             uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
             (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
-            strata::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, s, (int) N, (int) K,
+            slender::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, s, (int) N, (int) K,
                                                               desc->block_n, desc->block_k, side_stream_);
             (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
             (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
@@ -3369,13 +3369,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             side_cur_ ^= 1;
             return;
         }
-        strata::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, scratch_, (int) N, (int) K,
+        slender::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, scratch_, (int) N, (int) K,
                                                           desc->block_n, desc->block_k, stream_);
         f16(X, scratch_, Y, T, N, K, ldy_eff, beta);
         return;
 #endif
     }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     // Pillar A12: Direct lossless compressed-weight GEMM (eliminates dequant_f16 -> HBM -> hip_dense_gemm roundtrip).
     // Supports padded ldx directly without unpad_x copy!
     {
@@ -3385,42 +3385,42 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif
-#ifdef STRATA_USE_HIP
-    // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
+#ifdef SLENDER_USE_HIP
+    // S23 (opt-in SLENDER_PF_PAD=1, with SLENDER_PF_GEMM=1 on chunks of SLENDER_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
-    static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
-    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    // (strata_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
+    static const bool pad_on = [] { const char* v = std::getenv("SLENDER_PF_PAD"); return v && v[0] == '1'; }();
+    static const bool pf_on = [] { const char* v = std::getenv("SLENDER_PF_GEMM"); return v && v[0] == '1'; }();
+    static const int64_t pf_min_t = [] { const char* v = std::getenv("SLENDER_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    // (slender_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
     // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
     if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
-        strata_pf_padded_gemm_available()) {
+        slender_pf_padded_gemm_available()) {
         invalidate_act_cache();
         const int64_t ldw = K + 64;
-        if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
-            strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
+        if (slender::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
+            slender_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
             return;
         }
     }
 #endif
     if (ldx > 0 && ldx != K) {
-#ifdef STRATA_USE_HIP
+#ifdef SLENDER_USE_HIP
         // X arrived padded but the weight cannot be (an i-quant without a strided dequant, or the scratch is too
         // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits
         const int64_t rows = scratch_elems_ / K;
-        bool ok = rows > 0 && strata_pf_padded_gemm_available();
+        bool ok = rows > 0 && slender_pf_padded_gemm_available();
         if (ldy <= 0) ldy = N;
         invalidate_act_cache();
         for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            ok = strata_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
+            slender::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+            ok = slender_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
         }
         if (ok) return;
 #endif
-        // Nothing took a padded X: the padded product is the gfx11 matrix cores' (STRATA_PF_PAD asks
-        // strata_pf_padded_gemm_available() before padding now, so this is a stale producer or another card's
+        // Nothing took a padded X: the padded product is the gfx11 matrix cores' (SLENDER_PF_PAD asks
+        // slender_pf_padded_gemm_available() before padding now, so this is a stale producer or another card's
         // activation).  Copy the rows unpadded and run the ordinary paths - the same products, the same bits - rather
         // than ending the engine.
         const uint16_t* Xu = unpad_x(X, T, K, ldx);
@@ -3432,12 +3432,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(SLENDER_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
-#ifdef STRATA_USE_HIP
+#ifdef SLENDER_USE_HIP
     if (lc_bytes_ < 0) {
-        const char* v = std::getenv("STRATA_PF_W16_LAYER_MIB");
+        const char* v = std::getenv("SLENDER_PF_W16_LAYER_MIB");
         lc_bytes_ = v != nullptr ? (int64_t) std::atoll(v) * (1ll << 20) : 0;
     }
     if (lc_bytes_ > 0 && N * K * 2 <= lc_bytes_) {
@@ -3452,7 +3452,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     cudaMalloc((void**) &lc_arena_, (size_t) lc_bytes_) == cudaSuccess) {
                     if (!lc_logged_) {
                         lc_logged_ = true;
-                        std::fprintf(stderr, "slenderengine prefill: STRATA_PF_W16_LAYER_MIB: a %lld MiB arena of FP16 weights (one dequant per weight per layer)\n",
+                        std::fprintf(stderr, "slenderengine prefill: SLENDER_PF_W16_LAYER_MIB: a %lld MiB arena of FP16 weights (one dequant per weight per layer)\n",
                                      (long long) (lc_bytes_ >> 20));
                     }
                 } else {
@@ -3467,7 +3467,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     at = 0;
                 }
                 cw = lc_arena_ + at / 2;
-                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                slender::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 lc_.push_back({W_blocks, ggml_type, N, K, cw});
                 lc_cur_ = at + bytes;
             }
@@ -3481,17 +3481,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if !defined(__HIPCC__)
     // F04: Universal sm_80+ 16-bit-exact 2-pass INT8 IMMA dense GEMM.
     // Hybrid default (`auto`): keeps fast 1-pass IMMA for q8tc-covered shapes, auto-engages 2-pass IMMA for IQ4_XS
-    // and non-q8tc shapes; `STRATA_PF_IMMA_2PASS=1` (or `STRATA_PF_Q8_TC=0` / `STRATA_MMQ_KQ=0`) runs 2-pass everywhere.
+    // and non-q8tc shapes; `SLENDER_PF_IMMA_2PASS=1` (or `SLENDER_PF_Q8_TC=0` / `SLENDER_MMQ_KQ=0`) runs 2-pass everywhere.
     static const bool act_cache_env = [] {
-        const char* v = std::getenv("STRATA_PF_ACT_CACHE");
+        const char* v = std::getenv("SLENDER_PF_ACT_CACHE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     static const bool q8_tc_on = [] {
-        const char* v = std::getenv("STRATA_PF_Q8_TC");
+        const char* v = std::getenv("SLENDER_PF_Q8_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     static const bool kq_tc_on = [] {
-        const char* v = std::getenv("STRATA_PF_KQ_TC");
+        const char* v = std::getenv("SLENDER_PF_KQ_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     const bool use_act_cache = act_cache_env && act_cache_enabled_;
@@ -3500,7 +3500,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         T >= 32 && N >= 64 && (N % 64) == 0 && K >= 256 && (K % 256) == 0 &&
         T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
-        scratch_ != nullptr && scratch_elems_ > 0 && strata::kernels::q8tc::available() &&
+        scratch_ != nullptr && scratch_elems_ > 0 && slender::kernels::q8tc::available() &&
         ((q8_tc_on && ggml_type == 8) || (kq_tc_on && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14)));
     if ((pf_imma_2pass_force_all() || (pf_imma_2pass_enabled() && !q8tc_will_take)) &&
         beta == 0.0f && (ldx == 0 || ldx == K) &&
@@ -3510,8 +3510,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
         if (ggml_type == 8 && (K % 32) == 0 && ((uintptr_t) W_blocks & 1u) == 0 && ldy_eff <= INT_MAX &&
             scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
-            strata::kernels::Q8SoaView soa{};
-            const bool is_soa = strata::kernels::native_q8_0_soa_lookup(W_blocks, soa) &&
+            slender::kernels::Q8SoaView soa{};
+            const bool is_soa = slender::kernels::native_q8_0_soa_lookup(W_blocks, soa) &&
                                 soa.n_in == (int) K && soa.n_out == (int) N;
             const size_t need_all = imma_dense::act_bytes((int) T, (int) K, false);
             if (need_all <= scratch_bytes) {
@@ -3674,17 +3674,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
         scratch_ != nullptr && scratch_elems_ > 0 &&
-        (size_t) scratch_elems_ * 2 >= strata::kernels::q8tc::act_bytes(1, (int) K) &&
-        strata::kernels::q8tc::available()) {
+        (size_t) scratch_elems_ * 2 >= slender::kernels::q8tc::act_bytes(1, (int) K) &&
+        slender::kernels::q8tc::available()) {
         const int64_t ldy_eff = ldy > 0 ? ldy : N;
         if (ldy_eff <= INT_MAX) {
             const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
-            const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+            const size_t need_all = slender::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
                 const bool hit = use_act_cache && act_cache_valid_ && !act_cache_is_2pass_ && act_cache_x_ == X && act_cache_t_ == T &&
                                  act_cache_k_ == K && act_cache_stream_ == stream_;
                 if (!hit) {
-                    strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                    slender::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                     if (use_act_cache) {
                         act_cache_valid_ = true;
                         act_cache_is_2pass_ = false;
@@ -3697,20 +3697,20 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         invalidate_act_cache();
                     }
                 }
-                strata::kernels::q8tc::gemm_q8_0(W_blocks, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
+                slender::kernels::q8tc::gemm_q8_0(W_blocks, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
             } else {
                 invalidate_act_cache();
                 const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
                 int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                 if (max_t > T) max_t = T;
-                while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+                while (max_t > 1 && slender::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
                 if (max_t >= 128) max_t = (max_t / 128) * 128;
                 else if (max_t >= 64) max_t = (max_t / 64) * 64;
                 if (max_t < 1) max_t = 1;
                 for (int64_t t0 = 0; t0 < T; t0 += max_t) {
                     const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
-                    strata::kernels::q8tc::quantize_act_f16(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
-                    strata::kernels::q8tc::gemm_q8_0(W_blocks, scratch_, Y + t0 * ldy_eff,
+                    slender::kernels::q8tc::quantize_act_f16(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
+                    slender::kernels::q8tc::gemm_q8_0(W_blocks, scratch_, Y + t0 * ldy_eff,
                                                      (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
                 }
             }
@@ -3724,21 +3724,21 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
         scratch_ != nullptr && scratch_elems_ > 0 &&
-        strata::kernels::q8tc::available()) {
+        slender::kernels::q8tc::available()) {
         const int64_t ldy_eff = ldy > 0 ? ldy : N;
         const bool need_sum = (ggml_type == 12 || ggml_type == 13);
         const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
-        const size_t min_act = need_sum ? strata::kernels::q8tc::act_bytes_kq(1, (int) K)
-                                        : strata::kernels::q8tc::act_bytes(1, (int) K);
+        const size_t min_act = need_sum ? slender::kernels::q8tc::act_bytes_kq(1, (int) K)
+                                        : slender::kernels::q8tc::act_bytes(1, (int) K);
         if (ldy_eff <= INT_MAX && scratch_bytes >= min_act) {
-            const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
-                                             : strata::kernels::q8tc::act_bytes((int) T, (int) K);
+            const size_t need_all = need_sum ? slender::kernels::q8tc::act_bytes_kq((int) T, (int) K)
+                                             : slender::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
                 const bool hit = use_act_cache && act_cache_valid_ && !act_cache_is_2pass_ && act_cache_x_ == X && act_cache_t_ == T &&
                                  act_cache_k_ == K && act_cache_stream_ == stream_ && (!need_sum || act_cache_has_sum_);
                 if (!hit) {
-                    if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
-                    else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                    if (need_sum) slender::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                    else slender::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                     if (use_act_cache) {
                         act_cache_valid_ = true;
                         act_cache_is_2pass_ = false;
@@ -3751,7 +3751,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         invalidate_act_cache();
                     }
                 }
-                strata::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y, (int) T, (int) N, (int) K,
+                slender::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y, (int) T, (int) N, (int) K,
                                                (int) ldy_eff, stream_);
             } else {
                 invalidate_act_cache();
@@ -3759,8 +3759,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                 if (max_t > T) max_t = T;
                 auto req_bytes = [&](int64_t tt) {
-                    return need_sum ? strata::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
-                                    : strata::kernels::q8tc::act_bytes((int) tt, (int) K);
+                    return need_sum ? slender::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
+                                    : slender::kernels::q8tc::act_bytes((int) tt, (int) K);
                 };
                 while (max_t > 1 && req_bytes(max_t) > scratch_bytes) --max_t;
                 if (max_t >= 128) max_t = (max_t / 128) * 128;
@@ -3769,10 +3769,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 for (int64_t t0 = 0; t0 < T; t0 += max_t) {
                     const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
                     if (need_sum)
-                        strata::kernels::q8tc::quantize_act_f16_kq(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
+                        slender::kernels::q8tc::quantize_act_f16_kq(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
                     else
-                        strata::kernels::q8tc::quantize_act_f16(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
-                    strata::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y + t0 * ldy_eff,
+                        slender::kernels::q8tc::quantize_act_f16(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
+                    slender::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y + t0 * ldy_eff,
                                                    (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
                 }
             }
@@ -3781,18 +3781,18 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif
-#ifndef STRATA_USE_HIP
+#ifndef SLENDER_USE_HIP
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
-    // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
+    // card (see the default below): off unless SLENDER_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
     // cached while the card keeps kW16AutoReserve free afterwards (the MTP prompt capture, the batch windows and a long
     // prompt's buffers are allocated later, out of that room; a replica with 309 MiB free ran out of memory at 14K tokens),
     // so a card whose expert cache fills it caches nothing and a card with room (all experts resident) caches what the
-    // prompt path uses (~6 GB for Qwen3.8).  STRATA_PF_W16_CACHE_MIB=N is an explicit budget (2 GiB kept free, as before),
+    // prompt path uses (~6 GB for Qwen3.8).  SLENDER_PF_W16_CACHE_MIB=N is an explicit budget (2 GiB kept free, as before),
     // =0 turns it off.
     if (w16_budget_ < 0) {
-        const char* v = std::getenv("STRATA_PF_W16_CACHE_MIB");
+        const char* v = std::getenv("SLENDER_PF_W16_CACHE_MIB");
         if (v != nullptr && std::strcmp(v, "auto") == 0) {
-            // STRATA_PF_W16_CACHE_MIB=auto (tester switch, round0212 item 7): the automatic sizing - weights are cached while the card
+            // SLENDER_PF_W16_CACHE_MIB=auto (tester switch, round0212 item 7): the automatic sizing - weights are cached while the card
             // keeps kW16AutoReserve free afterwards, so a card whose expert cache fills it caches nothing.  Not bit-exact (see below),
             // so it is not the default until the owner says yes.
             w16_budget_ = 16ll << 30;
@@ -3820,7 +3820,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
-                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                slender::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 w16_.push_back({W_blocks, ggml_type, N, K, cw});
                 w16_used_ += bytes;
             } else {
@@ -3828,7 +3828,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 cw = nullptr;
                 if (w16_budget_ > 0 && !w16_logged_) {
                     w16_logged_ = true;
-                    std::fprintf(stderr, "slenderengine prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
+                    std::fprintf(stderr, "slenderengine prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; SLENDER_PF_W16_CACHE_MIB=0 turns it off)\n",
                                  (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
                 }
                 w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
@@ -3848,7 +3848,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+            slender::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
             f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
@@ -3856,14 +3856,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         return;
     }
     if (side_scratch_) {
-        // STRATA_DEQUANT_SIDE: the dequant on the side stream, into the scratch the compute stream read last but one.
+        // SLENDER_DEQUANT_SIDE: the dequant on the side stream, into the scratch the compute stream read last but one.
         // free[cur] -> dequant -> ready[cur] -> GEMM -> free[cur] orders the dequant after the GEMM that last read
         // this scratch and the GEMM after the dequant that filled it, so every read and write of a scratch is where
         // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
         (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
-        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
+        slender::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
         (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
         f16(X, s, Y, T, N, K, ldy, beta);
@@ -3871,7 +3871,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         side_cur_ ^= 1;
         return;
     }
-    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+    slender::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
@@ -3882,7 +3882,7 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
         native(X, segs[0].ggml_type, segs[0].W_blocks, segs[0].Y, T, segs[0].N, K, segs[0].ldy, 0.0f, ldx);
         return;
     }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     // Pillar A12: Fused direct lossless multi-segment GEMM (qkv+z, q+k+v, sh_gate+sh_up) sharing X in 32 MiB IC.
     if (num_segs <= 3) {
         const int t0 = segs[0].ggml_type;
@@ -3904,19 +3904,19 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
 #endif
 #if !defined(__HIPCC__)
     static const bool multi_on = [] {
-        const char* v = std::getenv("STRATA_Q8TC_MULTI");
+        const char* v = std::getenv("SLENDER_Q8TC_MULTI");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     static const bool act_cache_env = [] {
-        const char* v = std::getenv("STRATA_PF_ACT_CACHE");
+        const char* v = std::getenv("SLENDER_PF_ACT_CACHE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     static const bool q8_tc_on = [] {
-        const char* v = std::getenv("STRATA_PF_Q8_TC");
+        const char* v = std::getenv("SLENDER_PF_Q8_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     static const bool kq_tc_on = [] {
-        const char* v = std::getenv("STRATA_PF_KQ_TC");
+        const char* v = std::getenv("SLENDER_PF_KQ_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     const bool use_act_cache = act_cache_env && act_cache_enabled_;
@@ -3925,7 +3925,7 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
     const bool imma2_multi_try =
         pf_imma_2pass_force_all() ||
         (pf_imma_2pass_enabled() &&
-         (segs[0].ggml_type == 23 || T < 32 || K < 256 || (K % 256) != 0 || !strata::kernels::q8tc::available()));
+         (segs[0].ggml_type == 23 || T < 32 || K < 256 || (K % 256) != 0 || !slender::kernels::q8tc::available()));
     if (imma2_multi_try && multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
         K >= 64 && T <= INT_MAX && K <= INT_MAX && ((uintptr_t) X & 7u) == 0 &&
         scratch_ != nullptr && scratch_elems_ > 0) {
@@ -3943,7 +3943,7 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
         if (same_type && t0 == 8 && (K % 32) == 0 && scratch_bytes >= imma_dense::act_bytes(1, (int) K, false)) {
             bool all_ok = true;
             int soa_cnt = 0;
-            strata::kernels::Q8SoaView soas[3]{};
+            slender::kernels::Q8SoaView soas[3]{};
             int64_t ldy_effs[3]{};
             for (int s = 0; s < num_segs; ++s) {
                 const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
@@ -3954,7 +3954,7 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                     break;
                 }
                 ldy_effs[s] = ldy_eff;
-                if (strata::kernels::native_q8_0_soa_lookup(segs[s].W_blocks, soas[s]) &&
+                if (slender::kernels::native_q8_0_soa_lookup(segs[s].W_blocks, soas[s]) &&
                     soas[s].n_in == (int) K && soas[s].n_out == (int) segs[s].N) {
                     ++soa_cnt;
                 }
@@ -4116,7 +4116,7 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
     if (!pf_imma_2pass_force_all() && multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
         K >= 256 && (K % 256) == 0 && T <= INT_MAX && K <= INT_MAX &&
         ((uintptr_t) X & 7u) == 0 && scratch_ != nullptr && scratch_elems_ > 0 &&
-        strata::kernels::q8tc::available()) {
+        slender::kernels::q8tc::available()) {
         const int t0 = segs[0].ggml_type;
         bool same_type = true;
         bool has_q8_or_q6 = false;
@@ -4130,9 +4130,9 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
 
         const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
         if (same_type && t0 == 8 && q8_tc_on &&
-            scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K)) {
+            scratch_bytes >= slender::kernels::q8tc::act_bytes(1, (int) K)) {
             bool all_ok = true;
-            strata::kernels::q8tc::MultiSeg qsegs[3]{};
+            slender::kernels::q8tc::MultiSeg qsegs[3]{};
             int64_t ldy_effs[3]{};
             for (int s = 0; s < num_segs; ++s) {
                 const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
@@ -4146,12 +4146,12 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                 qsegs[s] = {segs[s].W_blocks, segs[s].Y, (int) segs[s].N, (int) ldy_eff};
             }
             if (all_ok) {
-                const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+                const size_t need_all = slender::kernels::q8tc::act_bytes((int) T, (int) K);
                 if (need_all <= scratch_bytes) {
                     const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
                                      act_cache_k_ == K && act_cache_stream_ == stream_;
                     if (!hit) {
-                        strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                        slender::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                         if (use_act_cache) {
                             act_cache_valid_ = true;
                             act_cache_has_sum_ = false;
@@ -4163,25 +4163,25 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                             invalidate_act_cache();
                         }
                     }
-                    strata::kernels::q8tc::gemm_q8_0_multi(qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
+                    slender::kernels::q8tc::gemm_q8_0_multi(qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
                 } else {
                     invalidate_act_cache();
                     const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
                     int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                     if (max_t > T) max_t = T;
-                    while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+                    while (max_t > 1 && slender::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
                     if (max_t >= 128) max_t = (max_t / 128) * 128;
                     else if (max_t >= 64) max_t = (max_t / 64) * 64;
                     if (max_t < 1) max_t = 1;
                     for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
                         const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
-                        strata::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
-                        strata::kernels::q8tc::MultiSeg csegs[3]{};
+                        slender::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                        slender::kernels::q8tc::MultiSeg csegs[3]{};
                         for (int s = 0; s < num_segs; ++s) {
                             csegs[s] = {segs[s].W_blocks, segs[s].Y + tok0 * ldy_effs[s],
                                         (int) segs[s].N, (int) ldy_effs[s]};
                         }
-                        strata::kernels::q8tc::gemm_q8_0_multi(csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
+                        slender::kernels::q8tc::gemm_q8_0_multi(csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
                     }
                 }
                 if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
@@ -4189,11 +4189,11 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
             }
         } else if (same_type && (t0 == 12 || t0 == 13 || t0 == 14) && kq_tc_on && T >= 32) {
             const bool need_sum = (t0 == 12 || t0 == 13);
-            const size_t min_act = need_sum ? strata::kernels::q8tc::act_bytes_kq(1, (int) K)
-                                            : strata::kernels::q8tc::act_bytes(1, (int) K);
+            const size_t min_act = need_sum ? slender::kernels::q8tc::act_bytes_kq(1, (int) K)
+                                            : slender::kernels::q8tc::act_bytes(1, (int) K);
             if (scratch_bytes >= min_act) {
                 bool all_ok = true;
-                strata::kernels::q8tc::MultiSeg qsegs[3]{};
+                slender::kernels::q8tc::MultiSeg qsegs[3]{};
                 int64_t ldy_effs[3]{};
                 for (int s = 0; s < num_segs; ++s) {
                     const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
@@ -4207,15 +4207,15 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                     qsegs[s] = {segs[s].W_blocks, segs[s].Y, (int) segs[s].N, (int) ldy_eff};
                 }
                 if (all_ok) {
-                    const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
-                                                     : strata::kernels::q8tc::act_bytes((int) T, (int) K);
+                    const size_t need_all = need_sum ? slender::kernels::q8tc::act_bytes_kq((int) T, (int) K)
+                                                     : slender::kernels::q8tc::act_bytes((int) T, (int) K);
                     if (need_all <= scratch_bytes) {
                         const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
                                          act_cache_k_ == K && act_cache_stream_ == stream_ &&
                                          (!need_sum || act_cache_has_sum_);
                         if (!hit) {
-                            if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
-                            else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                            if (need_sum) slender::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                            else slender::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
                             if (use_act_cache) {
                                 act_cache_valid_ = true;
                                 act_cache_has_sum_ = need_sum;
@@ -4227,15 +4227,15 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                                 invalidate_act_cache();
                             }
                         }
-                        strata::kernels::q8tc::gemm_kq_multi(t0, qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
+                        slender::kernels::q8tc::gemm_kq_multi(t0, qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
                     } else {
                         invalidate_act_cache();
                         const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float) * (need_sum ? 2u : 1u);
                         int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                         if (max_t > T) max_t = T;
                         auto req_bytes = [&](int64_t tt) {
-                            return need_sum ? strata::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
-                                            : strata::kernels::q8tc::act_bytes((int) tt, (int) K);
+                            return need_sum ? slender::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
+                                            : slender::kernels::q8tc::act_bytes((int) tt, (int) K);
                         };
                         while (max_t > 1 && req_bytes(max_t) > scratch_bytes) --max_t;
                         if (max_t >= 128) max_t = (max_t / 128) * 128;
@@ -4244,15 +4244,15 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
                         for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
                             const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
                             if (need_sum)
-                                strata::kernels::q8tc::quantize_act_f16_kq(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                                slender::kernels::q8tc::quantize_act_f16_kq(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
                             else
-                                strata::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
-                            strata::kernels::q8tc::MultiSeg csegs[3]{};
+                                slender::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                            slender::kernels::q8tc::MultiSeg csegs[3]{};
                             for (int s = 0; s < num_segs; ++s) {
                                 csegs[s] = {segs[s].W_blocks, segs[s].Y + tok0 * ldy_effs[s],
                                             (int) segs[s].N, (int) ldy_effs[s]};
                             }
-                            strata::kernels::q8tc::gemm_kq_multi(t0, csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
+                            slender::kernels::q8tc::gemm_kq_multi(t0, csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
                         }
                     }
                     if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
@@ -4262,12 +4262,12 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
         } else if (!same_type && use_act_cache && has_q4_or_q5 && has_q8_or_q6 && kq_tc_on && T >= 32) {
             // Mixed q8tc types (e.g. Q6_K K/V + Q4_K Q): prime the activation cache with sums once so every
             // subsequent sequential `native()` call hits the cache without re-quantizing X.
-            const size_t need_kq = strata::kernels::q8tc::act_bytes_kq((int) T, (int) K);
+            const size_t need_kq = slender::kernels::q8tc::act_bytes_kq((int) T, (int) K);
             if (need_kq <= scratch_bytes) {
                 const bool hit = act_cache_valid_ && act_cache_has_sum_ && act_cache_x_ == X && act_cache_t_ == T &&
                                  act_cache_k_ == K && act_cache_stream_ == stream_;
                 if (!hit) {
-                    strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                    slender::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
                     act_cache_valid_ = true;
                     act_cache_has_sum_ = true;
                     act_cache_x_ = X;
@@ -4286,12 +4286,12 @@ void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_s
 
 void gemm_fp8_block(Gemm& g, const uint16_t* X, const uint8_t* W_fp8, const float* scale_inv, float* Y, int64_t T,
                     int64_t N, int64_t K, int block_n, int block_k, int64_t ldy, float beta) {
-    strata::kernels::fp8blk::BlockFp8Weight desc;
+    slender::kernels::fp8blk::BlockFp8Weight desc;
     desc.w_fp8 = W_fp8;
     desc.scale_inv = scale_inv;
     desc.block_n = block_n;
     desc.block_k = block_k;
-    g.native(X, strata::kernels::fp8blk::kGgmlTypeFp8Block, &desc, Y, T, N, K, ldy, beta, 0);
+    g.native(X, slender::kernels::fp8blk::kGgmlTypeFp8Block, &desc, Y, T, N, K, ldy, beta, 0);
 }
 
-}  // namespace strata::prefill
+}  // namespace slender::prefill

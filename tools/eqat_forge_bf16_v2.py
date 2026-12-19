@@ -704,7 +704,7 @@ def forge_preset_pack(
     # Write native_experts.txt v7
     mode_str = "RTN-control" if rtn else "BF16-EfficientQAT-v2"
     head = (
-        f"# strata native experts v7: layer gu_type d_type offset blob_bytes "
+        f"# slender native experts v7: layer gu_type d_type offset blob_bytes "
         f"warm_gu_type warm_d_type warm_blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
         f"(n_expert {n_expert}, total {off}; {mode_str} preset={preset_name})\n"
     )

@@ -1,5 +1,5 @@
 // src/models/nemochonk/nc_backend.cpp - ModelBackend/Session adapter over the NemoChonk Day-0 CUDA engine.
-#include "strata/models/nemochonk.hpp"
+#include "slender/models/nemochonk.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@
 
 #include "nc_forward.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 namespace {
 
 // Long flags accept both "--flag value" and "--flag=value"; short aliases only the space form.  Returns true when
@@ -146,15 +146,15 @@ bool nc_parse_args(int argc, char** argv, NcOpenOptions& opts, std::string& err)
     return true;
 }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk
 
-namespace strata::models {
+namespace slender::models {
 namespace {
 
-using strata::nemochonk::NcEngine;
-using strata::nemochonk::NcOpenOptions;
+using slender::nemochonk::NcEngine;
+using slender::nemochonk::NcOpenOptions;
 
-class NcSession final : public strata::runtime::Session {
+class NcSession final : public slender::runtime::Session {
 public:
     explicit NcSession(NcEngine* engine) : engine_(engine) {}
 
@@ -162,7 +162,7 @@ public:
     int64_t position() const override { return engine_ ? engine_->position() : 0; }
     int64_t capacity() const override { return engine_ ? engine_->capacity() : 0; }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         if (engine_ == nullptr) return false;
         std::string err;
         for (int64_t i = 0; i < n; ++i) {
@@ -176,7 +176,7 @@ public:
         return true;
     }
 
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         if (engine_ == nullptr || rows == nullptr || n_rows <= 0) return false;
         std::string err;
         picks_.assign((size_t) n_rows, 0);
@@ -227,17 +227,17 @@ private:
     std::vector<int32_t> picks_;
 };
 
-class NcBackend final : public strata::runtime::ModelBackend {
+class NcBackend final : public slender::runtime::ModelBackend {
 public:
     explicit NcBackend(std::unique_ptr<NcEngine> engine)
         : engine_(std::move(engine)), session_(engine_.get()) {}
 
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo kInfo{"nemochonk", "NemoChonk-Nano-95B-A7B-Preview"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo kInfo{"nemochonk", "NemoChonk-Nano-95B-A7B-Preview"};
         return kInfo;
     }
-    strata::runtime::BackendCaps caps() const override {
-        strata::runtime::BackendCaps caps;
+    slender::runtime::BackendCaps caps() const override {
+        slender::runtime::BackendCaps caps;
         caps.max_slots = 1;
         caps.batching = false;
         caps.speculative = false;
@@ -247,7 +247,7 @@ public:
     }
     int64_t vocab() const override { return engine_ ? engine_->vocab() : 0; }
     int slots() const override { return 1; }
-    strata::runtime::Session* session(int slot) override { return slot == 0 ? &session_ : nullptr; }
+    slender::runtime::Session* session(int slot) override { return slot == 0 ? &session_ : nullptr; }
     void reset_all() override { session_.reset(); }
     void sync() override {}
     std::vector<int32_t> default_eos_ids() const override { return {engine_ ? engine_->eos_id() : 2}; }
@@ -269,14 +269,14 @@ private:
 
 }  // namespace
 
-std::unique_ptr<strata::runtime::ModelBackend> nemochonk_open(const strata::runtime::OpenRequest& req,
+std::unique_ptr<slender::runtime::ModelBackend> nemochonk_open(const slender::runtime::OpenRequest& req,
                                                              std::string& err) {
     // All CLI parsing (--model/--native/-m, --ctx/--max-context/-c, --ssd/--bank, --ssd2/--bank2,
     // --ram-cache-gib/--ram, --host-embed/--no-host-embed, --vram-slots) lives in nc_parse_args, which is CPU-only
     // and unit-tested directly.  Environment variables and OOM-safe auto defaults are resolved in NcEngine::open:
-    // an explicit flag always wins over the matching STRATA_NC_* variable, which always wins over the auto rule.
+    // an explicit flag always wins over the matching SLENDER_NC_* variable, which always wins over the auto rule.
     NcOpenOptions opts;
-    if (!strata::nemochonk::nc_parse_args(req.argc, req.argv, opts, err)) return nullptr;
+    if (!slender::nemochonk::nc_parse_args(req.argc, req.argv, opts, err)) return nullptr;
     if (opts.model_dir.empty()) {
         err = "nemochonk: --model <checkpoint directory> is required";
         return nullptr;
@@ -290,4 +290,4 @@ std::unique_ptr<strata::runtime::ModelBackend> nemochonk_open(const strata::runt
     return std::make_unique<NcBackend>(std::move(engine));
 }
 
-}  // namespace strata::models
+}  // namespace slender::models

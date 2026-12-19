@@ -4,8 +4,8 @@
 // LM head against full native_q8_0_mmvq across N=2048 (Qwen4-35B-A3B) and N=2560 (Qwen3.8 Flash-Next),
 // T=1..4, split/in-place/sidecar modes, random & spiky LLM distributions, exact ties, negative scales,
 // and lossless pack/unpack round-trip, plus Stage-1 survivor counts and speedup benchmarks.
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/q80_bitplane_head.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/q80_bitplane_head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -143,7 +143,7 @@ bool check_bits_eq(float a, float b) {
 bool run_correctness_case(const char* label, int n_in, int n_out, int ncols,
                           const std::vector<uint8_t>& w_host, const std::vector<float>& x_host,
                           bool check_full_mmvq, cudaStream_t s) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
 
     const size_t w_bytes = w_host.size();
     const size_t hi_bytes = q80_bp_hi_bytes(n_in, n_out);
@@ -269,7 +269,7 @@ bool run_correctness_case(const char* label, int n_in, int n_out, int ncols,
 }
 
 bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
 
     std::printf("\n--- Benchmark N=%d V=%d (Q8_0=%.1f MiB, hi_plane=%.1f MiB) ---\n",
                 n_in, n_out,
@@ -399,7 +399,7 @@ bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
 }
 
 bool run_exhaustive_1024_parity(cudaStream_t s) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     constexpr int n_in = 2048;
     constexpr int n_out = 16384;
     constexpr int kTotalVecs = 1024;

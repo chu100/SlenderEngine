@@ -7,12 +7,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include "strata/artifact/json.hpp"
+#include "slender/artifact/json.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 namespace {
 
-using strata::json::Value;
+using slender::json::Value;
 
 bool get_int(const Value& obj, const char* key, int& out, std::string& err) {
     const Value* v = obj.get(key);
@@ -29,7 +29,7 @@ bool get_int(const Value& obj, const char* key, int& out, std::string& err) {
 bool get_float(const Value& obj, const char* key, float& out, std::string& err) {
     const Value* v = obj.get(key);
     if (v == nullptr) return true;
-    if (v->kind != strata::json::Kind::Number || !std::isfinite(v->number)) {
+    if (v->kind != slender::json::Kind::Number || !std::isfinite(v->number)) {
         err = std::string("params.json: ") + key + " is not a finite number";
         return false;
     }
@@ -40,7 +40,7 @@ bool get_float(const Value& obj, const char* key, float& out, std::string& err) 
 bool get_bool(const Value& obj, const char* key, bool& out, std::string& err) {
     const Value* v = obj.get(key);
     if (v == nullptr) return true;
-    if (v->kind != strata::json::Kind::Bool) {
+    if (v->kind != slender::json::Kind::Bool) {
         err = std::string("params.json: ") + key + " is not a boolean";
         return false;
     }
@@ -128,7 +128,7 @@ bool parse_nemochonk_pattern(const std::string& pattern, NemochonkConfig& out, s
 
 bool parse_nemochonk_params(const std::string& json_text, NemochonkConfig& out, std::string& err) {
     try {
-        const Value root = strata::json::parse(json_text.data(), json_text.size(), "params.json");
+        const Value root = slender::json::parse(json_text.data(), json_text.size(), "params.json");
         if (!root.is_obj()) {
             err = "params.json: top level is not an object";
             return false;
@@ -422,4 +422,4 @@ bool load_nemochonk_params(const std::string& path, NemochonkConfig& out, std::s
     return parse_nemochonk_params(text, out, err);
 }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

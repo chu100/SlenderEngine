@@ -19,7 +19,7 @@
 //
 // The contract itself is unchanged: the extras are optional interfaces the backend implements next to its Session,
 // found once per request (see serve.hpp).  A request that needs one the backend does not have is answered with ERR.
-#include "strata/runtime/serve.hpp"
+#include "slender/runtime/serve.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -35,11 +35,11 @@
 #include <random>
 #include <thread>
 
-#include "strata/runtime/cli.hpp"
-#include "strata/runtime/gguf_eos.hpp"
-#include "strata/runtime/sampling.hpp"
+#include "slender/runtime/cli.hpp"
+#include "slender/runtime/gguf_eos.hpp"
+#include "slender/runtime/sampling.hpp"
 
-namespace strata::runtime {
+namespace slender::runtime {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -66,9 +66,9 @@ struct Slot {
     long long offered = 0, accepted = 0;
 };
 
-/// B-TOPK (STRATA_Q36_BATCH_TOPK=1): the window's rows draw from the device's candidates.
+/// B-TOPK (SLENDER_Q36_BATCH_TOPK=1): the window's rows draw from the device's candidates.
 bool batch_topk() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_Q36_BATCH_TOPK"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_Q36_BATCH_TOPK"); return v && v[0] == '1'; }();
     return on;
 }
 
@@ -259,7 +259,7 @@ private:
             const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
             int y0 = picks[(size_t) r0];
             if (sl.smp.needs_logits()) {
-                int pk = -1;   // B-TOPK (STRATA_Q36_BATCH_TOPK=1): the row's draw from the device's candidates
+                int pk = -1;   // B-TOPK (SLENDER_Q36_BATCH_TOPK=1): the row's draw from the device's candidates
                 if (batch_topk() && sample_gpu(ss, sl.smp, sl.hist, sl.rng, pk, r0)) y0 = pk;
                 else {
                     ss.logits(r0, lg_.data(), (int64_t) lg_.size());
@@ -408,7 +408,7 @@ private:
         return best >= 0 ? best : free_empty >= 0 ? free_empty : lru;
     }
 
-    /// The device's candidates for a row's draw (TD1, STRATA_Q36_GPU_TOPK / STRATA_Q36_BATCH_TOPK): the same
+    /// The device's candidates for a row's draw (TD1, SLENDER_Q36_GPU_TOPK / SLENDER_Q36_BATCH_TOPK): the same
     /// candidates, order and draw as sample() on the whole row.  false: the caller reads the row.
     bool sample_gpu(Session& ss, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng, int& pick,
                     int row) {
@@ -456,12 +456,12 @@ private:
         return true;
     }
 
-    /// Q16 (STRATA_Q36_LOOKUP=D): the drafts copied from the request's own context - the tokens that followed the
-    /// latest earlier occurrence of its last n tokens, n = STRATA_Q36_LOOKUP_N (4) down to 2.
+    /// Q16 (SLENDER_Q36_LOOKUP=D): the drafts copied from the request's own context - the tokens that followed the
+    /// latest earlier occurrence of its last n tokens, n = SLENDER_Q36_LOOKUP_N (4) down to 2.
     std::vector<int32_t> lookup_drafts(const std::vector<int32_t>& ctx, int d) const {
         std::vector<int32_t> out;
         if (d <= 0 || ctx.size() < 3) return out;
-        static const int max_n = [] { const char* v = std::getenv("STRATA_Q36_LOOKUP_N"); return v ? std::max(2, std::atoi(v)) : 4; }();
+        static const int max_n = [] { const char* v = std::getenv("SLENDER_Q36_LOOKUP_N"); return v ? std::max(2, std::atoi(v)) : 4; }();
         for (int n = std::min<int>(max_n, (int) ctx.size() - 1); n >= 2 && out.empty(); --n) {
             const size_t last = ctx.size() - (size_t) n;
             for (size_t at = last; at-- > 0;) {   // the latest earlier occurrence of the last n tokens
@@ -544,7 +544,7 @@ private:
             emb.assign(p, (size_t) (e - p));
             p = const_cast<char*>(e);
         }
-        std::vector<int32_t> ids = strata::runtime::parse_ids(p);
+        std::vector<int32_t> ids = slender::runtime::parse_ids(p);
         if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
             std::printf("ERR bad request: max_new or the ids\n");
             std::fflush(stdout);
@@ -607,7 +607,7 @@ private:
                 reuse = best;
             }
         }
-        // STRATA_Q36_CKPT: the checkpoint holds a longer start of this prompt than the held tokens
+        // SLENDER_Q36_CKPT: the checkpoint holds a longer start of this prompt than the held tokens
         const bool ck = checkpoints_ != nullptr && !adm && !geni && slots_.size() == 1 && ss.held_pictures().empty();
         bool from_ck = false;
         if (ck) {
@@ -688,19 +688,19 @@ private:
         }
         std::mt19937_64 rng(smp.seed);
         // #4590: the penalties count the reply's tokens (and the fed-back last prompt token), not the prompt
-        static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
-        std::vector<int32_t> hist = strata::runtime::penalty_history_start(ids, pen_prompt);
+        static const bool pen_prompt = slender::kernels::penalty_counts_prompt(std::getenv("SLENDER_PENALTY_PROMPT"));
+        std::vector<int32_t> hist = slender::runtime::penalty_history_start(ids, pen_prompt);
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
         static const bool spec_sampled = [] {
-            const char* v = std::getenv("STRATA_Q36_SPEC_SAMPLED");
+            const char* v = std::getenv("SLENDER_Q36_SPEC_SAMPLED");
             return !(v && v[0] == '0');
         }();
         const bool spec = proposals_ != nullptr && proposals_->drafts() > 0 && (!smp.needs_logits() || spec_sampled) && !adm;
-        static const int lookup_d = [] { const char* v = std::getenv("STRATA_Q36_LOOKUP"); return v ? std::max(0, std::atoi(v)) : 0; }();
+        static const int lookup_d = [] { const char* v = std::getenv("SLENDER_Q36_LOOKUP"); return v ? std::max(0, std::atoi(v)) : 0; }();
         const bool lookup = lookup_d > 0 && !spec && !adm && (!smp.needs_logits() || spec_sampled) && proposals_ != nullptr;
         std::vector<int32_t> ctx_toks;   // Q16: the prompt and the answer so far (the drafts' source)
         if (lookup) ctx_toks = ids;
@@ -743,9 +743,9 @@ private:
                          prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
             return;
         }
-        // TD0 (STRATA_Q36_HOST_TIMING=1): the host part of a token, timed
-        static const bool host_timing = std::getenv("STRATA_Q36_HOST_TIMING") != nullptr;
-        static const bool gpu_topk = [] { const char* v = std::getenv("STRATA_Q36_GPU_TOPK"); return !(v && v[0] == '0'); }();
+        // TD0 (SLENDER_Q36_HOST_TIMING=1): the host part of a token, timed
+        static const bool host_timing = std::getenv("SLENDER_Q36_HOST_TIMING") != nullptr;
+        static const bool gpu_topk = [] { const char* v = std::getenv("SLENDER_Q36_GPU_TOPK"); return !(v && v[0] == '0'); }();
         double tm_wait = 0, tm_copy = 0, tm_samp = 0, tm_emit = 0, tm_proc = 0;
         double w0_copy = 0, w0_samp = 0;   // (W0: the speculative path's draws)
         long long tm_n = 0, tm_gpu = 0;
@@ -818,8 +818,8 @@ private:
                         std::vector<int32_t> h2 = hist;
                         for (int i = 0; i < r; ++i) h2.push_back(drafts[(size_t) i]);
                         const auto w0t0 = Clock::now();
-                        int pk = -1;   // WS1 (STRATA_Q36_SPEC_TOPK=1): the row's draw from the device's candidates
-                        static const bool spec_topk = [] { const char* v = std::getenv("STRATA_Q36_SPEC_TOPK"); return !(v && v[0] == '0'); }();
+                        int pk = -1;   // WS1 (SLENDER_Q36_SPEC_TOPK=1): the row's draw from the device's candidates
+                        static const bool spec_topk = [] { const char* v = std::getenv("SLENDER_Q36_SPEC_TOPK"); return !(v && v[0] == '0'); }();
                         if (spec_topk && sample_gpu(ss, smp, h2, rng, pk, r)) {
                             w0_copy += ms_since(w0t0);
                             return pk;
@@ -911,7 +911,7 @@ ServeOpts parse_serve_opts(int argc, char** argv) {
         else if (a == "--stop-eos") { o.ignore_eos = false; }
         else if (a == "--ignore-eos") { o.ignore_eos = true; o.eos_ids.clear(); }
     }
-    if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) o.read_windows = std::max(0, std::min(64, std::atoi(v)));
+    if (const char* v = std::getenv("SLENDER_Q36_READ_WINDOWS")) o.read_windows = std::max(0, std::min(64, std::atoi(v)));
     return o;
 }
 
@@ -920,4 +920,4 @@ int run_serve(ModelBackend& be, const ServeOpts& o) {
     return sv.run();
 }
 
-}  // namespace strata::runtime
+}  // namespace slender::runtime

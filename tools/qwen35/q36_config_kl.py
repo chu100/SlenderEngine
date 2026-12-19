@@ -1,9 +1,9 @@
-"""tools/qwen35/q36_config_kl.py - teacher-forced KL between strata-q36 configurations (environment switches and
+"""tools/qwen35/q36_config_kl.py - teacher-forced KL between slender-q36 configurations (environment switches and
 --prefill), against a reference configuration, on the same tokens.
 
 Each configuration reads the same prompt (in --prefill-sized chunks, so the prompt path runs), then the forced tokens;
 --dump-full-logits writes the next-token logits of every forced step. The expert placement is pinned in every run
-(--expert-slots, STRATA_Q36_FIXED_SLOTS=1, STRATA_Q36_XSLOTS=0), so a run differs from the reference only in what the
+(--expert-slots, SLENDER_Q36_FIXED_SLOTS=1, SLENDER_Q36_XSLOTS=0), so a run differs from the reference only in what the
 configuration changes. A configuration that only regroups the prompt (another --prefill) measures the floor: the
 spread that the order of sums alone gives.
 
@@ -20,17 +20,17 @@ import tempfile
 import numpy as np
 
 V = 248320
-BASE = {"STRATA_Q36_FIXED_SLOTS": "1", "STRATA_Q36_XSLOTS": "0", "STRATA_Q8_PACKED": "0"}
+BASE = {"SLENDER_Q36_FIXED_SLOTS": "1", "SLENDER_Q36_XSLOTS": "0", "SLENDER_Q8_PACKED": "0"}
 CONFIGS = [   # (name, env, prompt chunk); the first is the reference
-    ("ref: fp32 KV, FP16 GEMMs, chunk 2048", {"STRATA_Q36_KV": "f32", "STRATA_DENSE_MMQ": "0"}, 2048),
-    ("floor: the same, chunk 1024", {"STRATA_Q36_KV": "f32", "STRATA_DENSE_MMQ": "0"}, 1024),
-    ("f16 KV", {"STRATA_Q36_KV": "f16", "STRATA_DENSE_MMQ": "0"}, 2048),
-    ("dense MMQ", {"STRATA_Q36_KV": "f32", "STRATA_DENSE_MMQ": "1"}, 2048),
-    ("f16 KV + dense MMQ", {"STRATA_Q36_KV": "f16", "STRATA_DENSE_MMQ": "1"}, 2048),
-    ("q8_0 KV, int8 dot", {"STRATA_Q36_KV": "q8_0", "STRATA_DENSE_MMQ": "0"}, 2048),
-    ("q8_0 KV, float scores", {"STRATA_Q36_KV": "q8_0", "STRATA_Q36_KV_DOT8": "0", "STRATA_DENSE_MMQ": "0"}, 2048),
-    ("int8 KV (per row), int8 dot", {"STRATA_Q36_KV": "int8", "STRATA_DENSE_MMQ": "0"}, 2048),
-    ("int8 KV (per row), float scores", {"STRATA_Q36_KV": "int8", "STRATA_Q36_KV_DOT8": "0", "STRATA_DENSE_MMQ": "0"}, 2048),
+    ("ref: fp32 KV, FP16 GEMMs, chunk 2048", {"SLENDER_Q36_KV": "f32", "SLENDER_DENSE_MMQ": "0"}, 2048),
+    ("floor: the same, chunk 1024", {"SLENDER_Q36_KV": "f32", "SLENDER_DENSE_MMQ": "0"}, 1024),
+    ("f16 KV", {"SLENDER_Q36_KV": "f16", "SLENDER_DENSE_MMQ": "0"}, 2048),
+    ("dense MMQ", {"SLENDER_Q36_KV": "f32", "SLENDER_DENSE_MMQ": "1"}, 2048),
+    ("f16 KV + dense MMQ", {"SLENDER_Q36_KV": "f16", "SLENDER_DENSE_MMQ": "1"}, 2048),
+    ("q8_0 KV, int8 dot", {"SLENDER_Q36_KV": "q8_0", "SLENDER_DENSE_MMQ": "0"}, 2048),
+    ("q8_0 KV, float scores", {"SLENDER_Q36_KV": "q8_0", "SLENDER_Q36_KV_DOT8": "0", "SLENDER_DENSE_MMQ": "0"}, 2048),
+    ("int8 KV (per row), int8 dot", {"SLENDER_Q36_KV": "int8", "SLENDER_DENSE_MMQ": "0"}, 2048),
+    ("int8 KV (per row), float scores", {"SLENDER_Q36_KV": "int8", "SLENDER_Q36_KV_DOT8": "0", "SLENDER_DENSE_MMQ": "0"}, 2048),
 ]
 
 
@@ -42,7 +42,7 @@ def logsm(x: np.ndarray) -> np.ndarray:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", required=True, help="strata.exe / strata")
+    ap.add_argument("--engine", required=True, help="slender.exe / slender")
     ap.add_argument("--model", required=True, help="the Qwen3.6-35B-A3B GGUF")
     ap.add_argument("--prompt", required=True, help="file with the prompt's token ids")
     ap.add_argument("--force", required=True, help="file with the forced tokens' ids")

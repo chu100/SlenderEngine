@@ -1,10 +1,10 @@
-// src/kernels/qsa_select_long_parity.cpp - STRATA_SELECT_LONG's decode select (PR #3820): qsa_block_scores_long
+// src/kernels/qsa_select_long_parity.cpp - SLENDER_SELECT_LONG's decode select (PR #3820): qsa_block_scores_long
 // (block_scores_dx_kernel) and qsa_block_topk_long (the multi-CTA top-k) against qsa_block_scores and qsa_block_topk,
 // bit for bit (GPU, synthetic data, no model).
 //
-// Needs the CUDA build with STRATA_EXPERIMENTAL_SM60 (elsewhere the _long calls forward to the plain ones and there is
-// nothing to compare; the test skips with 77) and STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1 in the environment, which make
-// the new kernels run on any card (on compute capability 6.x they are the default).  STRATA_TOPK_MULTI_N=<n> fixes the
+// Needs the CUDA build with SLENDER_EXPERIMENTAL_SM60 (elsewhere the _long calls forward to the plain ones and there is
+// nothing to compare; the test skips with 77) and SLENDER_SCORES_DX=1 SLENDER_TOPK_MULTI=1 in the environment, which make
+// the new kernels run on any card (on compute capability 6.x they are the default).  SLENDER_TOPK_MULTI_N=<n> fixes the
 // CTAs per query (the ctest "n3" case), otherwise one per 2,048 blocks of capacity.
 //
 //   scores: random pooled keys, queries and a dead key; nq 1..8 queries with their own n_bid (a decode window's
@@ -18,8 +18,8 @@
 //           kernels ran; a forwarded call would leave it untouched).
 //
 //   qsa_select_long_parity [--device N]     exit 0: all cases identical; 77: no GPU or a build without the kernels
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_select.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,7 +32,7 @@
 #include <random>
 #include <vector>
 
-namespace k = strata::kernels;
+namespace k = slender::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* what) {
@@ -175,20 +175,20 @@ int main(int argc, char** argv) {
     }
     ck(cudaSetDevice(device), "cudaSetDevice");
     if (k::qsa_topk_multi_scratch_ints(1) <= 0) {
-        std::puts("SKIP: this build has no multi-CTA select (CUDA with STRATA_EXPERIMENTAL_SM60)");
+        std::puts("SKIP: this build has no multi-CTA select (CUDA with SLENDER_EXPERIMENTAL_SM60)");
         return 77;
     }
-    const char* dx = std::getenv("STRATA_SCORES_DX");
-    const char* mt = std::getenv("STRATA_TOPK_MULTI");
+    const char* dx = std::getenv("SLENDER_SCORES_DX");
+    const char* mt = std::getenv("SLENDER_TOPK_MULTI");
     if (dx == nullptr || dx[0] != '1' || mt == nullptr || mt[0] != '1') {
-        std::fprintf(stderr, "qsa_select_long_parity: set STRATA_SCORES_DX=1 and STRATA_TOPK_MULTI=1 (the kernels are "
+        std::fprintf(stderr, "qsa_select_long_parity: set SLENDER_SCORES_DX=1 and SLENDER_TOPK_MULTI=1 (the kernels are "
                              "otherwise default only on compute capability 6.x)\n");
         return 2;
     }
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
-    std::printf("qsa_select_long_parity on device %d (%s, %d.%d), STRATA_TOPK_MULTI_N=%s\n", device, prop.name, prop.major,
-                prop.minor, std::getenv("STRATA_TOPK_MULTI_N") ? std::getenv("STRATA_TOPK_MULTI_N") : "(per capacity)");
+    std::printf("qsa_select_long_parity on device %d (%s, %d.%d), SLENDER_TOPK_MULTI_N=%s\n", device, prop.name, prop.major,
+                prop.minor, std::getenv("SLENDER_TOPK_MULTI_N") ? std::getenv("SLENDER_TOPK_MULTI_N") : "(per capacity)");
 
     const k::QsaShapes s = k::qsa_real_shapes();
     std::mt19937 rng(20261026u);

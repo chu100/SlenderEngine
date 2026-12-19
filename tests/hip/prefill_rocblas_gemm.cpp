@@ -1,15 +1,15 @@
 // Opt-in HIP smoke test for the rocBLAS solution table of the prompt path's FP16-out GEMMs (gfx103x); it needs
-// STRATA_ROCBLAS_TUNING (SKIP otherwise).  It checks that the table loads for this device and rocBLAS build, and that
+// SLENDER_ROCBLAS_TUNING (SKIP otherwise).  It checks that the table loads for this device and rocBLAS build, and that
 // Gemm's FP16 path (set_f16_io, the route the table serves) matches an FP32-out hipBLASEx reference on the table's
 // first two shapes, at their token bucket and at a smaller odd T that resolves to the same row.  Like the hipBLASLt
 // test it does not check that rocBLAS ran the table's solution: an id the library refuses falls back to the default
-// kernel and the test still passes; STRATA_ROCBLAS_VERBOSE=1 prints the "tuned_launches=... fallbacks=..." summary.
+// kernel and the test still passes; SLENDER_ROCBLAS_VERBOSE=1 prints the "tuned_launches=... fallbacks=..." summary.
 #include <cuda_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
 #include <rocblas/rocblas.h>
 
-#include "strata/prefill/gemm.hpp"
+#include "slender/prefill/gemm.hpp"
 #include "rocblas_tuning.hpp"
 
 #include <algorithm>
@@ -59,7 +59,7 @@ uint16_t f16_bits(float value) {
 // Y[T, N] (fp32, row stride ldy, at output_offset floats into the buffer) = X[T, K] . W[N, K]^T, Gemm's FP16 route
 // against hipBLASEx with FP32 out.  The FP16 route rounds its outputs to FP16 (that is the measured, accepted cost of
 // prompt_f16(), docs/AMD_HIP.md): the tolerance is a few FP16 ulps of the largest output.
-bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t stream, int t, int n, int k, int ldy,
+bool run_case(slender::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t stream, int t, int n, int k, int ldy,
               int output_offset, uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
@@ -123,12 +123,12 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
 }  // namespace
 
 int main() {
-    const char* tuning_path = std::getenv("STRATA_ROCBLAS_TUNING");
+    const char* tuning_path = std::getenv("SLENDER_ROCBLAS_TUNING");
     if (!tuning_path || !*tuning_path) {
-        std::fprintf(stderr, "SKIP: set STRATA_ROCBLAS_TUNING to a tuning table (or the tools/hip directory) for this GPU and rocBLAS build\n");
+        std::fprintf(stderr, "SKIP: set SLENDER_ROCBLAS_TUNING to a tuning table (or the tools/hip directory) for this GPU and rocBLAS build\n");
         return 77;
     }
-    if (!strata::prefill::prompt_f16()) {
+    if (!slender::prefill::prompt_f16()) {
         std::fprintf(stderr, "SKIP: the FP16 prompt GEMMs (prompt_f16) are off on this device; the table serves that route only\n");
         return 77;
     }
@@ -151,7 +151,7 @@ int main() {
         while (!tag.empty() && tag.back() == '.') tag.pop_back();
         file /= arch + "-rocblas-" + tag + ".txt";
     }
-    strata::prefill::rocblas_tuning::Table table;
+    slender::prefill::rocblas_tuning::Table table;
     std::string error;
     if (!table.load(file.string(), arch, version, error)) {
         std::fprintf(stderr, "tuning table rejected: %s (%s)\n", error.c_str(), file.string().c_str());
@@ -168,7 +168,7 @@ int main() {
     int cases = 0;
     {
         std::string init_error;
-        strata::prefill::Gemm gemm;
+        slender::prefill::Gemm gemm;
         if (!gemm.init((void*) stream, 0, init_error)) {
             std::fprintf(stderr, "Gemm init failed: %s\n", init_error.c_str());
             HIP_CHECK(hipStreamDestroy(stream));
@@ -181,7 +181,7 @@ int main() {
 
         // the table's first two distinct shapes: at their bucket (an exact row) and at a smaller odd T (the closest
         // row, a non-tile-multiple tail), the second with the output inside a larger buffer
-        std::vector<const strata::prefill::rocblas_tuning::Row*> picked;
+        std::vector<const slender::prefill::rocblas_tuning::Row*> picked;
         for (const auto& row : table.rows()) {
             if (!row.tuned) continue;
             bool seen = false;
@@ -200,7 +200,7 @@ int main() {
     HIP_CHECK(hipStreamDestroy(stream));
     std::printf("smoke test: %d cases on the first %zu shapes of the table's %zu rows; %s\n", cases,
                 std::min<size_t>(2, table.rows().size()), table.rows().size(),
-                ok ? "outputs match hipBLASEx within FP16 rounding (solution ids are not verified; see STRATA_ROCBLAS_VERBOSE)"
+                ok ? "outputs match hipBLASEx within FP16 rounding (solution ids are not verified; see SLENDER_ROCBLAS_VERBOSE)"
                    : "FAILED");
     return ok ? 0 : 1;
 }

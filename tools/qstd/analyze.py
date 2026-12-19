@@ -1,4 +1,4 @@
-"""Q-STD analyzer (docs/fork/QUALITY.md): one verdict per candidate, with its reasons, from the runner's compact results.
+"""Q-STD analyzer (docs/models/QUALITY.md): one verdict per candidate, with its reasons, from the runner's compact results.
 
 usage:
   python tools/qstd/analyze.py CAND --cal CALRUN --run RUN --kind exact|prompt|decode|placement|weights [--config cfg.json]

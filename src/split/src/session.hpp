@@ -29,15 +29,15 @@ enum class Finish { stop, length, cancel };
 const char* finish_name(Finish f);
 
 // the sampler outside a Session (batched rows): the penalty row for a pick that follows seq (its last pen_last_n
-// tokens), whether s penalizes at all, and a token drawn from a row's candidates (Engine::top_tokens) as Strata's sampler
+// tokens), whether s penalizes at all, and a token drawn from a row's candidates (Engine::top_tokens) as Slender's sampler
 // draws it (top_k, top_p, min_p, temperature)
 Engine::Penalties::Row penalty_row(const std::vector<int>& seq, const Sampling& s);
 bool penalizes(const Sampling& s);
-// throws std::runtime_error naming the first value out of range (the ranges Strata's sampler takes; a greedy request's
+// throws std::runtime_error naming the first value out of range (the ranges Slender's sampler takes; a greedy request's
 // values other than the temperature are not used and not checked)
 void check_sampling(const Sampling& s);
 int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling& s, std::mt19937_64& rng);
-// a row's distribution from its candidates (logit descending, token ascending on ties), as Strata's sampler makes it:
+// a row's distribution from its candidates (logit descending, token ascending on ties), as Slender's sampler makes it:
 // top_k, then top_p over the untempered softmax of those (in double), then min_p as a logit threshold, then the
 // temperature's softmax over the survivors; draw(d, u) the token at u in [0, 1)
 struct Dist {
@@ -63,7 +63,7 @@ struct GenStats {
     int draft_calls = 0;
 };
 
-// a prompt's cache hints (Strata's GEN keys)
+// a prompt's cache hints (Slender's GEN keys)
 struct ReadHints {
     int keep = -1;       // keep=N: a checkpoint where the trailing late notes start
     bool cache = true;   // ckpt=0: a one-off request (no checkpoints, nothing parked for it)
@@ -173,7 +173,7 @@ public:
     // Replace the lane's live conversation with `s` (even when the lane currently holds another conversation).
     void restore_state(const Engine::SeqState& s);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
-    bool gdn_bf16 = false;   // true: store GDN recurrent state in BF16 (FNX_GDN_BF16=1 / STRATA_GDN_STATE=bf16; recurrence math stays FP32; default false for backward compatibility)
+    bool gdn_bf16 = false;   // true: store GDN recurrent state in BF16 (FNX_GDN_BF16=1 / SLENDER_GDN_STATE=bf16; recurrence math stays FP32; default false for backward compatibility)
     bool gdn_state_bf16() const { return gdn_bf16; }
     void set_gdn_bf16(bool on) { gdn_bf16 = on; }
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked

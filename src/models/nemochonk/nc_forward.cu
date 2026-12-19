@@ -2,12 +2,12 @@
 //
 // Design: parity first.  Every plain trunk weight outside the routed MXFP4 bank is resident in VRAM as BF16 bits
 // (uint16_t, 2 B/param) and widened to FP32 in-register; for a linear that carries a `qscale_weight` and when
-// STRATA_NC_BF16_TRUNK is not set, it is stored as F8_E4M3 + E8M0 block scales with dynamic per-32-block FP8
-// activation quantisation.  STRATA_NC_HOST_EMBED=1 (or --host-embed) keeps `tok_embeddings.weight` in host RAM as
-// BF16 and uploads one token row per forward; when neither --host-embed/--no-host-embed nor STRATA_NC_HOST_EMBED is
+// SLENDER_NC_BF16_TRUNK is not set, it is stored as F8_E4M3 + E8M0 block scales with dynamic per-32-block FP8
+// activation quantisation.  SLENDER_NC_HOST_EMBED=1 (or --host-embed) keeps `tok_embeddings.weight` in host RAM as
+// BF16 and uploads one token row per forward; when neither --host-embed/--no-host-embed nor SLENDER_NC_HOST_EMBED is
 // given, free VRAM < 10.5 GiB auto-enables it before load_weights.  Routed experts stream through NcExpertPager
 // (optionally split across two banks/drives by expert_id & 1).  The pinned RAM cache budget is --ram-cache-gib/--ram,
-// else STRATA_NC_RAM_CACHE_GIB, else auto-sized as clamp(available host RAM - 10 GiB, 0, 8 GiB) so the default never
+// else SLENDER_NC_RAM_CACHE_GIB, else auto-sized as clamp(available host RAM - 10 GiB, 0, 8 GiB) so the default never
 // pins the last 10 GiB of host memory; 0 means pure SSD streaming.  Activations are FP32 end to end; only the
 // specified precision points are emulated (MXFP8 weights/activations, the per-32 E8M0 expert scales, and the BF16
 // rounding of the MoE clamped_relu2 clamp value).  None of the CLI flags or auto defaults change that math: explicit
@@ -45,7 +45,7 @@
 #include "nc_pager.hpp"
 #include "nc_weights.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 namespace {
 
 bool cuda_ok(const char* what, std::string& err) {
@@ -100,7 +100,7 @@ bool parse_env_double(const char* name, double fallback, double& out, std::strin
 
 /// Free-VRAM threshold below which the ~1.5 GiB BF16 `tok_embeddings` table stays in host RAM (`host_embed`) instead
 /// of being uploaded to VRAM.  Chosen so a card that cannot also hold the embedding next to the trunk does not OOM
-/// while loading `tok_embeddings`.  An explicit --host-embed/--no-host-embed or STRATA_NC_HOST_EMBED always wins.
+/// while loading `tok_embeddings`.  An explicit --host-embed/--no-host-embed or SLENDER_NC_HOST_EMBED always wins.
 constexpr double kHostEmbedFreeVramThresholdGib = 10.5;
 /// Host-RAM headroom the automatic RAM-cache sizing keeps free (GiB): the checkpoint's shard loading peak plus the
 /// desktop.  The cache never eats the last 10 GiB of available RAM.
@@ -140,7 +140,7 @@ bool available_host_ram_bytes(uint64_t& out) {
 }
 
 /// Resolves where the `tok_embeddings` BF16 table lives, in precedence order: explicit CLI flag, explicit
-/// STRATA_NC_HOST_EMBED, then the free-VRAM auto rule (`free VRAM < 10.5 GiB` -> host RAM).  Logs one line stating
+/// SLENDER_NC_HOST_EMBED, then the free-VRAM auto rule (`free VRAM < 10.5 GiB` -> host RAM).  Logs one line stating
 /// the decision, the measured free VRAM (or the explicit source) and how to override it.  Host-embed is numerically
 /// identical to the VRAM path (the same BF16 row is copied to a small device staging row), so the auto rule cannot
 /// change forward results.  Called before load_weights so the auto query sees free VRAM before the trunk uploads.
@@ -151,10 +151,10 @@ void resolve_host_embed(int flag_value, bool& out) {
                      out ? "--host-embed" : "--no-host-embed");
         return;
     }
-    const char* env = std::getenv("STRATA_NC_HOST_EMBED");
+    const char* env = std::getenv("SLENDER_NC_HOST_EMBED");
     if (env != nullptr && env[0] != '\0') {
         out = (env[0] == '1');
-        std::fprintf(stderr, "nemochonk: host_embed: %s (explicit env STRATA_NC_HOST_EMBED=%s)\n", out ? "ON" : "OFF",
+        std::fprintf(stderr, "nemochonk: host_embed: %s (explicit env SLENDER_NC_HOST_EMBED=%s)\n", out ? "ON" : "OFF",
                      env);
         return;
     }
@@ -167,7 +167,7 @@ void resolve_host_embed(int flag_value, bool& out) {
         std::fprintf(stderr,
                      "nemochonk: host_embed: auto ON (could not read free VRAM: cudaMemGetInfo: %s; keeping the ~1.5 "
                      "GiB BF16 embedding in host RAM to stay safe; override with --no-host-embed or "
-                     "STRATA_NC_HOST_EMBED=0)\n",
+                     "SLENDER_NC_HOST_EMBED=0)\n",
                      cudaGetErrorString(queried));
         return;
     }
@@ -176,18 +176,18 @@ void resolve_host_embed(int flag_value, bool& out) {
         out = true;
         std::fprintf(stderr,
                      "nemochonk: host_embed: auto ON (free VRAM %.2f GiB < %.2f GiB threshold; keeps the ~1.5 GiB BF16 "
-                     "embedding in host RAM; override with --no-host-embed or STRATA_NC_HOST_EMBED=0)\n",
+                     "embedding in host RAM; override with --no-host-embed or SLENDER_NC_HOST_EMBED=0)\n",
                      free_gib, kHostEmbedFreeVramThresholdGib);
     } else {
         out = false;
         std::fprintf(stderr,
                      "nemochonk: host_embed: auto OFF (free VRAM %.2f GiB >= %.2f GiB threshold; the embedding stays in "
-                     "VRAM; override with --host-embed or STRATA_NC_HOST_EMBED=1)\n",
+                     "VRAM; override with --host-embed or SLENDER_NC_HOST_EMBED=1)\n",
                      free_gib, kHostEmbedFreeVramThresholdGib);
     }
 }
 
-/// Resolves the pinned RAM-cache budget in GiB: explicit CLI flag, explicit STRATA_NC_RAM_CACHE_GIB, then the
+/// Resolves the pinned RAM-cache budget in GiB: explicit CLI flag, explicit SLENDER_NC_RAM_CACHE_GIB, then the
 /// OOM-safe auto rule `clamp(available host RAM - 10 GiB, 0, 8 GiB)`.  Logs one line with the chosen budget, its
 /// source and (for auto) the measured available RAM, headroom and cap.  Never overrides an explicit value.
 bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
@@ -201,10 +201,10 @@ bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
                      out == 0.0 ? "; 0 = pure SSD streaming" : "");
         return true;
     }
-    const char* env = std::getenv("STRATA_NC_RAM_CACHE_GIB");
+    const char* env = std::getenv("SLENDER_NC_RAM_CACHE_GIB");
     if (env != nullptr && env[0] != '\0') {
-        if (!parse_env_double("STRATA_NC_RAM_CACHE_GIB", 0.0, out, err)) return false;
-        std::fprintf(stderr, "nemochonk: RAM cache: %.2f GiB (explicit env STRATA_NC_RAM_CACHE_GIB=%s%s)\n", out, env,
+        if (!parse_env_double("SLENDER_NC_RAM_CACHE_GIB", 0.0, out, err)) return false;
+        std::fprintf(stderr, "nemochonk: RAM cache: %.2f GiB (explicit env SLENDER_NC_RAM_CACHE_GIB=%s%s)\n", out, env,
                      out == 0.0 ? "; 0 = pure SSD streaming" : "");
         return true;
     }
@@ -217,17 +217,17 @@ bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
             std::fprintf(stderr,
                          "nemochonk: RAM cache: auto 0.00 GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
                          "GiB, clamped to 0 = pure SSD streaming, %.2f GiB cap; override with --ram-cache-gib <N> or "
-                         "STRATA_NC_RAM_CACHE_GIB)\n",
+                         "SLENDER_NC_RAM_CACHE_GIB)\n",
                          avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
         } else if (raw_gib > kRamCacheAutoCapGib) {
             std::fprintf(stderr,
                          "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
-                         "GiB, capped at %.2f GiB; override with --ram-cache-gib <N> or STRATA_NC_RAM_CACHE_GIB)\n",
+                         "GiB, capped at %.2f GiB; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
                          out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
         } else {
             std::fprintf(stderr,
                          "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
-                         "GiB, %.2f GiB cap; override with --ram-cache-gib <N> or STRATA_NC_RAM_CACHE_GIB)\n",
+                         "GiB, %.2f GiB cap; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
                          out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
         }
         return true;
@@ -235,7 +235,7 @@ bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
     out = kRamCacheFallbackGib;
     std::fprintf(stderr,
                  "nemochonk: RAM cache: auto fallback %.2f GiB (could not read available host RAM; safe default %.2f "
-                 "GiB; override with --ram-cache-gib <N> or STRATA_NC_RAM_CACHE_GIB)\n",
+                 "GiB; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
                  out, kRamCacheFallbackGib);
     return true;
 }
@@ -1151,10 +1151,10 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     }
     auto impl = std::make_unique<Impl>();
     if (!load_nemochonk_params(opts.model_dir + "/params.json", impl->cfg, err)) return nullptr;
-    const char* bf = std::getenv("STRATA_NC_BF16_TRUNK");
+    const char* bf = std::getenv("SLENDER_NC_BF16_TRUNK");
     impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
     // OOM-safe auto default resolved BEFORE load_weights (before `tok_embeddings` is uploaded): explicit
-    // --host-embed/--no-host-embed, else explicit STRATA_NC_HOST_EMBED, else free VRAM < 10.5 GiB -> host RAM.
+    // --host-embed/--no-host-embed, else explicit SLENDER_NC_HOST_EMBED, else free VRAM < 10.5 GiB -> host RAM.
     // It only changes where the BF16 embedding table lives; the forward math and outputs are identical either way.
     resolve_host_embed(opts.host_embed, impl->host_embed);
     // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
@@ -1163,20 +1163,20 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
 
     if (impl->cfg.n_moe_blocks > 0) {
         impl->expert_layout = make_expert_layout(impl->cfg);
-        // Bank paths: explicit --ssd/--bank (and --ssd2/--bank2), else STRATA_NC_BANK (and STRATA_NC_BANK2), else
+        // Bank paths: explicit --ssd/--bank (and --ssd2/--bank2), else SLENDER_NC_BANK (and SLENDER_NC_BANK2), else
         // <model_dir>/nc_experts.bank (single drive).  An empty bank2 means one drive; it is never guessed.
         std::string bank = opts.bank_path;
         if (bank.empty()) {
-            const char* env_bank = std::getenv("STRATA_NC_BANK");
+            const char* env_bank = std::getenv("SLENDER_NC_BANK");
             if (env_bank != nullptr && env_bank[0] != '\0') bank = env_bank;
         }
         if (bank.empty()) bank = opts.model_dir + "/nc_experts.bank";
         std::string bank2 = opts.bank_path2;
         if (bank2.empty()) {
-            const char* env_bank2 = std::getenv("STRATA_NC_BANK2");
+            const char* env_bank2 = std::getenv("SLENDER_NC_BANK2");
             if (env_bank2 != nullptr && env_bank2[0] != '\0') bank2 = env_bank2;
         }
-        // RAM cache budget: explicit --ram-cache-gib/--ram, else STRATA_NC_RAM_CACHE_GIB, else auto-sized from
+        // RAM cache budget: explicit --ram-cache-gib/--ram, else SLENDER_NC_RAM_CACHE_GIB, else auto-sized from
         // available host RAM (see resolve_ram_cache_gib).  Never overrides an explicit flag or env value.
         double gib = 0.0;
         if (!resolve_ram_cache_gib(opts.ram_cache_gib, gib, err)) return nullptr;
@@ -1184,13 +1184,13 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         const size_t ram_bytes = bytes >= (double) std::numeric_limits<size_t>::max()
                                      ? std::numeric_limits<size_t>::max()
                                      : (size_t) bytes;
-        // VRAM staging slots: explicit --vram-slots, else STRATA_NC_VRAM_SLOTS (clamped to 1..1024), else 32.
+        // VRAM staging slots: explicit --vram-slots, else SLENDER_NC_VRAM_SLOTS (clamped to 1..1024), else 32.
         int vram_slots = 32;
         if (opts.vram_slots > 0) {
             vram_slots = std::min(1024, std::max(1, opts.vram_slots));
         } else {
             double slots_d = 32.0;
-            if (!parse_env_double("STRATA_NC_VRAM_SLOTS", 32.0, slots_d, err)) return nullptr;
+            if (!parse_env_double("SLENDER_NC_VRAM_SLOTS", 32.0, slots_d, err)) return nullptr;
             vram_slots = std::max(1, (int) std::min(1024.0, slots_d));
         }
         if (!impl->pager.open(bank, bank2, impl->expert_layout, impl->cfg.n_moe_blocks, ram_bytes, vram_slots, err)) {
@@ -1198,7 +1198,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             // an existing bank, while keeping the pager/DirectFile path + reason in the error.  Those are exactly the
             // pager's "primary bank open failed: ..." (DirectFile reason kept) and the original "bank size mismatch
             // for <path> ..." errors.  Second-bank errors start with "cannot open second bank" / "second bank size
-            // mismatch" and already name --ssd2 / STRATA_NC_BANK2, the exact path2 and expected bytes, so they get no
+            // mismatch" and already name --ssd2 / SLENDER_NC_BANK2, the exact path2 and expected bytes, so they get no
             // packer hint.
             if (err.rfind("NEMOCHONK pager: primary bank open failed", 0) == 0 ||
                 err.rfind("NEMOCHONK pager: bank size mismatch", 0) == 0) {
@@ -1208,8 +1208,8 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                        opts.model_dir + "\" \"" + out_bank +
                        "\"\n"
                        "        or point the engine at an existing bank with --ssd <path> (alias --bank) or "
-                       "STRATA_NC_BANK=<path>; for two drives pass --ssd2 <path> (alias --bank2) or "
-                       "STRATA_NC_BANK2=<path> with a full copy of the bank";
+                       "SLENDER_NC_BANK=<path>; for two drives pass --ssd2 <path> (alias --bank2) or "
+                       "SLENDER_NC_BANK2=<path> with a full copy of the bank";
             }
             return nullptr;
         }
@@ -1264,4 +1264,4 @@ uint64_t NcEngine::records_fetched() const { return impl_ ? impl_->pager.records
 size_t NcEngine::ram_slots() const { return impl_ ? impl_->pager.ram_slots() : 0; }
 int NcEngine::vram_slots() const { return impl_ ? impl_->pager.vram_slots() : 0; }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

@@ -1,5 +1,5 @@
-// adapt_async_default_test: the asynchronous adaptive tier as a measured choice (include/strata/core/adapt_async_default.hpp).
-#include "strata/core/adapt_async_default.hpp"
+// adapt_async_default_test: the asynchronous adaptive tier as a measured choice (include/slender/core/adapt_async_default.hpp).
+#include "slender/core/adapt_async_default.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -10,8 +10,8 @@ static int g_fail = 0;
         if (!(c)) { std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
     } while (0)
 
-using strata::core::AdaptAsyncAuto;
-using strata::core::AdaptAsyncSelf;
+using slender::core::AdaptAsyncAuto;
+using slender::core::AdaptAsyncSelf;
 using Action = AdaptAsyncSelf::Action;
 using Phase = AdaptAsyncSelf::Phase;
 
@@ -40,48 +40,48 @@ static Action feed(AdaptAsyncSelf& s, int n, double ms, double wait, int tok) {
 int main() {
     const char* why = nullptr;
     // ---- where the engine may choose by measurement
-    CHECK(strata::core::adapt_async_self_decides(good(), &why));
-    { AdaptAsyncAuto a = good(); a.flag = 0; CHECK(!strata::core::adapt_async_self_decides(a, &why)); CHECK(why && std::strstr(why, "given")); }
-    { AdaptAsyncAuto a = good(); a.flag = 1; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.env = 0; CHECK(!strata::core::adapt_async_self_decides(a, &why)); CHECK(why && std::strstr(why, "STRATA_ADAPT_ASYNC")); }
-    { AdaptAsyncAuto a = good(); a.env = 1; CHECK(strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.env = -1; CHECK(strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.cuda = false; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!strata::core::adapt_async_self_decides(a)); }   // --adapt-every 100000 gates
-    { AdaptAsyncAuto a = good(); a.arena = false; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.peer = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.remote_opt = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
-    CHECK(!strata::core::adapt_async_self_decides(AdaptAsyncAuto{}));
+    CHECK(slender::core::adapt_async_self_decides(good(), &why));
+    { AdaptAsyncAuto a = good(); a.flag = 0; CHECK(!slender::core::adapt_async_self_decides(a, &why)); CHECK(why && std::strstr(why, "given")); }
+    { AdaptAsyncAuto a = good(); a.flag = 1; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.env = 0; CHECK(!slender::core::adapt_async_self_decides(a, &why)); CHECK(why && std::strstr(why, "SLENDER_ADAPT_ASYNC")); }
+    { AdaptAsyncAuto a = good(); a.env = 1; CHECK(slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.env = -1; CHECK(slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.cuda = false; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!slender::core::adapt_async_self_decides(a)); }   // --adapt-every 100000 gates
+    { AdaptAsyncAuto a = good(); a.arena = false; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.peer = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.remote_opt = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!slender::core::adapt_async_self_decides(a)); }
+    CHECK(!slender::core::adapt_async_self_decides(AdaptAsyncAuto{}));
 
     // ---- solo immediate default from token 0 (arena or --resident-experts)
-    CHECK(strata::core::adapt_async_solo_default(good(), &why));
-    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = true; CHECK(strata::core::adapt_async_solo_default(a, &why)); }
-    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = false; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "arena")); }
-    { AdaptAsyncAuto a = good(); a.flag = 0; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "given")); }
-    { AdaptAsyncAuto a = good(); a.flag = 1; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.env = 0; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "STRATA_ADAPT_ASYNC")); }
-    { AdaptAsyncAuto a = good(); a.env = 1; CHECK(strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.env = -1; CHECK(strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.cuda = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "--batch")); }
-    { AdaptAsyncAuto a = good(); a.peer = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.remote_opt = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
-    CHECK(!strata::core::adapt_async_solo_default(AdaptAsyncAuto{}));
+    CHECK(slender::core::adapt_async_solo_default(good(), &why));
+    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = true; CHECK(slender::core::adapt_async_solo_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = false; CHECK(!slender::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "arena")); }
+    { AdaptAsyncAuto a = good(); a.flag = 0; CHECK(!slender::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "given")); }
+    { AdaptAsyncAuto a = good(); a.flag = 1; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.env = 0; CHECK(!slender::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "SLENDER_ADAPT_ASYNC")); }
+    { AdaptAsyncAuto a = good(); a.env = 1; CHECK(slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.env = -1; CHECK(slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.cuda = false; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!slender::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "--batch")); }
+    { AdaptAsyncAuto a = good(); a.peer = true; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.remote_opt = true; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!slender::core::adapt_async_solo_default(a)); }
+    CHECK(!slender::core::adapt_async_solo_default(AdaptAsyncAuto{}));
 
     // ---- batch immediate default
-    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(strata::core::adapt_async_batch_default(a, &why)); }
-    { AdaptAsyncAuto a = good(); a.batch = true; a.arena = false; a.resident_cpu_experts = true; CHECK(strata::core::adapt_async_batch_default(a, &why)); }
-    { AdaptAsyncAuto a = good(); a.batch = false; CHECK(!strata::core::adapt_async_batch_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(slender::core::adapt_async_batch_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; a.arena = false; a.resident_cpu_experts = true; CHECK(slender::core::adapt_async_batch_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.batch = false; CHECK(!slender::core::adapt_async_batch_default(a, &why)); }
 
     // ---- the state machine
     {   // not armed: nothing happens

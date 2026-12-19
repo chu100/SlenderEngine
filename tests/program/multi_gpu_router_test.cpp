@@ -1,12 +1,12 @@
 // tests/program/multi_gpu_router_test.cpp - CPU unit tests for `--tp auto` router (multi_gpu_router.hpp).
-#include "strata/program/multi_gpu_router.hpp"
+#include "slender/program/multi_gpu_router.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
-using namespace strata::program::multi_gpu;
+using namespace slender::program::multi_gpu;
 
 namespace {
 

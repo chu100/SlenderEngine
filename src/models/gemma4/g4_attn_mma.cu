@@ -23,7 +23,7 @@
 
 #include "g4_kernels.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define G4MCK(x)                                                                                                       \
     do {                                                                                                               \
@@ -202,4 +202,4 @@ void attn_prompt_mma(const G4KvLayer& kv, const float* q, float* out, int p0, in
     }
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

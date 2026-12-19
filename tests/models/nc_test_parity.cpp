@@ -2,7 +2,7 @@
 //
 // Opens a native NemoChonk checkpoint directory through the same `nemochonk_open` factory the engine uses, runs a
 // token-by-token prefill followed by greedy decode (one token per Session::step), and optionally writes the FP32
-// logits rows plus summary.txt for the PyTorch oracle comparison.  It links only strata_nemochonk + strata_runtime.
+// logits rows plus summary.txt for the PyTorch oracle comparison.  It links only slender_nemochonk + slender_runtime.
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,11 +14,11 @@
 #include <string>
 #include <vector>
 
-#include "strata/models/nemochonk.hpp"
+#include "slender/models/nemochonk.hpp"
 
 namespace {
 
-struct Sink final : strata::runtime::ChunkSink {
+struct Sink final : slender::runtime::ChunkSink {
     bool on_chunk(int64_t) override { return true; }
 };
 
@@ -143,14 +143,14 @@ int main(int argc, char** argv) {
                      "usage: nc_test_parity --model <dir> --tokens a,b,c,d [--decode N] [--out <dir>] [--max-context N]\n"
                      "                      [--ssd <bank>] [--ssd2 <bank2>] [--ram-cache-gib <GiB>]\n"
                      "                      [--host-embed|--no-host-embed] [--vram-slots <N>]\n"
-                     "  --ssd/--bank            first expert bank (overrides STRATA_NC_BANK; default <model_dir>/nc_experts.bank)\n"
+                     "  --ssd/--bank            first expert bank (overrides SLENDER_NC_BANK; default <model_dir>/nc_experts.bank)\n"
                      "  --ssd2/--bank2          second drive, a full copy of the bank; odd expert ids read from it\n"
-                     "                          (overrides STRATA_NC_BANK2; default: single drive)\n"
+                     "                          (overrides SLENDER_NC_BANK2; default: single drive)\n"
                      "  --ram-cache-gib/--ram   pinned RAM cache budget in GiB; 0 = pure SSD streaming\n"
-                     "                          (overrides STRATA_NC_RAM_CACHE_GIB; default: auto from available host RAM)\n"
+                     "                          (overrides SLENDER_NC_RAM_CACHE_GIB; default: auto from available host RAM)\n"
                      "  --host-embed/--no-host-embed  force the BF16 embedding into host RAM / VRAM (overrides\n"
-                     "                          STRATA_NC_HOST_EMBED and the free-VRAM auto rule)\n"
-                     "  --vram-slots <N>        VRAM expert staging slots, 1..1024 (overrides STRATA_NC_VRAM_SLOTS)\n");
+                     "                          SLENDER_NC_HOST_EMBED and the free-VRAM auto rule)\n"
+                     "  --vram-slots <N>        VRAM expert staging slots, 1..1024 (overrides SLENDER_NC_VRAM_SLOTS)\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -190,14 +190,14 @@ int main(int argc, char** argv) {
     }
     std::vector<char*> argv_ptrs;
     for (auto& s : args) argv_ptrs.push_back(s.data());
-    strata::runtime::OpenRequest req{(int) argv_ptrs.size(), argv_ptrs.data()};
+    slender::runtime::OpenRequest req{(int) argv_ptrs.size(), argv_ptrs.data()};
     std::string err;
-    std::unique_ptr<strata::runtime::ModelBackend> backend = strata::models::nemochonk_open(req, err);
+    std::unique_ptr<slender::runtime::ModelBackend> backend = slender::models::nemochonk_open(req, err);
     if (!backend) {
         std::fprintf(stderr, "nc_test_parity: open failed: %s\n", err.c_str());
         return 1;
     }
-    strata::runtime::Session* session = backend->session(0);
+    slender::runtime::Session* session = backend->session(0);
     if (session == nullptr) {
         std::fprintf(stderr, "nc_test_parity: backend has no session\n");
         return 1;
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
     const auto t_decode0 = std::chrono::steady_clock::now();
     if (ok) {
         for (int step = 0; step < decode; ++step) {
-            const strata::runtime::Row row{0, {last_pick, 0}, 1};
+            const slender::runtime::Row row{0, {last_pick, 0}, 1};
             if (!session->step(&row, 1)) {
                 std::fprintf(stderr, "nc_test_parity: decode step failed\n");
                 ok = false;

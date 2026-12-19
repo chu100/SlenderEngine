@@ -1,11 +1,11 @@
-// src/prefill/moe_mmq_tab.hpp - STRATA_MMQ_DIRECT: declarations of the pointer-table MMQ (moe_mmq_tab.cuh).
+// src/prefill/moe_mmq_tab.hpp - SLENDER_MMQ_DIRECT: declarations of the pointer-table MMQ (moe_mmq_tab.cuh).
 // moe_mmq.cu includes only this header, so the tab kernels are instantiated once, in the per-type TUs that CMake
-// generates from mmq_tab_instance.cu.in (STRATA_MMQ_TAB on), never implicitly in moe_mmq.cu.
+// generates from mmq_tab_instance.cu.in (SLENDER_MMQ_TAB on), never implicitly in moe_mmq.cu.
 #pragma once
 
 #include "mmq.cuh"
 
-namespace strata::prefill::mmq {
+namespace slender::prefill::mmq {
 
 /// Expert z's weight matrix starts at p[z] (z < the launch's nchannels <= 16).
 struct mmq_x_tab {
@@ -27,4 +27,4 @@ extern template bool mul_mat_q_tab_case<GGML_TYPE_IQ4_NL>(ggml_backend_cuda_cont
 extern template bool mul_mat_q_tab_case<GGML_TYPE_IQ4_XS>(ggml_backend_cuda_context&, const mmq_args&, const mmq_x_tab&, cudaStream_t);
 extern template bool mul_mat_q_tab_case<GGML_TYPE_Q8_0>(ggml_backend_cuda_context&, const mmq_args&, const mmq_x_tab&, cudaStream_t);
 
-}  // namespace strata::prefill::mmq
+}  // namespace slender::prefill::mmq

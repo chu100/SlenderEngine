@@ -15,7 +15,7 @@
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 /// One weight as the file stores it.
 struct W {
@@ -78,4 +78,4 @@ void attn_split_mma(const G4KvLayer& kv, const float* q, float* out, int pos, in
 /// The prompt block: `n_rows` positions from `p0`, each attending over its own causal range of the cache.
 void attn_prompt_mma(const G4KvLayer& kv, const float* q, float* out, int p0, int n_rows, int n_head, int D, int n_past);
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

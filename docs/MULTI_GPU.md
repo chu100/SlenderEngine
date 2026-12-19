@@ -5,8 +5,8 @@ This page documents multi-GPU **pipeline layer-split** execution (`--layer-split
 > [!NOTE]
 > - **Unified Single-Binary `--tp [N|auto]` (Linux & Windows MSVC + WDDM):** Multi-GPU TP (`--tp 2`, `--tp 4`, `--tp auto`, `--tp-weights auto`) is **built directly into the single `slenderengine` / `slenderengine.exe` binary** by default on CUDA — zero separate `-split-*` executables needed! Pass `--tp auto` with `--gpu 0,1[,2,3]` to automatically choose between **Weighted Asymmetric Tensor Parallelism** (`--tp-weights auto|w0,w1,...`) and **Smart Asymmetric Layer-Split** (`--layer-split`, documented below) — see [SPLIT_ENGINE.md](SPLIT_ENGINE.md) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x).
 > - **Native `--kv nvfp4` (`-45%` KV VRAM):** Works across TP2/TP4 and single-GPU (`2.23 GiB/card` for TP4 1M context, `-5.50 GiB` total; `0.95 GiB/card` for TP2 256K).
-> - **Current multi-GPU benchmarks:** Legacy Strata 0.1.x Flash-Next tables have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for verified 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements.
-> - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `STRATA_*` names remain accepted transparently as aliases.
+> - **Current multi-GPU benchmarks:** Legacy Slender 0.1.x Flash-Next tables have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for verified 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements.
+> - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `SLENDER_*` names remain accepted transparently as aliases.
 
 > **On this page:** [Using it](#using-it) · [Mismatched GPUs, `--tp auto`, `--kv nvfp4` & Multi-GPU LoRA](#mismatched-gpus---tp-auto---kv-nvfp4--multi-gpu-lora) · [Prefill-Pinned Mismatched Rigs (`--prefill-gpu`)](#prefill-pinned-mismatched-rigs---prefill-gpu) · [Cross-NUMA & Mixed V100 + P100](#cross-numa--mixed-v100--p100) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
@@ -37,7 +37,7 @@ In `python -m server`, pass `--gpu 0,1` and `--tp auto` (or `--tp 2` / `--tp 3` 
 
 SlenderEngine natively supports **mismatched multi-GPU rigs** across different VRAM sizes, bandwidths, and CUDA compute capabilities (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB` or `RTX 3060 Ti 8 GB + RTX 4060 8 GB`) on **both Linux and Windows MSVC + WDDM**:
 
-- **Single unified binary + multi-arch fatbins:** Multi-GPU TP2/TP4 is embedded directly into `slenderengine` / `slenderengine.exe` by default on CUDA (`STRATA_BUILD_SPLIT=ON`, `STRATA_BUILD_SPLIT_EMBEDDED=ON`; pass `-DSTRATA_BUILD_SPLIT_STANDALONE=ON` only if you want legacy standalone `slenderengine-split-*` binaries). Build once for mixed GPU generations with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSTRATA_SPLIT_ARCHS="86;120"` (or `"86;89;120"`, plus `75` for Turing) so every card executes its native SM kernels with 0 register spills.
+- **Single unified binary + multi-arch fatbins:** Multi-GPU TP2/TP4 is embedded directly into `slenderengine` / `slenderengine.exe` by default on CUDA (`SLENDER_BUILD_SPLIT=ON`, `SLENDER_BUILD_SPLIT_EMBEDDED=ON`; pass `-DSLENDER_BUILD_SPLIT_STANDALONE=ON` only if you want legacy standalone `slenderengine-split-*` binaries). Build once for mixed GPU generations with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSLENDER_SPLIT_ARCHS="86;120"` (or `"86;89;120"`, plus `75` for Turing) so every card executes its native SM kernels with 0 register spills.
 - **Windows WDDM support (`FNX_CUDA_MEMOP=auto|native|kernel`):** Under Windows WDDM, `FNX_CUDA_MEMOP=auto` probes stream-memop support at startup and automatically falls back to bit-exact kernel `write_u32`/`wait_u32` synchronization when needed (see [SPLIT_ENGINE.md](SPLIT_ENGINE.md#windows-msvc--wddm-multi-gpu-support)).
 - **Unified `--tp [N|auto]` router:** Probed from each GPU's memory bandwidth, free VRAM, and compute capability (`min_cc_for_tp = 75`, `max_bw_ratio = 2.2`, per-card VRAM safety margin):
   - **Weighted Asymmetric TP (`--tp-weights auto | w0,w1,...`, env `SLENDER_TP_WEIGHTS`):** Selected when the model fits across the cards' VRAM within the BW ratio bound. Water-filling assigns bandwidth- & VRAM-weighted 32-aligned partitions (with a **`1.05` symmetry deadband** so nearly matched cards stay evenly split) — e.g. **`56:44`** automatically on `RTX 5060 Ti 16 GB + RTX 3060 12 GB`.
@@ -79,7 +79,7 @@ slenderengine --gpu 0,1,2 --prefill-gpu 0 \
 
 On dual-socket workstations and mixed Volta + Pascal rigs (such as `V100 16 GB + 2× P100 16 GB`, 48 GB HBM2 total):
 
-- **Mixed `sm_60;70` CUDA 12.8 fatbin:** Build with `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"` using CUDA 12.8. Per-device `SLENDER_PF_WMMA` (`auto`) and `SLENDER_SM70_TABLE=1` stay active on the V100 while `sm_60` P100 stages use safe Pascal paths.
+- **Mixed `sm_60;70` CUDA 12.8 fatbin:** Build with `-DSLENDER_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"` using CUDA 12.8. Per-device `SLENDER_PF_WMMA` (`auto`) and `SLENDER_SM70_TABLE=1` stay active on the V100 while `sm_60` P100 stages use safe Pascal paths.
 - **NUMA-contiguous stage ordering (`SLENDER_NUMA_STAGE_ORDER=1`, default ON; `0` disables):** Discovers each GPU's NUMA node via Linux sysfs (zero `libnuma` dependency) and orders layer-split stages contiguously by socket so cross-socket UPI hops are capped at **1**. Automatically pins `df2_first` when `cc(stage 0) > cc(last_st)` and applies a `1.25×` `sm_60` layer weight.
 - **NUMA-local pinned staging:** Inter-stage pinned host staging buffers are allocated on the local/receiver GPU's NUMA node via `SYS_mbind` + `cudaHostRegister`.
 - **3-card socket-local hierarchical all-reduce (`SLENDER_HIER_NUMA=1`, default ON; `0` disables):** In 3-card `src/split/` runs where 2 cards share one socket and 1 sits across UPI, reduces locally inside the same-socket pair before crossing UPI (0 register spills, zero peer APIs). See [NVIDIA_V100.md](NVIDIA_V100.md#mixed-volta--pascal-v100--2-p100--cross-numa).
@@ -92,7 +92,7 @@ Every card has one of three roles.
 | --- | --- |
 | **Main** | Runs the last stage of the split: the output head, the draft layer and the check of its guesses. A prompt chunk waits on it. Exactly one card is Main. |
 | **Helper** | Holds a share of the layers and of the expert cache, so more of the model sits on graphics cards instead of being read from the drive. The effect on speed depends on the cards and the workload. |
-| **Off** | Strata does not touch the card (a game, the screen, a card that is too small). |
+| **Off** | Slender does not touch the card (a game, the screen, a card that is too small). |
 
 The Main card is the last card in the engine's order. The first card runs the first layers and, by default, the picture reader.
 
@@ -105,8 +105,8 @@ The Main card is the last card in the engine's order. The first card runs the fi
 
 **Limits & backend notes:**
 
-- Cards older than Turing (`sm_75`): Volta (`sm_70`) is first-class with CUDA 12.8 ([NVIDIA_V100.md](NVIDIA_V100.md)), and mixed `V100 + P100` (`sm_60;70`) builds with `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"`.
-- Mixing NVIDIA and AMD cards in one engine process is not supported; an engine drives one backend at a time. AMD cards share a model among themselves via a HIP build (`-DSTRATA_ENABLE_HIP=ON`, [AMD_HIP.md](AMD_HIP.md)).
+- Cards older than Turing (`sm_75`): Volta (`sm_70`) is first-class with CUDA 12.8 ([NVIDIA_V100.md](NVIDIA_V100.md)), and mixed `V100 + P100` (`sm_60;70`) builds with `-DSLENDER_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"`.
+- Mixing NVIDIA and AMD cards in one engine process is not supported; an engine drives one backend at a time. AMD cards share a model among themselves via a HIP build (`-DSLENDER_ENABLE_HIP=ON`, [AMD_HIP.md](AMD_HIP.md)).
 
 ## How the split works
 
@@ -136,8 +136,8 @@ caches hold the most of the expert profile, hottest pairs weighted most. Ties go
 the most room. The startup log prints the choice:
 
 ```
-strata generate: layer split auto: K=19 - the caches hold 11767 of 12288 profiled pairs (fullest device 100%)
-strata serve: layer split: layers 0-18 (CUDA0), 19-47 (CUDA1), one hand-off per window
+slender generate: layer split auto: K=19 - the caches hold 11767 of 12288 profiled pairs (fullest device 100%)
+slender serve: layer split: layers 0-18 (CUDA0), 19-47 (CUDA1), one hand-off per window
 ```
 
 **Card order with `auto`:** the faster card goes last, because the last stage runs the head, the draft layer and the verify, and
@@ -148,7 +148,7 @@ order under `auto` as well. The log line `layer split: card order ...` says when
 each card owns at least its share of the layers by its room for experts. The log line says which rule chose the split. Prefill
 that stays flat from 4K to 16K tokens is the sign of an idle card. On an unequal pair, sweep `"layer_split"` once, because a
 4K-only benchmark cannot see it. On x16 plus x4 rigs the link-miss scaling can move `auto` off the balanced placement;
-`STRATA_SPLIT_UNIFORM=1` (with `"gpu_order": "as_given"`) prices every link the same.
+`SLENDER_SPLIT_UNIFORM=1` (with `"gpu_order": "as_given"`) prices every link the same.
 
 ## Tuning options
 
@@ -169,7 +169,7 @@ restart. Defaults are off unless the table says otherwise.
 | `SLENDER_SPLIT_OVERLAP=1` | Overlapped hand-off between stages on different cards. | Helps AMD; no gain on NVIDIA. See [below](#overlapped-hand-off). |
 | `--split-device D1[,D2..]` | The later stages' devices (default: the next visible ones). `--layer-split K --split-device 0` runs both stages on one card; a bit-exact hand-off check, not a speed mode. | |
 
-*(Legacy `STRATA_*` env names remain accepted as backwards-compatible aliases.)*
+*(Legacy `SLENDER_*` env names remain accepted as backwards-compatible aliases.)*
 
 **The resident RAM mode works on a split.** `--resident-experts` (the low-RAM mode) leaves out of the RAM copy the experts any
 card's cache holds. An adaptive swap copies the evicted expert back into RAM from the card that owns its layer. A RAM budget
@@ -177,14 +177,14 @@ card's cache holds. An adaptive swap copies the evicted expert back into RAM fro
 split's greedy output is the same in either mode.
 
 **Under WDDM (Windows and WSL2)** only 8 GiB of the expert arena is pinned on a multi-GPU run; the rest streams through the
-pinned staging ring. Linux pins the whole arena. `STRATA_ARENA_PIN_GIB=N` pins at most N GiB, `0` the whole arena, on any OS.
+pinned staging ring. Linux pins the whole arena. `SLENDER_ARENA_PIN_GIB=N` pins at most N GiB, `0` the whole arena, on any OS.
 
 ### Overlapped hand-off
 
-By default each verify window runs the stages one after another. `STRATA_SPLIT_OVERLAP=1` (stages on different cards only) gives
+By default each verify window runs the stages one after another. `SLENDER_SPLIT_OVERLAP=1` (stages on different cards only) gives
 the hand-off a ready flag, so the next stage's graph is launched while the earlier stage still runs and waits on the flag on
 its GPU. It takes one stream sync and one graph launch per window off the critical path. Batch windows keep the serial order, and
-it is off beside `--pipeline-windows`. The wait is bounded by `STRATA_SPLIT_WAIT_MS` (default 30000, `0` = no bound); on timeout
+it is off beside `--pipeline-windows`. The wait is bounded by `SLENDER_SPLIT_WAIT_MS` (default 30000, `0` = no bound); on timeout
 the window fails with an error naming the setting and the server restarts the engine.
 
 ## Pipeline windows
@@ -196,12 +196,12 @@ tokens. The tokens are the serial loop's, up to CPU rounding.
 
 - **Default:** on for AMD RDNA4 (gfx1200 / gfx1201) with `--serve`, the draft layer, and a split of two or more stages when the
   drafter can sit on the first card, otherwise three or more. The log says "is on by default for a layer split of N stages".
-  `--pipeline-windows 0` or `STRATA_PIPELINE_AUTO=0` turns it off. NVIDIA builds keep it opt-in (`--pipeline-windows 2`).
+  `--pipeline-windows 0` or `SLENDER_PIPELINE_AUTO=0` turns it off. NVIDIA builds keep it opt-in (`--pipeline-windows 2`).
   The Intel Arc engine turns it on for exactly two Arc B-series (Battlemage) cards, with `--serve` and the draft layer (`--spec 2`
   or more): on 2x Arc Pro B65 decode is 17% to 23% faster, and setup writes `--spec 2` for those cards ([INTEL_ARC.md](INTEL_ARC.md)).
   It runs exactly two cards, so one card, Arc A-series cards and three or more cards stay serial.
 - **Draft layer placement:** with the pipeline on, the draft layer loads on the first card, whose window has finished when the
-  chain starts. `STRATA_MTP_STAGE0=0` keeps the old place.
+  chain starts. `SLENDER_MTP_STAGE0=0` keeps the old place.
 - **Off, with one log line saying why:** `--batch` slots, `--peer-device`, the helper caches (`--expert-cache-device1..3`, which
   `--remote-expert-opt` builds on), a split onto one GPU, no draft layer, and on three or more stages `--pipeline-windows 1` and
   `--adapt-async 1`. A request with repetition penalties or coupled draft sampling decodes serially.
@@ -210,7 +210,7 @@ tokens. The tokens are the serial loop's, up to CPU rounding.
 - **Config:** `"args": [ ..., "--pipeline-windows", "2" ]` with `"layer_split": "20"`.
 
 `--remote-expert-opt` does something only with a helper cache; on a plain layer split it is inert.
-The `STRATA_PIPELINE_*` tuning and test variables are read only with `STRATA_PIPELINE_DEBUG=1`.
+The `SLENDER_PIPELINE_*` tuning and test variables are read only with `SLENDER_PIPELINE_DEBUG=1`.
 
 ## Two models on two cards
 
@@ -237,16 +237,16 @@ number of requests are never changed; the cost is speed. A card with room never 
 greedy answers as before (5 of 5 hashes); a card that holds only part of them has a cache 256 MiB smaller (the last paragraph), which can change the last bits.
 
 1. **Trim**: a card that is too short for a full copy of the dense weights loads only the weights of its own layers (`--trim-stage-weights`, bit-exact in itself). Under `auto`
-   the split is then chosen from what each card has free, so every card gets the same cache bytes per layer. `STRATA_STAGE_TRIM=0` keeps the copies.
+   the split is then chosen from what each card has free, so every card gets the same cache bytes per layer. `SLENDER_STAGE_TRIM=0` keeps the copies.
 2. **KV window**: when no placement can start the prompt path, the search runs again with 20480, 8192, then 4096 cells of the KV window in VRAM (the rest streams from RAM).
-3. **Drafter**: the draft layer (or DFlash2) is dropped on the card that holds it when that card cannot hold it and a working cache. `STRATA_MTP_KEEP=1` keeps it.
+3. **Drafter**: the draft layer (or DFlash2) is dropped on the card that holds it when that card cannot hold it and a working cache. `SLENDER_MTP_KEEP=1` keeps it.
 4. **Prompt buffers**: a stage whose cache cannot lend the prompt path a 256-token chunk keeps 16 slots behind the loan instead of 128; CUDA0 reads prompts with its own small buffers.
 5. **Head**: the output head moves to pinned host memory on the card that holds it (about 3x slower logits), only when the cache would otherwise have no room.
 6. **Fewer cards**: under `auto`, a card with under 3 GiB free is left out of the split, and so is the card with the least room when even the whole walk cannot pay for every
    layer on the cards that are left; with none left, the start is the single card's, with the rest of the experts in RAM.
 
 A later stage also keeps 256 MiB free for what it allocates after its cache (cuBLAS, the MMQ pool, as the single card has done since 0.2.7): two 16 GB cards used to start and then
-run out of memory in the first long prompt. `STRATA_SPILL_OFF=1` turns every step off; `STRATA_DEFAULTS=026` keeps the 0.2.6 reserve.
+run out of memory in the first long prompt. `SLENDER_SPILL_OFF=1` turns every step off; `SLENDER_DEFAULTS=026` keeps the 0.2.6 reserve.
 
 When a start still ends because a card ran out of memory, retry without a drafter (or pass `--draft-fallback none` / remove `--mtp`), and inspect the engine's last diagnostic line.
 
@@ -264,7 +264,7 @@ When a start still ends because a card ran out of memory, retry without a drafte
   window and can make a good pair slower.
 - **The split pays most when the CPU pool is the bottleneck.** On two identical RTX 2080 Ti 22 GB over a dual-socket Xeon E5-2696 v4 (AVX2 only,
   88 logical CPUs), a plain split moved decode from 35.2 to 51.0 tok/s (+45%) and an 11.6K-token prompt from 672 to 908 tok/s (+35%) at 180 W,
-  engine 0.1.49, six 300-token coding prompts. `STRATA_DECODE_TIMING=1` shows why: the window fell from 70.06 to 37.96 ms, almost entirely
+  engine 0.1.49, six 300-token coding prompts. `SLENDER_DECODE_TIMING=1` shows why: the window fell from 70.06 to 37.96 ms, almost entirely
   because the CPU pool fell from 9.52 to 0.79 ms per window. The 5080 + 3090 measurement below, where decode with the second card is on par
   with the 5080 alone, was taken over a fast CPU (Ryzen 9 9950X3D). When the CPU pool is what the window waits on, moving half the layers to a
   second identical card removes that work. This is one pair of cards and one CPU, so there is no threshold, and the window breakdown from the
@@ -275,4 +275,4 @@ When a start still ends because a card ran out of memory, retry without a drafte
 
 ## Current Multi-GPU Benchmarks
 
-Legacy upstream Strata 0.1.x Flash-Next layer-split tables previously listed here have been removed. For current verified SlenderEngine 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements, see [BENCHMARKS.md](BENCHMARKS.md).
+Legacy upstream Slender 0.1.x Flash-Next layer-split tables previously listed here have been removed. For current verified SlenderEngine 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements, see [BENCHMARKS.md](BENCHMARKS.md).

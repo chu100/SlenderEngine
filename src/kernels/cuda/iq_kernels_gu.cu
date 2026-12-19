@@ -1,7 +1,7 @@
 // src/kernels/cuda/iq_kernels_gu.cu - grouped gate/up, fused GU+SwiGLU, EXPDEC, and 4-bit nibble slot TU.
 #include "iq_kernels_common.cuh"
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 // Group g is computed by block row g % gridDim.y: rows y, y + gridDim.y, ... < *n_groups.  The callers size the
 // launch for the most groups a call can have (cap: every entry its own expert), but the count is only known on the
@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                                                               float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+    SLENDER_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     if constexpr (SUB16 && (TG == 144 || TG == 145)) {
@@ -171,7 +171,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         if constexpr (kGuSub16_2048<TG>) {
             if (xb == 64) {   // n_embd == 2048: 16-lane rows (16 per block) with staged q8_1 activations
                 constexpr int K_2048 = (2048 / Fmt<TG>::qk) * Fmt<TG>::ipb;
-                STRATA_SHARED_ALIGN16_U32(s_x_buf, GRP_NC * 64 * 9);
+                SLENDER_SHARED_ALIGN16_U32(s_x_buf, GRP_NC * 64 * 9);
                 const block_q8_1* s_x = reinterpret_cast<const block_q8_1*>(s_x_buf);
                 const int subwarp = threadIdx.x >> 4, t = threadIdx.x & 15;
                 const int row = blockIdx.x * 16 + subwarp;            // 0 .. 2*n_ff
@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     }
 }
 
-// ---------------------------------------------------------------- EXPDEC (STRATA_EXPDEC=1): the group's activations
+// ---------------------------------------------------------------- EXPDEC (SLENDER_EXPDEC=1): the group's activations
 // in shared memory, R rows per lane
 //
 // native_gu_multi_kernel / native_down_multi_kernel decode each weight part once and apply it to every entry of the
@@ -337,12 +337,12 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
 // words are two 16-byte loads (gate/up, Q2_0 down: the block's two halves in separate planes, conflict-free) or two
 // 8-byte loads (IQ4_NL down), the fp16 block scale already a float; every lane computes R rows at once, so the
 // activation words are loaded once per R rows; the IQ3_XXS / IQ3_S codebooks are staged too (IQ2_* already were),
-// and a block takes `rb` rows (auto: the most that keep ~STRATA_EXPDEC_MINBLK blocks in flight) instead of 16.
+// and a block takes `rb` rows (auto: the most that keep ~SLENDER_EXPDEC_MINBLK blocks in flight) instead of 16.
 // Each (row, entry) sum is the default kernel's sum tree (row_dot_80_sub16 / row_dot_40_sub8 / row_dot_20_sub16: the
 // same lane does the same calls in the same order with the same operations, `apply_u` = `apply` on the block's
 // words), so the output is bitwise the same (expdec_bench checks it; docs/EXPERTDEC.md).
-#ifndef STRATA_EXPDEC_MINB
-#define STRATA_EXPDEC_MINB 4   // gate/up __launch_bounds__ min blocks per SM by default (STRATA_EXPDEC_MINB at runtime): 4 = up to 64
+#ifndef SLENDER_EXPDEC_MINB
+#define SLENDER_EXPDEC_MINB 4   // gate/up __launch_bounds__ min blocks per SM by default (SLENDER_EXPDEC_MINB at runtime): 4 = up to 64
                                // registers, as the default kernels (bench: equal on the 2080 Ti, 0.87-0.95 on the 3060); 2 = up to 128
 #endif
 constexpr int ED_NC = GRP_NC;   // entries staged at once
@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(256, (R >= 2 ? 2 : (MINB > 2 ? 2 : MINB))) exp
     if (blockIdx.y >= ng) return;
     __shared__ __align__(16) int4 s_u[ED_NC * 2 * ED_XB];
     __shared__ float s_ds[ED_NC * ED_XB];
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
+    SLENDER_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
     const int tid = threadIdx.x;
     EdGrid<TG>::copy(s_grid_buf, tid);   // visible after the staging's iq_sync_lds
     const int sw = tid >> 4, t = tid & 15;
@@ -648,9 +648,9 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 // rows per pass; n_embd too).  The entries' h rows are contiguous in hq (entry e at e * ED_HB).
 template<int TD, int R>
 #if defined(__HIPCC__)
-__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, SLENDER_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
 #else
-__global__ void __launch_bounds__(256, (R >= 2 ? 2 : STRATA_EXPDEC_MINB)) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, (R >= 2 ? 2 : SLENDER_EXPDEC_MINB)) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
 #endif
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
@@ -706,7 +706,7 @@ __global__ void __launch_bounds__(256, (R >= 2 ? 2 : STRATA_EXPDEC_MINB)) expdec
 }
 
 
-// 147-verify (STRATA_GU_SWIGLU=1): native_gu_multi_kernel's 16-lane gate and up rows, SwiGLU and the q8_1 blocks in ONE
+// 147-verify (SLENDER_GU_SWIGLU=1): native_gu_multi_kernel's 16-lane gate and up rows, SwiGLU and the q8_1 blocks in ONE
 // launch.  A block owns 32 consecutive hidden columns r of a group: its 32 sub-warps each compute gate row r and up row
 // r (the same row_dot_80_sub16 calls, entries GRP_NC at a time, the same NVFP4 tail scale), so the product
 // h = silu(gate) * up is formed in the block and warp k quantizes entry k's 32 values with q8_1_store - the q8_1 block
@@ -725,7 +725,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
 #endif
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+    SLENDER_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
     __shared__ float sh[GRP_NC][32];
     const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -801,9 +801,9 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_2048_kernel(const unsign
 #endif
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+    SLENDER_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
-    STRATA_SHARED_ALIGN16_U32(s_x_buf, GRP_NC * 64 * 9);
+    SLENDER_SHARED_ALIGN16_U32(s_x_buf, GRP_NC * 64 * 9);
     const block_q8_1* s_x = reinterpret_cast<const block_q8_1*>(s_x_buf);
     __shared__ float sh[GRP_NC][32];
     const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -874,19 +874,19 @@ int env_int_or(const char* name, int dflt) {
 }
 // read at first use (not at load), so a per-architecture default set at start (nv_defaults.hpp) is seen; native_expert_set_expdec overrides
 int g_expdec = -1;
-int expdec_mode() { if (g_expdec < 0) g_expdec = env_on("STRATA_EXPDEC") ? 1 : 0; return g_expdec; }
-int g_expdec_r = env_int_or("STRATA_EXPDEC_R", 1);          // gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)
-int g_expdec_dr = env_int_or("STRATA_EXPDEC_DR", 4);        // down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)
-int g_expdec_minb = env_int_or("STRATA_EXPDEC_MINB", STRATA_EXPDEC_MINB);   // gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)
-int g_expdec_d20 = env_int_or("STRATA_EXPDEC_D20", 0);      // 1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)
+int expdec_mode() { if (g_expdec < 0) g_expdec = env_on("SLENDER_EXPDEC") ? 1 : 0; return g_expdec; }
+int g_expdec_r = env_int_or("SLENDER_EXPDEC_R", 1);          // gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)
+int g_expdec_dr = env_int_or("SLENDER_EXPDEC_DR", 4);        // down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)
+int g_expdec_minb = env_int_or("SLENDER_EXPDEC_MINB", SLENDER_EXPDEC_MINB);   // gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)
+int g_expdec_d20 = env_int_or("SLENDER_EXPDEC_D20", 0);      // 1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)
 // 1: EXPDEC for the down too (Q2_0; IQ4_NL with _D20).  Default 0: in the engine (nsys of a 131k decode on a 2080 Ti) the Q2_0 down
 // with EXPDEC was ~10% slower than the default kernel although the bench alone had it at 0.78.  Read at first use, so a per-architecture
 // default set at start (arch_defaults.cpp: gfx12) is seen; native_expert_set_expdec_params overrides.
 int g_expdec_down = -1;
-int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("STRATA_EXPDEC_DOWN", 0) != 0 ? 1 : 0; return g_expdec_down; }
-int g_expdec_rb = env_int_or("STRATA_EXPDEC_RB", 0);        // gate/up rows per block (0 = auto)
-int g_expdec_drb = env_int_or("STRATA_EXPDEC_DRB", 0);      // down rows per block (0 = auto)
-int g_expdec_minblk = env_int_or("STRATA_EXPDEC_MINBLK", 800);   // auto: the most rows per block that keep this many blocks
+int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("SLENDER_EXPDEC_DOWN", 0) != 0 ? 1 : 0; return g_expdec_down; }
+int g_expdec_rb = env_int_or("SLENDER_EXPDEC_RB", 0);        // gate/up rows per block (0 = auto)
+int g_expdec_drb = env_int_or("SLENDER_EXPDEC_DRB", 0);      // down rows per block (0 = auto)
+int g_expdec_minblk = env_int_or("SLENDER_EXPDEC_MINBLK", 800);   // auto: the most rows per block that keep this many blocks
 int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
 int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
 
@@ -933,7 +933,7 @@ void expdec_gu_t(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned 
         else expdec_gu_r<TG, 1, 2>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     }
 }
-// One line on stderr per (role, format, taken or not), the first time STRATA_EXPDEC=1 meets it: the proof in the
+// One line on stderr per (role, format, taken or not), the first time SLENDER_EXPDEC=1 meets it: the proof in the
 // engine's log that the EXPDEC kernels are the ones launched (or captured into the window's graph), with the
 // choices in force.
 void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t s, int64_t gy, int64_t cap_groups) {
@@ -946,19 +946,19 @@ void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t 
     int dev = -1;
     (void) cudaGetDevice(&dev);
     if (!taken) {
-        std::fprintf(stderr, "strata expdec: CUDA%d %s type %d (n_embd %lld, n_ff %lld) not covered: the default kernel runs\n", dev,
+        std::fprintf(stderr, "slender expdec: CUDA%d %s type %d (n_embd %lld, n_ff %lld) not covered: the default kernel runs\n", dev,
                      gu ? "gate/up" : "down", ty, (long long) L.n_embd, (long long) L.n_ff);
         return;
     }
     if (gu) {
         const int R = expdec_r(), rb = expdec_rows_per_block(2 * (int) L.n_ff, 16 * R, cap_groups, g_expdec_rb);
-        std::fprintf(stderr, "strata expdec: CUDA%d gate/up type %d: expdec_gu_kernel R %d MINB %d, %d rows per block, grid %d x %lld "
+        std::fprintf(stderr, "slender expdec: CUDA%d gate/up type %d: expdec_gu_kernel R %d MINB %d, %d rows per block, grid %d x %lld "
                              "(cap %lld groups)%s\n", dev, ty, R, g_expdec_minb >= 4 ? 4 : 2, rb, (2 * (int) L.n_ff + rb - 1) / rb,
                      (long long) gy, (long long) cap_groups, cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
     } else {
         const int R = expdec_dr(), lanes = ty == 20 ? 8 : 16;
         const int rb = expdec_rows_per_block((int) L.n_embd, (256 / lanes) * R, cap_groups, g_expdec_drb);
-        std::fprintf(stderr, "strata expdec: CUDA%d down type %d: expdec_down_kernel R %d, %d rows per block, grid %d x %lld "
+        std::fprintf(stderr, "slender expdec: CUDA%d down type %d: expdec_down_kernel R %d, %d rows per block, grid %d x %lld "
                              "(cap %lld groups)%s\n", dev, ty, R, rb, ((int) L.n_embd + rb - 1) / rb, (long long) gy,
                      (long long) cap_groups, cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
     }
@@ -1013,11 +1013,11 @@ void launch_single_gu(int ty, dim3 grid, cudaStream_t s, const unsigned long lon
                       int64_t n_embd, int64_t n_ff, size_t base_off, size_t row_bytes, size_t tail_off, int tail_idx,
                       float* dst) {
     switch (ty) {
-#define STRATA_SGU(T) \
+#define SLENDER_SGU(T) \
     case T: native_single_gu_kernel<T><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, n_embd, n_ff, \
                                                             base_off, row_bytes, tail_off, tail_idx, dst); break;
-        STRATA_GU_FMTS(STRATA_SGU)
-#undef STRATA_SGU
+        SLENDER_GU_FMTS(SLENDER_SGU)
+#undef SLENDER_SGU
         default: std::fprintf(stderr, "native_expert_grouped: mixed gate/up type %d\n", ty); std::exit(1);
     }
 }
@@ -1029,7 +1029,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     // sub-16 rows: n_embd 2560 with 80 dots/row (row_dot_80_sub16), and n_embd 2048 for all kGuSub16_2048 formats (row_dot_k_sub16).
     const bool sub16_ok = (L.n_embd == 2560 && (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb == 80) ||
                           (L.n_embd == 2048 && kGuSub16_2048<TG>);
-    const bool no_sub16 = ::strata::kernels::g_no_sub16_gu || !sub16_ok;
+    const bool no_sub16 = ::slender::kernels::g_no_sub16_gu || !sub16_ok;
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if constexpr (kStageIqGrid<TG>) {
@@ -1056,12 +1056,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     }
 }
 
-// 147-verify: STRATA_GU_SWIGLU=1 runs gate/up, SwiGLU and the q8_1 blocks as native_gu_swiglu_kernel, where launch_gu would
+// 147-verify: SLENDER_GU_SWIGLU=1 runs gate/up, SwiGLU and the q8_1 blocks as native_gu_swiglu_kernel, where launch_gu would
 // run native_gu_multi_kernel's 16-lane path (n_embd 2560, the split formats; and n_embd 2048 for Q4_K / Q5_K / IQ4_XS);
 // bitwise the same hq.  Unset: on for n_embd 2048 on CUDA and on for n_embd 2560 on compute capability 12.0 (sm120_series.hpp),
-// off elsewhere; STRATA_GU_SWIGLU=0 turns it off.
+// off elsewhere; SLENDER_GU_SWIGLU=0 turns it off.
 bool gu_swiglu_on(int64_t n_embd = 0) {
-    static const int env = [] { const char* v = std::getenv("STRATA_GU_SWIGLU"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = [] { const char* v = std::getenv("SLENDER_GU_SWIGLU"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     (void) n_embd;
@@ -1076,7 +1076,7 @@ bool gu_swiglu_on(int64_t n_embd = 0) {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm120_default(maj, mnr) ? 2 : 1;
+        per_dev[dev] = ok && slender::sm120_default(maj, mnr) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
@@ -1121,8 +1121,8 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
     }
 }
 
-// ---------------------------------------------------------------- STRATA_EXPERT_NIBBLE: gate/up on 4-bit slots
-// (opt-in, default off; strata/core/expert_nibble.hpp has the slot layout and the item code).  A converted layer's
+// ---------------------------------------------------------------- SLENDER_EXPERT_NIBBLE: gate/up on 4-bit slots
+// (opt-in, default off; slender/core/expert_nibble.hpp has the slot layout and the item code).  A converted layer's
 // VRAM slot holds each 32-weight item of a gate/up row as 16 bytes of 4-bit codes (one 16-byte load), its integer
 // scale byte and the superblock's fp16 d bit for bit; the kernels below decode an item into the production
 // Split<TG>::W (or IQ3_S's offset form) with 1-4 instructions per four weights instead of the codebook lookups, then
@@ -1136,10 +1136,10 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
 //      words staged as 16-byte rows and ds as a float, the production chain written out on the registers (IQ3_S:
 //      sumi = 2 dot(u, x) - 15 sum(x) with sum(x) from the staged words: the same int32)
 // Then the load-time transcoder, the GGUF rebuild (the start-up check and the prompt path's gather) and the slot hash.
-// Built only with STRATA_EXPERT_NIBBLE_BUILT (a CUDA build with STRATA_EXPERIMENTAL_SM60); elsewhere a gu_nib layout
+// Built only with SLENDER_EXPERT_NIBBLE_BUILT (a CUDA build with SLENDER_EXPERIMENTAL_SM60); elsewhere a gu_nib layout
 // stops in native_expert_grouped, and the switch is refused at start.
-#if STRATA_EXPERT_NIBBLE_BUILT
-namespace nibk = strata::core::nibble;
+#if SLENDER_EXPERT_NIBBLE_BUILT
+namespace nibk = slender::core::nibble;
 
 __device__ __forceinline__ uint32_t nib_prmt(uint32_t a, uint32_t b, uint32_t sel) {
     uint32_t r;
@@ -1410,7 +1410,7 @@ __global__ void __launch_bounds__(256) nib_gu_kernel(const unsigned long long* _
                                                      float* __restrict__ up) {
     const int ng = *n_groups;
     if (blockIdx.y >= (unsigned) ng) return;
-    STRATA_SHARED_ALIGN16_U32(s_buf, kNibSmemWords<TG, SKEL>);
+    SLENDER_SHARED_ALIGN16_U32(s_buf, kNibSmemWords<TG, SKEL>);
     const int subwarp = threadIdx.x >> 4, t = threadIdx.x & 15;
     const int row = blockIdx.x * 16 + subwarp;   // 0 .. 2 n_ff
     const bool is_up = row >= nibk::kNFf;
@@ -1432,19 +1432,19 @@ __global__ void __launch_bounds__(256) nib_gu_kernel(const unsigned long long* _
     }
 }
 
-#include "nib_gu_proto.cuh"   // STRATA_NIB_GU_PROTO: the staged-once 4-bit gate/up kernel (id 31)
+#include "nib_gu_proto.cuh"   // SLENDER_NIB_GU_PROTO: the staged-once 4-bit gate/up kernel (id 31)
 
 int g_nib_variant = -1;   // native_expert_nib_set_variant (the bench / parity); -1 = expert_nibble.hpp's gu_skeleton
 
-// STRATA_NIB_GU_PROTO: unset / 0 = off (the S / P skeleton per format); 1 (or 31) = gu-proto 31 (the activations staged
+// SLENDER_NIB_GU_PROTO: unset / 0 = off (the S / P skeleton per format); 1 (or 31) = gu-proto 31 (the activations staged
 // once per two row blocks with 16-byte loads, the production row dot).  Read once.
 int nib_gu_proto_env() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_NIB_GU_PROTO");
+        const char* e = std::getenv("SLENDER_NIB_GU_PROTO");
         int id = e != nullptr ? std::atoi(e) : 0;
         if (id == 1) id = 31;
         if (id != 31) id = 0;
-        if (id != 0) std::fprintf(stderr, "native_expert_grouped: STRATA_NIB_GU_PROTO: 4-bit gate/up kernel gu-proto %d\n", id);
+        if (id != 0) std::fprintf(stderr, "native_expert_grouped: SLENDER_NIB_GU_PROTO: 4-bit gate/up kernel gu-proto %d\n", id);
         return id;
     }();
     return v;
@@ -1463,7 +1463,7 @@ void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const
         }
         return;
     }
-    // STRATA_NIB_GU_PROTO (opt-in, default off): the gu-proto kernel in place of the S / P skeleton - bitwise the
+    // SLENDER_NIB_GU_PROTO (opt-in, default off): the gu-proto kernel in place of the S / P skeleton - bitwise the
     // same gate / up (iq_nibble_parity (7), native_expert_bench --nibble --vs).  The 16-byte staging needs x 16-aligned
     // (verify's nat_xq_ rows are: a 256-aligned buffer, 2,880 B a token); otherwise the production kernel runs.
     if (g_nib_variant < 0) {
@@ -1473,18 +1473,18 @@ void launch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const
             return;
     }
     const int skel = g_nib_variant >= 0 ? (g_nib_variant == 1 ? nibk::kSkelP : nibk::kSkelS) : nibk::gu_skeleton(L.gu_type);
-#define STRATA_NIB_GU(TG, S) \
+#define SLENDER_NIB_GU(TG, S) \
     case TG * 2 + S: nib_gu_kernel<TG, S><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); break;
     switch (L.gu_type * 2 + skel) {
-        STRATA_NIB_GU(22, 0) STRATA_NIB_GU(22, 1)
-        STRATA_NIB_GU(18, 0) STRATA_NIB_GU(18, 1)
-        STRATA_NIB_GU(21, 0) STRATA_NIB_GU(21, 1)
+        SLENDER_NIB_GU(22, 0) SLENDER_NIB_GU(22, 1)
+        SLENDER_NIB_GU(18, 0) SLENDER_NIB_GU(18, 1)
+        SLENDER_NIB_GU(21, 0) SLENDER_NIB_GU(21, 1)
         default:
             std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up type %d at %lld x %lld is not built\n", L.gu_type,
                          (long long) L.n_embd, (long long) L.n_ff);
             std::exit(1);
     }
-#undef STRATA_NIB_GU
+#undef SLENDER_NIB_GU
 }
 
 // ---- the load-time transcoder (expert_nibble.hpp's transcode)
@@ -1806,7 +1806,7 @@ __global__ void __launch_bounds__(256) nib_hash_kernel(const unsigned long long*
         atomicAdd(out + blockIdx.y, (unsigned long long) t);
     }
 }
-#endif  // STRATA_EXPERT_NIBBLE_BUILT
+#endif  // SLENDER_EXPERT_NIBBLE_BUILT
 
 
 }  // namespace
@@ -1823,9 +1823,9 @@ void dispatch_gu(int ty, dim3 grid, cudaStream_t s, const unsigned long long* gr
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                  const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
     switch (ty) {
-#define STRATA_GU(T) case T: launch_gu<T>(grid, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        STRATA_GU_FMTS(STRATA_GU)
-#undef STRATA_GU
+#define SLENDER_GU(T) case T: launch_gu<T>(grid, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        SLENDER_GU_FMTS(SLENDER_GU)
+#undef SLENDER_GU
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", ty); std::exit(1);
     }
 }
@@ -1835,9 +1835,9 @@ bool dispatch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s,
                         const block_q8_1* X, block_q8_1* hq) {
     if (!gu_swiglu_on(L.n_embd) || (expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) return false;
     switch (L.gu_type) {
-#define STRATA_GS(T) case T: return launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
-        STRATA_GU_FMTS(STRATA_GS)
-#undef STRATA_GS
+#define SLENDER_GS(T) case T: return launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+        SLENDER_GU_FMTS(SLENDER_GS)
+#undef SLENDER_GS
         default: return false;
     }
 }
@@ -1856,7 +1856,7 @@ bool dispatch_expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_g
                           const block_q8_1* hq, float* out) {
     return expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
 }
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
 void dispatch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s,
                      const unsigned long long* grp_ptr, const int32_t* grp_start,
                      const int32_t* n_groups, const int32_t* ent_tok,
@@ -1867,8 +1867,8 @@ void dispatch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s,
 }  // namespace iq_detail
 
 bool native_expert_nib_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
-#if STRATA_EXPERT_NIBBLE_BUILT
-    namespace nb = strata::core::nibble;
+#if SLENDER_EXPERT_NIBBLE_BUILT
+    namespace nb = slender::core::nibble;
     return nb::fmt_built(gu_type) && n_embd == nb::kNEmbd && n_ff == nb::kNFf && d_type != 40 &&
            native_expert_supported(gu_type, d_type, n_embd, n_ff);
 #else
@@ -1878,7 +1878,7 @@ bool native_expert_nib_supported(int gu_type, int d_type, int64_t n_embd, int64_
 }
 
 void native_expert_nib_set_variant(int v) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     g_nib_variant = v;
 #else
     (void) v;
@@ -1886,7 +1886,7 @@ void native_expert_nib_set_variant(int v) {
 }
 
 bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_bytes, int* blocks_per_sm) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     cudaFuncAttributes a{};
     if (!nibx_launch(gu_type, v, dim3(80, 1), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &a)) return false;
     *regs = a.numRegs;
@@ -1931,12 +1931,12 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 }
 
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 
-// ---------------------------------------------------------------- STRATA_EXPERT_NIBBLE: expert_nibble.hpp's functions
-namespace strata::core::nibble {
+// ---------------------------------------------------------------- SLENDER_EXPERT_NIBBLE: expert_nibble.hpp's functions
+namespace slender::core::nibble {
 
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
 namespace {
 int g_rev_ready[64];   // per device: 0 not built, 1 built, 2 a grid entry not unique (refused)
 
@@ -1948,18 +1948,18 @@ bool rev_ready() {
 #endif
 
 int prepare(void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int) cudaErrorInvalidDevice;
     if (g_rev_ready[dev] == 1) return 0;
     if (g_rev_ready[dev] == 2) return (int) cudaErrorInvalidValue;
     cudaStream_t s = (cudaStream_t) stream;
-    strata::kernels::nib_rev_clear_kernel<<<(strata::kernels::kNibRev22 + 255) / 256, 256, 0, s>>>();
-    strata::kernels::nib_rev_fill_kernel<<<(1024 + 256 + 512 + 255) / 256, 256, 0, s>>>();
+    slender::kernels::nib_rev_clear_kernel<<<(slender::kernels::kNibRev22 + 255) / 256, 256, 0, s>>>();
+    slender::kernels::nib_rev_fill_kernel<<<(1024 + 256 + 512 + 255) / 256, 256, 0, s>>>();
     cudaError_t e = cudaGetLastError();
     unsigned long long bad = 0;
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-    if (e == cudaSuccess) e = cudaMemcpyFromSymbol(&bad, strata::kernels::g_nib_rev_bad, sizeof bad);
+    if (e == cudaSuccess) e = cudaMemcpyFromSymbol(&bad, slender::kernels::g_nib_rev_bad, sizeof bad);
     if (e != cudaSuccess) return (int) e;
     g_rev_ready[dev] = bad == 0 ? 1 : 2;
     return bad == 0 ? 0 : (int) cudaErrorInvalidValue;
@@ -1971,7 +1971,7 @@ int prepare(void* stream) {
 
 int transcode(const LayerVram& L, const void* staging, int64_t n, const unsigned long long* slot_ptrs,
               unsigned long long* bad, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     if (n <= 0) return 0;
     if (!L.on || !fmt_built(L.gu_type) || L.raw_gu_row != raw_gu_row(L.gu_type) ||
         L.raw_up_off != (uint64_t) kNFf * L.raw_gu_row || L.raw_bytes < 2 * L.raw_up_off)
@@ -1980,15 +1980,15 @@ int transcode(const LayerVram& L, const void* staging, int64_t n, const unsigned
     const dim3 grid((unsigned) ((nthr + 255) / 256));
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* src = (const uint8_t*) staging;
-#define STRATA_NIB_TC(TG) \
-    strata::kernels::nib_transcode_kernel<TG><<<grid, 256, 0, s>>>(src, L.raw_bytes, L.raw_gu_row, L.raw_up_off, slot_ptrs, n, bad)
+#define SLENDER_NIB_TC(TG) \
+    slender::kernels::nib_transcode_kernel<TG><<<grid, 256, 0, s>>>(src, L.raw_bytes, L.raw_gu_row, L.raw_up_off, slot_ptrs, n, bad)
     switch (L.gu_type) {
-        case kIQ2_S: STRATA_NIB_TC(22); break;
-        case kIQ3_XXS: STRATA_NIB_TC(18); break;
-        case kIQ3_S: STRATA_NIB_TC(21); break;
+        case kIQ2_S: SLENDER_NIB_TC(22); break;
+        case kIQ3_XXS: SLENDER_NIB_TC(18); break;
+        case kIQ3_S: SLENDER_NIB_TC(21); break;
         default: return (int) cudaErrorInvalidValue;
     }
-#undef STRATA_NIB_TC
+#undef SLENDER_NIB_TC
     return (int) cudaGetLastError();
 #else
     (void) L; (void) staging; (void) n; (void) slot_ptrs; (void) bad; (void) stream;
@@ -1996,10 +1996,10 @@ int transcode(const LayerVram& L, const void* staging, int64_t n, const unsigned
 #endif
 }
 
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
 namespace {
-int launch_gguf(const LayerVram& L, strata::kernels::NibGgufArgs& a, bool check, cudaStream_t s) {
-    namespace K = strata::kernels;
+int launch_gguf(const LayerVram& L, slender::kernels::NibGgufArgs& a, bool check, cudaStream_t s) {
+    namespace K = slender::kernels;
     if (!L.on || !fmt_built(L.gu_type) || L.raw_gu_row != raw_gu_row(L.gu_type) || L.down_bytes % 16 != 0 ||
         L.raw_up_off != (uint64_t) kNFf * L.raw_gu_row || L.raw_down_off != 2 * L.raw_up_off)
         return (int) cudaErrorInvalidValue;
@@ -2009,16 +2009,16 @@ int launch_gguf(const LayerVram& L, strata::kernels::NibGgufArgs& a, bool check,
     const int64_t tail = (int64_t) (a.down16 + 2 * a.zero16);
     const int64_t per = (int64_t) K::kNibGgufThreads * K::kNibGgufWords;
     const dim3 grid((unsigned) (kRows / K::kNibGgufRows + (tail + per - 1) / per), (unsigned) (a.n - a.first));
-#define STRATA_NIB_GG(TG) \
+#define SLENDER_NIB_GG(TG) \
     (check ? K::nib_gguf_kernel<TG, true><<<grid, K::kNibGgufThreads, 0, s>>>(a) \
            : K::nib_gguf_kernel<TG, false><<<grid, K::kNibGgufThreads, 0, s>>>(a))
     switch (L.gu_type) {
-        case kIQ2_S: STRATA_NIB_GG(22); break;
-        case kIQ3_XXS: STRATA_NIB_GG(18); break;
-        case kIQ3_S: STRATA_NIB_GG(21); break;
+        case kIQ2_S: SLENDER_NIB_GG(22); break;
+        case kIQ3_XXS: SLENDER_NIB_GG(18); break;
+        case kIQ3_S: SLENDER_NIB_GG(21); break;
         default: return (int) cudaErrorInvalidValue;
     }
-#undef STRATA_NIB_GG
+#undef SLENDER_NIB_GG
     return (int) cudaGetLastError();
 }
 }  // namespace
@@ -2026,10 +2026,10 @@ int launch_gguf(const LayerVram& L, strata::kernels::NibGgufArgs& a, bool check,
 
 int check_gguf(const LayerVram& L, const void* staging, int64_t n, const unsigned long long* slot_ptrs,
                unsigned long long* bad, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     if (n <= 0) return 0;
     if (n > 65535) return (int) cudaErrorInvalidValue;
-    strata::kernels::NibGgufArgs a{};
+    slender::kernels::NibGgufArgs a{};
     a.dev = slot_ptrs;
     a.first = 0;
     a.n = (int) n;
@@ -2049,12 +2049,12 @@ int check_gguf(const LayerVram& L, const void* staging, int64_t n, const unsigne
 
 int gather_gguf(const LayerVram& L, const uint8_t* const* slots, int first, int n, void* gu_dst, uint64_t gu_stride,
                 void* d_dst, uint64_t d_stride, uint64_t zero_bytes, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     if (first < 0 || n <= first || n > 16) return (int) cudaErrorInvalidValue;
     uintptr_t al = (uintptr_t) gu_dst | (uintptr_t) d_dst | gu_stride | d_stride | zero_bytes;
     for (int q = first; q < n; ++q) al |= (uintptr_t) slots[q];
     if (al % 16 != 0 || gu_stride < (uint64_t) kRows * L.raw_gu_row || d_stride < L.down_bytes) return (int) cudaErrorInvalidValue;
-    strata::kernels::NibGgufArgs a{};
+    slender::kernels::NibGgufArgs a{};
     a.dev = nullptr;
     for (int q = first; q < n; ++q) a.p[q] = slots[q];
     a.first = first;
@@ -2074,14 +2074,14 @@ int gather_gguf(const LayerVram& L, const uint8_t* const* slots, int first, int 
 }
 
 int hash_slots(const LayerVram& L, const unsigned long long* slot_ptrs, int64_t n, unsigned long long* out, void* stream) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     if (n <= 0) return 0;
     if (L.hashed == 0) return (int) cudaErrorInvalidValue;
     cudaStream_t s = (cudaStream_t) stream;
     const cudaError_t e = cudaMemsetAsync(out, 0, (size_t) n * sizeof(unsigned long long), s);
     if (e != cudaSuccess) return (int) e;
     // ~2.7 MB a slot: 32 blocks of 256 threads each, ~21 16-byte loads a thread
-    strata::kernels::nib_hash_kernel<<<dim3(32, (unsigned) n), 256, 0, s>>>(slot_ptrs, L.hashed, out);
+    slender::kernels::nib_hash_kernel<<<dim3(32, (unsigned) n), 256, 0, s>>>(slot_ptrs, L.hashed, out);
     return (int) cudaGetLastError();
 #else
     (void) L; (void) slot_ptrs; (void) n; (void) out; (void) stream;
@@ -2089,5 +2089,5 @@ int hash_slots(const LayerVram& L, const unsigned long long* slot_ptrs, int64_t 
 #endif
 }
 
-}  // namespace strata::core::nibble
+}  // namespace slender::core::nibble
 

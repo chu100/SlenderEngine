@@ -1,14 +1,14 @@
-// src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
-#include "strata/prefill/kernels.hpp"
-#include "strata/prefill/gdn_chunk.hpp"
-#include "strata/prefill/gdn_probe.hpp"
-#include "strata/kernels/gdn_bf16_ops.cuh"
-#include "strata/kernels/mrope.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/router_top10.hpp"
-#include "strata/core/emulate.hpp"
+// src/prefill/kernels.cu - see include/slender/prefill/kernels.hpp.
+#include "slender/prefill/kernels.hpp"
+#include "slender/prefill/gdn_chunk.hpp"
+#include "slender/prefill/gdn_probe.hpp"
+#include "slender/kernels/gdn_bf16_ops.cuh"
+#include "slender/kernels/mrope.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/router_top10.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -22,7 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::prefill {
+namespace slender::prefill {
 // Overload defined in src/prefill/gdn_chunk.cu supporting BF16 initial/final state S.
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream, bool state_bf16);
@@ -32,11 +32,11 @@ namespace {
 bool g_prefill_gdn_state_bf16 = false;
 
 __device__ __forceinline__ float pf_state_load(const float* state, size_t idx, bool state_bf16) {
-    if (state_bf16) return strata::kernels::gdn_bf16_to_f32(reinterpret_cast<const uint16_t*>(state)[idx]);
+    if (state_bf16) return slender::kernels::gdn_bf16_to_f32(reinterpret_cast<const uint16_t*>(state)[idx]);
     return state[idx];
 }
 __device__ __forceinline__ void pf_state_store(float* state, size_t idx, float v, bool state_bf16) {
-    if (state_bf16) reinterpret_cast<uint16_t*>(state)[idx] = strata::kernels::gdn_f32_to_bf16(v);
+    if (state_bf16) reinterpret_cast<uint16_t*>(state)[idx] = slender::kernels::gdn_f32_to_bf16(v);
     else state[idx] = v;
 }
 
@@ -73,7 +73,7 @@ __device__ __forceinline__ uint16_t bf(float f) {
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
 }
-// The BF16 GEMMs' second operand (STRATA_PREFILL_BF16X2): what the BF16 image `hi` left out of f, itself in BF16.
+// The BF16 GEMMs' second operand (SLENDER_PREFILL_BF16X2): what the BF16 image `hi` left out of f, itself in BF16.
 // W.hi + W.lo carries ~16 mantissa bits of the activation - the decode path's FP32 x to within ~1e-5.
 __device__ __forceinline__ uint16_t bf_lo(float f, uint16_t hi) { return bf(f - __uint_as_float((uint32_t) hi << 16)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -81,7 +81,7 @@ __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__floa
 // A SwiGLU product for an FP16 GEMM: saturated, so a token with a massive activation cannot turn into inf and then
 // NaN in the down projection (decode's q8_1 has room to ~8e6; FP16 ends at 65504).  A NaN stays NaN (fminf/fmaxf
 // would make it -65504 and hide where it came from); finite values below 65504 round exactly as before.
-// STRATA_F16_RANGE=1 (set_f16_range): what reaches FP16's range on this device - the largest |value| the activation
+// SLENDER_F16_RANGE=1 (set_f16_range): what reaches FP16's range on this device - the largest |value| the activation
 // images converted (hf_sat is their one funnel) and how many were beyond 65504 or NaN; W and Y are counted in gemm.cu.
 // Off, the cost is one flag read per value.  The max is kept as float bits (positive floats order as unsigned ints),
 // and a thread takes the atomic only when it beats the value it read, so the atomics stop once the max has settled.
@@ -152,7 +152,7 @@ int cuda_device_cc() {
             cudaGetLastError();
             cc = -1;
         } else {
-            cc = strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
+            cc = slender::cc_major_of(mj) * 10 + slender::cc_minor_of(mn);
         }
         cc_of_dev[dev].store(cc, std::memory_order_release);
     }
@@ -193,9 +193,9 @@ int cuda_device_l2_bytes() {
 bool hc_pdl_ready(const void* kernel) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
     static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_PDL");
+        const char* v = std::getenv("SLENDER_PDL");
         if (v && v[0] && std::atoi(v) == 0) return false;
-        const char* v2 = std::getenv("STRATA_PF_HC_PDL");
+        const char* v2 = std::getenv("SLENDER_PF_HC_PDL");
         if (v2 && v2[0] && std::atoi(v2) == 0) return false;
         return true;
     }();
@@ -208,7 +208,7 @@ bool hc_pdl_ready(const void* kernel) {
         int major = 0;
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          strata::cc_major_of(major) >= 9 &&
+                          slender::cc_major_of(major) >= 9 &&
                           cudaFuncGetAttributes(&fa, kernel) == cudaSuccess &&
                           fa.binaryVersion >= 90;
         cudaGetLastError();
@@ -652,7 +652,7 @@ __global__ void __launch_bounds__(256, 2) gr_write_norm_rs_tok_hip_kernel(
 }
 #endif
 #if !defined(__HIPCC__)
-// K9-C2 + F03 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT / STRATA_PF_HC_STRIP):
+// K9-C2 + F03 (SLENDER_PF_FUSE_COMBINE_WRITE / SLENDER_PF_FUSE_INJECT / SLENDER_PF_HC_STRIP):
 // 1-block-per-token deterministic HC write (optional: HAS_WRITE=false runs norm+rs+inject only) + next norm.
 // - Reads bo ONCE (instead of HC=4x) with L2::evict_first when HAS_WRITE && !FUSE_COMBINE.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
@@ -709,12 +709,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         }
     }
 
-    strata::kernels::pdl_wait();
-    float* STRATA_PDL_RESTRICT R = R_;
-    float* STRATA_PDL_RESTRICT rs_out = rs_out_;
-    uint16_t* STRATA_PDL_RESTRICT xn16 = xn16_;
-    uint16_t* STRATA_PDL_RESTRICT xn16_lo = xn16_lo_;
-    float* STRATA_PDL_RESTRICT inj_out = inj_out_;
+    slender::kernels::pdl_wait();
+    float* SLENDER_PDL_RESTRICT R = R_;
+    float* SLENDER_PDL_RESTRICT rs_out = rs_out_;
+    uint16_t* SLENDER_PDL_RESTRICT xn16 = xn16_;
+    uint16_t* SLENDER_PDL_RESTRICT xn16_lo = xn16_lo_;
+    float* SLENDER_PDL_RESTRICT inj_out = inj_out_;
 
     if constexpr (FUSE_COMBINE) {
         if (tid < HC) s_sc[tid] = 2.0f * sigm(inj_[t * inj_ld + tid] / (float) HC);
@@ -858,10 +858,10 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
             inj_out[t * HC + tid] = tot;
         }
     }
-    strata::kernels::pdl_trigger();
+    slender::kernels::pdl_trigger();
 }
 #endif
-// S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
+// S23 (opt-in SLENDER_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
 // gr_norm_rs_kernel's (the same ss order and block_sum): the same bits.
@@ -1103,7 +1103,7 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const floa
     }
 }
 #if defined(__HIPCC__)
-// Aurora (S23, opt-in STRATA_GDN_CONVL2=1): gdn_conv_tiled_kernel with gdn_l2_kernel folded in.  A block's 128 threads
+// Aurora (S23, opt-in SLENDER_GDN_CONVL2=1): gdn_conv_tiled_kernel with gdn_l2_kernel folded in.  A block's 128 threads
 // are the 128 channels of one head, so for the q / k heads (block < 2 HK) the norm's sum of squares is the block's:
 // the same warp_sum, the same four partials added in the same order, the same v * rsqrtf(ss + eps) on the same
 // stored value - the same bits, without writing h and reading it back (16 tokens per round).
@@ -1128,7 +1128,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_kernel(const float* __restric
     gdn_prefill_conv_l2_epilogue(h, t0, t1, c, C_T, eps, part);
 }
 #else
-// CUDA (STRATA_GDN_CONVL2=1, sm_86/sm_89/sm_120 default on / =0 opt-out): single-pass 4-tap causal conv + SiLU + bit-exact
+// CUDA (SLENDER_GDN_CONVL2=1, sm_86/sm_89/sm_120 default on / =0 opt-out): single-pass 4-tap causal conv + SiLU + bit-exact
 // q/k L2 norm in registers (never writes unnormalized h or runs gdn_l2_kernel). Walks token tiles in reverse so the
 // tail of qkv just written by attn_qkv hits L2 first; processes 4 tokens/iter (4x MLP, 1 barrier per 4 tokens on Q/K
 // heads via double-buffered 128-B SMEM, 0 barriers on V heads). Uses the exact __fmaf_rn / __fadd_rn warp reduction of
@@ -1231,7 +1231,7 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
     }
 }
 #endif
-// STRATA_GDN_CONVL2=2: the conv, SiLU and q / k L2 norm in ONE pass, a warp per (head, run of CONVW_TOK tokens): a lane owns
+// SLENDER_GDN_CONVL2=2: the conv, SiLU and q / k L2 norm in ONE pass, a warp per (head, run of CONVW_TOK tokens): a lane owns
 // four consecutive channels of the head's 128 (a float4 each way), walks the tokens keeping the three previous inputs in
 // registers, and the head's sum of squares is one 5-step warp reduction a token - no shared memory, no barrier, h written
 // once, normalised.  The conv + SiLU value is the expression of gdn_conv_tiled_kernel (same bits); the sum of squares is
@@ -1315,7 +1315,7 @@ constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
 // v100/gdn-chunk: Volta-only (sm_70), inside the experimental build.  Main's recurrence kernels above are
 // untouched for every other architecture; the chain-split is dispatched only when the device is cc 7.0.
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SLENDER_EXPERIMENTAL_SM60)
 // v100/gdn-chunk: the same recurrence with WARP-LOCAL reductions - no __syncthreads at all.  gdn_rec_cols_*'
 // per-token shape is two cross-warp reductions (k^T W and q^T W) behind two barriers each (six barriers per
 // token in the pipelined kernel); here a warp owns 8 columns and the 4 row-groups are lanes within the warp,
@@ -1476,7 +1476,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_kernel(float* __restrict
 }
 // gdn_rec_cols_kernel with the next token's inputs (q/k rows, v, gate, beta) loaded into registers while this token
 // computes (software pipelining).  The same arithmetic in the same order: the same bits, and the same CB-column split.
-// STRATA_GDN_PIPELINE=0: gdn_rec_cols_kernel.
+// SLENDER_GDN_PIPELINE=0: gdn_rec_cols_kernel.
 template <int HV_T, int C_T>
 __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                       const float* __restrict__ gate,
@@ -1539,8 +1539,8 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
 // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
 // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
 // layout untouched.  FP32-level, NOT bit-exact - the four partial sums group the 32 products differently -
-// so it is opt-in by measured benefit (STRATA_GDN_REC_WARP=2; gdn_chunk_parity bounds the error).
-#if defined(STRATA_EXPERIMENTAL_SM60)
+// so it is opt-in by measured benefit (SLENDER_GDN_REC_WARP=2; gdn_chunk_parity bounds the error).
+#if defined(SLENDER_EXPERIMENTAL_SM60)
 template <int HV_T, int C_T>
 __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* __restrict__ state,
                                                                         const float* __restrict__ h,
@@ -1613,33 +1613,33 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
 // one of a token orders every read of rkv before the next token's writes, the next token's first one every read of ro
 // before the writes after it.  64 blocks instead of 192.  Per value head and column the same arithmetic in the same
 // order: the same bits (src/prefill/gdn_rec_parity.cu checks them and times the variants: 1.41x on a 4080 Super).
-// sm_80+ cards that hold its 64 blocks at once (gdn_keyhead_ok); STRATA_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
+// sm_80+ cards that hold its 64 blocks at once (gdn_keyhead_ok); SLENDER_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define STRATA_GDN_CP_ASYNC 0   // Turing builds: plain copies (never launched there, see gdn_keyhead_ok)
+#define SLENDER_GDN_CP_ASYNC 0   // Turing builds: plain copies (never launched there, see gdn_keyhead_ok)
 #else
-#define STRATA_GDN_CP_ASYNC 1
+#define SLENDER_GDN_CP_ASYNC 1
 #endif
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 #else
     *smem = *gmem;
 #endif
 }
 __device__ __forceinline__ void gdn_cp16(float* smem, const float* gmem) {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 #else
     *reinterpret_cast<float4*>(smem) = *reinterpret_cast<const float4*>(gmem);
 #endif
 }
 __device__ __forceinline__ void gdn_cp_commit() {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 __device__ __forceinline__ void gdn_cp_wait_prev() {   // every group but the newest has landed
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.wait_group 1;\n" ::);
 #endif
 }
@@ -1749,7 +1749,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // layer split can mix cards).
 template <int HV_T, int C_T>
 bool gdn_keyhead_ok_t() {
-    static const bool off = [] { const char* v = std::getenv("STRATA_GDN_KEYHEAD"); return v != nullptr && std::atoi(v) == 0; }();
+    static const bool off = [] { const char* v = std::getenv("SLENDER_GDN_KEYHEAD"); return v != nullptr && std::atoi(v) == 0; }();
     if (off) return false;
     static int known[64] = {};   // per device: 0 not asked yet, 1 yes, 2 no
     int dev = 0;
@@ -1766,7 +1766,7 @@ bool gdn_keyhead_ok_t() {
     }
     return known[dev] == 1;
 }
-// STRATA_GDN_CHUNKED=1 (opt-in): the recurrence in chunks of GCH tokens (the WY form of the gated delta rule, as
+// SLENDER_GDN_CHUNKED=1 (opt-in): the recurrence in chunks of GCH tokens (the WY form of the gated delta rule, as
 // flash-linear-attention computes it), all in FP32.  Per value head, with g_t = exp(gate_t), gamma_t the gate's sum
 // from the chunk's start to t (inclusive) and S0 the state before the chunk:
 //   A[t][i] = beta_t exp(gamma_t - gamma_i) k_t.k_i (i < t),   T = (I + A)^-1 (unit lower triangular),
@@ -1778,11 +1778,11 @@ bool gdn_keyhead_ok_t() {
 // super-block at once (a block per chunk and key head: its value heads share k and q); gdn_chunk_scan_kernel then
 // walks the super-block's chunks per (value head, 16 columns): the state slice in registers, the products as small
 // register-tiled matmuls from shared memory.  Every exponent is <= 0 (gates are negative), so nothing overflows.
-// STRATA_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more: on an RTX 5090 the two launches cost more
+// SLENDER_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more: on an RTX 5090 the two launches cost more
 // than they save below ~100 tokens (gdn_rec_parity --bench: 32 tokens 0.58x gdn_rec_kh_kernel, 96 1.03x, 128 1.20x,
 // 512 1.67x, 2048+ 1.81x)
 constexpr int64_t kGdnChunkedMin = 128;
-constexpr int64_t kGdnTcMin = 128;        // STRATA_GDN_TC: the two launches cost ~20 us; below this the kh kernel wins
+constexpr int64_t kGdnTcMin = 128;        // SLENDER_GDN_TC: the two launches cost ~20 us; below this the kh kernel wins
 constexpr int GCH = 32;            // tokens per chunk (the prep's solve is a lane per token)
 constexpr int GSB = 2048;          // tokens per super-block: the prep's scratch is GSB / GCH chunks of T, P and gamma
 constexpr int GDV = 16;            // value columns per scan block
@@ -1886,7 +1886,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
 
 __device__ __forceinline__ void gdn_pf_l2(const float* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 __device__ __forceinline__ void gdn_cp_wait_all() {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.wait_all;\n" ::);
 #endif
 }
@@ -2059,7 +2059,7 @@ __global__ void __launch_bounds__(128 * (HV_T / HK)) gdn_chunk_scan_kernel(float
         for (int y = 0; y < 4; ++y)
             pf_state_store(state, (size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y, s[xx][y], state_bf16);
 }
-// the same scan on the tensor cores (STRATA_GDN_TC=1, gdn_rec_tc below); src/prefill/gdn_rec_parity.cu includes the
+// the same scan on the tensor cores (SLENDER_GDN_TC=1, gdn_rec_tc below); src/prefill/gdn_rec_parity.cu includes the
 // same text verbatim for Flash-Next (HV=48, C=10240).
 namespace tc48 {
 constexpr int HV = 48, C = 10240, VPK = HV / HK;
@@ -2277,10 +2277,10 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             const uint16_t* p = state16 + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
-            s[j][0] = strata::kernels::gdn_bf16_to_f32(p[0]);
-            s[j][1] = strata::kernels::gdn_bf16_to_f32(p[rs]);
-            s[j][2] = strata::kernels::gdn_bf16_to_f32(p[8]);
-            s[j][3] = strata::kernels::gdn_bf16_to_f32(p[rs + 8]);
+            s[j][0] = slender::kernels::gdn_bf16_to_f32(p[0]);
+            s[j][1] = slender::kernels::gdn_bf16_to_f32(p[rs]);
+            s[j][2] = slender::kernels::gdn_bf16_to_f32(p[8]);
+            s[j][3] = slender::kernels::gdn_bf16_to_f32(p[rs + 8]);
         }
     } else {
 #pragma unroll
@@ -2457,10 +2457,10 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             uint16_t* p = state16 + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
-            p[0] = strata::kernels::gdn_f32_to_bf16(s[j][0]);
-            p[rs] = strata::kernels::gdn_f32_to_bf16(s[j][1]);
-            p[8] = strata::kernels::gdn_f32_to_bf16(s[j][2]);
-            p[rs + 8] = strata::kernels::gdn_f32_to_bf16(s[j][3]);
+            p[0] = slender::kernels::gdn_f32_to_bf16(s[j][0]);
+            p[rs] = slender::kernels::gdn_f32_to_bf16(s[j][1]);
+            p[8] = slender::kernels::gdn_f32_to_bf16(s[j][2]);
+            p[rs + 8] = slender::kernels::gdn_f32_to_bf16(s[j][3]);
         }
     } else {
 #pragma unroll
@@ -2509,10 +2509,10 @@ cudaError_t gdn_rec_chunked_t(float* state, const float* h, const float* gate, c
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        static const bool any_sms_env = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
+        static const bool any_sms_env = [] { const char* v = std::getenv("SLENDER_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
         const GdnProbe* pr = gdn_probe_get();   // tests only: the same as =2, per call
         const bool any_sms = any_sms_env || (pr != nullptr && pr->any_sms);
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) strata::smem_optin_of(smem) < scan_smem)
+        if (slender::cc_major_of(major) < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) slender::smem_optin_of(smem) < scan_smem)
             return cudaErrorNotSupported;
     }
     float* scratch = gdn_chunk_scratch();
@@ -2548,14 +2548,14 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         return gdn_rec_chunked_t<32, 8192>(state, h, gate, beta, y, T, s, state_bf16);
     return cudaErrorNotSupported;
 }
-// STRATA_GDN_TC=1: gdn_rec_chunked with the scan on the tensor cores (gdn_tc_scan_kernel, gdn_tc.cuh) and the prep
+// SLENDER_GDN_TC=1: gdn_rec_chunked with the scan on the tensor cores (gdn_tc_scan_kernel, gdn_tc.cuh) and the prep
 // that also writes its f16 images (gdn_tc_prep_kernel, scratch gdn_tc_scratch), HV blocks of 256 threads in one wave.
 // An error return means nothing was launched: the card is below sm_80, has fewer than HV SMs, or too little shared memory.
-// value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4 (or the probe's tc_tiles) asks; automatic otherwise
+// value tiles a head for the split tensor-core scan: SLENDER_GDN_TC_TILES=1|2|4 (or the probe's tc_tiles) asks; automatic otherwise
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 4 ? 4 : pr->tc_tiles >= 2 ? 2 : 1;
-    static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
+    static const int e = [] { const char* v = std::getenv("SLENDER_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
     if (e > 0) return e >= 4 ? 4 : e >= 2 ? 2 : 1;
     // automatic: choose 4 / 2 / 1 tiles based on SM count and value-head count:
     // - sms >= 2*HV: NTL=4 (8c transposed, 4 warps/CTA; split 86 KiB on >=4*HV SMs, compact 40.5 KiB @ 2 CTAs/SM on >=2*HV SMs) on sm_89/sm_120,
@@ -2574,13 +2574,13 @@ int gdn_tc_tiles() {
             cudaGetLastError();
             cc_of_dev[dev] = -1;
         } else {
-            cc_of_dev[dev] = strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
+            cc_of_dev[dev] = slender::cc_major_of(mj) * 10 + slender::cc_minor_of(mn);
         }
         sms_of[dev] = n;
     }
     const int hv = g_geom.ssm_v_heads;
     static const int tiles4_env = [] {
-        const char* v = std::getenv("STRATA_GDN_TC_TILES4");
+        const char* v = std::getenv("SLENDER_GDN_TC_TILES4");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
     const int sms = sms_of[dev];
@@ -2596,7 +2596,7 @@ int gdn_tc_tiles() {
 int gdn_tc_8c_mode() {
     // -1 = auto, 0 = off (16-col/warp), 1 = force 8c compact, 2 = force 8c split (86 KiB)
     static const int env = [] {
-        const char* v = std::getenv("STRATA_GDN_TC_8C");
+        const char* v = std::getenv("SLENDER_GDN_TC_8C");
         if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_GDN_TC_8C");
         return (v == nullptr || v[0] == '\0') ? -1 : std::atoi(v);
     }();
@@ -2636,7 +2636,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         dev_sms = sms;
         const GdnProbe* pr = gdn_probe_get();
         static const bool tc_any_sms_env = [] {
-            const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
+            const char* v = std::getenv("SLENDER_GDN_TC_ANY_SMS");
             if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_GDN_TC_ANY_SMS");
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
@@ -2656,8 +2656,8 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             : (split ? (tiles == 2 && !nm ? tc48::kTcScanSmemSplit2
                                           : (nm ? tc48::kTcScanSmemSplitNorm : tc48::kTcScanSmemSplit))
                      : tc48::kTcScanSmem<false>);
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < hv) ||
-            (size_t) strata::smem_optin_of(smem) < need_smem)
+        if (slender::cc_major_of(major) < 8 || (!any_sms && sms < hv) ||
+            (size_t) slender::smem_optin_of(smem) < need_smem)
             return cudaErrorNotSupported;
     }
     if (use_8c4_split || use_8c4_compact || use_8c2_compact) {
@@ -2718,17 +2718,17 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             } else if (use_8c2_compact) {
                 tc48::gdn_tc_scan_8c_kernel<2, true, 48, 10240><<<48 * 2, (tc48::GTC_CW8 / 2) * 32, tc48::kTcScan8cSmemCompact<2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, state_bf16);
             } else if (tiles >= 2 && split && !nm) {
-#define STRATA_TCT48(NPV) tc48::gdn_tc_scan_kernel<false, true, NPV, 2><<<48 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
-                if (np == 2) STRATA_TCT48(2);
-                else if (np == 1) STRATA_TCT48(1);
-                else STRATA_TCT48(3);
-#undef STRATA_TCT48
+#define SLENDER_TCT48(NPV) tc48::gdn_tc_scan_kernel<false, true, NPV, 2><<<48 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
+                if (np == 2) SLENDER_TCT48(2);
+                else if (np == 1) SLENDER_TCT48(1);
+                else SLENDER_TCT48(3);
+#undef SLENDER_TCT48
             } else if (nm && split) {
-#define STRATA_TCN48(NPV) tc48::gdn_tc_scan_kernel<true, true, NPV><<<48, tc48::GTC_CW * 32, tc48::kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, state_bf16)
-                if (np == 2) STRATA_TCN48(2);
-                else if (np == 1) STRATA_TCN48(1);
-                else STRATA_TCN48(3);
-#undef STRATA_TCN48
+#define SLENDER_TCN48(NPV) tc48::gdn_tc_scan_kernel<true, true, NPV><<<48, tc48::GTC_CW * 32, tc48::kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, state_bf16)
+                if (np == 2) SLENDER_TCN48(2);
+                else if (np == 1) SLENDER_TCN48(1);
+                else SLENDER_TCN48(3);
+#undef SLENDER_TCN48
             } else if (split && np == 2)
                 tc48::gdn_tc_scan_kernel<false, true, 2><<<48, tc48::GTC_CW * 32, tc48::kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16);
             else if (split && np == 1)
@@ -2782,17 +2782,17 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             } else if (use_8c2_compact) {
                 tc48::gdn_tc_scan_8c_kernel<2, true, 32, 8192><<<32 * 2, (tc48::GTC_CW8 / 2) * 32, tc48::kTcScan8cSmemCompact<2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, state_bf16);
             } else if (tiles >= 2 && split && !nm) {
-#define STRATA_TCT32(NPV) gdn_tc_scan_32_kernel<false, true, NPV, 2><<<32 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
-                if (np == 2) STRATA_TCT32(2);
-                else if (np == 1) STRATA_TCT32(1);
-                else STRATA_TCT32(3);
-#undef STRATA_TCT32
+#define SLENDER_TCT32(NPV) gdn_tc_scan_32_kernel<false, true, NPV, 2><<<32 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
+                if (np == 2) SLENDER_TCT32(2);
+                else if (np == 1) SLENDER_TCT32(1);
+                else SLENDER_TCT32(3);
+#undef SLENDER_TCT32
             } else if (nm && split) {
-#define STRATA_TCN32(NPV) gdn_tc_scan_32_kernel<true, true, NPV><<<32, tc48::GTC_CW * 32, tc48::kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, state_bf16)
-                if (np == 2) STRATA_TCN32(2);
-                else if (np == 1) STRATA_TCN32(1);
-                else STRATA_TCN32(3);
-#undef STRATA_TCN32
+#define SLENDER_TCN32(NPV) gdn_tc_scan_32_kernel<true, true, NPV><<<32, tc48::GTC_CW * 32, tc48::kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, state_bf16)
+                if (np == 2) SLENDER_TCN32(2);
+                else if (np == 1) SLENDER_TCN32(1);
+                else SLENDER_TCN32(3);
+#undef SLENDER_TCN32
             } else if (split && np == 2)
                 gdn_tc_scan_32_kernel<false, true, 2><<<32, tc48::GTC_CW * 32, tc48::kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16);
             else if (split && np == 1)
@@ -2818,16 +2818,16 @@ const char* gdn_chunk_why(bool tc, cudaError_t e, bool any_sms, bool split = fal
         cudaGetLastError();
         return "device attributes unavailable";
     }
-    const int cc = strata::cc_major_of(major);
+    const int cc = slender::cc_major_of(major);
     const size_t chunk_smem = (g_geom.ssm_v_heads == 32) ? kChunkScanSmem_t<2> : kChunkScanSmem_t<3>;
     const size_t need = tc ? (split ? tc48::kTcScanSmemSplit : (size_t) tc48::kTcScanSmem<false>) : chunk_smem;
     const int sm_need = tc ? g_geom.ssm_v_heads : HK * (S / GDV);
     if (cc < 8) std::snprintf(buf, sizeof buf, "compute capability %d < 8 (cp.async)", cc);
     else if (!tc && !any_sms && sms < sm_need)
-        std::snprintf(buf, sizeof buf, "%d SMs < %d: the scan would run in several waves (STRATA_GDN_CHUNKED=2 bypasses)", sms, sm_need);
+        std::snprintf(buf, sizeof buf, "%d SMs < %d: the scan would run in several waves (SLENDER_GDN_CHUNKED=2 bypasses)", sms, sm_need);
     else if (tc && !any_sms && sms < sm_need) std::snprintf(buf, sizeof buf, "%d SMs < %d (one block per value head)", sms, sm_need);
-    else if ((size_t) strata::smem_optin_of(smem) < need)
-        std::snprintf(buf, sizeof buf, "shared memory per block %d B < %zu B needed", strata::smem_optin_of(smem), need);
+    else if ((size_t) slender::smem_optin_of(smem) < need)
+        std::snprintf(buf, sizeof buf, "shared memory per block %d B < %zu B needed", slender::smem_optin_of(smem), need);
     else std::snprintf(buf, sizeof buf, "not supported (%s)", cudaGetErrorString(e));
     return buf;
 }
@@ -2836,7 +2836,7 @@ const char* gdn_chunk_why(bool tc, cudaError_t e, bool any_sms, bool split = fal
 // 1-cycle RDNA2/3/4 DPP xor-shuffle (0 ds_bpermute on gfx103x/11xx/12xx; wave shuffle fallback on gfx906).
 template <int O>
 __device__ __forceinline__ float gdn_dpp_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(SLENDER_HIP_GFX906) && \
     (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
      defined(__gfx1035__) || defined(__gfx1036__) || \
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -2866,7 +2866,7 @@ __device__ __forceinline__ float gdn_dpp_xor_f32(float v) {
 // Exact bit-identical 4-group sum ((a0 + a1) + a2) + a3 across g = lane >> 3 in {0, 1, 2, 3}
 // using 3 register-file DPP/permlanex16 ops instead of 4 slow LDS ds_bpermute instructions.
 __device__ __forceinline__ float gdn_quad_sum_exact(float v, int g, int src0) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(SLENDER_HIP_GFX906) && \
     (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
      defined(__gfx1035__) || defined(__gfx1036__) || \
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -2891,7 +2891,7 @@ __device__ __forceinline__ float gdn_quad_sum_exact(float v, int g, int src0) {
 
 // Same exact sum ((a0 + a1) + a2) + a3 when only lane group g == 0 consumes the result (zero selects).
 __device__ __forceinline__ float gdn_quad_sum_g0_exact(float v, int src0) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(SLENDER_HIP_GFX906) && \
     (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
      defined(__gfx1035__) || defined(__gfx1036__) || \
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -2916,7 +2916,7 @@ __device__ __forceinline__ float gdn_quad_sum_g0_exact(float v, int src0) {
 // loaded into registers while this one computes, and a token's k and q rows are read into registers before its
 // products (one LDS latency per token, not one per load).  The old kernels took ~4 barriers per token and ~3.5 us
 // per token and layer on the Radeon 8060S; the output norm runs after it in gdn_out_norm_warp_kernel.
-// STRATA_GDN_HEAD=0: the old kernels.
+// SLENDER_GDN_HEAD=0: the old kernels.
 constexpr int HT = 4;                           // tokens per staged chunk (LDS ~10 KB: all 192 blocks resident)
 constexpr int QCB = 32;                         // columns per block
 constexpr int QTH = QCB * 4;                    // threads per block: 4 lanes per column
@@ -3024,7 +3024,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
         for (int r = 0; r < 32; ++r) pf_state_store(state, base_idx + (size_t) r * HV_T * S, s[r], state_bf16);
     }
 }
-// Aurora (S23, opt-in STRATA_GDN_PP=1): gdn_rec_quad_kernel with the same arithmetic in the same order, two changes in
+// Aurora (S23, opt-in SLENDER_GDN_PP=1): gdn_rec_quad_kernel with the same arithmetic in the same order, two changes in
 // how it is compiled.  (1) The VGPR count: the 32 state-row addresses of the first loads were kept live across the
 // whole walk to be reused by the final stores (64 VGPRs, 196 in all = 7 waves a SIMD for the 192 blocks of 4 waves
 // that need 9.6): the stores' lane offset goes through an asm so the addresses are made again, 133 VGPRs, all blocks
@@ -3149,7 +3149,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
     }
 }
 
-// Aurora (S23, opt-in STRATA_GDN_PP=2): gdn_rec_quad_kernel with two columns per lane (a wave: 4 row groups x 8 lanes x
+// Aurora (S23, opt-in SLENDER_GDN_PP=2): gdn_rec_quad_kernel with two columns per lane (a wave: 4 row groups x 8 lanes x
 // 2 columns = 16 columns; a block of 4 waves 64 columns, 96 blocks).  A lane's two columns share the k / q rows it
 // reads from shared memory (half the LDS reads and shuffles per column, the kernel's limit) and give each wave two
 // independent dependency chains; the 384 waves fit in one round at 230 VGPRs.  Per column the same arithmetic in
@@ -3309,7 +3309,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
             y[at] = v;
             y16[o16] = hf(v);
         } else {
-            // STRATA_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
+            // SLENDER_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
             // compiler makes of hf(v) next to the store: v_fma_mixlo_f16, the product rounded to FP16 once
             unsigned r;
             asm("v_fma_mixlo_f16 %0, %1, %2, 0" : "=v"(r) : "v"(sg), "v"(bp));
@@ -3317,7 +3317,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         }
     }
 }
-// STRATA_GDN_CHUNKED=1 on the gfx11 matrix cores: the recurrence in chunks of 16 tokens (the WY form of the CUDA
+// SLENDER_GDN_CHUNKED=1 on the gfx11 matrix cores: the recurrence in chunks of 16 tokens (the WY form of the CUDA
 // chunked path above), FP16 operands and FP32 accumulation, the output norm fused.  Per value head, gamma_t the
 // gate's sum from the chunk's start to t (inclusive; the code's sg) and S0 the state before the chunk:
 //   A[t][i] = beta_t exp(gamma_t - gamma_i) k_t.k_i (i < t),  T = (I + A)^-1,  P[t][i] = exp(gamma_t - gamma_i) q_t.k_i (i <= t),
@@ -3329,13 +3329,13 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
 // 2^-11), so the output differs from the FP32 kernels by more than their rounding (tests/hip/gdn_chunked.cpp holds it
 // to the bounds of its Error::ok).  The norm and the z gate run in the scan.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-#define STRATA_GDN_WMMA 1   // device pass with the gfx11 WMMA intrinsic (the list of gfx_arch_is_gfx11_wmma)
+#define SLENDER_GDN_WMMA 1   // device pass with the gfx11 WMMA intrinsic (the list of gfx_arch_is_gfx11_wmma)
 #endif
 constexpr int GW_CK = 16;          // tokens per chunk (a WMMA tile)
 constexpr int GW_NW = S / 16;      // the scan's waves per block: one per 16 value columns
 constexpr int GW_KP = S + 8;       // the scan's padded FP16 k / q rows
 constexpr int GW_AHEAD = 3;        // the scan warms the cache this many chunks ahead
-constexpr int64_t kGdnWmmaMin = 64;   // STRATA_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more
+constexpr int64_t kGdnWmmaMin = 64;   // SLENDER_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more
 // gfx12: the chunked kernels are faster than the sequential ones at every call length from 64 tokens up (1.7x to 2.5x on the
 // layer), but the prompt-speed gain depends on the prompt: IQ3_S on an R9700, +3.9% at 4K, +5.0% at 8K (median of 7 pairs: borderline), +6.9% at 16K, +10.1% at
 // 32K.  It first started at 12000 tokens for the old +5% bar; the owner then chose every gain (2026-10-30), and the final gate
@@ -3349,7 +3349,7 @@ typedef float gw_f8 __attribute__((ext_vector_type(8)));
 typedef float gw_f4 __attribute__((ext_vector_type(4)));   // (HIP's float4 copies through memcpy, which kept a staged
                                                            // copy in scratch: a store that waits for the load)
 __device__ __forceinline__ gw_f8 gw_mma(gw_h16 a, gw_h16 b, gw_f8 c) {
-#if defined(STRATA_GDN_WMMA)
+#if defined(SLENDER_GDN_WMMA)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b; (void) c;
@@ -3367,7 +3367,7 @@ __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, GwSel ps) {
     for (int m = 0; m < 4; ++m) {
         const gw_h2 p = {(_Float16) x[2 * m], (_Float16) x[2 * m + 1]};
         const unsigned own = __builtin_bit_cast(unsigned, p);
-#if defined(STRATA_GDN_WMMA)
+#if defined(SLENDER_GDN_WMMA)
         const unsigned other = __builtin_amdgcn_permlanex16(own, own, 0x76543210u, 0xfedcba98u, false, false);
 #else
         const unsigned other = own;
@@ -3384,14 +3384,14 @@ __device__ __forceinline__ gw_h16 gw_ld(const _Float16* p) {   // 32 bytes of LD
 }
 // The wave's own LDS writes complete (read back across its lanes).  A gfx11 instruction: gfx12 device passes never run these kernels.
 __device__ __forceinline__ void gw_lds_wait() {
-#if defined(STRATA_GDN_WMMA)
+#if defined(SLENDER_GDN_WMMA)
     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
 }
 // A barrier over LDS only.  __syncthreads() is a workgroup fence over all memory, which on gfx11 also waits for every
 // global load in flight: the scan's loads of the next chunk would have to land before each barrier.
 __device__ __forceinline__ void gw_lds_barrier() {
-#if defined(STRATA_GDN_WMMA)
+#if defined(SLENDER_GDN_WMMA)
     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();   // the gfx11-only instruction must not reach a gfx12 device pass
@@ -3623,10 +3623,10 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
 }
 #include "gdn_wmma12.inc"
 }  // namespace w12_48
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
 // RDNA 2 (gfx103x) chunked WY GDN recurrence accelerated with native __builtin_amdgcn_fdot2 (2x FP32 throughput,
 // exact FP32 state & accumulation, power-of-2 scaled FP16 operands to prevent overflow/underflow).
-// Supports both HV=32 (C=8192) and HV=48 (C=10240) when STRATA_GDN_CHUNKED=1 on gfx103x.
+// Supports both HV=32 (C=8192) and HV=48 (C=10240) when SLENDER_GDN_CHUNKED=1 on gfx103x.
 __device__ __forceinline__ float gdn_rdna2_fdot2_u32(uint32_t a_bits, uint32_t b_bits, float c) {
     gw_h2 a, b;
     __builtin_memcpy(&a, &a_bits, sizeof(a));
@@ -3951,9 +3951,9 @@ __global__ void __launch_bounds__(256, 2) gdn_rdna2_scan_kernel(float* __restric
         state[(size_t) (r_base + r) * rs + (size_t) vh * S + col] = s[r];
     }
 }
-#endif  // !defined(STRATA_HIP_GFX906)
+#endif  // !defined(SLENDER_HIP_GFX906)
 
-// The opt-in chunked recurrence on gfx11, gfx12, and gfx103x (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.
+// The opt-in chunked recurrence on gfx11, gfx12, and gfx103x (SLENDER_GDN_CHUNKED=1): false (nothing launched) on another part.
 bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                   float eps, float* y, uint16_t* y16, int64_t T, cudaStream_t s, int64_t ld16) {
     const bool is48 = (g_geom.ssm_v_heads == 48 && g_geom.ssm_conv_ch == 10240);
@@ -3967,14 +3967,14 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     if (dev != last_device) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
-        gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-        gfx103 = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName);
+        gfx11 = slender::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        gfx12 = slender::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+        gfx103 = slender::kernels::gfx_arch_is_gfx103(p.gcnArchName);
         last_device = dev;
     }
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     if (gfx103) {
         if (is32) {
             gdn_rdna2_prep_kernel<32, 8192><<<dim3(HK, (unsigned) nch), 128, 0, s>>>(h, gate, beta, tp, T);
@@ -3990,7 +3990,7 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     if (gfx12 && T < kGdnW12MinT) return false;
     if (gfx12) {
         w12_48::gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * w12_48::GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
-        static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+        static const bool lb = [] { const char* v = std::getenv("SLENDER_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
         if (lb)
             w12_48::gdn_w12_scan_kernel<true, false><<<48, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma,
                                                                                reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
@@ -4009,8 +4009,8 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
                     int64_t T, void* stream, int64_t ld16) {
     if (g_geom.ssm_v_heads != 48 || g_geom.ssm_conv_ch != 10240) return false;
     static const bool on = [] {
-        const char* c = std::getenv("STRATA_GDN_CHUNKED");
-        const char* f = std::getenv("STRATA_GDN_FUSE");
+        const char* c = std::getenv("SLENDER_GDN_CHUNKED");
+        const char* f = std::getenv("SLENDER_GDN_FUSE");
         return c != nullptr && std::atoi(c) != 0 && (f == nullptr || std::atoi(f) != 0);
     }();
     if (!on || T < kGdnWmmaMin) return false;
@@ -4023,7 +4023,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     if (dev != last_device) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+        gfx12 = slender::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
         last_device = dev;
     }
     if (!gfx12 || T < kGdnW12MinT) return false;
@@ -4034,7 +4034,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     w12_48::gdn_conv_l2_h16_kernel<<<dim3(10240 / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
     gdn_conv_hist_kernel<10240><<<10240 / 128, 128, 0, s>>>(history, qkv, T);
     w12_48::gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * w12_48::GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
-    static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool lb = [] { const char* v = std::getenv("SLENDER_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
     if (lb)
         w12_48::gdn_w12_scan_kernel<true, true><<<48, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
                                                                           reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
@@ -4052,7 +4052,7 @@ constexpr int GCH = 32, GSB = 2048, GTP = GCH + 1;
 
 // ---- Pillar 04: Exact 24-Bit IEEE-754 FP32 WY-Chunked GDN Dispatcher (CUDA sm_86/89/120 & HIP gfx103x) ----
 // Dispatches automatically when hardware tc_f16_f32 / fp32 <= 2.5 (consumer GeForce & RDNA2); keeps f16x3 on
-// datacenter sm_80/sm_90/sm_100. Controlled by SLENDER_GDN_FP32_WY=0/1 (fallback STRATA_GDN_FP32_WY).
+// datacenter sm_80/sm_90/sm_100. Controlled by SLENDER_GDN_FP32_WY=0/1 (fallback SLENDER_GDN_FP32_WY).
 bool gdn_fp32_wy_hw_default() {
     static int cached[64] = {};   // 0 = unknown, 1 = no, 2 = yes
     int dev = 0;
@@ -4062,13 +4062,13 @@ bool gdn_fp32_wy_hw_default() {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
 #if defined(__HIPCC__)
-#if !defined(STRATA_HIP_GFX906)
-            ok = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
-                 strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
-                 strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+#if !defined(SLENDER_HIP_GFX906)
+            ok = slender::kernels::gfx_arch_is_gfx103(p.gcnArchName) ||
+                 slender::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                 slender::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
 #endif
 #else
-            const int cc = strata::cc_major_of(p.major) * 10 + strata::cc_minor_of(p.minor);
+            const int cc = slender::cc_major_of(p.major) * 10 + slender::cc_minor_of(p.minor);
             // Consumer GeForce Ampere/Ada/Blackwell: FP16->FP32 TC is 2x FP32 (<= 2.5x), so f16x3 is 1.5x slower than FP32!
             ok = (cc == 86 || cc == 89 || cc == 120 || cc == 121);
 #endif
@@ -4082,7 +4082,7 @@ bool gdn_fp32_wy_hw_default() {
 
 int gdn_fp32_wy_mode() {
     const char* v = std::getenv("SLENDER_GDN_FP32_WY");
-    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_GDN_FP32_WY");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_GDN_FP32_WY");
     if (v != nullptr && v[0] != '\0') return std::atoi(v);
     return gdn_fp32_wy_hw_default() ? 1 : 0;
 }
@@ -4111,8 +4111,8 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
         return false;
     }
     (void) cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
-    const int cc = strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor);
-    if (cc < 80 || (size_t) strata::smem_optin_of(smem_optin) < tc48::kTcScanFusedSmem) return false;
+    const int cc = slender::cc_major_of(major) * 10 + slender::cc_minor_of(minor);
+    if (cc < 80 || (size_t) slender::smem_optin_of(smem_optin) < tc48::kTcScanFusedSmem) return false;
 
     static bool attr_done[64] = {};
     static bool dsmem_bin_ok[64] = {};
@@ -4178,7 +4178,7 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
             const char* v = std::getenv("SLENDER_GDN_NTL");
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
         }();
-        const size_t smem_avail = static_cast<size_t>(strata::smem_optin_of(smem_optin));
+        const size_t smem_avail = static_cast<size_t>(slender::smem_optin_of(smem_optin));
         const bool ntl1_ok = (sms >= HV_T) && (smem_avail >= tc48::kTcScanFusedNtl1Smem);
         const bool db_ntl2_ok = (smem_avail >= tc48::kTcScanDbNtl2Smem);
         const bool db_ntl4_ok = (smem_avail >= tc48::kTcScanDbNtl4Smem);
@@ -4452,7 +4452,7 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
     }
     return true;
 #else
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) history; (void) h_or_qkv; (void) conv_w; (void) hbuf; (void) l2eps; (void) state; (void) gate; (void) beta;
     (void) z; (void) gamma; (void) eps; (void) y; (void) y16; (void) s; (void) with_out; (void) state_bf16;
     return false;
@@ -4557,8 +4557,8 @@ bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             cached_cus[dev] = p.multiProcessorCount > 0 ? p.multiProcessorCount : 28;
-            const bool is_w = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
-                              strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+            const bool is_w = slender::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                              slender::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
             cached_wmma[dev] = is_w ? 2 : 1;
         } else {
             (void) cudaGetLastError();
@@ -4804,7 +4804,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_warp4_kernel(const float* __re
 }
 static bool gdn_norm_warp_ok() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_GDN_NORM_WARP");
+        const char* v = std::getenv("SLENDER_GDN_NORM_WARP");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
     if (env >= 0) return env != 0;
@@ -4862,7 +4862,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         wout[t * K_USED + lane] = selected / selected_sum;
     }
 }
-// Strata blob: gate/up codes [2*FF][N/4 B], down codes [N][FF/4 B], gate/up scales [2*FF][N/64] f16, down scales [N][FF/64] f16
+// Slender blob: gate/up codes [2*FF][N/4 B], down codes [N][FF/4 B], gate/up scales [2*FF][N/64] f16, down scales [N][FF/64] f16
 template <bool HALF, int N_T, int FF_T>
 __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
                                     uint16_t* __restrict__ d16) {
@@ -5420,31 +5420,31 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
     __syncthreads();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
+// TAB (#280, SLENDER_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                            strata::kernels::RopeTab rt) {
+                            slender::kernels::RopeTab rt) {
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+    if (!(TAB && slender::kernels::rope_tab_cs(rt, slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                               s))) {
         const float theta_extrap =
-            (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-        strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+            (float) slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+        slender::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                            pair, c, s);
     }
     const float a = p[pair], b = p[pair + 32];
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
-// STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
+// SLENDER_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
 // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
 // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
 // rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
@@ -5459,7 +5459,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
                                                             float freq_scale, float corr_low, float corr_high,
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                                                            strata::kernels::RopeTab rt) {
+                                                            slender::kernels::RopeTab rt) {
     __shared__ float sh[32];
     __shared__ float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
@@ -5481,11 +5481,11 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
-        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+        if (!(TAB && slender::kernels::rope_tab_cs(rt, slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                                   s))) {
             const float theta_extrap =
-                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                (float) slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            slender::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                                pair, c, s);
         }
         const float a = sv[pair], b = sv[pair + 32];
@@ -5495,7 +5495,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         o[tid] = sv[tid];
     }
 }
-// STRATA_PF_QSA_FUSE_NR (default 1, =0 disables): single-launch fused QSA prefill norm + partial RoPE for Q (with
+// SLENDER_PF_QSA_FUSE_NR (default 1, =0 disables): single-launch fused QSA prefill norm + partial RoPE for Q (with
 // split_q), K, and Indexer Q. One block per token for T >= 256 computes the rotary cos/sin table once per token and
 // reuses norm weights in registers across all heads; one block per (token, head) for T < 256 keeps small-T occupancy.
 template <bool TAB>
@@ -5504,7 +5504,7 @@ __global__ void __launch_bounds__(256) qsa_norm_rope_prefill_tok_kernel(
     float* __restrict__ k_io, const float* __restrict__ wk, int64_t n_kv_heads, int64_t head_dim,
     float* __restrict__ q_idx_io, const float* __restrict__ wiq, int64_t n_idx_heads, int64_t idx_head_dim,
     int rotary_dim, float eps, int64_t pos0, float theta_scale, float freq_scale, float corr_low, float corr_high,
-    float ext_factor, float mscale, const int32_t* __restrict__ mtab, strata::kernels::RopeTab rt) {
+    float ext_factor, float mscale, const int32_t* __restrict__ mtab, slender::kernels::RopeTab rt) {
     __shared__ float sh[32];
     __shared__ float sv[128];
     const int64_t t = blockIdx.x;
@@ -5514,11 +5514,11 @@ __global__ void __launch_bounds__(256) qsa_norm_rope_prefill_tok_kernel(
     float rc = 1.0f, rs = 0.0f;
     if (tid < half_r) {
         const int pair = tid;
-        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
+        if (!(TAB && slender::kernels::rope_tab_cs(rt, slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
                                                   rc, rs))) {
             const float theta_extrap =
-                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                (float) slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            slender::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                                pair, rc, rs);
         }
     }
@@ -5601,7 +5601,7 @@ __global__ void __launch_bounds__(256) qsa_norm_rope_prefill_head_kernel(
     float* __restrict__ k_io, const float* __restrict__ wk, int64_t n_k_active, int64_t head_dim,
     float* __restrict__ q_idx_io, const float* __restrict__ wiq, int64_t n_idx_active, int64_t idx_head_dim,
     int rotary_dim, float eps, int64_t pos0, float theta_scale, float freq_scale, float corr_low, float corr_high,
-    float ext_factor, float mscale, const int32_t* __restrict__ mtab, strata::kernels::RopeTab rt) {
+    float ext_factor, float mscale, const int32_t* __restrict__ mtab, slender::kernels::RopeTab rt) {
     __shared__ float sh[32];
     __shared__ float sv[128];
     const int64_t t = blockIdx.x;
@@ -5648,11 +5648,11 @@ __global__ void __launch_bounds__(256) qsa_norm_rope_prefill_head_kernel(
     if (tid < half_r) {
         const int pair = tid;
         float c, s;
-        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
+        if (!(TAB && slender::kernels::rope_tab_cs(rt, slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
                                                   c, s))) {
             const float theta_extrap =
-                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                (float) slender::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            slender::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                                pair, c, s);
         }
         const float a = sv[pair], b = sv[pair + half_r];
@@ -5681,7 +5681,7 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage) {
+                                 slender::kernels::KvHostPools host, slender::kernels::KvHostPools stage) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -5742,7 +5742,7 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
     }
 }
 
-// S23 (opt-in STRATA_HC_UPMIX=1, gfx11): the hyper-connection read's up projection with gr_mix_r as its epilogue.  The
+// S23 (opt-in SLENDER_HC_UPMIX=1, gfx11): the hyper-connection read's up projection with gr_mix_r as its epilogue.  The
 // up GEMM's FP32 output `gated` (T x 10240: 671 MB per 16K chunk) is never written or read back: a block computes a
 // tile of 64 tokens x 64 columns for all 4 streams on the matrix cores (BF16 in, FP32 accumulate over K = 320; the
 // lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values of its (token, column) - the
@@ -5758,22 +5758,22 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
-#define STRATA_HC_HIP_W11 1
+#define SLENDER_HC_HIP_W11 1
 #else
-#define STRATA_HC_HIP_W11 0
+#define SLENDER_HC_HIP_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12)
-#define STRATA_HC_HIP_W12 1
+#define SLENDER_HC_HIP_W12 1
 #else
-#define STRATA_HC_HIP_W12 0
+#define SLENDER_HC_HIP_W12 0
 #endif
 
-#define STRATA_HC_HIP_WMMA (STRATA_HC_HIP_W11 || STRATA_HC_HIP_W12)
+#define SLENDER_HC_HIP_WMMA (SLENDER_HC_HIP_W11 || SLENDER_HC_HIP_W12)
 
 typedef _Float16 hc_f16x2 __attribute__((ext_vector_type(2)));
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
 constexpr int kHcWmmaKL = 16;
 #else
 constexpr int kHcWmmaKL = 8;
@@ -5865,12 +5865,12 @@ __device__ __forceinline__ void hc_load_q8_half_aos(const uint8_t* base, int64_t
 }
 
 __device__ __forceinline__ hc_wf8_t hc_wmma_bf16(const uint16_t* a_ptr, const uint16_t* b_ptr, hc_wf8_t c) {
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
     hc_wbf_t af, bf_v;
     __builtin_memcpy(&af, a_ptr, sizeof(af));
     __builtin_memcpy(&bf_v, b_ptr, sizeof(bf_v));
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, bf_v, c);
-#elif STRATA_HC_HIP_W12
+#elif SLENDER_HC_HIP_W12
     hc_wbf_t af, bf_v;
     __builtin_memcpy(&af, a_ptr, sizeof(af));
     __builtin_memcpy(&bf_v, b_ptr, sizeof(bf_v));
@@ -6109,7 +6109,7 @@ __global__ void __launch_bounds__(128, 3) gr_down_silu_wmma_hip_kernel(
     float* __restrict__ split_buf,
     int64_t T, int64_t ldx, int split_k,
     const uint16_t* __restrict__ wd_d) {
-#if STRATA_HC_HIP_WMMA
+#if SLENDER_HC_HIP_WMMA
     constexpr int D_T = N_T * HC;
     constexpr int kBM = 64, kBN = 64, kBK = 32, kStr = kBK + 8;
     constexpr int kTotalBlks = D_T / kBK;
@@ -6122,7 +6122,7 @@ __global__ void __launch_bounds__(128, 3) gr_down_silu_wmma_hip_kernel(
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
     const int k_sub = 0;
 #else
     const int k_sub = hi * 8;
@@ -6216,7 +6216,7 @@ __global__ void __launch_bounds__(128, 3) gr_down_silu_wmma_hip_kernel(
             const int col = bn + wn * 32 + nt * 16 + l16;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
                 const int64_t row = bm + wm * 32 + mt * 16 + 2 * i + hi;
 #else
                 const int64_t row = bm + wm * 32 + mt * 16 + hi * 8 + i;
@@ -6515,12 +6515,12 @@ __global__ void __launch_bounds__(512) gr_upmix_wmma_hip_kernel(
     uint16_t* __restrict__ mixed_h,
     int64_t T,
     const uint16_t* __restrict__ wu_d) {
-#if STRATA_HC_HIP_WMMA
+#if SLENDER_HC_HIP_WMMA
     constexpr int D_T = N_T * HC, UM_LD = LR_T + 8;
     constexpr int kTotalBlks = LR_T / 32;
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
     const int k_sub = 0;
 #else
     const int k_sub = hi * 8;
@@ -6577,7 +6577,7 @@ __global__ void __launch_bounds__(512) gr_upmix_wmma_hip_kernel(
     const int d = d0 + l16;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-#if STRATA_HC_HIP_W11
+#if SLENDER_HC_HIP_W11
         const int64_t t = t0 + 2 * i + hi;
 #else
         const int64_t t = t0 + hi * 8 + i;
@@ -6603,7 +6603,7 @@ __global__ void __launch_bounds__(512) gr_upmix_wmma_hip_kernel(
 // Host-side HIP architecture & CU-count queries (cached per device).
 // Returns: 0 = unsupported (e.g. gfx906), 1 = RDNA2 (gfx103x fdot2), 2 = RDNA3 (gfx11 WMMA), 3 = RDNA4 (gfx12 WMMA).
 static int hip_hc_arch() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return 0;
 #else
     static std::atomic<int> arch_dev[64]{};
@@ -6614,9 +6614,9 @@ static int hip_hc_arch() {
         cudaDeviceProp p{};
         int res = -1;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
-            if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) res = 3;
-            else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) res = 2;
-            else if (strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) res = 1;
+            if (slender::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) res = 3;
+            else if (slender::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) res = 2;
+            else if (slender::kernels::gfx_arch_is_gfx103(p.gcnArchName)) res = 1;
         }
         cudaGetLastError();
         cached = (res > 0) ? res : -1;
@@ -6658,7 +6658,7 @@ static int hip_hc_down_pick_split_k(int64_t T, int64_t LR_val, int64_t split_buf
 }
 #endif
 #if !defined(__HIPCC__)
-// S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
+// S23 on CUDA (sm_80+; opt-in SLENDER_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
 // projection (lo16 x w_up^T, BF16 in, FP32 accumulate over K = LR_T) with gr_mix_r as its epilogue, so `gated`
 // (T x D FP32) is neither written by the GEMM nor read back by the mix - gr_mix_r
 // reads R and `gated` at ~96% of the bandwidth already, so only fewer bytes make the read faster.  A block: 128 tokens
@@ -6689,7 +6689,7 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// Bit-identical to strata::kernels::bf16_from_f32 (ggml_compute_fp32_to_bf16 RNE + NaN quieting),
+// Bit-identical to slender::kernels::bf16_from_f32 (ggml_compute_fp32_to_bf16 RNE + NaN quieting),
 // matching fused_gr.cu::gr_dequant_q8_0_kernel with 0 ULP difference.
 __device__ __forceinline__ uint16_t uc_bf16_from_f32(float f) {
     uint32_t i = __float_as_uint(f);
@@ -6939,14 +6939,14 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* l
 
     // F03 sm_90+ PDL: preload constant w_up K-slice 0 BEFORE pdl_wait() so weight DMA overlaps gr_down_silu!
     stage_B(0, 0);
-    strata::kernels::pdl_wait();
+    slender::kernels::pdl_wait();
 
-    const uint16_t* STRATA_PDL_RESTRICT lo16 = lo16_;
-    const float* STRATA_PDL_RESTRICT R = R_;
-    const float* STRATA_PDL_RESTRICT rs = rs_;
-    float* STRATA_PDL_RESTRICT mixed = mixed_;
-    uint16_t* STRATA_PDL_RESTRICT mixed16 = mixed16_;
-    uint16_t* STRATA_PDL_RESTRICT mixed_h = mixed_h_;
+    const uint16_t* SLENDER_PDL_RESTRICT lo16 = lo16_;
+    const float* SLENDER_PDL_RESTRICT R = R_;
+    const float* SLENDER_PDL_RESTRICT rs = rs_;
+    float* SLENDER_PDL_RESTRICT mixed = mixed_;
+    uint16_t* SLENDER_PDL_RESTRICT mixed16 = mixed16_;
+    uint16_t* SLENDER_PDL_RESTRICT mixed_h = mixed_h_;
 
     auto stage_A = [&](int kc, int buf) {
 #pragma unroll
@@ -7140,7 +7140,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* l
             }
         }
     }
-    strata::kernels::pdl_trigger();
+    slender::kernels::pdl_trigger();
 #else
     (void) lo16_; (void) wu_raw; (void) R_; (void) rs_; (void) w;
     (void) mixed_; (void) mixed16_; (void) mixed_h_; (void) T; (void) wu_d; (void) evict_w;
@@ -7227,11 +7227,11 @@ __global__ void __launch_bounds__(DN_BM == 128 ? 256 : 128, 2) gr_down_silu_cuda
 
     // F03 sm_90+ PDL: preload constant w_down K-slice kc_beg BEFORE pdl_wait()!
     stage_B(kc_beg, 0);
-    strata::kernels::pdl_wait();
+    slender::kernels::pdl_wait();
 
-    const uint16_t* STRATA_PDL_RESTRICT xn16 = xn16_;
-    uint16_t* STRATA_PDL_RESTRICT lo16 = lo16_;
-    float* STRATA_PDL_RESTRICT partials = partials_;
+    const uint16_t* SLENDER_PDL_RESTRICT xn16 = xn16_;
+    uint16_t* SLENDER_PDL_RESTRICT lo16 = lo16_;
+    float* SLENDER_PDL_RESTRICT partials = partials_;
 
     auto stage_A = [&](int kc, int buf) {
 #pragma unroll
@@ -7364,7 +7364,7 @@ __global__ void __launch_bounds__(DN_BM == 128 ? 256 : 128, 2) gr_down_silu_cuda
                 }
             }
     }
-    strata::kernels::pdl_trigger();
+    slender::kernels::pdl_trigger();
 #else
     (void) xn16_; (void) wd_raw; (void) lo16_; (void) partials_;
     (void) T; (void) ldx; (void) split_k; (void) wd_d; (void) evict_w;
@@ -7373,9 +7373,9 @@ __global__ void __launch_bounds__(DN_BM == 128 ? 256 : 128, 2) gr_down_silu_cuda
 
 __global__ void __launch_bounds__(256) gr_silu_splitk_reduce_kernel(
     const float* partials_, uint16_t* lo16_, int64_t n4, int split_k) {
-    strata::kernels::pdl_wait();
-    const float4* STRATA_PDL_RESTRICT p4 = reinterpret_cast<const float4*>(partials_);
-    uint2* STRATA_PDL_RESTRICT out4 = reinterpret_cast<uint2*>(lo16_);
+    slender::kernels::pdl_wait();
+    const float4* SLENDER_PDL_RESTRICT p4 = reinterpret_cast<const float4*>(partials_);
+    uint2* SLENDER_PDL_RESTRICT out4 = reinterpret_cast<uint2*>(lo16_);
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
         const uint64_t l2_ef = hc_l2_evict_first_policy();
@@ -7392,7 +7392,7 @@ __global__ void __launch_bounds__(256) gr_silu_splitk_reduce_kernel(
         const uint16_t h3 = act16(x3 / (1.0f + __expf(-x3)));
         out4[i] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
     }
-    strata::kernels::pdl_trigger();
+    slender::kernels::pdl_trigger();
 }
 
 // SM80+ 4-warp register-preloaded small-M up+gate+mix for prefill (`2 <= T <= 32`):
@@ -7484,13 +7484,13 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
     }
     const float wn = __ldg(w + c * N_T + d);
 
-    strata::kernels::pdl_wait();
-    const uint16_t* STRATA_PDL_RESTRICT lo16 = lo16_;
-    const float* STRATA_PDL_RESTRICT R = R_;
-    const float* STRATA_PDL_RESTRICT rs = rs_;
-    float* STRATA_PDL_RESTRICT mixed = mixed_;
-    uint16_t* STRATA_PDL_RESTRICT mixed16 = mixed16_;
-    uint16_t* STRATA_PDL_RESTRICT mixed_h = mixed_h_;
+    slender::kernels::pdl_wait();
+    const uint16_t* SLENDER_PDL_RESTRICT lo16 = lo16_;
+    const float* SLENDER_PDL_RESTRICT R = R_;
+    const float* SLENDER_PDL_RESTRICT rs = rs_;
+    float* SLENDER_PDL_RESTRICT mixed = mixed_;
+    uint16_t* SLENDER_PDL_RESTRICT mixed16 = mixed16_;
+    uint16_t* SLENDER_PDL_RESTRICT mixed_h = mixed_h_;
 
     constexpr int kChunksPerTok = LR_T / 8;
     const int total_chunks = n_tok * kChunksPerTok;
@@ -7545,7 +7545,7 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
         if (mixed16) mixed16[out_idx] = act16(sm);
         if (mixed_h) mixed_h[out_idx] = hf(sm);
     }
-    strata::kernels::pdl_trigger();
+    slender::kernels::pdl_trigger();
 #else
     (void) lo16_; (void) wu_raw; (void) R_; (void) rs_; (void) w;
     (void) mixed_; (void) mixed16_; (void) mixed_h_; (void) T; (void) wu_d;
@@ -7588,11 +7588,11 @@ __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __re
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage) {
+               void* stream, const slender::kernels::KvHostPools* host, const slender::kernels::KvHostPools* stage) {
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{});
+        host ? *host : slender::kernels::KvHostPools{}, stage ? *stage : slender::kernels::KvHostPools{});
     check("kv_append");
 }
 void set_act_f16(bool on) {
@@ -7738,7 +7738,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         int major = 0;
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          strata::cc_major_of(major) >= 8 &&
+                          slender::cc_major_of(major) >= 8 &&
                           cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<2048, 256>) == cudaSuccess &&
                           fa.binaryVersion >= 80;
         if (good) {
@@ -7761,7 +7761,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     }
     if (ok != 1) return false;
     static const bool smallm_on = [] {
-        const char* v = std::getenv("STRATA_GR_UP_SMALLM");
+        const char* v = std::getenv("SLENDER_GR_UP_SMALLM");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     cudaStream_t st = (cudaStream_t) stream;
@@ -7808,7 +7808,7 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
 #if defined(__HIPCC__)
     (void) pdl_wait_prev;
     static const bool upmix_q8_on = [] {
-        const char* v = std::getenv("STRATA_PF_UPMIX_Q8");
+        const char* v = std::getenv("SLENDER_PF_UPMIX_Q8");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     const int arch = hip_hc_arch();
@@ -7821,8 +7821,8 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
     const bool is2560 = (g_geom.n_embd == 2560 && g_geom.hc_lr == 320);
     const bool is2048 = (g_geom.n_embd == 2048 && g_geom.hc_lr == 256);
     if (!is2560 && !is2048) return false;
-    strata::kernels::Q8SoaView soa{};
-    const bool is_soa = strata::kernels::native_q8_0_soa_lookup(w_up_q8_0, soa) &&
+    slender::kernels::Q8SoaView soa{};
+    const bool is_soa = slender::kernels::native_q8_0_soa_lookup(w_up_q8_0, soa) &&
                         soa.n_in == (int) g_geom.hc_lr && soa.n_out == (int) (HC * g_geom.n_embd) &&
                         (((uintptr_t) soa.qs) & 15u) == 0;
     const uint16_t* null_d = nullptr;
@@ -7865,7 +7865,7 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
     return true;
 #else
     static const bool upmix_q8_on = [] {
-        const char* v = std::getenv("STRATA_PF_UPMIX_Q8");
+        const char* v = std::getenv("SLENDER_PF_UPMIX_Q8");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (!upmix_q8_on || w_up_q8_0 == nullptr || ((uintptr_t) w_up_q8_0 & 1u) != 0) return false;
@@ -7880,7 +7880,7 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
         int major = 0;
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          strata::cc_major_of(major) >= 8 &&
+                          slender::cc_major_of(major) >= 8 &&
                           cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<2048, 256, true>) == cudaSuccess &&
                           fa.binaryVersion >= 80;
         if (good) {
@@ -7914,11 +7914,11 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
         ok_dev[dev].store(ok, std::memory_order_release);
     }
     if (ok != 1) return false;
-    strata::kernels::Q8SoaView soa{};
-    const bool is_soa = strata::kernels::native_q8_0_soa_lookup(w_up_q8_0, soa) &&
+    slender::kernels::Q8SoaView soa{};
+    const bool is_soa = slender::kernels::native_q8_0_soa_lookup(w_up_q8_0, soa) &&
                         soa.n_in == (int) g_geom.hc_lr && soa.n_out == (int) (HC * g_geom.n_embd);
     static const bool smallm_on = [] {
-        const char* v = std::getenv("STRATA_GR_UP_SMALLM");
+        const char* v = std::getenv("SLENDER_GR_UP_SMALLM");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     cudaStream_t st = (cudaStream_t) stream;
@@ -7996,7 +7996,7 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
 int64_t pf_hc_strip_tokens() {
 #if defined(__HIPCC__)
     static const int env_val = [] {
-        const char* v = std::getenv("STRATA_PF_HC_STRIP");
+        const char* v = std::getenv("SLENDER_PF_HC_STRIP");
         if (v == nullptr || v[0] == '\0') return -1;   // unset -> default ON on RDNA2/3/4
         return std::atoi(v);
     }();
@@ -8009,7 +8009,7 @@ int64_t pf_hc_strip_tokens() {
     return hip_device_cu_count() >= 60 ? 512 : 256;
 #else
     static const int env_val = [] {
-        const char* v = std::getenv("STRATA_PF_HC_STRIP");
+        const char* v = std::getenv("SLENDER_PF_HC_STRIP");
         if (v == nullptr || v[0] == '\0') return -1;   // unset -> default ON on sm_80+
         return std::atoi(v);
     }();
@@ -8170,7 +8170,7 @@ static bool hc_down_sm80_ok() {
         int major = 0;
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          strata::cc_major_of(major) >= 8 &&
+                          slender::cc_major_of(major) >= 8 &&
                           cudaFuncGetAttributes(&fa, gr_down_silu_cuda_kernel<2048, 256, false, false, false, 128>) == cudaSuccess &&
                           fa.binaryVersion >= 80;
         if (good) {
@@ -8343,8 +8343,8 @@ bool gr_down_silu_q8_0(const uint16_t* xn16, const void* w_down_q8_0, uint16_t* 
     if ((eff_ldx & 7) != 0 || (((uintptr_t) xn16) & 15u) != 0 || (((uintptr_t) lo16) & 7u) != 0) return false;
     const int64_t lr = g_geom.hc_lr;
     const int64_t d_tot = (int64_t) g_geom.n_embd * HC;
-    strata::kernels::Q8SoaView soa{};
-    const bool is_soa = strata::kernels::native_q8_0_soa_lookup(w_down_q8_0, soa) &&
+    slender::kernels::Q8SoaView soa{};
+    const bool is_soa = slender::kernels::native_q8_0_soa_lookup(w_down_q8_0, soa) &&
                         soa.n_in == (int) d_tot && soa.n_out == (int) lr &&
                         (((uintptr_t) soa.qs) & 15u) == 0;
     const int split_k = (split_buf != nullptr && (((uintptr_t) split_buf) & 15u) == 0)
@@ -8411,8 +8411,8 @@ bool gr_down_silu_q8_0(const uint16_t* xn16, const void* w_down_q8_0, uint16_t* 
     if (!hc_down_sm80_ok()) return false;
     const int64_t lr = g_geom.hc_lr;
     const int64_t d_tot = (int64_t) g_geom.n_embd * HC;
-    strata::kernels::Q8SoaView soa{};
-    const bool is_soa = strata::kernels::native_q8_0_soa_lookup(w_down_q8_0, soa) &&
+    slender::kernels::Q8SoaView soa{};
+    const bool is_soa = slender::kernels::native_q8_0_soa_lookup(w_down_q8_0, soa) &&
                         soa.n_in == (int) d_tot && soa.n_out == (int) lr;
     const bool use64 = (T <= 64);
     const int bm = use64 ? 64 : 128;
@@ -8517,13 +8517,13 @@ bool gr_down_silu_q8_0(const uint16_t* xn16, const void* w_down_q8_0, uint16_t* 
 bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
+        const char* v = std::getenv("SLENDER_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
     return env >= 0 ? (env != 0) : (hip_hc_arch() > 0);
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
+        const char* v = std::getenv("SLENDER_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
     return env >= 0 ? (env != 0) : is_ampere_ada_blackwell_desktop();
@@ -8819,12 +8819,12 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 namespace {
 template <int C_T>
 void gdn_conv_t(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    static const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
+    static const bool serial = std::getenv("SLENDER_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
     if (serial || T <= CONV_TILE) {
         gdn_conv_kernel<C_T><<<C_T / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T);
     } else {
         static const int env_mode = [] {
-            const char* v = std::getenv("STRATA_GDN_CONVL2");
+            const char* v = std::getenv("SLENDER_GDN_CONVL2");
             return v && v[0] ? std::atoi(v) : -1;
         }();
         int fused_mode = env_mode;
@@ -8876,10 +8876,10 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                                   const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                   void* stream, int64_t ld16, bool with_out, bool state_bf16) {
     if (ld16 <= 0) ld16 = (int64_t) HV_T * S;
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
+    static const bool serial = std::getenv("SLENDER_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
-        static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool chunked = [] { const char* v = std::getenv("SLENDER_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
         const char* wy_env = std::getenv("SLENDER_GDN_FP32_WY");
         const bool wy_forced = (wy_env != nullptr && wy_env[0] != '\0' && std::atoi(wy_env) != 0);
         if ((chunked || wy_forced) && !serial && T >= 32 && gdn_fp32_wy_enabled()) {
@@ -8917,14 +8917,14 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
     }
     if (variant == 1) {
         if (T > 0) {
-            static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 0; }();
+            static const int pp = [] { const char* v = std::getenv("SLENDER_GDN_PP"); return v ? std::atoi(v) : 0; }();
             if (pp == 2)
                 gdn_rec_quad2c_kernel<HV_T, C_T><<<HV_T * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T, state_bf16);
             else if (pp)
                 gdn_rec_quad_pp_kernel<HV_T, C_T><<<HV_T * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T, state_bf16);
             else
                 gdn_rec_quad_kernel<HV_T, C_T><<<HV_T * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T, state_bf16);
-            static const bool noy = [] { const char* v = std::getenv("STRATA_GDN_NOY"); return v && std::atoi(v) != 0; }();
+            static const bool noy = [] { const char* v = std::getenv("SLENDER_GDN_NOY"); return v && std::atoi(v) != 0; }();
             if (with_out && noy)
                 gdn_out_norm_loop_kernel<false, HV_T><<<(unsigned) std::min<int64_t>(T * HV_T, 4096), S, 0, (cudaStream_t) stream>>>(
                     z, gamma, eps, y, y16, T * HV_T, ld16);
@@ -8939,11 +8939,11 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
     (void) variant;   // the quad recurrence kernels are AMD-only
 #endif
 #if !defined(__HIPCC__)
-    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
+    const char* chunk_v = std::getenv("SLENDER_GDN_CHUNK");
     const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
     const bool volta_chunk_48 = !serial && T >= 64 && (HV_T == 48 && C_T == 10240) &&
                                 (gdn_chunk_volta_enabled() || (chunk_env > 0 && !gdn_chunk_turing_enabled()));
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SLENDER_EXPERIMENTAL_SM60)
     static std::atomic<int8_t> volta_rec_ok[64]{};
     int vdev = 0;
     if (cudaGetDevice(&vdev) != cudaSuccess || vdev < 0 || vdev >= 64) {
@@ -8955,7 +8955,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
         vok = gdn_chunk_available() ? 1 : -1;
         volta_rec_ok[vdev].store(vok, std::memory_order_release);
     }
-    const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
+    const char* warp_v = std::getenv("SLENDER_GDN_REC_WARP");
     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
     const bool warp_rec = !serial && !volta_chunk_48 && T > 0 && vok > 0 && warp_env != 0;
 #endif
@@ -8972,7 +8972,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 gdn_out_norm_kernel<HV_T><<<dim3((unsigned) T, HV_T), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
         }
     }
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SLENDER_EXPERIMENTAL_SM60)
     else if (warp_rec) {
         if (warp_env == 2)
             gdn_rec_cols_pipe_fast_kernel<HV_T, C_T><<<HV_T * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta,
@@ -8992,18 +8992,18 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
     if ((serial && with_out) || T <= 0 || variant == 2) {   // the fused kernel needs z/gamma: only with the output
         gdn_rec_kernel<HV_T, C_T><<<HV_T, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16, state_bf16);
     } else {
-        static const bool pipe = [] { const char* v = std::getenv("STRATA_GDN_PIPELINE"); return v == nullptr || std::atoi(v) != 0; }();
+        static const bool pipe = [] { const char* v = std::getenv("SLENDER_GDN_PIPELINE"); return v == nullptr || std::atoi(v) != 0; }();
         bool normed_any = false;   // the tensor-core scan wrote y16 (the norm kernel below is skipped)
 #if !defined(__HIPCC__)
-        static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        static const bool tc = [] { const char* v = std::getenv("STRATA_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool chunked = [] { const char* v = std::getenv("SLENDER_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool tc = [] { const char* v = std::getenv("SLENDER_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
         GdnProbe* pr = gdn_probe_get();
         const int force = pr ? pr->force : (int) kGdnAuto;
         int sel = kGdnNone, wanted = force;
         bool normed = false;   // the scan wrote y16 itself
         const char* why = "";
         const cudaStream_t cs = (cudaStream_t) stream;
-        static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
+        static const bool tc_fuse = [] { const char* v = std::getenv("SLENDER_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
         const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
         const int tcl = gdn_tc_tiles();
         const GdnTcNorm* tcnp = with_out && tc_fuse && tcl == 1 ? &tcn : nullptr;   // 2 tiles a head: the norm kernel (a head's norm spans both)
@@ -9022,7 +9022,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 if (gdn_keyhead_ok_t<HV_T, C_T>()) {
                     gdn_rec_kh_kernel<HV_T, C_T><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, state_bf16);
                     sel = kGdnKeyHead;
-                } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or STRATA_GDN_KEYHEAD=0 is set)";
+                } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or SLENDER_GDN_KEYHEAD=0 is set)";
             } else if (force == kGdnPipe) {
                 gdn_rec_cols_pipe_kernel<HV_T, C_T><<<HV_T * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, state_bf16);
                 sel = kGdnPipe;
@@ -9049,7 +9049,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                     // accuracy; SMEM is identical across NP in {1,2,3}: 97,808 B split / 98,832 B split+norm / 44,048 B 2-tile).
                     static const int tc_np = [] {
                         const char* v = std::getenv("SLENDER_GDN_TC_NP");
-                        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_GDN_TC_NP");
+                        if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_GDN_TC_NP");
                         const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 3;
                         return x == 1 || x == 2 ? x : 3;
                     }();
@@ -9128,10 +9128,10 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
                     bool state_bf16) {
     // Aurora (S23): four lanes per column + the grid-stride norm, the same bits (tests/hip/gdn_rec_head.cpp);
-    // STRATA_GDN_HEAD=1 (on by default on gfx1151; off with STRATA_GDN_HEAD=0 or STRATA_GDN_REC_HEADS) takes them
-    // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    // SLENDER_GDN_HEAD=1 (on by default on gfx1151; off with SLENDER_GDN_HEAD=0 or SLENDER_GDN_REC_HEADS) takes them
+    // (AMD builds only; the arch defaults set SLENDER_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
+    static const bool head = [] { const char* v = std::getenv("SLENDER_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool serial = std::getenv("SLENDER_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true,
                         state_bf16);
 }
@@ -9183,8 +9183,8 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 }
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream, bool state_bf16) {
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    static const bool head = [] { const char* v = std::getenv("SLENDER_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool serial = std::getenv("SLENDER_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false, state_bf16);
 }
@@ -9203,7 +9203,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     else if (n_expert == 512 && k == 8)
         route_kernel<16, 8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
     else
-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, k, ids, weights, stream);
+        slender::kernels::router_top10(logits, (int) T, (int) n_expert, k, ids, weights, stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
@@ -9464,7 +9464,7 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {
     const int n = g_geom.n_embd, k = g_geom.n_expert_used;
-#ifndef STRATA_W_NO_COMB
+#ifndef SLENDER_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         if (n == 2560 && k == 10) {
             moe_combine4_kernel<2560, 10><<<blocks_for(T * (2560 / 4)), 256, 0, (cudaStream_t) stream>>>(
@@ -9589,56 +9589,56 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
     check("rms_rows");
 }
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-          const strata::kernels::RopeScaling& scaling, void* stream) {
+          const slender::kernels::RopeScaling& scaling, void* stream) {
     // The engine validates the resolved config at startup with the same rule (generate.cpp), so this only
     // fires for a caller that bypassed it; the prompt path has no error return here, so it stops the process.
-    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+    if (const char* why = slender::kernels::rope_scaling_invalid(scaling)) {
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
-    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    const slender::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
+    const slender::kernels::RopeTab rt = slender::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
         rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            strata::kernels::mrope_table(), rt);
+            slender::kernels::mrope_table(), rt);
     else
         rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            strata::kernels::mrope_table(), rt);
+            slender::kernels::mrope_table(), rt);
     check("rope");
 }
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
-                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const slender::kernels::RopeScaling& scaling,
                    void* stream) {
     if (T <= 0) return;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
         std::exit(1);
     }
-    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+    if (const char* why = slender::kernels::rope_scaling_invalid(scaling)) {
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
-    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    const slender::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const slender::kernels::RopeTab rt = slender::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
         rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
     else
         rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
     check("rms_rope_rows");
 }
 void qsa_norm_rope_prefill(const float* q_full, float* q_out, const float* wq, int64_t n_q_heads,
                            float* k_io, const float* wk, int64_t n_kv_heads, int64_t head_dim,
                            float* q_idx_io, const float* wiq, int64_t n_idx_heads, int64_t idx_head_dim,
                            int64_t rotary_dim, int64_t T, float eps, int64_t pos0,
-                           const strata::kernels::RopeScaling& scaling, void* stream) {
+                           const slender::kernels::RopeScaling& scaling, void* stream) {
     if (T <= 0) return;
     const int64_t n_q_active = (q_full != nullptr && q_out != nullptr && wq != nullptr && n_q_heads > 0) ? n_q_heads : 0;
     const int64_t n_k_active = (k_io != nullptr && wk != nullptr && n_kv_heads > 0) ? n_kv_heads : 0;
@@ -9652,37 +9652,37 @@ void qsa_norm_rope_prefill(const float* q_full, float* q_out, const float* wq, i
                      (long long) head_dim, (long long) idx_head_dim, (long long) rotary_dim);
         std::exit(1);
     }
-    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+    if (const char* why = slender::kernels::rope_scaling_invalid(scaling)) {
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) rotary_dim);
-    const strata::kernels::RopeKernelArgs k = scaling.kernel_args((int) rotary_dim);
-    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    const slender::kernels::RopeKernelArgs k = scaling.kernel_args((int) rotary_dim);
+    const slender::kernels::RopeTab rt = slender::kernels::rope_table_for(scaling);
     const bool use_tab = (rt.cos != nullptr && rotary_dim == 64);
     if (T >= 256) {
         if (use_tab)
             qsa_norm_rope_prefill_tok_kernel<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
                 q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
                 idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+                k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
         else
             qsa_norm_rope_prefill_tok_kernel<false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
                 q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
                 idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+                k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
     } else {
         const dim3 grid((unsigned) T, (unsigned) total_heads);
         if (use_tab)
             qsa_norm_rope_prefill_head_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
                 q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
                 idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+                k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
         else
             qsa_norm_rope_prefill_head_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
                 q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
                 idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+                k.ext_factor, k.attn_factor, slender::kernels::mrope_table(), rt);
     }
     check("qsa_norm_rope_prefill");
 }
@@ -9703,4 +9703,4 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     check("gate_attn");
 }
 
-}  // namespace strata::prefill
+}  // namespace slender::prefill

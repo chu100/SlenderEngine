@@ -5,21 +5,21 @@
 #include <memory>
 #include <string>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 /// Options for one NcEngine::open() call.  The CLI flags are parsed into this struct by nc_parse_args() (below), so
 /// the sentinels distinguish "not given on the command line" from an explicit value: a field that was not given is
-/// left at its sentinel and NcEngine::open() then consults the matching STRATA_NC_* environment variable and, when
+/// left at its sentinel and NcEngine::open() then consults the matching SLENDER_NC_* environment variable and, when
 /// that is unset too, the OOM-safe auto default.  Explicit flags always win over environment and auto defaults.
 struct NcOpenOptions {
     std::string model_dir;        ///< directory with params.json + consolidated safetensors index/shards
-    std::string bank_path;        ///< empty: STRATA_NC_BANK, then <model_dir>/nc_experts.bank (--bank / --ssd)
-    std::string bank_path2;       ///< empty: single drive (STRATA_NC_BANK2 when set); else a full copy of the bank that
+    std::string bank_path;        ///< empty: SLENDER_NC_BANK, then <model_dir>/nc_experts.bank (--bank / --ssd)
+    std::string bank_path2;       ///< empty: single drive (SLENDER_NC_BANK2 when set); else a full copy of the bank that
                                   ///< serves the odd expert ids (--bank2 / --ssd2)
     int max_context = 0;          ///< 0: min(max_position_embeddings, 8192) (--ctx / --max-context / -c)
-    double ram_cache_gib = -1.0;  ///< < 0: unset (STRATA_NC_RAM_CACHE_GIB, then auto-sized); 0 = pure SSD streaming
-    int host_embed = -1;          ///< -1: unset (STRATA_NC_HOST_EMBED, then auto by free VRAM); 0 = off; 1 = on
-    int vram_slots = 0;           ///< 1..1024: explicit staging slots; <= 0: unset (STRATA_NC_VRAM_SLOTS, then 32)
+    double ram_cache_gib = -1.0;  ///< < 0: unset (SLENDER_NC_RAM_CACHE_GIB, then auto-sized); 0 = pure SSD streaming
+    int host_embed = -1;          ///< -1: unset (SLENDER_NC_HOST_EMBED, then auto by free VRAM); 0 = off; 1 = on
+    int vram_slots = 0;           ///< 1..1024: explicit staging slots; <= 0: unset (SLENDER_NC_VRAM_SLOTS, then 32)
 };
 
 /// Parses the NemoChonk backend CLI into `opts` (updating only the fields whose flags are present; last wins on
@@ -68,4 +68,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

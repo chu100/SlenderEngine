@@ -1,14 +1,14 @@
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation.
-#include "strata/core/graph.hpp"
+#include "slender/core/graph.hpp"
 
-#include "strata/platform/cpu_relax.hpp"
+#include "slender/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::core {
+namespace slender::core {
 namespace {
 
 /// Fills `err` from the CUDA runtime, naming the call that failed.  A bare "invalid argument" with no call
@@ -99,7 +99,7 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
         if (q == cudaSuccess) return true;
         if (q != cudaErrorNotReady) return false;   // a real error, not "not finished"
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) strata_cpu_pause();
+        for (int i = 0; i < 64; ++i) slender_cpu_pause();
     }
 }
 
@@ -156,7 +156,7 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
 
 bool graph_split_grid_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_GRAPH_SPLIT_GRID");
+        const char* v = std::getenv("SLENDER_GRAPH_SPLIT_GRID");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -191,7 +191,7 @@ int GraphGridPolicy::bucket_for(GraphPhase phase, int n_tokens, bool respect_env
     if (n_tokens <= 0) return 0;
     const bool split = !respect_env || graph_split_grid_enabled();
     if (!split) {
-        // Unified fallback when STRATA_GRAPH_SPLIT_GRID=0: keep exact 1..8, otherwise snap to prefill buckets.
+        // Unified fallback when SLENDER_GRAPH_SPLIT_GRID=0: keep exact 1..8, otherwise snap to prefill buckets.
         if (n_tokens <= 8) return n_tokens;
         for (int b : prefill_buckets) {
             if (b >= n_tokens) return b;
@@ -340,4 +340,4 @@ void GraphRegistry::reset_aux_stream() {
     owns_aux_ = false;
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

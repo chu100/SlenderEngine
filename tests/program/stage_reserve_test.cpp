@@ -1,13 +1,13 @@
 // tests/program/stage_reserve_test.cpp - #3702: the later-stage reserve arithmetic of the layer split search.
 // reserve_mib / room_bytes must equal generate.cpp's `stage_room` expression as it was written there; the proposal
 // functions are pinned too (they are not used by the default placement).
-#include "strata/program/stage_reserve.hpp"
+#include "slender/program/stage_reserve.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
-using namespace strata::program::stage_reserve;
+using namespace slender::program::stage_reserve;
 
 namespace {
 int g_fail = 0;

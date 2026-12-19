@@ -1,6 +1,6 @@
 # tools/qstd: the Q-STD quality test
 
-The method, the gates and the findings are in [docs/fork/QUALITY.md](../../docs/fork/QUALITY.md). Files:
+The method, the gates and the findings are in [docs/models/QUALITY.md](../../docs/models/QUALITY.md). Files:
 
 | File | What |
 |---|---|

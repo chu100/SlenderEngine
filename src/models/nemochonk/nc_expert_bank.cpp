@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 uint64_t expert_record_offset(int moe_block_ordinal, int expert) {
     if (moe_block_ordinal < 0 || moe_block_ordinal >= kNumMoEBlocks)
@@ -75,8 +75,8 @@ bool ExpertBank::read_at(uint64_t offset, uint64_t length, uint8_t* dst, std::st
         err = "expert bank: null destination";
         return false;
     }
-    if (offset % strata::platform::DirectFile::alignment() != 0 || length % strata::platform::DirectFile::alignment() != 0 ||
-        (reinterpret_cast<uintptr_t>(dst) % strata::platform::DirectFile::alignment()) != 0) {
+    if (offset % slender::platform::DirectFile::alignment() != 0 || length % slender::platform::DirectFile::alignment() != 0 ||
+        (reinterpret_cast<uintptr_t>(dst) % slender::platform::DirectFile::alignment()) != 0) {
         err = "expert bank: offset, length and destination must be 4K-aligned";
         return false;
     }
@@ -89,7 +89,7 @@ bool ExpertBank::read_at(uint64_t offset, uint64_t length, uint8_t* dst, std::st
         return false;
     }
     if (!file_.submit(offset, dst, (uint32_t) length, 0, err)) return false;
-    strata::platform::Completion completion;
+    slender::platform::Completion completion;
     while (true) {
         const int got = file_.wait(&completion, 1, -1);
         if (got > 0) break;
@@ -178,4 +178,4 @@ bool pack_expert_bank(const std::string& checkpoint_dir, const std::string& out_
     return pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, err);
 }
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

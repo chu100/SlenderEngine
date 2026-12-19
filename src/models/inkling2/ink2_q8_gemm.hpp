@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::ink2gpu::q8pf {
+namespace slender::ink2gpu::q8pf {
 
 constexpr int kMaxSegs = 6;
 
@@ -43,4 +43,4 @@ inline void gemm_q8_0(const void* w_q8, const void* act_buf, float* y, int T, in
     gemm_q8_0_multi(w_q8, act_buf, T, N, K, &s, 1, stream);
 }
 
-}  // namespace strata::ink2gpu::q8pf
+}  // namespace slender::ink2gpu::q8pf

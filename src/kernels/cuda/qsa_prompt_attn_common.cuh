@@ -1,25 +1,25 @@
 // src/kernels/cuda/qsa_prompt_attn_common.cuh - shared constants, helpers & internal dispatch for qsa_prompt_attn TUs.
 #pragma once
-// src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
-#include "strata/core/emulate.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/defaults_026.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/tc_sm75.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/core/gfx12_platform_defaults.hpp"
+// src/kernels/cuda/qsa_prompt_attn.cu - see include/slender/kernels/qsa_prompt_attn.hpp.
+#include "slender/core/emulate.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/defaults_026.hpp"
+#include "slender/core/sm75_series.hpp"
+#include "slender/core/tc_sm75.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/core/gfx12_platform_defaults.hpp"
 #include <cstdlib>
 #include <cstring>
-#include "strata/kernels/qsa_prompt_attn.hpp"
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/hip_qsa_attn.hpp"
-#elif !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/qsa_prompt_attn_nvfp4.hpp"
+#include "slender/kernels/qsa_prompt_attn.hpp"
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/hip_qsa_attn.hpp"
+#elif !defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/qsa_prompt_attn_nvfp4.hpp"
 #endif
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/kv_q4.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -34,15 +34,15 @@
 #include <cstring>
 #include <type_traits>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              HD == strata::core::kQwen435BGeometry.head_dim,
+static_assert(HD == slender::core::kCompiledGeometry.head_dim &&
+              HD == slender::core::kQwen435BGeometry.head_dim,
               "qsa_prompt_attn is compiled for head_dim == 256");
-static_assert(strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv == 12 &&
-              strata::core::kQwen435BGeometry.n_head / strata::core::kQwen435BGeometry.n_head_kv == 8,
+static_assert(slender::core::kCompiledGeometry.n_head / slender::core::kCompiledGeometry.n_head_kv == 12 &&
+              slender::core::kQwen435BGeometry.n_head / slender::core::kQwen435BGeometry.n_head_kv == 8,
               "qsa_prompt_attn instantiates G = 12 (Flash-Next) and G = 8 (Qwen4-35B-A3B)");
 
 inline int prompt_attn_group_size(const QsaShapes& s) {
@@ -61,11 +61,11 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 // cards compile the MMA to a trap; qsa_prompt_attn_batch refuses such a device at run time, so the old kernel runs
 // there.  Turing compiles cp_async16 to a trap as well and takes the v1 kernel instead of launch_i8.
 #if defined(__HIPCC__)          // AMD: no mma.sync / cp.async; the host keeps the old kernel (below)
-#define STRATA_PA_SM80 0
+#define SLENDER_PA_SM80 0
 #elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-#define STRATA_PA_SM80 1
+#define SLENDER_PA_SM80 1
 #else
-#define STRATA_PA_SM80 0
+#define SLENDER_PA_SM80 0
 #endif
 
 // m16n8k16 with f16 inputs needs sm_80.  Turing (sm_75) has m16n8k8 with the SAME A/B/C register mapping, so the
@@ -74,9 +74,9 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 // products then add into the same FP32 C registers in the order hi-part-0, hi-part-1, which is the order the k16
 // instruction accumulates in as well - but the sum now rounds twice, so the two paths do not agree bit for bit.
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
-#if !STRATA_PA_SM80 && (defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750)
+#if !SLENDER_PA_SM80 && (defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750)
     __trap();   // AMD and pre-Turing builds: no mma.sync (the host keeps the old kernel there)
-#elif !STRATA_PA_SM80
+#elif !SLENDER_PA_SM80
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(b[0]));
@@ -143,7 +143,7 @@ __device__ __forceinline__ uint16_t gate_f16(float a, float g) {
 
 #if !defined(__HIPCC__)
 __device__ __forceinline__ uint32_t pa_smem_addr(const void* p) {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     return (uint32_t) __cvta_generic_to_shared(p);
 #else
     (void) p;
@@ -152,7 +152,7 @@ __device__ __forceinline__ uint32_t pa_smem_addr(const void* p) {
 }
 
 __device__ __forceinline__ void pa_cp_async16_pred(void* smem, const void* gmem, bool valid) {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
 #else
@@ -161,20 +161,20 @@ __device__ __forceinline__ void pa_cp_async16_pred(void* smem, const void* gmem,
 }
 
 __device__ __forceinline__ void pa_cp_async_commit() {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void pa_cp_async_wait() {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 #endif
 }
 
 __device__ __forceinline__ void pa_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(addr));
@@ -186,7 +186,7 @@ __device__ __forceinline__ void pa_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint3
 }
 
 __device__ __forceinline__ void pa_ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(addr));
@@ -298,4 +298,4 @@ bool decode_attn_split_dispatch(int g, const float* q, const QsaAttnPools& pools
                                 cudaStream_t st);
 #endif
 }  // namespace qsa_pa_detail
-}  // namespace strata::kernels
+}  // namespace slender::kernels

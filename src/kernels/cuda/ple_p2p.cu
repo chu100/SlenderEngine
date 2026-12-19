@@ -4,7 +4,7 @@
 //   * CUDA (sm_89, sm_120, and sm_75+): full PLX P2P direct gather+dequant kernel + automatic
 //     portable pinned-host staging fallback when P2P is unavailable (`p2p_ok == false`).
 //   * HIP (`#if defined(__HIPCC__)`): clean warning-free stubs.
-#include "strata/kernels/ple_p2p.hpp"
+#include "slender/kernels/ple_p2p.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -13,7 +13,7 @@
 
 #if defined(__HIPCC__)
 
-namespace strata::kernels {
+namespace slender::kernels {
 
 struct PleP2pShardPool::Impl {
     PleShard empty_shard{};
@@ -42,7 +42,7 @@ PleP2pShardPool& PleP2pShardPool::operator=(PleP2pShardPool&& other) noexcept {
 }
 
 bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int head_dim, PleQuantFormat fmt,
-                           const PleP2pConfig& cfg, std::string& err, const strata::core::P2PMatrix* p2p) {
+                           const PleP2pConfig& cfg, std::string& err, const slender::core::P2PMatrix* p2p) {
     (void) host_table;
     (void) total_rows;
     (void) head_dim;
@@ -54,7 +54,7 @@ bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int h
 }
 
 bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig& cfg, std::string& err,
-                                      const strata::core::P2PMatrix* p2p, const std::string& gguf_path) {
+                                      const slender::core::P2PMatrix* p2p, const std::string& gguf_path) {
     (void) table;
     (void) cfg;
     (void) p2p;
@@ -64,7 +64,7 @@ bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig&
 }
 
 bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pConfig& cfg, std::string& err,
-                                     const strata::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
+                                     const slender::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
     (void) gguf_path;
     (void) cfg;
     (void) p2p;
@@ -136,12 +136,12 @@ void ple_p2p_gather_dequant_launch(const PleP2pShardTable& table, const uint32_t
     (void) stream;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 
 #else  // !defined(__HIPCC__) - CUDA implementation
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/p2p.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/core/p2p.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -159,7 +159,7 @@ void ple_p2p_gather_dequant_launch(const PleP2pShardTable& table, const uint32_t
 #include <unistd.h>
 #endif
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 struct ScopedCudaDev {
@@ -474,7 +474,7 @@ struct PleP2pShardPool::Impl {
     const uint8_t* host_fallback = nullptr;
     int64_t initial_staging_rows = 256;
 
-    strata::core::P2PMatrix p2p_matrix;
+    slender::core::P2PMatrix p2p_matrix;
     bool has_explicit_p2p = false;
 
     mutable std::mutex stage_mu;
@@ -504,13 +504,13 @@ struct PleP2pShardPool::Impl {
             if (p2p_matrix.devs[i] == owner_dev) oi = (int) i;
         }
         if (li >= 0 && oi >= 0) return p2p_matrix.can(li, oi);
-        if (!has_explicit_p2p) return strata::core::p2p_verified(local_dev, owner_dev);
+        if (!has_explicit_p2p) return slender::core::p2p_verified(local_dev, owner_dev);
         return false;
     }
 
     // Allocate device shards across `cfg.devs` and configure P2P matrix without uploading data yet.
     bool alloc_shards(uint64_t total_rows_in, int head_dim_in, PleQuantFormat fmt_in,
-                      const PleP2pConfig& cfg, const strata::core::P2PMatrix* p2p,
+                      const PleP2pConfig& cfg, const slender::core::P2PMatrix* p2p,
                       const uint8_t* host_fallback_in, std::string& err) {
         const uint32_t rb = ple_quant_row_bytes(fmt_in, head_dim_in);
         if (total_rows_in == 0 || rb == 0 || rb > (uint32_t) PLE_ROW_BYTES_MAX) {
@@ -618,7 +618,7 @@ struct PleP2pShardPool::Impl {
             p2p_matrix = *p2p;
             has_explicit_p2p = true;
         } else {
-            p2p_matrix = strata::core::enable_p2p_matrix(cfg.devs, /*probe_bw=*/false);
+            p2p_matrix = slender::core::enable_p2p_matrix(cfg.devs, /*probe_bw=*/false);
             has_explicit_p2p = false;
         }
 
@@ -734,12 +734,12 @@ void PleP2pShardPool::reset() {
     impl_->head_dim = 0;
     impl_->row_bytes = 0;
     impl_->host_fallback = nullptr;
-    impl_->p2p_matrix = strata::core::P2PMatrix{};
+    impl_->p2p_matrix = slender::core::P2PMatrix{};
     impl_->has_explicit_p2p = false;
 }
 
 bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int head_dim, PleQuantFormat fmt,
-                           const PleP2pConfig& cfg, std::string& err, const strata::core::P2PMatrix* p2p) {
+                           const PleP2pConfig& cfg, std::string& err, const slender::core::P2PMatrix* p2p) {
     reset();
     if (!impl_->alloc_shards(total_rows, head_dim, fmt, cfg, p2p, host_table, err)) {
         reset();
@@ -773,7 +773,7 @@ bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int h
 }
 
 bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pConfig& cfg, std::string& err,
-                                     const strata::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
+                                     const slender::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
     reset();
     if (gguf_path.empty()) {
         err = "PleP2pShardPool::init_from_gguf: empty GGUF path";
@@ -788,8 +788,8 @@ bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pC
     PleQuantFormat qfmt = PleQuantFormat::IQ4_NL;
     uint32_t rb = 0;
     try {
-        strata::GgufFile gf(gguf_path);
-        const strata::TensorInfo* t = gf.find("per_layer_token_embd.weight");
+        slender::GgufFile gf(gguf_path);
+        const slender::TensorInfo* t = gf.find("per_layer_token_embd.weight");
         if (t == nullptr) {
             err = "PleP2pShardPool::init_from_gguf: per_layer_token_embd.weight not found in " + gguf_path;
             return false;
@@ -945,7 +945,7 @@ bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pC
 }
 
 bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig& cfg, std::string& err,
-                                      const strata::core::P2PMatrix* p2p, const std::string& gguf_path) {
+                                      const slender::core::P2PMatrix* p2p, const std::string& gguf_path) {
     if (!table.is_open()) {
         err = "PleP2pShardPool::init_from_table: PleTable is not open";
         return false;
@@ -1254,6 +1254,6 @@ std::string PleP2pShardPool::summary() const {
     return buf;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 
 #endif  // defined(__HIPCC__)

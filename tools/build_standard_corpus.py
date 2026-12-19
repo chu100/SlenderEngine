@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Build the frozen fixture bundle of the Strata standard benchmark (docs/BENCHMARK_PROTOCOL.md).
+"""Build the frozen fixture bundle of the Slender standard benchmark (docs/BENCHMARK_PROTOCOL.md).
 
     python tools/build_standard_corpus.py --tokenizer PACK/tokenizer [--out bench/prompts/standard-v1]
 
-`strata bench run` reads the bundle this writes and never builds prompts at run time, so every machine sends the same bytes. The
+`slender bench run` reads the bundle this writes and never builds prompts at run time, so every machine sends the same bytes. The
 bundle has one JSON file per scheduled request (the 22 required ones and the 12 of the optional concurrency stage), `build.json`
 (how it was made: the tokenizer and template hashes, the target and actual token counts) and `MANIFEST.sha256` (a `sha256sum`
 listing of every other file). The SHA-256 of that manifest is the protocol's `corpus_sha256`.
 
 The prompts are synthetic. The two record counts (for about 4,096 and 16,384 tokens) are chosen with the pinned tokenizer and the
-chat template Strata ships (serve/chat_template.jinja), rendered the way the server renders a thinking request. Run it again
+chat template Slender ships (serve/chat_template.jinja), rendered the way the server renders a thinking request. Run it again
 and the bytes are identical; a change to anything the protocol freezes needs a new protocol ID.
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROTOCOL_ID = "strata-qwen38-thinking-v1-draft.1"
+PROTOCOL_ID = "slender-qwen38-thinking-v1-draft.1"
 BUNDLE = "standard-v1"
 
 SHORT_TASK = "Explain how a hash table finds a value, including collisions and one small example."
@@ -113,7 +113,7 @@ class Counter:
     """Token counts of a rendered request, with the tokenizer and the template the server uses."""
 
     def __init__(self, tokenizer_dir: Path, template_path: Path):
-        import strata_tokenizer as ST
+        import slender_tokenizer as ST
         from serve.frontend import ChatTemplate
         vocab = json.loads((tokenizer_dir / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)

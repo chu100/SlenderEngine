@@ -17,7 +17,7 @@ import server.engine as engine_mod
 from server.app import ServerConfig, create_app
 from server.chat import ChatFormatter, pin_billing_stamp
 from server.engine import AsyncEngineSupervisor
-from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+from tools.slender_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
 

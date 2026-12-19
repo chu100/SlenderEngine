@@ -1,7 +1,7 @@
 // src/kernels/cuda/dense_i8_tc.cu - Clean-room MIT INT8 Tensor Core dense decode GEMM (sm_80+: Ampere..Blackwell).
 //
 // MIT License
-// Copyright (c) 2026 Niko1221 and the Strata / SlenderEngine contributors
+// Copyright (c) 2026 Niko1221 and the Slender / SlenderEngine contributors
 //
 // Derived strictly from NVIDIA PTX ISA mma.sync.aligned.m16n8k32 / m16n8k16 (.s32.s8.s8.s32) and cp.async.cg
 // over standard GGUF block layouts (Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_NL=20, IQ4_XS=23):
@@ -12,13 +12,13 @@
 //   - Q6_K: double-buffered 128-bit cp.async.cg (BM=16 / BM=32 / BM=64 via dense_q6k_cpasync.cuh) for large-vocab
 //     Q6_K LM heads (248,320 rows) and dense projections.
 //   - K-quants & IQ4: high-occupancy 8-warp K-split INT8 TC decode kernel.
-#include "strata/kernels/dense_i8_tc.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/window_limits.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/core/defaults_026.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/platform/slender_env.hpp"
+#include "slender/kernels/dense_i8_tc.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/window_limits.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/core/defaults_026.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,7 +31,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kTypeQ8_0   = 8;
@@ -65,9 +65,9 @@ struct DenseQ8MultiArgs {
 };
 
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-#define STRATA_DENSE_I8_SM80 1
+#define SLENDER_DENSE_I8_SM80 1
 #else
-#define STRATA_DENSE_I8_SM80 0
+#define SLENDER_DENSE_I8_SM80 0
 #endif
 
 // Standard IQ4_NL / IQ4_XS non-linear int8 codebook packed as 4 little-endian uint32 immediates:
@@ -77,7 +77,7 @@ constexpr uint32_t kIq4NlW1 = 0xF6EADDCFu;
 constexpr uint32_t kIq4NlW2 = 0x26190D01u;
 constexpr uint32_t kIq4NlW3 = 0x71594535u;
 
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
 
 // 2-byte-aligned SMEM loads for GGUF formats whose block stride is 2 mod 4 (Q8_0=34B, Q3_K=110B, Q6_K=210B, IQ4_NL=18B).
 __device__ __forceinline__ uint32_t smem_ld32_b2(const uint8_t* p) {
@@ -142,7 +142,7 @@ __device__ __forceinline__ void mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0, ui
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
-#endif  // STRATA_DENSE_I8_SM80
+#endif  // SLENDER_DENSE_I8_SM80
 
 __device__ __host__ constexpr size_t row_bytes_of(int ggml_type, int n_in) {
     switch (ggml_type) {
@@ -183,7 +183,7 @@ template <int GTYPE, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     constexpr int MAX_T = NTILES * 8;
     constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
     const int tid = (int) threadIdx.x;
@@ -586,7 +586,7 @@ template <int KW, int TW, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int B_PER_W = 8 / KW;
@@ -726,7 +726,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_kernel(
 template <int KW, int TW, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_multi_smem_kernel(
     DenseQ8MultiArgs args, const Q81Block* __restrict__ xq, int n_in, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int B_PER_W = 8 / KW;
@@ -886,7 +886,7 @@ template <int KW, int TW, int NTILES, bool UsePdl>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_k512_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
     int n_out, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8");
     constexpr int B_PER_W = 8 / KW;
@@ -894,8 +894,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_k512_cpasync_kernel(
     constexpr int BN = TW * BN_W;
     constexpr int XSEG = 36;   // 576 / 16 = 36 uint4 segments per 16-block Q8_1 row
 
-    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq = xq_;
+    float* SLENDER_PDL_RESTRICT y = y_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1034,7 +1034,7 @@ template <int KW, int TW, int NTILES, bool UsePdl>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
     int n_in, int n_out, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int B_PER_W = 8 / KW;
@@ -1042,8 +1042,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_cpasync_kernel(
     constexpr int BN = TW * BN_W;
     constexpr int XSEG = 18;   // 288 / 16 = 18 uint4 segments per 8-block Q8_1 row
 
-    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const Q81Block* SLENDER_PDL_RESTRICT xq = xq_;
+    float* SLENDER_PDL_RESTRICT y = y_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1201,7 +1201,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_cpasync_kernel(
 template <int KW, int TW, int NTILES, bool UsePdl>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_multi_cpasync_kernel(
     DenseQ8MultiArgs args, const Q81Block* xq_, int n_in, int T) {
-#if STRATA_DENSE_I8_SM80
+#if SLENDER_DENSE_I8_SM80
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int B_PER_W = 8 / KW;
@@ -1225,8 +1225,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_multi_cpasync_kernel(
         n_out = args.n_out1;
         m0 = (bx - args.tile1) * 16;
     }
-    float* STRATA_PDL_RESTRICT y = y_sel;
-    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* SLENDER_PDL_RESTRICT y = y_sel;
+    const Q81Block* SLENDER_PDL_RESTRICT xq = xq_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1394,7 +1394,7 @@ static int current_cc() {
         int maj = 0, mnr = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            cc = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(mnr);
+            cc = slender::cc_major_of(maj) * 10 + slender::cc_minor_of(mnr);
         } else {
             (void) cudaGetLastError();
             cc = -1;
@@ -1454,7 +1454,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
             (void) cudaGetLastError();
             v = -1;
         } else {
-            const bool use_pdl = !strata::qwen_defaults_026() && pdl_enabled() && fa.binaryVersion >= 90;
+            const bool use_pdl = !slender::qwen_defaults_026() && pdl_enabled() && fa.binaryVersion >= 90;
             v = use_pdl ? 2 : 1;
         }
         ready[dev].store(v, std::memory_order_release);
@@ -1702,4 +1702,4 @@ bool dense_i8_tc_q8_multi(const DenseQ8Seg* segs, int n_segs, const void* x_q8_1
     return cudaGetLastError() == cudaSuccess;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

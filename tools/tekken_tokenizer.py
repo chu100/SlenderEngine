@@ -4,7 +4,7 @@ WHY THIS IS A SEPARATE MODULE.  SlenderEngine's GGUF families carry `tokenizer.g
 SPM BPE, `pre` = qwen35, gemma4, ...).  Mistral's NemoChonk-Nano-95B-A7B-Preview is a native Hugging Face
 checkpoint: its tokenizer is `<snapshot>/tekken.json`, a 262,144-token Tekken v15 vocabulary, and it is NOT
 the same algorithm as those families.  This module implements it with the Python standard library only
-(`re`, `unicodedata`, `base64`, `json`, `heapq`); `tools/strata_tokenizer.py` re-exports it and its CLI
+(`re`, `unicodedata`, `base64`, `json`, `heapq`); `tools/slender_tokenizer.py` re-exports it and its CLI
 opens it automatically for a model directory that contains `tekken.json`.
 
 HOW v15 ACTUALLY TOKENIZES (verified against mistral-common 1.13.1 + tiktoken 0.14.0; see
@@ -40,11 +40,11 @@ Public API::
     text = tok.decode(ids)                                    # KEEP policy; decode(encode(s)) == s
     ids = tok.encode_ordinary("Hello")                        # no special-token recognition
 
-CLI (through the repo's tokenizer entry point, `tools/strata_tokenizer.py`)::
+CLI (through the repo's tokenizer entry point, `tools/slender_tokenizer.py`)::
 
-    python tools/strata_tokenizer.py --model <snapshot_dir> --encode "<s>[INST]Hello[/INST]"
-    python tools/strata_tokenizer.py --model <snapshot_dir> --decode "1,3,1234,4"
-    python tools/strata_tokenizer.py --model <snapshot_dir> --encode-chat --user "What is 2 + 2?"
+    python tools/slender_tokenizer.py --model <snapshot_dir> --encode "<s>[INST]Hello[/INST]"
+    python tools/slender_tokenizer.py --model <snapshot_dir> --decode "1,3,1234,4"
+    python tools/slender_tokenizer.py --model <snapshot_dir> --encode-chat --user "What is 2 + 2?"
 """
 from __future__ import annotations
 
@@ -229,7 +229,7 @@ class TekkenTokenizer:
     """Tekken v15 tokenizer backed only by ``tekken.json`` and the standard library.
 
     The class also carries the small amount of surface the server's chat layer uses from
-    :class:`tools.strata_tokenizer.Tokenizer` (``encode(..., parse_special=True)``, ``encode_marked``,
+    :class:`tools.slender_tokenizer.Tokenizer` (``encode(..., parse_special=True)``, ``encode_marked``,
     ``token_bytes``, ``decode``, ``special_to_id``, ``max_special_len``) so a Tekken checkpoint can be
     handed to ``ChatFormatter`` and ``PromptEncoder`` without a wrapper.
     """
@@ -530,7 +530,7 @@ class TekkenTokenizer:
         """Encode ``text`` to exact v15 token IDs.
 
         Special-token literals map to their exact IDs, longest literal first.  ``parse_special`` exists for
-        API compatibility with :class:`tools.strata_tokenizer.Tokenizer`: ``True`` (the default, and the
+        API compatibility with :class:`tools.slender_tokenizer.Tokenizer`: ``True`` (the default, and the
         helper's behaviour) recognizes special literals; ``False`` encodes the whole string as ordinary text,
         the same as :meth:`encode_ordinary`.
         """

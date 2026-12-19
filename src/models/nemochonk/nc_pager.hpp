@@ -8,7 +8,7 @@
 
 #include "nc_config.hpp"
 
-namespace strata::nemochonk {
+namespace slender::nemochonk {
 
 /// Byte layout of one routed-expert record in the 4K-aligned bank:
 /// `[w1 codes][w1 E8M0 scales][w2 codes][w2 E8M0 scales]` (adjacent low-nibble-first MXFP4).
@@ -69,4 +69,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace strata::nemochonk
+}  // namespace slender::nemochonk

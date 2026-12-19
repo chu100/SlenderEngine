@@ -5,9 +5,9 @@
 #include "mcpm5_kernels.hpp"
 #include "mcpm5_quant.cuh"
 
-#include "strata/core/emulate.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 namespace {
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2930,7 +2930,7 @@ moe_scatter_f32_to_f16_parts_kernel(const float* __restrict__ src_f32, const int
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
-// Public host launch wrappers (`namespace strata::mcpm5gpu`)
+// Public host launch wrappers (`namespace slender::mcpm5gpu`)
 // ---------------------------------------------------------------------------------------------------------------
 int flash_decode_splits(int64_t n_k) noexcept {
     if (n_k <= kFlashSplitKeys) return 1;
@@ -2992,7 +2992,7 @@ bool mcpm5_device_no_tensor_cores() noexcept {
     if (cudaGetDevice(&dev) != cudaSuccess) return true;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return true;
-    const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
+    const int cc = slender::cc_major_of(prop.major) * 10 + slender::cc_minor_of(prop.minor);
     // Volta (sm_70) has FP16 Tensor Cores (cuBLAS TC GEMM); only Pascal (< 70) and
     // GTX 16xx / Quadro T-series Turing parts lack Tensor Cores.
     if (cc < 70) return true;
@@ -3009,16 +3009,16 @@ bool mcpm5_device_no_tensor_cores() noexcept {
 }
 
 bool mcpm5_device_has_sm80_tc() noexcept {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
 #endif
-    const char* no_tc = std::getenv("STRATA_MCPM5_NO_TC");
+    const char* no_tc = std::getenv("SLENDER_MCPM5_NO_TC");
     if (no_tc != nullptr && no_tc[0] != '\0' && std::strcmp(no_tc, "0") != 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
+    const int cc = slender::cc_major_of(prop.major) * 10 + slender::cc_minor_of(prop.minor);
     if (cc < 80) return false;
     return !mcpm5_device_no_tensor_cores();
 }
@@ -3076,8 +3076,8 @@ void embed_rows_any(uint32_t type, size_t row_bytes, const void* tok_embd, const
             static_cast<const uint8_t*>(tok_embd), row_bytes, d_toks, out, K);
         return;
     }
-    if (strata::kernels::embed_type_supported(static_cast<int>(type))) {
-        strata::kernels::iq_embed_rows(static_cast<int>(type), tok_embd, row_bytes, d_toks,
+    if (slender::kernels::embed_type_supported(static_cast<int>(type))) {
+        slender::kernels::iq_embed_rows(static_cast<int>(type), tok_embd, row_bytes, d_toks,
                                        static_cast<int64_t>(ncols), static_cast<int64_t>(K), out, s);
         return;
     }
@@ -3114,8 +3114,8 @@ void dequant_to_f16_any(uint32_t type, const void* src, int64_t n_elems, uint16_
             static_cast<const uint8_t*>(src), reinterpret_cast<__half*>(dst_f16), n_blk);
         return;
     }
-    if (strata::kernels::iq_supported(static_cast<int>(type))) {
-        strata::kernels::iq_dequant_f16(static_cast<int>(type), src, n_elems, dst_f16, s);
+    if (slender::kernels::iq_supported(static_cast<int>(type))) {
+        slender::kernels::iq_dequant_f16(static_cast<int>(type), src, n_elems, dst_f16, s);
         return;
     }
     std::fprintf(stderr, "mcpm5: dequant_to_f16_any unsupported quant type %u\n", type);
@@ -3146,8 +3146,8 @@ void dequant_to_f32_any(uint32_t type, const void* src, int64_t n_elems, float* 
             static_cast<const uint8_t*>(src), dst_f32, n_blk);
         return;
     }
-    if (strata::kernels::embed_type_supported(static_cast<int>(type))) {
-        strata::kernels::iq_dequant_f32(static_cast<int>(type), src, n_elems, dst_f32, s);
+    if (slender::kernels::embed_type_supported(static_cast<int>(type))) {
+        slender::kernels::iq_dequant_f32(static_cast<int>(type), src, n_elems, dst_f32, s);
         return;
     }
     std::fprintf(stderr, "mcpm5: dequant_to_f32_any unsupported quant type %u\n", type);
@@ -3197,12 +3197,12 @@ void gemv_any_multi(uint32_t type, const void* W, size_t row_bytes,
         gemv_q8_multi(W, xq, y, nrows, K, ncols, s);
         return;
     }
-    if (strata::kernels::native_mmvq_supported(static_cast<int>(type))) {
-        strata::kernels::native_mmvq(static_cast<int>(type), W, xq, y, K, nrows, ncols, s);
+    if (slender::kernels::native_mmvq_supported(static_cast<int>(type))) {
+        slender::kernels::native_mmvq(static_cast<int>(type), W, xq, y, K, nrows, ncols, s);
         return;
     }
-    if (strata::kernels::iq_supported(static_cast<int>(type))) {
-        strata::kernels::iq_mmvq(static_cast<int>(type), W, xq, y, K, nrows, ncols, s);
+    if (slender::kernels::iq_supported(static_cast<int>(type))) {
+        slender::kernels::iq_mmvq(static_cast<int>(type), W, xq, y, K, nrows, ncols, s);
         return;
     }
     const unsigned grid = static_cast<unsigned>((nrows + 3) / 4);
@@ -3658,4 +3658,4 @@ void gemm_q8_0_multi(const void* w_q8, const void* act_buf, int ncols, int nrows
     }
 }
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

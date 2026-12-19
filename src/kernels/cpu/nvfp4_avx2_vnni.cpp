@@ -15,7 +15,7 @@
 // ISA guard (#795, #2324):
 //   - Constexpr UE4M3 table only -> zero runtime static initializers (`_GLOBAL__sub_I_*`).
 //   - All helpers in anonymous namespace, zero STL containers -> zero weak / COMDAT symbols.
-#include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "slender/kernels/cpu/nvfp4_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -27,7 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
 constexpr float pow2i(int e) {
@@ -53,7 +53,7 @@ constexpr Ue4m3Table kUe4m3;
 // Read on first use behind cpu_avxvnni_ok() (no namespace-scope static initializer).
 inline int prefetch_distance() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
+        const char* e = std::getenv("SLENDER_NVFP4_PREFETCH");
         return e ? std::atoi(e) : 2048;
     }();
     return v;
@@ -226,4 +226,4 @@ void nvfp4_avx2_vnni_rows(const uint8_t* w, size_t row_bytes, int n, const void*
     });
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu
