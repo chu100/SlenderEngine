@@ -1421,6 +1421,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(nc_test_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nc_test_parity PRIVATE strata_nemochonk strata_runtime strata_warnings ${_strata_gpu_runtime_target})
+    # Standalone Phase 2b.1 routed-expert bank packer: links strata_nemochonk + strata_native_ckpt only, no runtime.
+    add_executable(nc_pack_bank tests/models/nc_pack_bank.cpp)
+    target_include_directories(nc_pack_bank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(nc_pack_bank PRIVATE strata_nemochonk strata_native_ckpt strata_warnings ${_strata_gpu_runtime_target})
   endif()
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")

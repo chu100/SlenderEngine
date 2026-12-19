@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "nc_config.hpp"
@@ -74,9 +75,11 @@ private:
 };
 
 /// Packs MoE blocks [first_moe_block, first_moe_block + moe_block_count) from the safetensors index/shards into a
-/// 4K-aligned bank file. The tensor shapes/dtypes are checked before each record is written.
+/// 4K-aligned bank file. The tensor shapes/dtypes are checked before each record is written. If `on_block` is set, it
+/// is called after each MoE block has been written as `on_block(moe_block_ordinal, completed_blocks)`.
 bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
-                      int first_moe_block, int moe_block_count, std::string& err);
+                      int first_moe_block, int moe_block_count, std::string& err,
+                      const std::function<void(int, int)>& on_block = {});
 
 /// Opens `<checkpoint_dir>`'s params.json + index/shards and packs all 28 main MoE blocks.
 bool pack_expert_bank(const std::string& checkpoint_dir, const std::string& out_path, std::string& err);

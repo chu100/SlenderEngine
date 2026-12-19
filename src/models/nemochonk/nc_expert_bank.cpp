@@ -114,7 +114,8 @@ bool ExpertBank::read_record(uint64_t record, uint8_t* dst, std::string& err) {
 }
 
 bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
-                      int first_moe_block, int moe_block_count, std::string& err) {
+                      int first_moe_block, int moe_block_count, std::string& err,
+                      const std::function<void(int, int)>& on_block) {
     if (first_moe_block < 0 || moe_block_count < 0 || first_moe_block + moe_block_count > kNumMoEBlocks) {
         err = "expert bank packer: block range out of range";
         return false;
@@ -158,6 +159,7 @@ bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConf
                 }
             }
         }
+        if (on_block) on_block(ordinal, ordinal - first_moe_block + 1);
     }
     out.close();
     if (!out) {
