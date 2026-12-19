@@ -405,25 +405,11 @@ void test_registry_and_stub() {
     check(entry != nullptr, "find_backend(\"nemochonk\") finds the registered family");
     check(find_backend("") == nullptr, "an empty architecture still never matches");
     std::string err;
+    // Phase 2a: the factory now needs --model <checkpoint directory>; without one it refuses cleanly instead of
+    // fabricating a stub backend.
     std::unique_ptr<ModelBackend> backend = entry->open(OpenRequest{0, nullptr}, err);
-    check(backend != nullptr, "nemochonk_open returns the Phase 1 stub");
-    check(std::strcmp(backend->info().arch, "nemochonk") == 0, "the stub reports its architecture");
-    const BackendCaps caps = backend->caps();
-    check(caps.max_slots == 1 && !caps.batching && !caps.speculative && !caps.vision, "stub capabilities");
-    check(backend->vocab() == 262144 && backend->slots() == 1, "stub vocabulary and slot count");
-    const std::vector<int32_t> eos = backend->default_eos_ids();
-    check(eos.size() == 1 && eos[0] == 2, "default EOS is {2}");
-    Session* session = backend->session(0);
-    check(session != nullptr && backend->session(1) == nullptr, "the stub owns exactly one session");
-    struct Sink final : ChunkSink {
-        bool on_chunk(int64_t) override { return true; }
-    } sink;
-    const int32_t prompt[1] = {1};
-    check(!session->prefill(prompt, 1, sink), "stub prefill reports Phase 2 not implemented");
-    const Row row{0, {1, 0}, 1};
-    check(!session->step(&row, 1), "stub step reports Phase 2 not implemented");
-    session->reset();
-    check(session->position() == 0, "stub session position stays at zero");
+    check(backend == nullptr, "nemochonk_open without --model returns nullptr");
+    check(!err.empty(), "nemochonk_open without --model reports an error");
     clear_backends();
 }
 

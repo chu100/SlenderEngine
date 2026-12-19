@@ -26,10 +26,12 @@ struct BlockDesc {
 };
 
 struct NemochonkConfig {
+    // The published 95B checkpoint's shape dimensions; the parser accepts smaller synthetic fixtures as long as the
+    // structural rules (multiples of 32, 4K-aligned expert records, ...) hold, so the same forward code runs both.
     static constexpr int kNumSublayers = 72;
     static constexpr int kNumBlocks = 40;
 
-    // Verified geometry constants (validated against params.json when present).
+    // Geometry (params.json; defaults are the published checkpoint's values).
     int hidden_size = 3072;
     int num_q_heads = 16;
     int num_kv_heads = 1;
@@ -55,23 +57,30 @@ struct NemochonkConfig {
     int vocab_size = 262144;
     int eos_id = 2;
     float norm_eps = 1e-5f;
+    int max_position_embeddings = 1048576;
+    int n_layers = 72;   ///< number of sublayers (pattern length)
 
     std::string pattern;
     std::vector<BlockDesc> blocks;
-    std::array<int, kNumSublayers> sublayer_to_block{};
+    std::vector<int> sublayer_to_block;
     int n_gdp_blocks = 0;
     int n_sparse_blocks = 0;
     int n_dense_blocks = 0;
     int n_moe_blocks = 0;
     int n_mixer_only = 0;
+
+    // Derived geometry helpers.
+    int kv_block_size() const { return head_dim >= 128 ? 128 : head_dim; }   ///< fp8 KV scale block
+    int kv_scale_blocks() const { return head_dim / kv_block_size(); }
 };
 
-/// Parses a 72-character hybrid_layer_pattern into the 40 decoder blocks and the sublayer -> block map.
-/// Validates the exact block counts and the verified sparse/dense/mixer-only block positions.
+/// Parses a hybrid_layer_pattern into decoder blocks and the sublayer -> block map. Any structurally valid pattern
+/// (each `-`/`E` directly after a mixer that has no FFN yet) is accepted; the full 72-character pattern yields 40
+/// blocks, and the tiny synthetic fixtures (e.g. "M-M*EME") yield their own block list.
 bool parse_nemochonk_pattern(const std::string& pattern, NemochonkConfig& out, std::string& err);
 
-/// Parses params.json text. Requires `hybrid_layer_pattern` and `gdp`; validates every other checked field when it is
-/// present, so a minimal embedded copy with just those two keys is accepted.
+/// Parses params.json text. Requires `hybrid_layer_pattern` and `gdp`; every other field is read when present and
+/// checked only for the structural invariants the forward relies on.
 bool parse_nemochonk_params(const std::string& json_text, NemochonkConfig& out, std::string& err);
 
 /// Reads a params.json file from disk and parses it.

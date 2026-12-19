@@ -202,8 +202,6 @@ void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const voi
 namespace strata::prefill::imma2 {
 bool moe_enabled() { return false; }
 bool moe_force_all() { return false; }
-size_t act_row_bytes(int64_t) { return 0; }
-size_t act_bytes(int64_t, int64_t) { return 0; }
 bool moe_supported(int, int, int, int) { return false; }
 void quantize_act_f32(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const fused::Batch&, const fused::NativeGeom&, int, int64_t, const void*, const void*,

@@ -1087,6 +1087,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
+  # generate.cpp is one huge translation unit; MSVC needs /bigobj or it stops with C1128.
+  target_compile_options(strata PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
   set_target_properties(strata PROPERTIES OUTPUT_NAME slenderengine)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -1399,10 +1401,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_nemochonk STATIC src/models/nemochonk/nc_config.cpp
                                       src/models/nemochonk/nc_weights.cpp
                                       src/models/nemochonk/nc_expert_bank.cpp
+                                      src/platform/direct_file.cpp
+                                      src/models/nemochonk/nc_pager.cu
+                                      src/models/nemochonk/nc_kernels.cu
+                                      src/models/nemochonk/nc_forward.cu
                                       src/models/nemochonk/nc_backend.cpp)
   target_include_directories(strata_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                                                     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(strata_nemochonk PUBLIC strata_artifact strata_warnings)
+                                                     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_link_libraries(strata_nemochonk PUBLIC strata_artifact strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS)
     add_executable(nemochonk_unit_test tests/models/nemochonk_unit_test.cpp
                    src/platform/direct_file.cpp src/runtime/registry.cpp)
@@ -1410,6 +1416,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                                            ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nemochonk_unit_test PRIVATE strata_nemochonk strata_artifact strata_warnings Threads::Threads)
     add_test(NAME nemochonk_unit_test COMMAND nemochonk_unit_test)
+    # Standalone Phase 2a parity driver: links strata_nemochonk + strata_runtime only (never strata_qwen35).
+    add_executable(nc_test_parity tests/models/nc_test_parity.cpp)
+    target_include_directories(nc_test_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(nc_test_parity PRIVATE strata_nemochonk strata_runtime strata_warnings ${_strata_gpu_runtime_target})
   endif()
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
