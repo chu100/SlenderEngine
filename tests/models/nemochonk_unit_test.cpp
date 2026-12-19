@@ -1,6 +1,12 @@
-// tests/models/nemochonk_unit_test.cpp - Phase 1 CPU-only checks for the NemoChonk/MistralLarge5 skeleton.
+// tests/models/nemochonk_unit_test.cpp - NemoChonk/MistralLarge5 unit checks.
+//
+// Most checks are CPU-only (config, weight map, MXFP4/MXFP8 codecs, expert bank, CLI parsing, DirectFile errors).
+// The dual-SSD pager checks open the pager on a tiny synthetic bank, which needs a CUDA device for cudaMalloc /
+// cudaHostRegister / cudaMemcpy; they use only a couple of hundred KB of VRAM and pinned host RAM.
 #include "models/nemochonk/nc_config.hpp"
 #include "models/nemochonk/nc_expert_bank.hpp"
+#include "models/nemochonk/nc_forward.hpp"
+#include "models/nemochonk/nc_pager.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 #include "strata/artifact/native_probe.hpp"
 #include "strata/models/nemochonk.hpp"
@@ -15,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -22,11 +29,16 @@
 #include <string>
 #include <vector>
 
+#include <cuda_runtime.h>
+
 namespace {
 
 using strata::nemochonk::BlockDesc;
 using strata::nemochonk::FfnKind;
 using strata::nemochonk::MixerKind;
+using strata::nemochonk::NcExpertLayout;
+using strata::nemochonk::NcExpertPager;
+using strata::nemochonk::NcOpenOptions;
 using strata::nemochonk::NemochonkConfig;
 using strata::nemochonk::WeightScope;
 using strata::nemochonk::WeightTarget;
@@ -70,6 +82,38 @@ uint16_t bf16_bits(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     return (uint16_t) (bits >> 16);
+}
+
+bool near_d(double a, double b) { return std::fabs(a - b) <= 1e-9; }
+
+bool write_bytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize) bytes.size());
+    return (bool) out;
+}
+
+// Finds a "key value" field in an error message, accepting a space, '=' or ':' between key and value and requiring
+// the value to be a complete token (not a prefix of a longer number).  Used to assert the exact offset/length/
+// alignment values without pinning the surrounding punctuation.
+bool has_error_field(const std::string& err, const char* key, const std::string& value) {
+    const std::string k(key);
+    const size_t pos = err.find(k);
+    if (pos == std::string::npos) return false;
+    size_t at = pos + k.size();
+    while (at < err.size() && (err[at] == ' ' || err[at] == '=' || err[at] == ':')) ++at;
+    if (err.compare(at, value.size(), value) != 0) return false;
+    const size_t after = at + value.size();
+    return after >= err.size() || err[after] < '0' || err[after] > '9';
+}
+
+// Runs nc_parse_args on a full argv (element 0 is the program name), clearing `err` first.
+bool parse_cli(const std::vector<std::string>& args, NcOpenOptions& opts, std::string& err) {
+    std::vector<char*> ptrs;
+    ptrs.reserve(args.size());
+    for (const std::string& s : args) ptrs.push_back(const_cast<char*>(s.c_str()));
+    err.clear();
+    return strata::nemochonk::nc_parse_args((int) ptrs.size(), ptrs.data(), opts, err);
 }
 
 void test_config(const std::filesystem::path& work) {
@@ -372,6 +416,482 @@ void test_expert_bank(const std::filesystem::path& work) {
     std::filesystem::remove(bank_path, ec);
 }
 
+// (a) CLI parsing: new flags, aliases, last-wins, ignored unknown flags, invalid values.  CPU-only.
+void test_parse_args() {
+    // OpenRequest{0, nullptr}: null argv / no arguments must be accepted and leave every sentinel untouched
+    // (nemochonk_open then fails with "nemochonk: --model <checkpoint directory> is required").
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(strata::nemochonk::nc_parse_args(0, nullptr, opts, err),
+              "nc_parse_args accepts argc 0 with a null argv (OpenRequest{0, nullptr})");
+        check(err.empty() && opts.model_dir.empty() && opts.bank_path.empty() && opts.bank_path2.empty() &&
+                  opts.max_context == 0 && opts.ram_cache_gib < 0.0 && opts.host_embed == -1 && opts.vram_slots == 0,
+              "nc_parse_args(0, nullptr) reports no error and changes no option");
+    }
+    // Empty argv (the OpenRequest{0, nullptr} shape) leaves every option at its unset sentinel.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk"}, opts, err), "nc_parse_args accepts an argument list with only the program name");
+        check(opts.model_dir.empty() && opts.bank_path.empty() && opts.bank_path2.empty() && opts.max_context == 0 &&
+                  opts.ram_cache_gib < 0.0 && opts.host_embed == -1 && opts.vram_slots == 0,
+              "nc_parse_args leaves every option at its unset sentinel when no flag is given");
+    }
+    // Unknown flags (the serve loop forwards many) are ignored and change nothing.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--serve", "--tokens", "3,17", "--kv", "q8_0", "--unknown", "value", "-x"}, opts, err),
+              "nc_parse_args ignores unknown flags (the serve loop forwards many)");
+        check(opts.model_dir.empty() && opts.bank_path.empty() && opts.bank_path2.empty() && opts.max_context == 0 &&
+                  opts.ram_cache_gib < 0.0 && opts.host_embed == -1 && opts.vram_slots == 0,
+              "unknown flags do not change any NemoChonk option");
+    }
+    // Full long-flag set.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--model", "C:\\models\\nc", "--ctx", "4096", "--ssd", "D:\\banks\\first.bank",
+                         "--ssd2", "E:\\banks\\second.bank", "--ram-cache-gib", "4.5", "--host-embed", "--vram-slots",
+                         "16"},
+                        opts, err),
+              "nc_parse_args accepts the full NemoChonk flag set (long names)");
+        check(opts.model_dir == "C:\\models\\nc" && opts.max_context == 4096 &&
+                  opts.bank_path == "D:\\banks\\first.bank" && opts.bank_path2 == "E:\\banks\\second.bank" &&
+                  near_d(opts.ram_cache_gib, 4.5) && opts.host_embed == 1 && opts.vram_slots == 16,
+              "nc_parse_args maps each long flag to its option field");
+    }
+    // Aliases.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--native", "M", "--max-context", "2048", "--bank", "B1", "--bank2", "B2", "--ram",
+                         "0", "--no-host-embed", "--vram-slots", "1"},
+                        opts, err),
+              "nc_parse_args accepts the NemoChonk aliases");
+        check(opts.model_dir == "M" && opts.max_context == 2048 && opts.bank_path == "B1" && opts.bank_path2 == "B2" &&
+                  opts.ram_cache_gib == 0.0 && opts.host_embed == 0 && opts.vram_slots == 1,
+              "nc_parse_args aliases map to the same fields (--native/--max-context/--bank/--bank2/--ram/"
+              "--no-host-embed)");
+    }
+    // Explicit 0 GiB RAM budget: pure SSD streaming, never confused with the "unset" sentinel.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--ram-cache-gib", "0"}, opts, err) && opts.ram_cache_gib == 0.0,
+              "--ram-cache-gib 0 is accepted as an explicit 0 GiB budget (pure SSD streaming)");
+        opts = NcOpenOptions{};
+        check(parse_cli({"nemochonk", "--ram", "0"}, opts, err) && opts.ram_cache_gib == 0.0,
+              "--ram 0 is accepted as an explicit 0 GiB budget");
+        opts = NcOpenOptions{};
+        check(parse_cli({"nemochonk", "--ram-cache-gib", "0.0"}, opts, err) && opts.ram_cache_gib == 0.0,
+              "--ram-cache-gib 0.0 is accepted as an explicit 0 GiB budget");
+    }
+    // Last-wins on repeats, in both orders.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "-m", "first", "--model", "second", "--native", "third", "--ctx", "111",
+                         "--max-context", "222", "-c", "333", "--ssd", "A", "--bank", "B", "--ssd2", "C", "--bank2", "D",
+                         "--ram-cache-gib", "8", "--ram", "2", "--host-embed", "--no-host-embed", "--vram-slots", "8",
+                         "--vram-slots", "64"},
+                        opts, err),
+              "nc_parse_args accepts repeated flags");
+        check(opts.model_dir == "third" && opts.max_context == 333 && opts.bank_path == "B" && opts.bank_path2 == "D" &&
+                  near_d(opts.ram_cache_gib, 2.0) && opts.host_embed == 0 && opts.vram_slots == 64,
+              "nc_parse_args is last-wins for every repeated flag");
+    }
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--no-host-embed", "--host-embed", "--bank2", "X", "--ssd2", "Y", "--ram", "7",
+                         "--ram-cache-gib", "1", "-c", "10", "--ctx", "20"},
+                        opts, err),
+              "nc_parse_args accepts the reverse repeat order");
+        check(opts.host_embed == 1 && opts.bank_path2 == "Y" && near_d(opts.ram_cache_gib, 1.0) &&
+                  opts.max_context == 20,
+              "nc_parse_args is last-wins in the reverse order too");
+    }
+    // Paths are opaque strings: spaces, backslashes, relative paths and leading dashes are not rewritten.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--model", "with space", "--ssd", "D:\\My Banks\\nc experts.bank", "--ssd2",
+                         "relative/dir/bank2.bin"},
+                        opts, err),
+              "nc_parse_args accepts paths with spaces and relative paths");
+        check(opts.model_dir == "with space" && opts.bank_path == "D:\\My Banks\\nc experts.bank" &&
+                  opts.bank_path2 == "relative/dir/bank2.bin",
+              "path values are passed through verbatim (no quoting, trimming or rewriting)");
+    }
+    // --flag=value form for long flags; the last occurrence of the same option still wins.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--model=inline/m", "--bank=inline.bank", "--ssd2=inline2.bank", "--ram=3",
+                         "--vram-slots=12", "--ctx=100", "--ssd=inline_last.bank"},
+                        opts, err),
+              "nc_parse_args accepts the --flag=value form for long flags");
+        check(opts.model_dir == "inline/m" && opts.bank_path == "inline_last.bank" && opts.bank_path2 == "inline2.bank" &&
+                  near_d(opts.ram_cache_gib, 3.0) && opts.vram_slots == 12 && opts.max_context == 100,
+              "inline --flag=value forms map to the same fields (and --ssd= overrides an earlier --bank=)");
+    }
+    // Boundary values that are valid.
+    {
+        NcOpenOptions opts;
+        std::string err;
+        check(parse_cli({"nemochonk", "--vram-slots", "1024", "--ram-cache-gib", "0.0", "--ctx", "1"}, opts, err),
+              "nc_parse_args accepts boundary values (--vram-slots 1024, RAM 0.0, --ctx 1)");
+        check(opts.vram_slots == 1024 && opts.ram_cache_gib == 0.0 && opts.max_context == 1,
+              "boundary values map exactly");
+    }
+    // Invalid values: each must fail with a "nemochonk: ..." error naming the flag that was used.
+    auto parse_fails = [](std::initializer_list<const char*> extra, const char* what, const char* must_contain) {
+        NcOpenOptions opts;
+        std::string err;
+        std::vector<std::string> args;
+        args.emplace_back("nemochonk");
+        for (const char* s : extra) args.emplace_back(s);
+        const bool ok = parse_cli(args, opts, err);
+        check(!ok, what);
+        check(err.rfind("nemochonk: ", 0) == 0, "nc_parse_args error starts with 'nemochonk: '");
+        check(err.find(must_contain) != std::string::npos, "nc_parse_args error names the offending flag");
+    };
+    parse_fails({"--ssd"}, "missing --ssd path is rejected", "--ssd");
+    parse_fails({"--bank"}, "missing --bank path is rejected", "--bank");
+    parse_fails({"--ssd2"}, "missing --ssd2 path is rejected", "--ssd2");
+    parse_fails({"--bank2"}, "missing --bank2 path is rejected", "--bank2");
+    parse_fails({"--ssd", "--host-embed"}, "a --flag after --ssd is not accepted as its path", "--ssd");
+    parse_fails({"--ssd2", "--ram", "1"}, "a --flag after --ssd2 is not accepted as its path", "--ssd2");
+    parse_fails({"--ssd="}, "empty inline --ssd= value is rejected", "--ssd");
+    parse_fails({"--bank2="}, "empty inline --bank2= value is rejected", "--bank2");
+    parse_fails({"--model"}, "missing --model path is rejected", "--model");
+    parse_fails({"--ctx"}, "missing --ctx value is rejected", "--ctx");
+    parse_fails({"--ctx", "0"}, "non-positive --ctx is rejected", "--ctx");
+    parse_fails({"--ctx", "-1"}, "negative --ctx is rejected", "--ctx");
+    parse_fails({"--ctx", "abc"}, "non-numeric --ctx is rejected", "--ctx");
+    parse_fails({"--ram-cache-gib"}, "missing --ram-cache-gib value is rejected", "--ram-cache-gib");
+    parse_fails({"--ram"}, "missing --ram value is rejected", "--ram");
+    parse_fails({"--ram", "-1"}, "negative --ram is rejected", "--ram");
+    parse_fails({"--ram", "-0.5"}, "negative fractional --ram is rejected", "--ram");
+    parse_fails({"--ram", "abc"}, "non-numeric --ram is rejected", "--ram");
+    parse_fails({"--ram", "8GiB"}, "suffixed --ram is rejected as non-numeric", "--ram");
+    parse_fails({"--ram-cache-gib", "nan"}, "NaN --ram-cache-gib is rejected", "--ram-cache-gib");
+    parse_fails({"--ram", "inf"}, "infinite --ram is rejected", "--ram");
+    parse_fails({"--ram", "--host-embed"}, "a --flag after --ram is not accepted as its value", "--ram");
+    parse_fails({"--ram="}, "empty inline --ram= value is rejected", "--ram");
+    parse_fails({"--vram-slots"}, "missing --vram-slots value is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "0"}, "zero --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "-1"}, "negative --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "abc"}, "non-numeric --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "1.5"}, "fractional --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "1025"}, "over-large --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "999999999999999999999"}, "overflowing --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--host-embed=1"}, "--host-embed does not take an inline value", "--host-embed");
+    parse_fails({"--no-host-embed=0"}, "--no-host-embed does not take an inline value", "--no-host-embed");
+}
+
+// (b) Dual-SSD expert pager on a tiny synthetic bank: 2 experts, 1 MoE block, 139264-byte records -> 2 records /
+// 278528 bytes.  Tiny VRAM (2 staging slots = 272 KB) and tiny pinned RAM.  Also checks the error contract for a
+// missing/wrong-size second and first bank.
+void test_dual_ssd_pager(const std::filesystem::path& work) {
+    NemochonkConfig cfg;
+    cfg.num_experts = 2;
+    cfg.expert_hidden_dim = 256;
+    cfg.expert_latent_dim = 512;
+    const NcExpertLayout layout = strata::nemochonk::make_expert_layout(cfg);
+    check(layout.num_experts == 2 && layout.hidden == 256 && layout.latent == 512, "synthetic dual-SSD layout fields");
+    check(layout.record_bytes == 139264, "synthetic dual-SSD layout has 139264-byte records");
+    check(layout.record_bytes % 4096 == 0 && layout.w1_codes_bytes == 65536 && layout.w1_scales_bytes == 4096 &&
+              layout.w2_codes_bytes == 65536 && layout.w2_scales_bytes == 4096,
+          "synthetic dual-SSD record parts");
+    const int num_blocks = 1;
+    const int total_records = num_blocks * layout.num_experts;
+    const uint64_t expected = (uint64_t) total_records * layout.record_bytes;
+    check(expected == 278528, "synthetic dual-SSD bank is two 139264-byte records");
+    const size_t rec = (size_t) layout.record_bytes;
+
+    // Bank content: record r is filled with one byte, so any wrong-drive or wrong-record read is visible in the bytes.
+    auto make_bank = [&](uint8_t base) {
+        std::vector<uint8_t> data((size_t) expected);
+        for (int r = 0; r < total_records; ++r) std::memset(data.data() + (size_t) r * rec, (int) (uint8_t) (base + r), rec);
+        return data;
+    };
+    const std::vector<uint8_t> bank1_data = make_bank(0x10);   // record r -> byte 0x10 + r
+    const std::vector<uint8_t> bank2_data = make_bank(0x80);   // record r -> byte 0x80 + r
+    auto bytes_equal = [&](const std::vector<uint8_t>& got, const std::vector<uint8_t>& bank, int moe_block, int expert) {
+        const size_t off = (size_t) (moe_block * layout.num_experts + expert) * rec;
+        return got.size() == rec && std::memcmp(got.data(), bank.data() + off, rec) == 0;
+    };
+    // Fetches one expert record and copies the device staging bytes back to host.
+    auto fetch_bytes = [&](NcExpertPager& pager, int moe_block, int expert, std::vector<uint8_t>& out) {
+        const uint8_t* dev = nullptr;
+        std::string e;
+        if (!pager.fetch(moe_block, expert, &dev, e)) {
+            std::fprintf(stderr, "fetch(%d,%d) failed: %s\n", moe_block, expert, e.c_str());
+            return false;
+        }
+        out.assign(rec, 0);
+        const cudaError_t ce = cudaMemcpy(out.data(), dev, rec, cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) {
+            std::fprintf(stderr, "cudaMemcpy device->host failed: %s\n", cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    };
+
+    const std::filesystem::path bank1 = work / "nc_unit_dual_bank1.bin";
+    const std::filesystem::path bank2 = work / "nc_unit_dual_bank2.bin";
+    const std::filesystem::path bank1_missing = work / "nc_unit_dual_bank1_missing.bin";
+    const std::filesystem::path bank2_missing = work / "nc_unit_dual_bank2_missing.bin";
+    const std::filesystem::path bank1_short = work / "nc_unit_dual_bank1_short.bin";
+    const std::filesystem::path bank2_short = work / "nc_unit_dual_bank2_short.bin";
+    std::error_code ec;
+    for (const auto& p : {bank1, bank2, bank1_missing, bank2_missing, bank1_short, bank2_short})
+        std::filesystem::remove(p, ec);
+    check(write_bytes(bank1, bank1_data), "dual-SSD fixture: first bank written");
+
+    // 1) Identical banks + 0-byte RAM cache (pure SSD streaming): every fetch + cudaMemcpy returns the exact record.
+    {
+        check(write_bytes(bank2, bank1_data), "dual-SSD fixture: second bank (identical copy) written");
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), bank2.string(), layout, num_blocks, 0, 2, e),
+              "pager opens two identical banks with a 0-byte RAM cache (pure SSD streaming)");
+        check(pager.is_open() && pager.ram_slots() == 0 && pager.vram_slots() == 2,
+              "dual-SSD streaming pager reports no RAM slots and two VRAM slots");
+        bool all_ok = true;
+        for (int b = 0; b < num_blocks; ++b) {
+            for (int ex = 0; ex < layout.num_experts; ++ex) {
+                std::vector<uint8_t> got;
+                if (!fetch_bytes(pager, b, ex, got)) all_ok = false;
+                else if (!bytes_equal(got, bank1_data, b, ex)) all_ok = false;
+            }
+        }
+        check(all_ok, "dual-SSD identical banks: fetch + cudaMemcpy returns the exact record bytes for every expert");
+        check(pager.nvme_reads() == (uint64_t) total_records && pager.records_fetched() == (uint64_t) total_records &&
+                  pager.ram_hits() == 0,
+              "dual-SSD streaming: one NVMe read per expert, no RAM hits");
+        pager.close();
+    }
+
+    // 2) Distinct bank2 content: even expert ids must read drive 0 (bank1), odd expert ids drive 1 (bank2).
+    {
+        check(write_bytes(bank2, bank2_data), "dual-SSD fixture: distinct second-bank content written");
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), bank2.string(), layout, num_blocks, 0, 2, e),
+              "pager opens two banks with distinct content (pure SSD streaming)");
+        std::vector<uint8_t> even, odd;
+        check(fetch_bytes(pager, 0, 0, even) && fetch_bytes(pager, 0, 1, odd),
+              "dual-SSD distinct banks: fetch even expert 0 and odd expert 1");
+        check(bytes_equal(even, bank1_data, 0, 0), "dual-SSD: even expert id 0 reads drive 0 (first bank)");
+        check(bytes_equal(odd, bank2_data, 0, 1), "dual-SSD: odd expert id 1 reads drive 1 (second bank)");
+        check(pager.nvme_reads() == 2 && pager.records_fetched() == 2 && pager.ram_hits() == 0,
+              "dual-SSD distinct banks: two reads for two fetches");
+        pager.close();
+    }
+
+    // 3) Same routing on the RAM-cache miss path: a cache covering both records; the repeat fetch is a RAM hit.
+    {
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), bank2.string(), layout, num_blocks, (size_t) expected, 2, e),
+              "pager opens two distinct banks with a RAM cache sized to both records");
+        check(pager.ram_slots() == (size_t) total_records, "RAM cache holds both synthetic records");
+        std::vector<uint8_t> even, odd, even_again;
+        check(fetch_bytes(pager, 0, 0, even) && fetch_bytes(pager, 0, 1, odd) && fetch_bytes(pager, 0, 0, even_again),
+              "dual-SSD RAM-cache fetches succeed");
+        check(bytes_equal(even, bank1_data, 0, 0) && bytes_equal(odd, bank2_data, 0, 1) && even_again == even,
+              "dual-SSD RAM cache: even expert from drive 0, odd from drive 1, repeat is a bitwise-identical RAM hit");
+        check(pager.nvme_reads() == 2 && pager.ram_hits() == 1 && pager.records_fetched() == 3,
+              "dual-SSD RAM cache: 2 NVMe reads + 1 RAM hit for 3 fetches");
+        pager.close();
+    }
+
+    // 4) Single-drive mode still works: empty bank2 and the legacy overload without a bank2 argument.
+    {
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), std::string(), layout, num_blocks, 0, 2, e),
+              "single-drive pager opens with an empty second-bank path");
+        std::vector<uint8_t> even, odd;
+        check(fetch_bytes(pager, 0, 0, even) && fetch_bytes(pager, 0, 1, odd), "single-drive fetches succeed");
+        check(bytes_equal(even, bank1_data, 0, 0) && bytes_equal(odd, bank1_data, 0, 1),
+              "single-drive: even and odd expert ids both read the first bank");
+        pager.close();
+    }
+    {
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), layout, num_blocks, 0, 2, e), "single-drive overload opens the first bank");
+        std::vector<uint8_t> odd;
+        check(fetch_bytes(pager, 0, 1, odd) && bytes_equal(odd, bank1_data, 0, 1),
+              "single-drive overload reads the odd expert from the first bank");
+        pager.close();
+    }
+
+    // 5) Missing second bank: open must fail loudly (never silently ignore it), naming --ssd2 / STRATA_NC_BANK2, the
+    // exact path2 and the expected bytes, while preserving the DirectFile reason.
+    {
+        std::filesystem::remove(bank2_missing, ec);
+        NcExpertPager pager;
+        std::string e;
+        check(!pager.open(bank1.string(), bank2_missing.string(), layout, num_blocks, 0, 2, e),
+              "missing second bank fails open (never silently ignored)");
+        const std::string p2 = bank2_missing.string();
+        check(e.find(p2) != std::string::npos, "missing bank2 error names the exact path2");
+        check(e.find("--ssd2") != std::string::npos && e.find("STRATA_NC_BANK2") != std::string::npos,
+              "missing bank2 error names --ssd2 / STRATA_NC_BANK2");
+        check(e.find(std::to_string(expected)) != std::string::npos, "missing bank2 error names the expected bytes");
+        check(e.find("DirectFile: cannot open ") != std::string::npos,
+              "missing bank2 error preserves the DirectFile 'cannot open' reason");
+#if defined(_WIN32)
+        check(e.find("Win32 error ") != std::string::npos, "missing bank2 error preserves the Win32 reason");
+#else
+        check(e.find("errno ") != std::string::npos, "missing bank2 error preserves the errno reason");
+#endif
+        check(!pager.is_open(), "pager stays closed after a missing second bank");
+        pager.close();
+    }
+
+    // 6) Wrong-size second bank: one record where two are required (139264 vs 278528 bytes).
+    {
+        check(write_bytes(bank2_short, std::vector<uint8_t>(rec, (uint8_t) 0x10)),
+              "wrong-size second-bank fixture written");
+        NcExpertPager pager;
+        std::string e;
+        check(!pager.open(bank1.string(), bank2_short.string(), layout, num_blocks, 0, 2, e),
+              "wrong-size second bank fails open");
+        const std::string p2 = bank2_short.string();
+        check(e.find(p2) != std::string::npos, "wrong-size bank2 error names the exact path2");
+        check(e.find("--ssd2") != std::string::npos && e.find("STRATA_NC_BANK2") != std::string::npos,
+              "wrong-size bank2 error names --ssd2 / STRATA_NC_BANK2");
+        check(e.find("size mismatch") != std::string::npos, "wrong-size bank2 error says size mismatch");
+        check(e.find("expected " + std::to_string(expected)) != std::string::npos,
+              "wrong-size bank2 error names the expected bytes");
+        check(e.find("got " + std::to_string(rec)) != std::string::npos, "wrong-size bank2 error names the actual bytes");
+        check(!pager.is_open(), "pager stays closed after a wrong-size second bank");
+        pager.close();
+    }
+
+    // 7) Missing / wrong-size primary bank through pager.open: the two error prefixes NcEngine::open keys the
+    // nc_pack_bank hint on ("NEMOCHONK pager: primary bank open failed" and the original "NEMOCHONK pager: bank size
+    // mismatch for"), the exact path, the expected bytes, and the DirectFile reason (the full hint is exercised by the
+    // Lead through nc_test_parity).
+    {
+        std::filesystem::remove(bank1_missing, ec);
+        NcExpertPager pager;
+        std::string e;
+        check(!pager.open(bank1_missing.string(), std::string(), layout, num_blocks, 0, 2, e),
+              "missing primary bank fails open");
+        check(e.rfind("NEMOCHONK pager: primary bank open failed: ", 0) == 0,
+              "missing primary bank error carries the prefix NcEngine::open keys the hint on");
+        check(e.find(bank1_missing.string()) != std::string::npos, "missing primary bank error names the exact path");
+        check(e.find("DirectFile: cannot open ") != std::string::npos,
+              "missing primary bank error preserves the DirectFile reason");
+        pager.close();
+    }
+    {
+        check(write_bytes(bank1_short, std::vector<uint8_t>(rec, (uint8_t) 0x10)),
+              "wrong-size first-bank fixture written");
+        NcExpertPager pager;
+        std::string e;
+        check(!pager.open(bank1_short.string(), std::string(), layout, num_blocks, 0, 2, e),
+              "wrong-size primary bank fails open");
+        check(e.rfind("NEMOCHONK pager: bank size mismatch for ", 0) == 0,
+              "wrong-size primary bank error carries the prefix NcEngine::open keys the hint on");
+        check(e.find(bank1_short.string()) != std::string::npos, "wrong-size primary bank error names the exact path");
+        check(e.find("expected " + std::to_string(expected) + " bytes") != std::string::npos &&
+                  e.find("got " + std::to_string(rec)) != std::string::npos,
+              "wrong-size primary bank error names expected and actual bytes");
+        pager.close();
+    }
+
+    for (const auto& p : {bank1, bank2, bank1_missing, bank2_missing, bank1_short, bank2_short})
+        std::filesystem::remove(p, ec);
+}
+
+// (c)/(d) DirectFile error contract, as produced by src/platform/direct_file.cpp (owned by platform-serve):
+//   missing file  Windows: "DirectFile: cannot open <path>: <human> (Win32 error <code>)"
+//                 Linux:   "DirectFile: cannot open <path>: <strerror> (errno <n>)"
+//   unaligned     "DirectFile: unaligned request (offset <off>, length <len>, buffer <hex>, alignment <align>; ...)"
+void test_direct_file_errors(const std::filesystem::path& work) {
+    using strata::platform::DirectFile;
+    std::error_code ec;
+
+    // (c) Missing file: exact path, "cannot open", an OS reason marker, and more than just path + prefix.
+    const std::filesystem::path missing = work / "nc_unit_direct_missing.bin";
+    std::filesystem::remove(missing, ec);
+    {
+        DirectFile file;
+        std::string err;
+        check(!file.open(missing.string(), err), "DirectFile open of a missing path fails");
+        const std::string path = missing.string();
+        check(err.find(path) != std::string::npos, "missing-file error contains the exact path");
+        check(err.find("cannot open") != std::string::npos, "missing-file error says cannot open");
+#if defined(_WIN32)
+        check(err.find("Win32 error ") != std::string::npos, "missing-file error carries a Win32 error code");
+#else
+        check(err.find("errno ") != std::string::npos, "missing-file error carries an errno value");
+#endif
+        check(err.size() > path.size() + std::strlen("DirectFile: cannot open "),
+              "missing-file error includes an OS reason beyond the path");
+        check(!file.is_open(), "DirectFile stays closed after a failed open");
+    }
+
+    // (d) Unaligned submit: rejected before any I/O with the exact offset, length and alignment values.
+    const std::filesystem::path tmp = work / "nc_unit_direct_unaligned.bin";
+    std::filesystem::remove(tmp, ec);
+    check(write_bytes(tmp, std::vector<uint8_t>(8192, (uint8_t) 0x5A)), "unaligned-submit fixture file written");
+    {
+        DirectFile file;
+        std::string err;
+        check(file.open(tmp.string(), err), "unaligned-submit fixture opens with DirectFile");
+        check(file.is_open() && file.size() == 8192, "DirectFile reports the fixture size");
+        const uint32_t align = DirectFile::alignment();
+        check(align == 4096, "DirectFile alignment is 4096");
+        void* buf = DirectFile::alloc_aligned(8192);
+        check(buf != nullptr, "aligned buffer allocated for submit tests");
+
+        // Offset not a multiple of alignment; length and buffer address are aligned.
+        err.clear();
+        check(!file.submit(512, buf, 4096, 0, err), "unaligned offset is rejected");
+        check(err.find("unaligned request") != std::string::npos, "unaligned offset error says unaligned request");
+        check(has_error_field(err, "offset", "512"), "unaligned offset error contains the exact offset");
+        check(has_error_field(err, "length", "4096"), "unaligned offset error contains the exact length");
+        check(has_error_field(err, "alignment", "4096"), "unaligned offset error contains the exact alignment");
+        check(err.find("buffer 0x") != std::string::npos, "unaligned offset error prints the buffer address in hex");
+
+        // Length not a multiple of alignment; offset and buffer address are aligned.
+        err.clear();
+        check(!file.submit(0, buf, 1000, 0, err), "unaligned length is rejected");
+        check(err.find("unaligned request") != std::string::npos, "unaligned length error says unaligned request");
+        check(has_error_field(err, "offset", "0") && has_error_field(err, "length", "1000") &&
+                  has_error_field(err, "alignment", "4096"),
+              "unaligned length error contains exact offset/length/alignment values");
+
+        // A zero-length submit also hits the unaligned-request contract.
+        err.clear();
+        check(!file.submit(0, buf, 0, 0, err), "zero-length submit is rejected");
+        check(has_error_field(err, "offset", "0") && has_error_field(err, "length", "0") &&
+                  has_error_field(err, "alignment", "4096"),
+              "zero-length submit error contains exact offset/length/alignment values");
+
+        // Buffer address not a multiple of alignment; offset and length are aligned.
+        err.clear();
+        check(!file.submit(0, static_cast<uint8_t*>(buf) + 1, 4096, 0, err), "unaligned buffer address is rejected");
+        check(err.find("unaligned request") != std::string::npos, "unaligned buffer error says unaligned request");
+        check(has_error_field(err, "offset", "0") && has_error_field(err, "length", "4096") &&
+                  has_error_field(err, "alignment", "4096"),
+              "unaligned buffer error contains exact offset/length/alignment values");
+
+        DirectFile::free_aligned(buf);
+    }
+    std::filesystem::remove(tmp, ec);
+}
+
 void test_probe(const std::filesystem::path& work) {
     const std::filesystem::path nemochonk_dir = work / "nc_unit_probe_nemochonk";
     const std::filesystem::path empty_dir = work / "nc_unit_probe_empty";
@@ -427,6 +947,9 @@ int main(int argc, char** argv) {
     test_mxfp4();
     test_mxfp8();
     test_expert_bank(work);
+    test_parse_args();
+    test_dual_ssd_pager(work);
+    test_direct_file_errors(work);
     test_probe(work);
     test_registry_and_stub();
     std::printf("nemochonk unit: %d checks passed\n", checks);

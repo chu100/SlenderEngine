@@ -1240,34 +1240,38 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME g4_speedpack_parity COMMAND g4_speedpack_parity)
   endif()  # NOT STRATA_ENABLE_HIP (gemma4 tools and tests)
   endif()  # gemma4
-  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
-  # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
-  # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
-  # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
-  # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
+  # UX Pass 1: the Qwen3.6-35B-A3B engine module and its standalone q36 executable are retired from this build.  The
+  # families that remain are registered through
+  # src/models/backends.cpp (strata_backends) and dispatched by strata::runtime::run_backend
+  # (src/runtime/runner.cpp); `strata` links the runtime, the manifest and the family modules directly, and
+  # `--families` reports the families this build actually links.
+  # Not on gfx906 (#3172, #3271): this whole block (runtime, memory and the four registry families) is left out of
+  # a gfx906 build, so main() compiles the family switch out with STRATA_HAVE_BACKENDS and a gfx906 build links and
+  # runs the Qwen3.8 family alone; `strata --families` says so.  The old engine called cuBLAS entry points the wave64
+  # compat layer does not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps.
   if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/models/qwen36/qwen36_engine.cu src/models/qwen36/q36_swq.cu src/models/backends.cpp)
-  # MR-5: src/qwen35/q36_engine.cu is retired.  What that one translation unit held now lives in four modules, one
-  # library each (the target names predate the split; the sources and the ownership are what moved):
-  #   strata_qwen35   src/models/qwen36/     the Qwen 3.6 engine: kernels, Mat/Layer/Model + load, Engine, expert
-  #                                          placement, the ModelBackend/Session adapter and run(); q36_swq.cu rides
-  #                                          with it (its per-file --use_fast_math travels, see below); backends.cpp
-  #                                          is still the family manifest (one line per family)
+  # MR-5: src/qwen35/q36_engine.cu is retired.  What that one translation unit held now lives in separate modules,
+  # one library each (the target names predate the split; the sources and the ownership are what moved):
   #   strata_inkling2 src/models/inkling2/   the Inkling 2 loader, the host forward (namespace ink2) and
   #                                          InkBackend/InkSession
   #   strata_memory   src/memory/            device allocation + KV geometry, the expert streamer, the expert blob
   #                                          cache and the hybrid mode's slot table (Hy)
   #   strata_runtime  src/runtime/           the shared infrastructure (below)
+  #   strata_backends src/models/backends.cpp  the family manifest (one line per family), linked from the family modules
   # The model definition both families fill (Mat / Mix / Layer / Model) is src/models/model_types.hpp; the modules
   # include each other through it and through -I src, never by reaching into a sibling's directory.
   # MR-2: the runtime layer - infrastructure every model backend shares.  It starts with the host sampler, moved
   # verbatim out of q36_engine.cu; MR-3 added the registry and the shared command line, MR-3c the serve loop, MR-5
   # the model-path lookup (cli.cpp's model_path, which the Inkling 2 factory used to ask qwen35::detail for).
+  # UX Pass 1: runner.cpp is the registry lookup and the plain/serve dispatch, moved out of the retired Qwen3.6
+  # engine's entry path so every registered family reaches it through one function.
 
   add_library(strata_runtime STATIC src/runtime/sampling.cpp src/runtime/registry.cpp src/runtime/cli.cpp
-                                 src/runtime/driver.cpp src/runtime/serve.cpp)
+                                 src/runtime/driver.cpp src/runtime/serve.cpp src/runtime/runner.cpp)
   target_include_directories(strata_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_runtime PRIVATE strata_warnings)
+  # runner.cpp reads a native checkpoint directory and a GGUF header through the artifact layer (artifact::* and the
+  # header-only GgufFile), so the runtime names the target that owns those helpers; it is CPU-only, no GPU in it.
+  target_link_libraries(strata_runtime PRIVATE strata_warnings strata_artifact)
   # MR-5: the memory module - what an expert placement and a cache allocation need, with no model code in it.
   # device allocation and the KV cache's geometry (alloc.cu, kv.cu), the pageable-arena expert streamer (transfer.hpp,
   # header-only: its methods are all in the struct body) and the expert blob cache (blob_store.cu).
@@ -1396,8 +1400,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
                                                strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
   endif()  # minicpm5
-  # NemoChonk-Nano-95B-A7B (MistralLarge5): Phase 1 CPU-only skeleton (params.json config, native weight map,
-  # MXFP4/MXFP8 CPU codecs, 4K-aligned DirectFile expert bank and backend stub). No GPU forward kernels yet.
+  # NemoChonk-Nano-95B-A7B (MistralLarge5): params.json config, native weight map, MXFP4/MXFP8 codecs, the 4K-aligned
+  # DirectFile expert bank, the 3-tier NVMe/RAM/VRAM pager and the CUDA forward behind the runtime backend.  The bank
+  # packer (nc_pack_bank) is a normal target below, so a preset build with STRATA_BUILD_TESTS=OFF still produces it.
   add_library(strata_nemochonk STATIC src/models/nemochonk/nc_config.cpp
                                       src/models/nemochonk/nc_weights.cpp
                                       src/models/nemochonk/nc_expert_bank.cpp
@@ -1409,6 +1414,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_nemochonk PUBLIC strata_artifact strata_warnings ${_strata_gpu_runtime_target})
+  # Standalone Phase 2b.1 routed-expert bank packer: a normal build target, so a preset build with tests OFF still
+  # produces nc_pack_bank beside slenderengine (the NemoChonk pack step needs it).  Links strata_nemochonk +
+  # strata_native_ckpt only, no runtime.
+  add_executable(nc_pack_bank tests/models/nc_pack_bank.cpp)
+  target_include_directories(nc_pack_bank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                   ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(nc_pack_bank PRIVATE strata_nemochonk strata_native_ckpt strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS)
     add_executable(nemochonk_unit_test tests/models/nemochonk_unit_test.cpp
                    src/platform/direct_file.cpp src/runtime/registry.cpp)
@@ -1416,58 +1428,64 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                                            ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nemochonk_unit_test PRIVATE strata_nemochonk strata_artifact strata_warnings Threads::Threads)
     add_test(NAME nemochonk_unit_test COMMAND nemochonk_unit_test)
-    # Standalone Phase 2a parity driver: links strata_nemochonk + strata_runtime only (never strata_qwen35).
+    # Standalone Phase 2a parity driver: links strata_nemochonk + strata_runtime only (never the retired Qwen3.6
+    # engine library or the backend manifest).
     add_executable(nc_test_parity tests/models/nc_test_parity.cpp)
     target_include_directories(nc_test_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nc_test_parity PRIVATE strata_nemochonk strata_runtime strata_warnings ${_strata_gpu_runtime_target})
-    # Standalone Phase 2b.1 routed-expert bank packer: links strata_nemochonk + strata_native_ckpt only, no runtime.
-    add_executable(nc_pack_bank tests/models/nc_pack_bank.cpp)
-    target_include_directories(nc_pack_bank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
-                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(nc_pack_bank PRIVATE strata_nemochonk strata_native_ckpt strata_warnings ${_strata_gpu_runtime_target})
   endif()
-  # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
-  set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
-  target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                                   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
-  # MM2b-3 (G1a): src/models/backends.cpp names every family, so the manifest's library links each family's module.
-  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory
-                                  strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # UX Pass 1: the family manifest (src/models/backends.cpp) is its own library.  It names the factory each family
+  # exports, so it links the family modules with the same HIP opt-in / non-HIP logic the old engine library used.
+  add_library(strata_backends STATIC src/models/backends.cpp)
+  target_include_directories(strata_backends PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_backends PRIVATE strata_runtime strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_HIP AND STRATA_HIP_INKLING2)
-    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
+    target_link_libraries(strata_backends PRIVATE strata_inkling2)
+    target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_INKLING2=1)
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIP_GEMMA4)
-    target_link_libraries(strata_qwen35 PRIVATE strata_gemma4)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_GEMMA4=1)
+    target_link_libraries(strata_backends PRIVATE strata_gemma4)
+    target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_GEMMA4=1)
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIP_MINICPM5)
-    target_link_libraries(strata_qwen35 PRIVATE strata_minicpm5)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1)
+    target_link_libraries(strata_backends PRIVATE strata_minicpm5)
+    target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_MINICPM5=1)
   endif()
   if(NOT STRATA_ENABLE_HIP)
-    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)
+    target_link_libraries(strata_backends PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)
+    target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_INKLING2=1)
+    target_compile_definitions(strata_backends PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)
   endif()
-  if((STRATA_ENABLE_CUDA OR STRATA_HIP_VISION) AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
-    target_link_libraries(strata_qwen35 PRIVATE strata_vision)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_HAVE_VISION=1)
+  # `strata` dispatches through the runtime: link the registry runner (strata_runtime) and the manifest
+  # (strata_backends), then each family module directly (a static archive does not carry its own objects into a
+  # link), and mirror the manifest's definitions so the family switch and `--families` see the families actually
+  # linked.  The legacy Qwen4 path stays in generate.cpp and needs nothing from this block.
+  target_link_libraries(strata PRIVATE strata_runtime strata_backends ${_strata_gpu_runtime_target})
+  target_compile_definitions(strata PRIVATE STRATA_HAVE_BACKENDS=1)
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_INKLING2)
+    target_link_libraries(strata PRIVATE strata_inkling2)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)
+  endif()
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_GEMMA4)
+    target_link_libraries(strata PRIVATE strata_gemma4)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_GEMMA4=1)
+  endif()
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_MINICPM5)
+    target_link_libraries(strata PRIVATE strata_minicpm5)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MINICPM5=1)
+  endif()
+  if(NOT STRATA_ENABLE_HIP)
+    target_link_libraries(strata PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4 strata_nemochonk)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1 STRATA_HAVE_NEMOCHONK=1)
   endif()
   if(STRATA_NATIVE_EXPERTS)
-    # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
-    target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_CPU_POOL=1)
-    # the memory module's Hy holds the pool's NativeFmt under the same definition (src/memory/residency.hpp); both
-    # translation units must see one layout, so the definition travels with the module.
+    # the memory module's Hy holds the pool's NativeFmt under this definition (src/memory/residency.hpp); the
+    # Qwen3.6 engine translation unit that used to share the layout is retired, so the definition stays on
+    # strata_memory alone.
     target_compile_definitions(strata_memory PRIVATE STRATA_Q36_CPU_POOL=1)
   endif()
-  add_executable(strata-q36 EXCLUDE_FROM_ALL src/models/qwen36/q36_main.cpp)
-  strata_utf8_manifest(strata-q36)
-  target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
-  target_link_libraries(strata PRIVATE strata_qwen35)
-  target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
   endif()
 
   if(STRATA_ENABLE_HIP)
@@ -3444,7 +3462,7 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     set(_strata_spill_libs)
-    foreach(_t strata_kernels strata_core strata_engine strata_prefill strata_qwen35 strata_mmq strata_mmq_w4a4 strata_kq)
+    foreach(_t strata_kernels strata_core strata_engine strata_prefill strata_mmq strata_mmq_w4a4 strata_kq)
       if(TARGET ${_t})
         list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
       endif()

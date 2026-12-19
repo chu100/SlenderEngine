@@ -71,17 +71,17 @@ int main() {
 
     // ---- MR-7c: --max-context / --ctx, both spellings, wherever it sits on the line
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
         char* argv[] = {a0, a1, a2, a3, a4};
         check(context_from_args(5, argv, 4096) == 32768, "--max-context is read");
     }
     {
-        char a0[] = "strata-q36", a1[] = "--ctx", a2[] = "8192", a3[] = "--serve";
+        char a0[] = "slenderengine", a1[] = "--ctx", a2[] = "8192", a3[] = "--serve";
         char* argv[] = {a0, a1, a2, a3};
         check(context_from_args(4, argv, 4096) == 8192, "--ctx is the same flag");
     }
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--serve", a4[] = "--max-context",
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--serve", a4[] = "--max-context",
              a5[] = "131072";
         char* argv[] = {a0, a1, a2, a3, a4, a5};
         check(context_from_args(6, argv, 4096) == 131072, "a flag after the mode switch is read too");
@@ -89,19 +89,19 @@ int main() {
 
     // no flag: the caller's default (the q36 engine's 32768), not the model's ceiling
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--serve";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--serve";
         char* argv[] = {a0, a1, a2, a3};
         check(context_from_args(4, argv, 32768) == 32768, "no flag: the default stands");
     }
     {
-        char a0[] = "strata-q36";
+        char a0[] = "slenderengine";
         char* argv[] = {a0};
         check(context_from_args(1, argv, 32768) == 32768, "an empty line: the default stands");
     }
 
     // a value is never taken from thin air at the end of the line
     {
-        char a0[] = "strata-q36", a1[] = "--max-context";
+        char a0[] = "slenderengine", a1[] = "--max-context";
         char* argv[] = {a0, a1};
         check(context_from_args(2, argv, 32768) == 32768, "a flag with no value leaves the default");
     }
@@ -109,14 +109,14 @@ int main() {
     // ---- U1: the model-agnostic aliases
     {
         // --kv is one spelling for every family, and its value is canonicalised once so a backend cannot disagree
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--kv", a4[] = "int8";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--kv", a4[] = "int8";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--kv parses");
         check(o.kv == "q8_0", "--kv int8 is canonicalised to q8_0");
     }
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--inkling-kv", a4[] = "q4_0";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--inkling-kv", a4[] = "q4_0";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--inkling-kv still parses");
@@ -124,7 +124,7 @@ int main() {
     }
     {
         // --sparse-kv / --sparse-topk are the aliases of the Inkling spelling
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--sparse-kv", a4[] = "--sparse-topk",
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--sparse-kv", a4[] = "--sparse-topk",
              a5[] = "128";
         char* argv[] = {a0, a1, a2, a3, a4, a5};
         strata::runtime::EngineOpts o;
@@ -133,7 +133,7 @@ int main() {
         check(o.inkling_sparse_topk == "128", "--sparse-topk sets the page count");
     }
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--inkling-sparse-kv", a4[] = "--inkling-sparse-topk",
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--inkling-sparse-kv", a4[] = "--inkling-sparse-topk",
              a5[] = "all";
         char* argv[] = {a0, a1, a2, a3, a4, a5};
         strata::runtime::EngineOpts o;
@@ -142,13 +142,13 @@ int main() {
     }
     {
         // --vram-budget auto is "no explicit budget"; a number is the GiB --expert-vram already took
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--vram-budget", a4[] = "auto";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--vram-budget", a4[] = "auto";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts auto_;
         check(strata::runtime::parse_engine_args(5, argv, auto_) == 0, "--vram-budget auto parses");
         check(auto_.expert_vram < 0.0, "--vram-budget auto means the engine sizes it");
 
-        char b0[] = "strata-q36", b1[] = "--model", b2[] = "m.gguf", b3[] = "--vram-budget", b4[] = "8.5";
+        char b0[] = "slenderengine", b1[] = "--model", b2[] = "m.gguf", b3[] = "--vram-budget", b4[] = "8.5";
         char* argv2[] = {b0, b1, b2, b3, b4};
         strata::runtime::EngineOpts fixed;
         check(strata::runtime::parse_engine_args(5, argv2, fixed) == 0, "--vram-budget 8.5 parses");
@@ -156,7 +156,7 @@ int main() {
     }
     {
         // --expert-vram keeps its own meaning
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--expert-vram", a4[] = "6";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--expert-vram", a4[] = "6";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--expert-vram still parses");
@@ -164,26 +164,26 @@ int main() {
     }
     {
         // --drafter: auto / none / a path
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--drafter", a4[] = "auto";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--drafter", a4[] = "auto";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--drafter auto parses");
         check(o.drafter == "auto" && o.drafter_path.empty(), "--drafter auto is the auto-discovery request");
 
-        char b0[] = "strata-q36", b1[] = "--model", b2[] = "m.gguf", b3[] = "--drafter", b4[] = "D:/packs/dspark";
+        char b0[] = "slenderengine", b1[] = "--model", b2[] = "m.gguf", b3[] = "--drafter", b4[] = "D:/packs/dspark";
         char* argv2[] = {b0, b1, b2, b3, b4};
         strata::runtime::EngineOpts p;
         check(strata::runtime::parse_engine_args(5, argv2, p) == 0, "--drafter <path> parses");
         check(p.drafter == "path" && p.drafter_path == "D:/packs/dspark", "--drafter <path> keeps the path");
 
-        char c0[] = "strata-q36", c1[] = "--model", c2[] = "m.gguf", c3[] = "--drafter", c4[] = "none";
+        char c0[] = "slenderengine", c1[] = "--model", c2[] = "m.gguf", c3[] = "--drafter", c4[] = "none";
         char* argv3[] = {c0, c1, c2, c3, c4};
         strata::runtime::EngineOpts n;
         check(strata::runtime::parse_engine_args(5, argv3, n) == 0, "--drafter none parses");
         check(n.drafter == "none", "--drafter none asks for no drafting");
     }
     {
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--mtp", a4[] = "3";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--mtp", a4[] = "3";
         char* argv[] = {a0, a1, a2, a3, a4};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--mtp still parses");
@@ -195,7 +195,7 @@ int main() {
         const std::string cfg = write_temp("strata_u1_test.json",
                                            R"({"//": "a defaults file", "max-context": 65536, "kv": "q8_0", "serve": true, "gpu": 0})");
         std::string path = cfg;
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--config";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--config";
         char* argv[] = {a0, a1, a2, a3, path.data()};
         strata::runtime::EngineOpts o;
         check(strata::runtime::parse_engine_args(5, argv, o) == 0, "--config reads the file");
@@ -210,14 +210,14 @@ int main() {
         // merge_config_argv: the program name first, then the config's flags, then the command line's - so the command
         // line is the later wins, and the --config flag itself does not travel on
         const std::string cfg = write_temp("strata_u1_merge.json", R"({"max-context": 8192, "kv": "q8_0"})");
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--config", a4[] = "--max-context",
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--config", a4[] = "--max-context",
              a5[] = "4096", a6[] = "--tokens", a7[] = "1,2,3";
         std::string path = cfg;
         char* argv[] = {a0, a1, a2, a3, path.data(), a4, a5, a6, a7};
         std::string err;
         const std::vector<std::string> merged = strata::runtime::merge_config_argv(8, argv, cfg, err);
         check(err.empty() && !merged.empty(), "merge_config_argv succeeds");
-        check(!merged.empty() && merged[0] == "strata-q36", "the program name stays where every parser looks for it");
+        check(!merged.empty() && merged[0] == "slenderengine", "the program name stays where every parser looks for it");
         int cfg_at = -1, cli_at = -1;
         for (int i = 0; i < (int) merged.size(); ++i) {
             if (merged[(size_t) i] == "--max-context" && i + 1 < (int) merged.size()) {

@@ -49,6 +49,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1718,15 +1719,41 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         paths_.clear();
         paths_.reserve(nd);
         std::vector<bool> drive_hit(nd, false);
+        std::set<std::string> warned_stripe_candidates;   // (one WARNING per candidate path, even if a dir repeats)
         for (size_t d = 0; d < nd; ++d) {
             std::error_code ec;
             const std::filesystem::path cand = std::filesystem::path(ssd_stripe_dirs_[d]) / "experts.bin";
-            if (std::filesystem::is_regular_file(cand, ec) && !ec &&
-                std::filesystem::file_size(cand, ec) == want && !ec) {
+            // The original selection, in the same order: a regular file whose byte size is the primary file's `want`.
+            const bool regular = std::filesystem::is_regular_file(cand, ec) && !ec;
+            uint64_t have = 0;
+            bool sized = false;
+            if (regular) {
+                const auto cand_size = std::filesystem::file_size(cand, ec);
+                sized = !ec;
+                if (sized) have = (uint64_t) cand_size;
+            }
+            if (regular && sized && have == want) {
                 paths_.push_back(cand.string());
                 drive_hit[d] = true;
             } else {
+                // A stripe directory the flag names but cannot serve from: say so loudly, with the exact path and
+                // sizes, instead of only a fallback count in the summary below.  The layers still fall back to the
+                // primary file exactly as before; SSD `d` is simply not used.
                 paths_.push_back(path);
+                const std::string cand_s = cand.string();
+                std::string what;
+                if (!regular)
+                    what = ec ? "cannot be checked (" + ec.message() + ")" : "is missing or not a regular file";
+                else if (!sized)
+                    what = "cannot be sized (" + ec.message() + ")";
+                else
+                    what = "is " + std::to_string((unsigned long long) have) + " B";
+                if (warned_stripe_candidates.insert(cand_s).second)
+                    std::fprintf(stderr,
+                                 "FileExpertSource: WARNING: --ssd-stripe: %s %s; expected %llu B (the size of the "
+                                 "primary %s). Its layers fall back to the primary path, so SSD %s is not used\n",
+                                 cand_s.c_str(), what.c_str(), (unsigned long long) want, path.c_str(),
+                                 ssd_stripe_dirs_[d].c_str());
             }
         }
         layer_file_.resize((size_t) n_layers);
@@ -1932,6 +1959,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
     std::map<std::string, uint64_t> orig_sizes;
     std::vector<int64_t> stripe_layers(n_stripes, 0);
     int64_t fallback_layers = 0;
+    std::set<std::string> warned_stripe_candidates;   // (one WARNING per candidate shard path, not per role/layer)
     role_ptr_.assign((size_t) (3 * n_layers_), nullptr);
     role_bytes_.assign((size_t) (3 * n_layers_), 0);
     role_file_.assign((size_t) (3 * n_layers_), 0);
@@ -1955,12 +1983,45 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 const std::filesystem::path base_name = std::filesystem::path(orig_path).filename();
                 const std::filesystem::path cand = std::filesystem::path(ssd_stripe_dirs_[drive]) / base_name;
                 std::error_code ec;
-                const bool cand_ok = std::filesystem::is_regular_file(cand, ec) && !ec &&
-                                     (osz_it->second == 0 || (std::filesystem::file_size(cand, ec) == osz_it->second && !ec));
+                const bool regular = std::filesystem::is_regular_file(cand, ec) && !ec;
+                uint64_t cand_size = 0;
+                bool cand_sized = false;
+                if (regular) {
+                    const auto sz = std::filesystem::file_size(cand, ec);
+                    cand_sized = !ec;
+                    if (cand_sized) cand_size = (uint64_t) sz;
+                }
+                // The original selection: a regular candidate, and - when the original shard's size is known - the
+                // same byte size.  An unknown original size (0) accepts any regular candidate, as before.
+                const bool cand_ok = regular && (osz_it->second == 0 || (cand_sized && cand_size == osz_it->second));
                 if (cand_ok) {
                     path = cand.string();
                 } else {
                     layer_striped = false;
+                    // A stripe directory the flag names but cannot serve this shard from: say so loudly, once per
+                    // candidate path (one shard can back several roles and layers), naming the exact files and sizes.
+                    // The layers still fall back to the original shard exactly as before; SSD `drive` is not used for
+                    // them.
+                    const std::string cand_s = cand.string();
+                    if (warned_stripe_candidates.insert(cand_s).second) {
+                        std::string what;
+                        if (!regular)
+                            what = ec ? "cannot be checked (" + ec.message() + ")" : "is missing or not a regular file";
+                        else if (!cand_sized)
+                            what = "cannot be sized (" + ec.message() + ")";
+                        else
+                            what = "is " + std::to_string((unsigned long long) cand_size) + " B";
+                        const bool known = osz_it->second != 0;
+                        const std::string expect =
+                            known ? "expected " + std::to_string((unsigned long long) osz_it->second) +
+                                        " B (the size of the original shard " + orig_path + ")"
+                                  : "expected the original shard's size (could not size " + orig_path + ")";
+                        std::fprintf(stderr,
+                                     "FileExpertSource: WARNING: --ssd-stripe: %s %s; %s. Those layers fall back to the "
+                                     "original shard, so SSD %s is not used\n",
+                                     cand_s.c_str(), what.c_str(), expect.c_str(),
+                                     ssd_stripe_dirs_[drive].c_str());
+                    }
                 }
             }
             const std::pair<size_t, std::string> key{drive, path};

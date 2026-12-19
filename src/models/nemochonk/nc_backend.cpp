@@ -2,6 +2,7 @@
 #include "strata/models/nemochonk.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,141 @@
 #include <vector>
 
 #include "nc_forward.hpp"
+
+namespace strata::nemochonk {
+namespace {
+
+// Long flags accept both "--flag value" and "--flag=value"; short aliases only the space form.  Returns true when
+// `arg` is `name` or `name=...`, with `inline_value` pointing at the text after '=' (nullptr for the space form).
+bool split_flag(const char* arg, const char* name, const char*& inline_value) {
+    const size_t n = std::strlen(name);
+    if (std::strncmp(arg, name, n) != 0) return false;
+    if (arg[n] == '\0') {
+        inline_value = nullptr;
+        return true;
+    }
+    if (arg[n] == '=') {
+        inline_value = arg + n + 1;
+        return true;
+    }
+    return false;
+}
+
+bool parse_context(const char* flag, const char* value, int& out, std::string& err) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (end == value || end == nullptr || *end != '\0' || parsed < 1 || parsed > 2147483647LL) {
+        err = std::string("nemochonk: invalid ") + flag + " value '" + value + "' (expected a positive integer)";
+        return false;
+    }
+    out = (int) parsed;
+    return true;
+}
+
+bool parse_ram_gib(const char* flag, const char* value, double& out, std::string& err) {
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    // Reject non-numeric ("abc", "8GiB"), negative, NaN/Inf and overflow; 0 is valid and means pure SSD streaming.
+    if (end == value || end == nullptr || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) {
+        err = std::string("nemochonk: invalid ") + flag + " value '" + value +
+              "' (expected a non-negative number of GiB; 0 = pure SSD streaming)";
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool parse_vram_slots(const char* flag, const char* value, int& out, std::string& err) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    // The env path clamps to 1024; the CLI rejects anything outside 1..1024 instead of silently changing it.
+    if (end == value || end == nullptr || *end != '\0' || parsed < 1 || parsed > 1024) {
+        err = std::string("nemochonk: invalid ") + flag + " value '" + value + "' (expected an integer in 1..1024)";
+        return false;
+    }
+    out = (int) parsed;
+    return true;
+}
+
+}  // namespace
+
+bool nc_parse_args(int argc, char** argv, NcOpenOptions& opts, std::string& err) {
+    if (argv == nullptr || argc <= 1) return true;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (a == nullptr) continue;
+        const char* inline_value = nullptr;
+        // True when `a` is `name` or `name=...`; sets `inline_value` for the inline form.
+        auto match = [&](const char* name) -> const char* {
+            return split_flag(a, name, inline_value) ? name : nullptr;
+        };
+        // Consumes the value of the value-taking flag `name`: the inline text after '=', else the next argv token.
+        // A missing, empty or "--flag"-shaped value is an error naming the flag that was used.
+        auto take_value = [&](const char* name, const char* what, const char*& out) -> bool {
+            if (inline_value != nullptr) {
+                if (inline_value[0] == '\0') {
+                    err = std::string("nemochonk: ") + name + " requires " + what;
+                    return false;
+                }
+                out = inline_value;
+                return true;
+            }
+            if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0' ||
+                (argv[i + 1][0] == '-' && argv[i + 1][1] == '-')) {
+                err = std::string("nemochonk: ") + name + " requires " + what;
+                return false;
+            }
+            out = argv[++i];
+            return true;
+        };
+
+        // Boolean switches (no value).  "--host-embed=1" is rejected rather than silently ignored.
+        if (match("--host-embed") != nullptr) {
+            if (inline_value != nullptr) {
+                err = "nemochonk: --host-embed does not take a value (use --host-embed or --no-host-embed)";
+                return false;
+            }
+            opts.host_embed = 1;
+            continue;
+        }
+        if (match("--no-host-embed") != nullptr) {
+            if (inline_value != nullptr) {
+                err = "nemochonk: --no-host-embed does not take a value (use --host-embed or --no-host-embed)";
+                return false;
+            }
+            opts.host_embed = 0;
+            continue;
+        }
+
+        const char* flag = nullptr;
+        const char* value = nullptr;
+        if ((flag = match("--model")) != nullptr || (flag = match("--native")) != nullptr ||
+            (flag = match("-m")) != nullptr) {
+            if (!take_value(flag, "a checkpoint directory", value)) return false;
+            opts.model_dir = value;
+        } else if ((flag = match("--ctx")) != nullptr || (flag = match("--max-context")) != nullptr ||
+                   (flag = match("-c")) != nullptr) {
+            if (!take_value(flag, "a positive integer", value)) return false;
+            if (!parse_context(flag, value, opts.max_context, err)) return false;
+        } else if ((flag = match("--bank")) != nullptr || (flag = match("--ssd")) != nullptr) {
+            if (!take_value(flag, "a bank path", value)) return false;
+            opts.bank_path = value;
+        } else if ((flag = match("--bank2")) != nullptr || (flag = match("--ssd2")) != nullptr) {
+            if (!take_value(flag, "a bank path", value)) return false;
+            opts.bank_path2 = value;
+        } else if ((flag = match("--ram-cache-gib")) != nullptr || (flag = match("--ram")) != nullptr) {
+            if (!take_value(flag, "a non-negative number of GiB", value)) return false;
+            if (!parse_ram_gib(flag, value, opts.ram_cache_gib, err)) return false;
+        } else if ((flag = match("--vram-slots")) != nullptr) {
+            if (!take_value(flag, "a positive integer", value)) return false;
+            if (!parse_vram_slots(flag, value, opts.vram_slots, err)) return false;
+        }
+        // Any other flag is ignored on purpose: the serve loop forwards many flags that are not NemoChonk options.
+    }
+    return true;
+}
+
+}  // namespace strata::nemochonk
 
 namespace strata::models {
 namespace {
@@ -131,44 +267,16 @@ private:
     NcSession session_;
 };
 
-std::string find_model_arg(int argc, char** argv) {
-    std::string model;
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == nullptr) continue;
-        if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "--native") == 0 ||
-             std::strcmp(argv[i], "-m") == 0) &&
-            i + 1 < argc && argv[i + 1] != nullptr) {
-            model = argv[i + 1];
-            ++i;
-        }
-    }
-    return model;
-}
-
-int find_ctx_arg(int argc, char** argv) {
-    int ctx = 0;
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == nullptr) continue;
-        if ((std::strcmp(argv[i], "--ctx") == 0 || std::strcmp(argv[i], "--max-context") == 0 ||
-             std::strcmp(argv[i], "-c") == 0) &&
-            i + 1 < argc && argv[i + 1] != nullptr) {
-            const char* v = argv[i + 1];
-            char* end = nullptr;
-            const long parsed = std::strtol(v, &end, 10);
-            if (end != v && parsed > 0) ctx = (int) parsed;
-            ++i;
-        }
-    }
-    return ctx;
-}
-
 }  // namespace
 
 std::unique_ptr<strata::runtime::ModelBackend> nemochonk_open(const strata::runtime::OpenRequest& req,
                                                              std::string& err) {
+    // All CLI parsing (--model/--native/-m, --ctx/--max-context/-c, --ssd/--bank, --ssd2/--bank2,
+    // --ram-cache-gib/--ram, --host-embed/--no-host-embed, --vram-slots) lives in nc_parse_args, which is CPU-only
+    // and unit-tested directly.  Environment variables and OOM-safe auto defaults are resolved in NcEngine::open:
+    // an explicit flag always wins over the matching STRATA_NC_* variable, which always wins over the auto rule.
     NcOpenOptions opts;
-    opts.model_dir = find_model_arg(req.argc, req.argv);
-    opts.max_context = find_ctx_arg(req.argc, req.argv);
+    if (!strata::nemochonk::nc_parse_args(req.argc, req.argv, opts, err)) return nullptr;
     if (opts.model_dir.empty()) {
         err = "nemochonk: --model <checkpoint directory> is required";
         return nullptr;

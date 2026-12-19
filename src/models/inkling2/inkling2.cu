@@ -2089,7 +2089,8 @@ int run_from_env(const strata::GgufModel& gm) {
 // ---- the Inkling 2 backend (MR-4): the host forward behind the runtime contract --------------------------------
 // A Session holds the token sequence and re-runs the whole forward per call - the same shape as STRATA_INK2_STEPS, so
 // the logits are the reference's by construction.  MR-6 gives it per-application state; this path then stays as
-// --inkling-replay.  The INK-0 harness (STRATA_INK2_IDS) keeps the direct path: kNeedsLegacyPath.
+// --inkling-replay.  The INK-0 harness (STRATA_INK2_IDS) keeps the direct path: inkling2_open runs load_inkling2 and
+// exits 0 without building a backend.
 namespace strata::models {
 namespace {
 
@@ -2546,9 +2547,26 @@ public:
 }  // namespace
 
 std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runtime::OpenRequest& req, std::string& err) {
-    if (std::getenv("STRATA_INK2_IDS") != nullptr) {   // the INK-0 reference harness keeps the model's own path
-        err = kNeedsLegacyPath;
-        return nullptr;
+    if (std::getenv("STRATA_INK2_IDS") != nullptr) {
+        // The INK-0 reference harness keeps the model's own direct path: the family's loader and tensor check
+        // (load_inkling2), then the native host forward from STRATA_INK2_IDS (ink2::run_from_env), which exits 0.  This
+        // used to be reached through the Qwen3.6 engine's legacy load(); that engine is retired from this build, so the
+        // direct route lives here.  Nothing about the check or the forward changes.
+        const std::string ink_path = strata::runtime::model_path(req.argc, req.argv);
+        if (ink_path.empty()) {
+            err = "bad arguments";
+            return nullptr;
+        }
+        try {
+            Model m;
+            m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(ink_path));
+            m.path = ink_path;
+            if (!load_inkling2(m, err)) return nullptr;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return nullptr;
+        }
+        std::exit(0);   // load_inkling2 already ran the forward and exited; only reached if that ever returns
     }
     const std::string path = strata::runtime::model_path(req.argc, req.argv);
     if (path.empty()) {

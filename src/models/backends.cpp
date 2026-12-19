@@ -4,10 +4,12 @@
 // this file names the GGUF architecture it answers to.  Nothing else in the runtime or in another backend changes
 // when a family is added (MR-8's test asserts it).
 //
-// MR-5: the factories moved with their code - qwen36_open to src/models/qwen36/qwen36_engine.cu, inkling2_open to
-// src/models/inkling2/inkling2.cu, each in its own library.  This file is still the only place that says a family is
-// in the build; the sentinel both factories return (kNeedsLegacyPath) now lives in the manifest header, so neither
-// family's library has to link the other's.
+// The factories live in their own family modules: inkling2_open in src/models/inkling2/inkling2.cu, minicpm5_open in
+// src/models/minicpm5/minicpm5.cu, gemma4_open in src/models/gemma4/g4_backend.cpp, nemochonk_open in
+// src/models/nemochonk/nc_backend.cpp.  This file is still the only place that says a family is in the build; the
+// sentinel a factory can return (kNeedsLegacyPath) lives in the manifest header so no family's library has to link
+// another's.  The Qwen3.6-35B-A3B family (qwen35moe) is retired from this build: its engine and the standalone
+// strata-q36 binary are gone.
 #include "strata/models/backends.hpp"
 
 #ifdef STRATA_HAVE_GEMMA4  // a HIP build takes each of these families only when asked (CMakeLists.txt)
@@ -22,13 +24,11 @@
 #ifdef STRATA_HAVE_INKLING2
 #include "strata/models/inkling2.hpp"
 #endif
-#include "strata/models/qwen36.hpp"
 #include "strata/runtime/registry.hpp"
 
 namespace strata::models {
 
 void register_backends() {
-    strata::runtime::register_backend({{"qwen35moe", "Qwen3.6-35B-A3B"}, &qwen36_open});
 #ifdef STRATA_HAVE_INKLING2
     strata::runtime::register_backend({{"inkling2", "Inkling 2 Mini"}, &inkling2_open});
 #endif

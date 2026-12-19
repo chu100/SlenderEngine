@@ -29,6 +29,12 @@ NcExpertLayout make_expert_layout(const NemochonkConfig& cfg);
 /// into a bounded pinned host cache (0 bytes = pure cold NVMe streaming through a single pinned staging record) and
 /// are copied into a ring of fixed VRAM staging slots.  The bytes handed to the device are the same in both modes,
 /// so a cold read and a RAM hit are bitwise identical.
+///
+/// Dual-drive mode (optional `bank_path2`): read routing is deterministic and depends only on the expert id -
+/// `expert_id & 1 == 0` reads the first bank (`bank_path`), `expert_id & 1 == 1` reads `bank_path2`.  The second
+/// bank must be a full copy of the first (same layout, same byte size, same bytes); it is size-checked at open and
+/// never fallen back on silently.  With an empty `bank_path2` every read goes to `bank_path`, so single-drive
+/// results and `ram_cache_bytes == 0` streaming stay bitwise identical to the pre-dual-drive pager.
 class NcExpertPager {
 public:
     NcExpertPager();
@@ -37,8 +43,16 @@ public:
     NcExpertPager& operator=(const NcExpertPager&) = delete;
 
     /// `ram_cache_bytes` budgets the pinned cache (never exceeded); 0 disables it.  `vram_slots` >= 1.
+    /// `bank_path2` is optional: empty = single drive; non-empty = second bank (full copy) for odd expert ids.
+    /// A missing/unopenable or wrong-size first or second bank returns false with the exact path, expected size and
+    /// the flag that selects it; it never falls back to another device.
+    bool open(const std::string& bank_path, const std::string& bank_path2, const NcExpertLayout& layout,
+              int num_moe_blocks, size_t ram_cache_bytes, int vram_slots, std::string& err);
+    /// Single-drive convenience overload (same as open(bank_path, "", ...)).
     bool open(const std::string& bank_path, const NcExpertLayout& layout, int num_moe_blocks, size_t ram_cache_bytes,
-              int vram_slots, std::string& err);
+              int vram_slots, std::string& err) {
+        return open(bank_path, std::string(), layout, num_moe_blocks, ram_cache_bytes, vram_slots, err);
+    }
     /// Loads record (moe_block, expert) into the next VRAM staging slot and returns its device pointer.
     bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err);
     void close();

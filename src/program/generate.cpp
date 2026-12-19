@@ -166,13 +166,15 @@ void verify_while_t1_stop(const Verifier* v);
 #include "strata/core/family_layout.hpp"
 // U1: the family switch below asks the runtime's registry which architectures this build runs, and --config is
 // expanded for every entry path.  Both are header-only here (src/runtime/cli.cpp is already in the engine's link).
-#include "strata/models/backends.hpp"
+// UX Pass 1: the registry dispatch (src/runtime/runner.cpp) and the manifest (src/models/backends.cpp) are linked into
+// non-gfx906 builds only, so a gfx906 build compiles the family switch out with STRATA_HAVE_BACKENDS.
 #include "strata/core/lora.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/runtime/cli.hpp"
+#if defined(STRATA_HAVE_BACKENDS)
+#include "strata/models/backends.hpp"
 #include "strata/runtime/registry.hpp"
-#if defined(STRATA_HAVE_QWEN35)
-#include "strata/qwen35/engine.hpp"
+#include "strata/runtime/runner.hpp"
 #endif
 #if defined(STRATA_HAVE_VISION)
 #include "strata/vision/encoder_cuda.hpp"
@@ -1297,7 +1299,7 @@ void usage() {
                  "  --resident-experts   pin non-GPU experts in host RAM (avoids SSD spill; respects --ram-keep-gib)\n"
                  "  --no-resident-experts  opt out of automatic --resident-experts RAM complement mode\n"
                  "  --ram-keep-gib N     leave at least N GiB of host RAM free (e.g. --ram-keep-gib 4)\n"
-                 "  --ssd-stripe D1,D2   stripe cold experts across 2+ NVMe directories\n"
+                 "  --ssd-stripe D1,D2   stripe cold experts across 2+ NVMe directories (implies the file-backed expert tier)\n"
                  "  --vram-reserve-mib N VRAM headroom left free for OS/desktop (MiB)\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
@@ -1570,6 +1572,9 @@ void usage() {
                  "  --ssd-stripe DIR1,DIR2  Item P5: stripe expert layers across 2+ NVMe/SSD directories (even layers\n"
                  "                       from DIR1, odd layers from DIR2, matching GGUF shards or experts.bin by\n"
                  "                       basename with automatic fallback; 2x cold-tail bandwidth without OS RAID-0).\n"
+                 "                       Implies the file-backed expert tier (--mmap-experts); the RAM arena is kept\n"
+                 "                       instead, with a warning, if --shared-expert-arena or STRATA_FORCE_ARENA=1\n"
+                 "                       forces it.\n"
                  "  --shared-expert-arena FILE  Linux: back the resident arena with one MAP_SHARED file.\n"
                  "                       Put this file on /dev/shm, not ordinary SSD storage.\n"
                  "                       A small header binds an existing backing file to the same pack.\n"
@@ -3814,13 +3819,26 @@ int main(int argc, char** argv) {
             slender::print_public_env_vars(stdout);
             return 0;
         }
-        // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
+        // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one).  `qwen4exp`
+        // is the legacy Qwen4 path, always in `strata`; the registry families are printed only when this build links
+        // the manifest and that family (STRATA_HAVE_BACKENDS + the per-family macros from CMakeLists.txt).
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe inkling2 minicpm5_moe gemma4 nemochonk\n");
-#else
-            std::printf("qwen4exp\n");
+            std::printf("qwen4exp");
+#if defined(STRATA_HAVE_BACKENDS)
+#if defined(STRATA_HAVE_INKLING2)
+            std::printf(" inkling2");
 #endif
+#if defined(STRATA_HAVE_MINICPM5)
+            std::printf(" minicpm5_moe");
+#endif
+#if defined(STRATA_HAVE_GEMMA4)
+            std::printf(" gemma4");
+#endif
+#if defined(STRATA_HAVE_NEMOCHONK)
+            std::printf(" nemochonk");
+#endif
+#endif
+            std::printf("\n");
             return 0;
         }
     }
@@ -4738,14 +4756,17 @@ int main(int argc, char** argv) {
             }
         }
     }
-#if defined(STRATA_HAVE_QWEN35)
-    // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
-    // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
-    // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
+#if defined(STRATA_HAVE_BACKENDS)
+    // **THE FAMILY SWITCH.**  The families the runtime registry names (inkling2, minicpm5_moe, gemma4, nemochonk, and
+    // whichever of them this build links) run through the generic backend runner (src/runtime/runner.cpp); a legacy
+    // Qwen4 file goes on below exactly as before.  Only the architecture string (or a native checkpoint's config) is
+    // read, from the header of --native's shard, before any of this engine's state exists.
     //
-    // U1: every family the runtime registry names takes the same entry path, so `strata` dispatches all four
-    // (qwen35moe, inkling2, minicpm5_moe, gemma4) without a branch per family; the backends are registered here, before
-    // the lookup, because this is the first line of `strata` that needs the table.  `--config` was already expanded above.
+    // U1: every family the runtime registry names takes the same entry path, so `strata` dispatches them without a
+    // branch per family; the backends are registered here, before the lookup, because this is the first line of
+    // `strata` that needs the table.  `--config` was already expanded above.  A file whose architecture is not
+    // registered - a retired qwen35moe file, or an unknown one - is not taken by the registry and falls through to the
+    // legacy Qwen4 path below, which reports it as a file this engine does not run.
     {
         strata::models::register_backends();
         const char* model_flag = nullptr;
@@ -4770,8 +4791,7 @@ int main(int argc, char** argv) {
                 try {
                     const strata::GgufFile meta(strata::gguf_first_shard_path(model_val));
                     const strata::MetaValue* arch = meta.get("general.architecture");
-                    other = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe ||
-                            (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
+                    other = arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr;
                 } catch (const std::exception& e) {
                     if (std::strcmp(model_flag, "--model") == 0 || std::strcmp(model_flag, "-m") == 0) {
                         std::fprintf(stderr, "slenderengine: cannot open model \"%s\": %s\n", model_val, e.what());
@@ -4821,7 +4841,7 @@ int main(int argc, char** argv) {
                 std::vector<char*> fwd_argv;
                 fwd_argv.reserve(fwd_storage.size());
                 for (auto& s : fwd_storage) fwd_argv.push_back(s.data());
-                return strata::qwen35::run((int) fwd_argv.size(), fwd_argv.data());
+                return strata::runtime::run_backend((int) fwd_argv.size(), fwd_argv.data());
             }
         }
     }
@@ -5384,6 +5404,33 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+        }
+    }
+    // --ssd-stripe: layer striping exists only in the file-backed expert tier, so the flag implies that tier.  Turn
+    // --mmap-experts on here, right after the argument loop, so every later decision that reads o.mmap_experts sees
+    // it; --resident-experts / --resident-budget-gib / --resident-cpu-experts already set it in the loop.  Two
+    // explicit choices keep the RAM expert arena instead, and there the stripe cannot apply: say so loudly rather
+    // than silently ignoring the flag.  Do not set mmap_experts in that case (a shared arena and --mmap-experts are
+    // refused together further down).
+    if (!o.ssd_stripe_dirs.empty()) {
+        const char* fa = std::getenv("STRATA_FORCE_ARENA");
+        const bool force_arena_env = fa != nullptr && std::atoi(fa) != 0;
+        const bool shared_arena = !o.shared_expert_arena.empty();
+        // STRATA_FORCE_ARENA only overrides the *automatic* file-tier choices (the multi-GPU skip and the complement
+        // mode below); an explicit --mmap-experts still reads the file tier, so with it the stripe applies and the
+        // variable is not a reason to warn.
+        const bool ram_arena_forced = shared_arena || (force_arena_env && !o.mmap_experts);
+        if (ram_arena_forced) {
+            const char* forced_by = shared_arena ? "--shared-expert-arena" : "STRATA_FORCE_ARENA";
+            std::fprintf(stderr, "slenderengine: WARNING: --ssd-stripe has no effect: the RAM expert arena is forced by %s. "
+                                 "--ssd-stripe only applies to the file-backed expert tier; drop --shared-expert-arena and unset "
+                                 "STRATA_FORCE_ARENA, then pass --mmap-experts (or just --ssd-stripe) to stripe cold experts "
+                                 "across the SSDs.\n", forced_by);
+        } else if (!o.mmap_experts) {
+            o.mmap_experts = true;
+            std::fprintf(stderr, "slenderengine: --ssd-stripe implies the file-backed expert tier: enabling --mmap-experts for "
+                                 "%zu SSD directories (drop --ssd-stripe to keep the RAM arena; --shared-expert-arena or "
+                                 "STRATA_FORCE_ARENA=1 forces the arena and disables the stripe)\n", o.ssd_stripe_dirs.size());
         }
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
@@ -11152,7 +11199,10 @@ int main(int argc, char** argv) {
     } else {
         arena_src.set_gguf(o.native_preset);   // plan v0.3 P6: a native pack may take its experts from shard 1
         if (!o.ssd_stripe_dirs.empty())
-            std::fprintf(stderr, "slenderengine: note: --ssd-stripe applies to the file-backed expert tier (--mmap-experts / --resident-budget-gib); all experts are loading into the RAM arena\n");
+            std::fprintf(stderr, "slenderengine: WARNING: --ssd-stripe is ignored: all experts are loading into the RAM arena, "
+                                 "and layer striping only exists in the file-backed expert tier. Pass --mmap-experts for the "
+                                 "file-backed tier (--ssd-stripe then applies), or drop --shared-expert-arena / STRATA_FORCE_ARENA "
+                                 "so --ssd-stripe can enable it\n");
         // Under WDDM (Windows, WSL2), a multi-GPU run (a layer split, or remote experts) starts with at most 8 GiB of
         // mapped host pages: pinning all of it into two contexts leaves WDDM refusing every later allocation -
         // measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail.  Unregistered layers remain

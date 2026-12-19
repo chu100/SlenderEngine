@@ -95,26 +95,20 @@ public:
                 eos_ids_ = o_.eos_ids;
             } else {
                 eos_ids_ = be_.default_eos_ids();
-                if (eos_ids_.empty()) {
-                    if (!o_.model.empty()) {
-                        eos_ids_ = read_gguf_eos_ids(o_.model, {}, be_.vocab());
-                    }
-                    if (be_.info().arch && std::strcmp(be_.info().arch, "qwen35moe") == 0) {
-                        append_unique_eos(eos_ids_, 248044, be_.vocab());
-                        append_unique_eos(eos_ids_, 248046, be_.vocab());
-                    }
-                }
+                if (eos_ids_.empty() && !o_.model.empty()) eos_ids_ = read_gguf_eos_ids(o_.model, {}, be_.vocab());
             }
         }
     }
 
     int run() {
-        if (sess_.size() > 1 || be_.caps().vision) {
-            std::printf("INFO");
-            if (sess_.size() > 1) std::printf(" batch_slots=%d slot_cache=1", (int) sess_.size());
-            if (be_.caps().vision) std::printf(" vision=inproc");
-            std::printf("\n");
-        }
+        // The slot count is always reported, even for one slot: the server reads `batch_slots` from this line and
+        // otherwise falls back to its own `--batch` (which a single-slot backend cannot honour - it answers BGEN with
+        // "no such free slot"); saying "1" here is the truth the server needs.  slot_cache is the multi-slot path's
+        // session cache; vision is in-process pictures.
+        std::printf("INFO batch_slots=%d", (int) sess_.size());
+        if (sess_.size() > 1) std::printf(" slot_cache=1");
+        if (be_.caps().vision) std::printf(" vision=inproc");
+        std::printf("\n");
         std::printf("READY %lld stop\n", (long long) capacity());
         std::fflush(stdout);
         std::thread reader([&] {

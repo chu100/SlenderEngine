@@ -7,11 +7,34 @@
 
 namespace strata::nemochonk {
 
+/// Options for one NcEngine::open() call.  The CLI flags are parsed into this struct by nc_parse_args() (below), so
+/// the sentinels distinguish "not given on the command line" from an explicit value: a field that was not given is
+/// left at its sentinel and NcEngine::open() then consults the matching STRATA_NC_* environment variable and, when
+/// that is unset too, the OOM-safe auto default.  Explicit flags always win over environment and auto defaults.
 struct NcOpenOptions {
-    std::string model_dir;    ///< directory with params.json + consolidated safetensors index/shards
-    std::string bank_path;    ///< empty: <model_dir>/nc_experts.bank (or STRATA_NC_BANK)
-    int max_context = 0;      ///< 0: min(max_position_embeddings, 8192)
+    std::string model_dir;        ///< directory with params.json + consolidated safetensors index/shards
+    std::string bank_path;        ///< empty: STRATA_NC_BANK, then <model_dir>/nc_experts.bank (--bank / --ssd)
+    std::string bank_path2;       ///< empty: single drive (STRATA_NC_BANK2 when set); else a full copy of the bank that
+                                  ///< serves the odd expert ids (--bank2 / --ssd2)
+    int max_context = 0;          ///< 0: min(max_position_embeddings, 8192) (--ctx / --max-context / -c)
+    double ram_cache_gib = -1.0;  ///< < 0: unset (STRATA_NC_RAM_CACHE_GIB, then auto-sized); 0 = pure SSD streaming
+    int host_embed = -1;          ///< -1: unset (STRATA_NC_HOST_EMBED, then auto by free VRAM); 0 = off; 1 = on
+    int vram_slots = 0;           ///< 1..1024: explicit staging slots; <= 0: unset (STRATA_NC_VRAM_SLOTS, then 32)
 };
+
+/// Parses the NemoChonk backend CLI into `opts` (updating only the fields whose flags are present; last wins on
+/// repeats).  Recognised flags:
+///   --model <dir> / --native <dir> / -m <dir>     -> model_dir
+///   --ctx <N> / --max-context <N> / -c <N>         -> max_context (positive integer; 0 is not accepted)
+///   --bank <path> / --ssd <path>                   -> bank_path
+///   --bank2 <path> / --ssd2 <path>                 -> bank_path2
+///   --ram-cache-gib <N> / --ram <N>                -> ram_cache_gib (non-negative; 0 = pure SSD streaming)
+///   --host-embed / --no-host-embed                 -> host_embed (1 / 0)
+///   --vram-slots <N>                               -> vram_slots (integer 1..1024)
+/// Long flags also accept the `--flag=value` form.  Unknown flags are ignored (the serve loop forwards many flags
+/// that are not NemoChonk options).  Returns false and sets a "nemochonk: ..." error in `err` on a missing value or
+/// an invalid value.  CPU-only: makes no CUDA calls, so the unit test can exercise it without a GPU.
+bool nc_parse_args(int argc, char** argv, NcOpenOptions& opts, std::string& err);
 
 /// One session's model weights + streaming pager + device state (single sequence, batch 1).
 class NcEngine {

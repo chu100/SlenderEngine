@@ -166,7 +166,7 @@ struct Protocol {
             char buf[4096];
             while (std::fgets(buf, (int) sizeof buf, from_engine) != nullptr) {
                 std::string line(buf);
-                while (!line.empty() && line.back() == '\r') line.pop_back();
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     lines.push_back(line);
@@ -272,8 +272,12 @@ int main() {
         cv.notify_one();
     }).detach();
 
-    const std::string ready = p.read();
-    check(ready.rfind("READY ", 0) == 0, "the engine reports READY first");
+    // The INFO line now comes before READY for every backend (the server reads it for the slot count); this
+    // ScriptBackend has one slot and no vision, so the first line is exactly the single-slot INFO.
+    std::string ready = p.read();
+    check(ready == "INFO batch_slots=1", "the engine reports its single slot first");
+    while (ready.rfind("INFO", 0) == 0) ready = p.read();
+    check(ready.rfind("READY ", 0) == 0, "the engine reports READY after the INFO line");
     check(ready.find(" stop") != std::string::npos, "and says it honours STOP");
 
     // ---- Turn 1: a reply that ends at its own cap (the server then STOPs the engine, as it does for every turn that
@@ -349,7 +353,9 @@ int main() {
             done2 = true;
             cv2.notify_one();
         }).detach();
-        check(p2.read().rfind("READY ", 0) == 0, "eos serve reports READY");
+        std::string ready2 = p2.read();
+        while (ready2.rfind("INFO", 0) == 0) ready2 = p2.read();
+        check(ready2.rfind("READY ", 0) == 0, "eos serve reports READY");
         p2.send("GEN 10 1,2");
         const Reply r = read_reply(p2);
         check(r.tokens.size() == 4 && r.tokens.back() == 6,
@@ -378,7 +384,9 @@ int main() {
             done3 = true;
             cv3.notify_one();
         }).detach();
-        check(p3.read().rfind("READY ", 0) == 0, "explicit eos serve reports READY");
+        std::string ready3 = p3.read();
+        while (ready3.rfind("INFO", 0) == 0) ready3 = p3.read();
+        check(ready3.rfind("READY ", 0) == 0, "explicit eos serve reports READY");
         p3.send("GEN 10 1,2");
         const Reply r = read_reply(p3);
         check(r.tokens.size() == 3 && r.tokens.back() == 5,

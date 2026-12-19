@@ -245,10 +245,6 @@ int run_plain(ModelBackend& be, int argc, char** argv) {
             if (eos_ids.empty()) {
                 const std::string mp = model_arg(argc, argv);
                 if (!mp.empty()) eos_ids = read_gguf_eos_ids(mp, {}, be.vocab());
-                if (be.info().arch && std::strcmp(be.info().arch, "qwen35moe") == 0) {
-                    append_unique_eos(eos_ids, 248044, be.vocab());
-                    append_unique_eos(eos_ids, 248046, be.vocab());
-                }
             }
         }
     }

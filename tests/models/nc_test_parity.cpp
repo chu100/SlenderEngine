@@ -52,12 +52,35 @@ bool write_logits(const std::string& path, const float* data, size_t count) {
     return wrote == count;
 }
 
+// Flags that take a following value; used only to tell "missing value" apart from a genuinely unknown argument.
+bool is_value_flag(const char* a) {
+    static const char* const kFlags[] = {"--model", "--native", "-m",   "--tokens", "--decode", "--out",
+                                         "--max-context", "--ctx", "--ssd", "--bank", "--ssd2", "--bank2",
+                                         "--ram-cache-gib", "--ram", "--vram-slots"};
+    for (const char* f : kFlags) {
+        if (std::strcmp(a, f) == 0) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model;
     std::string tokens_text;
     std::string out_dir;
+    // NemoChonk backend options accepted here and forwarded verbatim to nemochonk_open (the engine validates the
+    // values and applies the flag-over-env-over-auto precedence).  Values are kept as strings so an invalid --ram or
+    // --vram-slots reaches the backend's own parser and error message instead of being re-parsed here.
+    std::string bank_path;
+    std::string bank2_path;
+    std::string ram_cache_gib;
+    std::string vram_slots;
+    int host_embed = -1;   // -1: not given; 0: --no-host-embed; 1: --host-embed
+    bool have_bank = false;
+    bool have_bank2 = false;
+    bool have_ram = false;
+    bool have_vram_slots = false;
     int decode = 4;
     int max_context = 0;
     for (int i = 1; i < argc; ++i) {
@@ -80,6 +103,36 @@ int main(int argc, char** argv) {
             out_dir = v;
         } else if (const char* v = next("--max-context")) {
             max_context = std::atoi(v);
+        } else if (const char* v = next("--ctx")) {
+            max_context = std::atoi(v);
+        } else if (const char* v = next("--ssd")) {
+            bank_path = v;
+            have_bank = true;
+        } else if (const char* v = next("--bank")) {
+            bank_path = v;
+            have_bank = true;
+        } else if (const char* v = next("--ssd2")) {
+            bank2_path = v;
+            have_bank2 = true;
+        } else if (const char* v = next("--bank2")) {
+            bank2_path = v;
+            have_bank2 = true;
+        } else if (const char* v = next("--ram-cache-gib")) {
+            ram_cache_gib = v;
+            have_ram = true;
+        } else if (const char* v = next("--ram")) {
+            ram_cache_gib = v;
+            have_ram = true;
+        } else if (const char* v = next("--vram-slots")) {
+            vram_slots = v;
+            have_vram_slots = true;
+        } else if (std::strcmp(a, "--host-embed") == 0) {
+            host_embed = 1;
+        } else if (std::strcmp(a, "--no-host-embed") == 0) {
+            host_embed = 0;
+        } else if (is_value_flag(a)) {
+            std::fprintf(stderr, "nc_test_parity: %s requires a value\n", a);
+            return 2;
         } else {
             std::fprintf(stderr, "nc_test_parity: unknown argument %s\n", a);
             return 2;
@@ -87,7 +140,17 @@ int main(int argc, char** argv) {
     }
     if (model.empty() || tokens_text.empty()) {
         std::fprintf(stderr,
-                     "usage: nc_test_parity --model <dir> --tokens a,b,c,d [--decode N] [--out <dir>] [--max-context N]\n");
+                     "usage: nc_test_parity --model <dir> --tokens a,b,c,d [--decode N] [--out <dir>] [--max-context N]\n"
+                     "                      [--ssd <bank>] [--ssd2 <bank2>] [--ram-cache-gib <GiB>]\n"
+                     "                      [--host-embed|--no-host-embed] [--vram-slots <N>]\n"
+                     "  --ssd/--bank            first expert bank (overrides STRATA_NC_BANK; default <model_dir>/nc_experts.bank)\n"
+                     "  --ssd2/--bank2          second drive, a full copy of the bank; odd expert ids read from it\n"
+                     "                          (overrides STRATA_NC_BANK2; default: single drive)\n"
+                     "  --ram-cache-gib/--ram   pinned RAM cache budget in GiB; 0 = pure SSD streaming\n"
+                     "                          (overrides STRATA_NC_RAM_CACHE_GIB; default: auto from available host RAM)\n"
+                     "  --host-embed/--no-host-embed  force the BF16 embedding into host RAM / VRAM (overrides\n"
+                     "                          STRATA_NC_HOST_EMBED and the free-VRAM auto rule)\n"
+                     "  --vram-slots <N>        VRAM expert staging slots, 1..1024 (overrides STRATA_NC_VRAM_SLOTS)\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -97,7 +160,9 @@ int main(int argc, char** argv) {
     }
     if (decode < 0) decode = 0;
 
-    // Build the argv the backend factory reads.
+    // Build the argv the backend factory reads.  The new NemoChonk flags are appended verbatim so the engine's
+    // nc_parse_args performs all validation (missing path, negative/non-numeric RAM, bad vram slots) and applies the
+    // CLI-over-env precedence.
     std::vector<std::string> args;
     args.emplace_back("nc_test_parity");
     args.emplace_back("--model");
@@ -105,6 +170,23 @@ int main(int argc, char** argv) {
     if (max_context > 0) {
         args.emplace_back("--ctx");
         args.emplace_back(std::to_string(max_context));
+    }
+    if (have_bank) {
+        args.emplace_back("--ssd");
+        args.emplace_back(bank_path);
+    }
+    if (have_bank2) {
+        args.emplace_back("--ssd2");
+        args.emplace_back(bank2_path);
+    }
+    if (have_ram) {
+        args.emplace_back("--ram-cache-gib");
+        args.emplace_back(ram_cache_gib);
+    }
+    if (host_embed >= 0) args.emplace_back(host_embed != 0 ? "--host-embed" : "--no-host-embed");
+    if (have_vram_slots) {
+        args.emplace_back("--vram-slots");
+        args.emplace_back(vram_slots);
     }
     std::vector<char*> argv_ptrs;
     for (auto& s : args) argv_ptrs.push_back(s.data());

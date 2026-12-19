@@ -1,4 +1,8 @@
-// src/models/nemochonk/nc_pager.cu - the 3-tier native expert pager: bank file -> pinned RAM -> VRAM slots.
+// src/models/nemochonk/nc_pager.cu - the 3-tier native expert pager: bank file(s) -> pinned RAM -> VRAM slots.
+//
+// Dual-drive mode: with a second bank path, even expert ids are read from the first bank (drive 0) and odd expert
+// ids from the second bank (drive 1).  Both banks must be full copies of the same bank (same size, same bytes); the
+// second bank is validated at open and a missing/wrong-size second bank fails loudly, never falling back silently.
 #include "nc_pager.hpp"
 
 #include <cstdio>
@@ -27,8 +31,33 @@ NcExpertLayout make_expert_layout(const NemochonkConfig& cfg) {
     return l;
 }
 
+namespace {
+
+/// Registers a 4K-aligned host buffer with CUDA for pinned I/O.  On failure returns false with an actionable error:
+/// the RAM cache message names both budget controls and the 0 / pure-SSD escape hatch; the staging-record message
+/// explains that the one-record buffer is always pinned and cannot be turned off.
+bool pin_host_region(void* base, size_t bytes, bool ram_cache, std::string& err) {
+    const cudaError_t reg = cudaHostRegister(base, bytes, cudaHostRegisterDefault);
+    if (reg == cudaSuccess) return true;
+    if (ram_cache) {
+        err = "NEMOCHONK pager: cudaHostRegister failed for the " + std::to_string(bytes) + "-byte RAM cache (" +
+              cudaGetErrorString(reg) + "); lower --ram-cache-gib / STRATA_NC_RAM_CACHE_GIB (or set it to 0 for pure "
+              "SSD streaming) and retry";
+    } else {
+        err = "NEMOCHONK pager: cudaHostRegister failed for the " + std::to_string(bytes) +
+              "-byte pinned staging record (" + cudaGetErrorString(reg) +
+              "); the 1-record staging buffer is always pinned, even with --ram-cache-gib 0 / "
+              "STRATA_NC_RAM_CACHE_GIB=0, so free host RAM (close other memory-heavy programs) and retry";
+    }
+    return false;
+}
+
+}  // namespace
+
 struct NcExpertPager::Impl {
-    strata::platform::DirectFile file;
+    strata::platform::DirectFile file;     // drive 0: even expert ids
+    strata::platform::DirectFile file2;    // drive 1: odd expert ids; opened only when a second bank is configured
+    bool dual = false;
     NcExpertLayout layout;
     int num_moe_blocks = 0;
     uint64_t total_records = 0;
@@ -53,12 +82,16 @@ struct NcExpertPager::Impl {
     uint64_t records_fetched = 0;
     bool open = false;
 
-    bool read_record(uint64_t record, uint8_t* dst, std::string& err) {
+    /// Reads `record` into `dst`, choosing the drive from `expert`: even expert ids -> first bank (drive 0), odd
+    /// expert ids -> second bank (drive 1) when dual-drive is configured.  Both banks share the same layout and
+    /// byte offsets, so the offset is identical on either drive.
+    bool read_record(uint64_t record, int expert, uint8_t* dst, std::string& err) {
+        strata::platform::DirectFile& src = (dual && (expert & 1) != 0) ? file2 : file;
         const uint64_t offset = record * layout.record_bytes;
-        if (!file.submit(offset, dst, (uint32_t) layout.record_bytes, 0, err)) return false;
+        if (!src.submit(offset, dst, (uint32_t) layout.record_bytes, 0, err)) return false;
         strata::platform::Completion c;
         while (true) {
-            const int got = file.wait(&c, 1, -1);
+            const int got = src.wait(&c, 1, -1);
             if (got > 0) break;
             if (got < 0) {
                 err = "NEMOCHONK pager: DirectFile wait failed";
@@ -97,7 +130,9 @@ struct NcExpertPager::Impl {
         vram_slots = 0;
         vram_counter = 0;
         open = false;
+        dual = false;
         file.close();
+        file2.close();
     }
 };
 
@@ -106,8 +141,8 @@ NcExpertPager::~NcExpertPager() {
     if (impl_) impl_->release();
 }
 
-bool NcExpertPager::open(const std::string& bank_path, const NcExpertLayout& layout, int num_moe_blocks,
-                         size_t ram_cache_bytes, int vram_slots, std::string& err) {
+bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_path2, const NcExpertLayout& layout,
+                         int num_moe_blocks, size_t ram_cache_bytes, int vram_slots, std::string& err) {
     close();
     auto impl = std::make_unique<Impl>();
     if (layout.num_experts <= 0 || layout.record_bytes == 0 || layout.record_bytes % 4096 != 0 ||
@@ -122,19 +157,50 @@ bool NcExpertPager::open(const std::string& bank_path, const NcExpertLayout& lay
     impl->layout = layout;
     impl->num_moe_blocks = num_moe_blocks;
     impl->total_records = (uint64_t) num_moe_blocks * (uint64_t) layout.num_experts;
-    if (!impl->file.open(bank_path, err)) return false;
     const uint64_t expected = impl->total_records * layout.record_bytes;
+    // Both banks are validated BEFORE any device/host allocation so a typo or a partial copy fails fast and cannot
+    // be mistaken for an out-of-memory error.  Every failure below names the selected path, the expected size and the
+    // flag that selects it; nothing falls back to another file or to a single drive.
+    if (!impl->file.open(bank_path, err)) {
+        err = "NEMOCHONK pager: primary bank open failed: " + err;
+        return false;
+    }
     if (impl->file.size() != expected) {
+        // Keep the historical "bank size mismatch for <path> (expected N bytes, got M)" wording for the first bank
+        // (docs/fork/NEMOCHONK.md's troubleshooting section quotes it); NcEngine::open adds the nc_pack_bank hint.
         err = "NEMOCHONK pager: bank size mismatch for " + bank_path + " (expected " + std::to_string(expected) +
               " bytes, got " + std::to_string(impl->file.size()) + ")";
         impl->release();
         return false;
     }
+    if (!bank_path2.empty()) {
+        // Second drive: the full bank must also live there; odd expert ids are read from file2, even ids from file.
+        impl->dual = true;
+        if (!impl->file2.open(bank_path2, err)) {
+            err = "NEMOCHONK pager: cannot open second bank (--ssd2 / STRATA_NC_BANK2) at " + bank_path2 +
+                  " (expected " + std::to_string(expected) + " bytes; it must be a full copy of the first bank " +
+                  bank_path + "): " + err;
+            impl->release();
+            return false;
+        }
+        if (impl->file2.size() != expected) {
+            err = "NEMOCHONK pager: second bank size mismatch for " + bank_path2 +
+                  " (--ssd2 / STRATA_NC_BANK2): expected " + std::to_string(expected) + " bytes, got " +
+                  std::to_string(impl->file2.size()) + " bytes; the second bank must be a full copy of the first bank (" +
+                  bank_path + "), not a partial split; copy the bank file to " + bank_path2 +
+                  ", or drop --ssd2 / STRATA_NC_BANK2 to use a single drive";
+            impl->release();
+            return false;
+        }
+    }
     // VRAM staging ring.
     impl->vram_slots = vram_slots;
     const size_t vram_bytes = (size_t) vram_slots * (size_t) layout.record_bytes;
-    if (cudaMalloc(&impl->vram_base, vram_bytes) != cudaSuccess) {
-        err = "NEMOCHONK pager: cudaMalloc failed for VRAM staging slots";
+    const cudaError_t alloc = cudaMalloc(&impl->vram_base, vram_bytes);
+    if (alloc != cudaSuccess) {
+        err = "NEMOCHONK pager: cudaMalloc failed for " + std::to_string(vram_slots) + " VRAM staging slots (" +
+              std::to_string(vram_bytes) + " bytes): " + cudaGetErrorString(alloc) +
+              "; lower --vram-slots / STRATA_NC_VRAM_SLOTS or free VRAM and retry";
         impl->release();
         return false;
     }
@@ -147,14 +213,14 @@ bool NcExpertPager::open(const std::string& bank_path, const NcExpertLayout& lay
         impl->ram_bytes = (size_t) impl->ram_slots * (size_t) layout.record_bytes;
         void* base = strata::platform::DirectFile::alloc_aligned(impl->ram_bytes);
         if (base == nullptr) {
-            err = "NEMOCHONK pager: cannot allocate pinned RAM cache";
+            err = "NEMOCHONK pager: cannot allocate the " + std::to_string(impl->ram_bytes) +
+                  "-byte pinned RAM cache; lower --ram-cache-gib / STRATA_NC_RAM_CACHE_GIB (or set it to 0 for pure "
+                  "SSD streaming) and retry";
             impl->release();
             return false;
         }
-        const cudaError_t reg = cudaHostRegister(base, impl->ram_bytes, cudaHostRegisterDefault);
-        if (reg != cudaSuccess) {
+        if (!pin_host_region(base, impl->ram_bytes, true, err)) {
             strata::platform::DirectFile::free_aligned(base);
-            err = std::string("NEMOCHONK pager: cudaHostRegister failed: ") + cudaGetErrorString(reg);
             impl->release();
             return false;
         }
@@ -164,14 +230,13 @@ bool NcExpertPager::open(const std::string& bank_path, const NcExpertLayout& lay
         impl->ram_bytes = (size_t) layout.record_bytes;
         void* base = strata::platform::DirectFile::alloc_aligned(impl->ram_bytes);
         if (base == nullptr) {
-            err = "NEMOCHONK pager: cannot allocate pinned staging record";
+            err = "NEMOCHONK pager: cannot allocate the " + std::to_string(impl->ram_bytes) +
+                  "-byte pinned staging record";
             impl->release();
             return false;
         }
-        const cudaError_t reg = cudaHostRegister(base, impl->ram_bytes, cudaHostRegisterDefault);
-        if (reg != cudaSuccess) {
+        if (!pin_host_region(base, impl->ram_bytes, false, err)) {
             strata::platform::DirectFile::free_aligned(base);
-            err = std::string("NEMOCHONK pager: cudaHostRegister failed: ") + cudaGetErrorString(reg);
             impl->release();
             return false;
         }
@@ -216,11 +281,11 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
             m.slot_key[(size_t) slot] = key;
             m.key_slot[key] = slot;
             uint8_t* dst = static_cast<uint8_t*>(m.ram_base) + (size_t) slot * rec_bytes;
-            if (!m.read_record(record, dst, err)) return false;
+            if (!m.read_record(record, expert, dst, err)) return false;
             host_src = dst;
         }
     } else {
-        if (!m.read_record(record, static_cast<uint8_t*>(m.staging_base), err)) return false;
+        if (!m.read_record(record, expert, static_cast<uint8_t*>(m.staging_base), err)) return false;
         host_src = static_cast<const uint8_t*>(m.staging_base);
     }
     const cudaError_t ce = cudaMemcpy(dev, host_src, rec_bytes, cudaMemcpyHostToDevice);

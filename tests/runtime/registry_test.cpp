@@ -4,12 +4,13 @@
 // idempotent and first-wins, an unknown or empty architecture never matches, an incomplete entry is rejected, and a
 // factory that cannot open reports it through `err` rather than throwing.
 //
-// U1 adds the second half: the manifest names the four families this build links (qwen35moe, inkling2, minicpm5_moe,
-// gemma4), each with its own title, and all four register as distinct architectures - so `strata --model <file>` reaches
-// every one of them through the same lookup and no family is reachable only by a branch of its own.  The list is read
-// from kFamilyManifest rather than from register_backends() because that function lives in strata_qwen35, which pulls in
-// every GPU library; this test is CPU-only and links src/runtime/registry.cpp alone.  The two are kept in step by hand
-// (src/models/backends.cpp's comment names this list).
+// U1 adds the second half: the manifest names the four families this build links (inkling2, minicpm5_moe, gemma4,
+// nemochonk), each with its own title, and all four register as distinct architectures - so `strata --model <file>`
+// reaches every one of them through the same lookup and no family is reachable only by a branch of its own.  The list
+// is read from kFamilyManifest rather than from register_backends() because that function lives in strata_backends,
+// which pulls in every GPU library; this test is CPU-only and links src/runtime/registry.cpp alone.  The two are kept
+// in step by hand (src/models/backends.cpp's comment names this list).  The legacy `qwen4exp` path stays in `strata`
+// itself and is not a registry family.
 #include "strata/models/backends.hpp"
 #include "strata/runtime/registry.hpp"
 
@@ -43,16 +44,16 @@ int main() {
     using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
     clear_backends();
-    check(find_backend("qwen35moe") == nullptr, "an empty table finds nothing");
+    check(find_backend("inkling2") == nullptr, "an empty table finds nothing");
     check(find_backend("") == nullptr, "an empty architecture never matches");
 
-    register_backend({{"qwen35moe", "Qwen3.6-35B-A3B"}, &not_openable});
-    register_backend({{"qwen35moe", "the second registration is ignored"}, &not_openable});
     register_backend({{"inkling2", "Inkling 2 Mini"}, &not_openable});
+    register_backend({{"inkling2", "the second registration is ignored"}, &not_openable});
+    register_backend({{"minicpm5_moe", "MiniCPM5-15B-A2.5B"}, &not_openable});
     check(backends().size() == 2, "one entry per architecture");
 
-    const BackendEntry* q = find_backend("qwen35moe");
-    check(q != nullptr && std::strcmp(q->info.title, "Qwen3.6-35B-A3B") == 0, "the first registration wins");
+    const BackendEntry* q = find_backend("inkling2");
+    check(q != nullptr && std::strcmp(q->info.title, "Inkling 2 Mini") == 0, "the first registration wins");
     check(find_backend("gemma4") == nullptr, "an unregistered architecture finds nothing");
 
     std::string err;
@@ -76,20 +77,22 @@ int main() {
             p += title.size() + 1;
             manifest.emplace_back(arch, title);
         }
-        check(manifest.size() == 5, "the manifest names exactly the five families");
-        const char* want[] = {"qwen35moe", "inkling2", "minicpm5_moe", "gemma4", "nemochonk"};
+        check(manifest.size() == 4, "the manifest names exactly the four registry families");
+        const char* want[] = {"inkling2", "minicpm5_moe", "gemma4", "nemochonk"};
         for (size_t i = 0; i < manifest.size(); ++i) {
             check(manifest[i].first == want[i], "the manifest's architectures, in order");
             check(!manifest[i].second.empty(), "the family has a display name");
         }
-        check(manifest[3].second == "Gemma 4 26B-A4B", "gemma4 is Gemma 4 26B-A4B");
-        check(manifest[4].second == "NemoChonk-Nano-95B-A7B-Preview", "nemochonk is the MistralLarge5 preview");
-        check(manifest[2].second == "MiniCPM5-15B-A2.5B", "minicpm5_moe keeps its title");
+        check(manifest[0].second == "Inkling 2 Mini", "inkling2 is Inkling 2 Mini");
+        check(manifest[1].second == "MiniCPM5-15B-A2.5B", "minicpm5_moe keeps its title");
+        check(manifest[2].second == "Gemma 4 26B-A4B", "gemma4 is Gemma 4 26B-A4B");
+        check(manifest[3].second == "NemoChonk-Nano-95B-A7B-Preview", "nemochonk is the MistralLarge5 preview");
         // the same pairs through the table: what register_backends() would add is what the manifest says
         clear_backends();
         for (const auto& kv : manifest) register_backend({{kv.first.c_str(), kv.second.c_str()}, &not_openable});
-        check(backends().size() == 5, "the manifest's pairs register as five distinct architectures");
+        check(backends().size() == 4, "the manifest's pairs register as four distinct architectures");
         for (const char* f : want) check(find_backend(f) != nullptr, "every family in the manifest is findable");
+        check(find_backend("qwen4exp") == nullptr, "the legacy Qwen4 path is not a registry family");
         clear_backends();
     }
     check(find_backend("q4_k_m") == nullptr, "a quantisation name is not an architecture");

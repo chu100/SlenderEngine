@@ -202,13 +202,13 @@ int main() {
     // ---- the flag: what the run serves is what the command line says ---------------------------------------------
     {
         using strata::runtime::context_from_args;
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
         char* argv[] = {a0, a1, a2, a3, a4};
         check(context_from_args(5, argv, 4096) == 32768, "--max-context is what the session serves");
     }
     {
         using strata::runtime::context_from_args;
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf";
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf";
         char* argv[] = {a0, a1, a2};
         check(context_from_args(3, argv, 32768) == 32768, "no flag: the engine's own 32768, never the model's ceiling");
     }
