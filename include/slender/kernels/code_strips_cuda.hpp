@@ -31,4 +31,9 @@ bool cs_cuda_gemm_4bit_int8a(const IntGroups& desc, const StripLayout& layout, c
                              const int8_t* d_x_q, const float* d_x_scale, int64_t m, float* d_y,
                              void* stream, std::string& err);
 
+// Tiled M >= 1 W4A16 GEMM for MXFP4 Col4Interleaved (g32, E8M0, E2M1 table in shared memory).
+// Reuses each loaded weight chunk across TM=16 tokens per CTA for high prefill efficiency.
+bool cs_cuda_gemm_mxfp4_tiled_w4a16(const IntGroups& desc, const StripLayout& layout, const uint8_t* d_buf,
+                                    const float* d_x, int64_t m, float* d_y, void* stream, std::string& err);
+
 }  // namespace slender::kernels

@@ -20,7 +20,7 @@ struct NcOpenOptions {
     double ram_cache_gib = -1.0;  ///< < 0: unset (SLENDER_NC_RAM_CACHE_GIB, then auto-sized); 0 = pure SSD streaming
     int host_embed = -1;          ///< -1: unset (SLENDER_NC_HOST_EMBED, then auto by free VRAM); 0 = off; 1 = on
     int vram_slots = 0;           ///< 1..14336: explicit VRAM cache slots; <= 0: unset (SLENDER_NC_VRAM_SLOTS, then auto/32)
-    double vram_cache_gib = -1.0; ///< < 0: unset; 0: auto from free VRAM - 1.5 GiB reserve; > 0: explicit GiB budget
+    double vram_cache_gib = -1.0; ///< < 0: unset; 0: auto from free VRAM - 0.75 GiB reserve; > 0: explicit GiB budget
     int bank_layout = -1;         ///< -1: auto (.meta sidecar -> raw); 0: raw; 1: col4 (CodeStrips Col4Interleaved)
 };
 

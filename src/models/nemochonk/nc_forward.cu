@@ -15,6 +15,7 @@
 #include "nc_forward.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -320,6 +321,7 @@ struct NcEngine::Impl {
     bool use_codestrips_mxfp4 = false;
     bool bank_is_col4 = false;
     bool use_cuda_graphs = true;
+    bool use_batched_prefill = true;
     std::vector<cudaGraphExec_t> gdp_graphs;
     std::vector<cudaGraphExec_t> ffn_graphs;
     slender::kernels::IntGroups cs_w1_desc;
@@ -420,7 +422,64 @@ struct NcEngine::Impl {
 
     NcTensorDump dump;
 
+    // Persistent prefill arena + pinned staging buffers (allocated lazily on first chunk, reused across chunks).
+    struct PrefillArena {
+        int cap_c = 0;
+        std::vector<void*> dev_ptrs;
+        std::vector<void*> host_pinned_ptrs;
+        float *c_S0 = nullptr, *c_S1 = nullptr, *c_S2 = nullptr;
+        float *c_read = nullptr, *c_h_mix = nullptr, *c_h_sc = nullptr, *c_h_ffn = nullptr;
+        float *c_update = nullptr, *c_mixer_out = nullptr;
+        float *c_router_logits = nullptr, *c_router_weights = nullptr;
+        int32_t *c_router_ids = nullptr, *c_flat_ids = nullptr;
+        float *c_flat_weights = nullptr;
+        float *c_latent = nullptr, *c_routed_sum = nullptr, *c_routed_normed = nullptr;
+        float *c_routed_out = nullptr, *c_shared_out = nullptr;
+        float *c_bucket_x = nullptr, *c_bucket_y = nullptr;
+        // Aliased big scratch buffers (GDP conv_dim, Dense FFN dense_ffn_dim, Shared/Bucket EH never overlap!).
+        float *c_work_a = nullptr;
+        float *c_work_b = nullptr;
+        float *c_ggate = nullptr, *c_gdecay = nullptr, *c_gbeta = nullptr;
+        float *c_gdpo = nullptr, *c_gdpnorm = nullptr;
+        float *c_sq = nullptr, *c_sk = nullptr, *c_sv = nullptr, *c_sattn = nullptr;
+        uint16_t* c_embed_dev = nullptr;
+
+        int32_t* h_rids = nullptr;
+        float* h_rwts = nullptr;
+        int32_t* h_flat_ids = nullptr;
+        float* h_flat_wts = nullptr;
+        uint16_t* h_embed_stage = nullptr;
+
+        void release() {
+            for (void* p : dev_ptrs) cudaFree(p);
+            dev_ptrs.clear();
+            for (void* p : host_pinned_ptrs) cudaFreeHost(p);
+            host_pinned_ptrs.clear();
+            c_S0 = c_S1 = c_S2 = nullptr;
+            c_read = c_h_mix = c_h_sc = c_h_ffn = nullptr;
+            c_update = c_mixer_out = nullptr;
+            c_router_logits = c_router_weights = nullptr;
+            c_router_ids = c_flat_ids = nullptr;
+            c_flat_weights = nullptr;
+            c_latent = c_routed_sum = c_routed_normed = nullptr;
+            c_routed_out = c_shared_out = nullptr;
+            c_bucket_x = c_bucket_y = nullptr;
+            c_work_a = c_work_b = nullptr;
+            c_ggate = c_gdecay = c_gbeta = nullptr;
+            c_gdpo = c_gdpnorm = nullptr;
+            c_sq = c_sk = c_sv = c_sattn = nullptr;
+            c_embed_dev = nullptr;
+            h_rids = nullptr;
+            h_rwts = nullptr;
+            h_flat_ids = nullptr;
+            h_flat_wts = nullptr;
+            h_embed_stage = nullptr;
+            cap_c = 0;
+        }
+    } prefill_arena;
+
     ~Impl() {
+        prefill_arena.release();
         for (cudaGraphExec_t g : gdp_graphs) {
             if (g != nullptr) cudaGraphExecDestroy(g);
         }
@@ -945,6 +1004,7 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool forward_chunk_batched(const int32_t* toks, int C, std::string& err);
     bool forward(int32_t tok, std::string& err);
 };
 
@@ -1092,6 +1152,12 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     // so skip indexer score compute and both host syncs while keeping idx_k_cache populated.
                     TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
                     sel_count = POS + 1;
+                } else if (!dumping) {
+                    TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                            idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
+                    const int kk = std::min(cfg.dsa_topk, POS + 1);
+                    TRY_K(nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream));
+                    sel_count = kk;
                 } else {
                     TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                             idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
@@ -1344,7 +1410,10 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     const char* cs_env = std::getenv("SLENDER_NC_CODESTRIPS_MXFP4");
     impl->use_codestrips_mxfp4 = (cs_env != nullptr && cs_env[0] == '1');
     const char* cg_env = std::getenv("SLENDER_NC_CUDA_GRAPHS");
+    // M=1 decode now uses pure-CUDA coalesced warp GEMVs (no cublasGemmEx), so CUDA graphs stay enabled!
     impl->use_cuda_graphs = !(cg_env != nullptr && cg_env[0] == '0');
+    const char* bp_env = std::getenv("SLENDER_NC_BATCHED_PREFILL");
+    impl->use_batched_prefill = !(bp_env != nullptr && bp_env[0] == '0');
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
@@ -1406,7 +1475,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                                      ? std::numeric_limits<size_t>::max()
                                      : (size_t) bytes;
         // VRAM cache slots: explicit --vram-slots (1..14336), else --vram-cache-gib / SLENDER_NC_VRAM_CACHE_GIB
-        // (0 = auto from post-alloc_state free VRAM minus 1.5 GiB reserve), else SLENDER_NC_VRAM_SLOTS (1..14336),
+        // (0 = auto from post-alloc_state free VRAM minus 0.75 GiB reserve), else SLENDER_NC_VRAM_SLOTS (1..14336),
         // else 32.
         const int max_slots = std::max(1, impl->cfg.n_moe_blocks * impl->cfg.num_experts);
         int vram_slots = 32;
@@ -1424,7 +1493,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             if (vram_cache_gib == 0.0) {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                    const size_t reserve = (size_t) (1.5 * 1024.0 * 1024.0 * 1024.0);
+                    const size_t reserve = (size_t) (0.75 * 1024.0 * 1024.0 * 1024.0);
                     budget_bytes = (free_b > reserve) ? (free_b - reserve) : 0;
                 }
             } else {
@@ -1486,6 +1555,433 @@ bool NcEngine::forward_token(int32_t tok, std::string& err) {
     }
     return impl_->forward(tok, err);
 }
+bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::string& err) {
+    if (C <= 0) return true;
+    if (position_val + C > capacity_val) {
+        err = "NEMOCHONK: context capacity exceeded in forward_chunk_batched";
+        return false;
+    }
+    const int H = cfg.hidden_size;
+    const int E = cfg.num_experts;
+    const int TK = cfg.top_k;
+    const int LH = cfg.expert_latent_dim;
+    const int EH = cfg.expert_hidden_dim;
+    const float eps = cfg.norm_eps;
+    const float dsa_eps = cfg.dsa_norm_eps;
+    const int heads = cfg.gdp_heads;
+    const int Hh = cfg.gdp_householder;
+    const int qk = cfg.gdp_qk_head_dim;
+    const int vd = cfg.gdp_v_head_dim;
+    const int kv_block = cfg.kv_block_size();
+    const int base_pos = (int) position_val;
+    const char* prof_env = std::getenv("SLENDER_NC_PROFILE");
+    const bool do_prof = (prof_env != nullptr && prof_env[0] == '1');
+    double t_gdp = 0.0, t_attn = 0.0, t_dense = 0.0, t_moe_pref = 0.0, t_moe_comp = 0.0, t_lmhead = 0.0;
+    auto prof_stamp = [&]() {
+        if (do_prof) cudaStreamSynchronize(stream);
+        return std::chrono::steady_clock::now();
+    };
+    auto prof_add = [](double& acc, std::chrono::steady_clock::time_point t0,
+                       std::chrono::steady_clock::time_point t1) {
+        acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    const int q_dim = heads * qk;
+    const int k_dim = heads * Hh * qk;
+    const int v_dim = heads * Hh * vd;
+    const int conv_dim = q_dim + k_dim + v_dim;
+    const int g_out_dim = heads * vd;
+    const int sq_dim = cfg.num_q_heads * cfg.head_dim;
+
+    if (C > prefill_arena.cap_c || (host_embed && prefill_arena.c_embed_dev == nullptr)) {
+        prefill_arena.release();
+        const int cap = std::max(C, 512);
+        auto d_alloc = [&](size_t bytes, void** out) -> bool {
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) {
+                err = "NEMOCHONK: PrefillArena cudaMalloc failed";
+                return false;
+            }
+            prefill_arena.dev_ptrs.push_back(p);
+            *out = p;
+            return true;
+        };
+        auto d_f32 = [&](size_t n, float** out) { return d_alloc(n * sizeof(float), reinterpret_cast<void**>(out)); };
+        auto d_i32 = [&](size_t n, int32_t** out) { return d_alloc(n * sizeof(int32_t), reinterpret_cast<void**>(out)); };
+        auto d_u16 = [&](size_t n, uint16_t** out) { return d_alloc(n * sizeof(uint16_t), reinterpret_cast<void**>(out)); };
+        auto h_pin = [&](size_t bytes, void** out) -> bool {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+                err = "NEMOCHONK: PrefillArena cudaHostAlloc failed";
+                return false;
+            }
+            prefill_arena.host_pinned_ptrs.push_back(p);
+            *out = p;
+            return true;
+        };
+
+        const size_t work_max = (size_t) std::max({conv_dim, cfg.dense_ffn_dim, EH});
+        PrefillArena& a = prefill_arena;
+        const bool ok_a =
+            d_f32((size_t) cap * H, &a.c_S0) && d_f32((size_t) cap * H, &a.c_S1) && d_f32((size_t) cap * H, &a.c_S2) &&
+            d_f32((size_t) cap * H, &a.c_read) && d_f32((size_t) cap * H, &a.c_h_mix) &&
+            d_f32((size_t) cap * H, &a.c_h_sc) && d_f32((size_t) cap * H, &a.c_h_ffn) &&
+            d_f32((size_t) cap * H, &a.c_update) && d_f32((size_t) cap * H, &a.c_mixer_out) &&
+            d_f32((size_t) cap * E, &a.c_router_logits) && d_f32((size_t) cap * TK, &a.c_router_weights) &&
+            d_i32((size_t) cap * TK, &a.c_router_ids) && d_i32((size_t) cap * TK, &a.c_flat_ids) &&
+            d_f32((size_t) cap * TK, &a.c_flat_weights) &&
+            d_f32((size_t) cap * LH, &a.c_latent) && d_f32((size_t) cap * LH, &a.c_routed_sum) &&
+            d_f32((size_t) cap * LH, &a.c_routed_normed) && d_f32((size_t) cap * H, &a.c_routed_out) &&
+            d_f32((size_t) cap * H, &a.c_shared_out) &&
+            d_f32((size_t) cap * LH, &a.c_bucket_x) && d_f32((size_t) cap * LH, &a.c_bucket_y) &&
+            d_f32((size_t) cap * work_max, &a.c_work_a) && d_f32((size_t) cap * work_max, &a.c_work_b) &&
+            d_f32((size_t) cap * g_out_dim, &a.c_ggate) &&
+            d_f32((size_t) cap * heads, &a.c_gdecay) && d_f32((size_t) cap * heads * Hh, &a.c_gbeta) &&
+            d_f32((size_t) cap * g_out_dim, &a.c_gdpo) && d_f32((size_t) cap * g_out_dim, &a.c_gdpnorm) &&
+            d_f32((size_t) cap * sq_dim, &a.c_sq) && d_f32((size_t) cap * cfg.head_dim, &a.c_sk) &&
+            d_f32((size_t) cap * cfg.head_dim, &a.c_sv) && d_f32((size_t) cap * sq_dim, &a.c_sattn) &&
+            (!host_embed || d_u16((size_t) cap * H, &a.c_embed_dev)) &&
+            h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_rids)) &&
+            h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_rwts)) &&
+            h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_flat_ids)) &&
+            h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_flat_wts)) &&
+            (!host_embed || h_pin((size_t) cap * H * sizeof(uint16_t), reinterpret_cast<void**>(&a.h_embed_stage)));
+        if (!ok_a) {
+            prefill_arena.release();
+            return false;
+        }
+        prefill_arena.cap_c = cap;
+    }
+
+    PrefillArena& a = prefill_arena;
+    float *c_S0 = a.c_S0, *c_S1 = a.c_S1, *c_S2 = a.c_S2;
+    float *c_read = a.c_read, *c_h_mix = a.c_h_mix, *c_h_sc = a.c_h_sc, *c_h_ffn = a.c_h_ffn;
+    float *c_update = a.c_update, *c_mixer_out = a.c_mixer_out;
+    float *c_router_logits = a.c_router_logits, *c_router_weights = a.c_router_weights;
+    int32_t *c_router_ids = a.c_router_ids;
+    float *c_latent = a.c_latent, *c_routed_sum = a.c_routed_sum, *c_routed_normed = a.c_routed_normed;
+    float *c_routed_out = a.c_routed_out, *c_shared_out = a.c_shared_out;
+    float *c_bucket_x = a.c_bucket_x, *c_bucket_y = a.c_bucket_y;
+    float *c_gmixed = a.c_work_a;
+    float *c_ffn_mid = a.c_work_a, *c_ffn_act = a.c_work_b;
+    float *c_shared_mid = a.c_work_a, *c_shared_act = a.c_work_b;
+    float *c_bucket_mid = a.c_work_a, *c_bucket_act = a.c_work_b;
+    float *c_ggate = a.c_ggate, *c_gdecay = a.c_gdecay, *c_gbeta = a.c_gbeta;
+    float *c_gdpo = a.c_gdpo, *c_gdpnorm = a.c_gdpnorm;
+    float *c_sq = a.c_sq, *c_sk = a.c_sk, *c_sv = a.c_sv, *c_sattn = a.c_sattn;
+
+    auto linear_apply_batched = [&](const LinearW& w, const float* X, float* Y) -> bool {
+        if (!w.mxfp8) return nc_linear_batched(X, w.w, w.in, w.out, C, Y, err, stream);
+        if (C >= 2 && nc_linear_mxfp8_batched(X, w.wq, w.ws, w.in, w.out, C, Y, err, stream)) return true;
+        err.clear();
+        for (int t = 0; t < C; ++t) {
+            if (!linear_apply(w, X + (int64_t) t * w.in, Y + (int64_t) t * w.out, err)) return false;
+        }
+        return true;
+    };
+
+    // 1. Gather embeddings for all C tokens into c_S0/c_S1/c_S2 via single pinned DMA (zero pageable syncs).
+    bool ok = true;
+    if (host_embed) {
+        for (int t = 0; t < C; ++t) {
+            const int32_t tok = toks[t];
+            if (tok < 0 || tok >= cfg.vocab_size) {
+                err = "NEMOCHONK: token id out of range in forward_chunk_batched";
+                return false;
+            }
+            std::memcpy(a.h_embed_stage + (size_t) t * (size_t) H,
+                        embed_host.data() + (size_t) tok * (size_t) H,
+                        (size_t) H * sizeof(uint16_t));
+        }
+        if (cudaMemcpyAsync(a.c_embed_dev, a.h_embed_stage, (size_t) C * (size_t) H * sizeof(uint16_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "NEMOCHONK: chunk pinned embedding H2D failed";
+            return false;
+        }
+        ok = nc_bf16_to_f32(a.c_embed_dev, c_S0, (int64_t) C * H, err, stream);
+    } else {
+        for (int t = 0; t < C && ok; ++t) {
+            const int32_t tok = toks[t];
+            if (tok < 0 || tok >= cfg.vocab_size) {
+                err = "NEMOCHONK: token id out of range in forward_chunk_batched";
+                return false;
+            }
+            ok = nc_embed(embed, H, tok, c_S0 + (int64_t) t * H, err, stream);
+        }
+    }
+    if (ok) {
+        const size_t bytes = (size_t) C * H * sizeof(float);
+        if (cudaMemcpyAsync(c_S1, c_S0, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(c_S2, c_S0, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            err = "NEMOCHONK: chunk stream copy failed";
+            ok = false;
+        }
+    }
+
+    std::vector<int> unique_experts;
+    unique_experts.reserve((size_t) E);
+    std::vector<int> exp_counts((size_t) E);
+    std::vector<int> exp_offsets((size_t) E);
+    std::vector<int> exp_WritePos((size_t) E);
+
+    // 2. Block loop over all 40 blocks.
+    for (size_t bi = 0; bi < blocks.size() && ok; ++bi) {
+        const BlockW& bw = blocks[bi];
+        if (bw.ffn == FfnKind::Moe) {
+            const MoeW& m = bw.moe;
+            ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, m.shortcut_read_f[0], m.shortcut_read_f[1],
+                                      m.shortcut_read_f[2], c_read, err, stream) &&
+                 nc_rmsnorm_batched(c_read, m.shortcut_norm, H, C, eps, c_h_sc, err, stream);
+            if (!ok) break;
+        }
+        ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, bw.read_f[0], bw.read_f[1], bw.read_f[2], c_read, err,
+                                  stream) &&
+             nc_rmsnorm_batched(c_read, bw.attn_norm, H, C, eps, c_h_mix, err, stream);
+        if (!ok) break;
+
+        if (bw.mixer == MixerKind::Gdp) {
+            const auto _pt0 = prof_stamp();
+            const GdpW& g = bw.gdp;
+            ok = nc_linear_batched_strided(c_h_mix, g.wq, H, g.q_dim, C, c_gmixed, g.conv_dim, err, stream) &&
+                 nc_linear_batched_strided(c_h_mix, g.wk, H, g.k_dim, C, c_gmixed + g.q_dim, g.conv_dim, err, stream) &&
+                 nc_linear_batched_strided(c_h_mix, g.wv, H, g.v_dim, C, c_gmixed + g.q_dim + g.k_dim, g.conv_dim, err,
+                                           stream) &&
+                 nc_linear_batched(c_h_mix, g.wo_gate, H, g.out_dim, C, c_ggate, err, stream) &&
+                 nc_linear_batched(c_h_mix, g.w_decay, H, heads, C, c_gdecay, err, stream) &&
+                 nc_linear_batched(c_h_mix, g.w_beta, H, heads * Hh, C, c_gbeta, err, stream);
+            for (int t = 0; t < C && ok; ++t) {
+                const float* gm = c_gmixed + (int64_t) t * g.conv_dim;
+                const float qscale = 1.0f / std::sqrt((float) qk);
+                ok = nc_causal_conv_silu(gm, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv, err,
+                                         stream) &&
+                     nc_l2norm_rows(gconv, heads, qk, 1e-6f, qscale, gqn, err, stream) &&
+                     nc_l2norm_rows(gconv + g.q_dim, heads * Hh, qk, 1e-6f, 1.0f, gkn, err, stream) &&
+                     nc_gdp_gates(c_gdecay + (int64_t) t * heads, c_gbeta + (int64_t) t * heads * Hh,
+                                  g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream) &&
+                     nc_gdp_recurrence(gqn, gkn, gconv + g.q_dim + g.k_dim, gg, gbeta_s, gdp_state[bi],
+                                       heads, Hh, qk, vd, c_gdpo + (int64_t) t * g.out_dim, err, stream) &&
+                     nc_rmsnorm_gated(c_gdpo + (int64_t) t * g.out_dim, c_ggate + (int64_t) t * g.out_dim,
+                                      g.o_norm, heads, vd, eps, c_gdpnorm + (int64_t) t * g.out_dim, err, stream);
+            }
+            if (ok) ok = nc_linear_batched(c_gdpnorm, g.wo, g.out_dim, H, C, c_mixer_out, err, stream);
+            if (do_prof) prof_add(t_gdp, _pt0, prof_stamp());
+        } else {
+            const auto _pt0 = prof_stamp();
+            const SparseW& sp = bw.sparse;
+            ok = linear_apply_batched(sp.wq, c_h_mix, c_sq) &&
+                 linear_apply_batched(sp.wk, c_h_mix, c_sk) &&
+                 linear_apply_batched(sp.wv, c_h_mix, c_sv);
+            for (int t = 0; t < C && ok; ++t) {
+                const int POS = base_pos + t;
+                const float* ht = c_h_mix + (int64_t) t * H;
+                int sel_count = 0;
+                if (sp.has_indexer) {
+                    ok = nc_layernorm(ht, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream) &&
+                         linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err) &&
+                         linear_apply(sp.idx_wk, ht, idx_kraw, err) &&
+                         linear_apply(sp.idx_weights, ht, idx_weights, err);
+                    if (!ok) break;
+                    const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                         (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+                    ok = nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                            idx_qbytes, idx_wprime, err, stream) &&
+                         nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                            idx_k_cache[bi], idx_k_scales[bi], err, stream);
+                    if (!ok) break;
+                    if ((POS + 1) <= cfg.dsa_topk) {
+                        ok = nc_iota_i32(selected, POS + 1, err, stream);
+                        sel_count = POS + 1;
+                    } else {
+                        ok = nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                               idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream);
+                        if (!ok) break;
+                        const int kk = std::min(cfg.dsa_topk, POS + 1);
+                        ok = nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream);
+                        if (!ok) break;
+                        sel_count = kk;
+                    }
+                } else {
+                    ok = nc_iota_i32(selected, POS + 1, err, stream);
+                    sel_count = POS + 1;
+                }
+                const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+                ok = ok &&
+                     nc_kv_quant_store(c_sk + (int64_t) t * cfg.head_dim, c_sv + (int64_t) t * cfg.head_dim,
+                                       cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
+                                       v_scales[bi], err, stream) &&
+                     nc_sparse_attn(c_sq + (int64_t) t * sq_dim, k_cache[bi], k_scales[bi], v_cache[bi],
+                                    v_scales[bi], selected, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block,
+                                    attn_scale, c_sattn + (int64_t) t * sq_dim, err, stream);
+            }
+            if (ok) ok = linear_apply_batched(sp.wo, c_sattn, c_mixer_out);
+            if (do_prof) prof_add(t_attn, _pt0, prof_stamp());
+        }
+        if (!ok) break;
+        ok = nc_wide_write_batched(c_S0, c_S1, c_S2, c_mixer_out, H, C, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
+                                   bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
+        if (!ok) break;
+
+        if (bw.ffn != FfnKind::None) {
+            ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
+                                      c_read, err, stream) &&
+                 nc_rmsnorm_batched(c_read, bw.ffn_norm, H, C, eps, c_h_ffn, err, stream);
+            if (!ok) break;
+            if (bw.ffn == FfnKind::Dense) {
+                const auto _pt0 = prof_stamp();
+                const DenseW& d = bw.dense;
+                ok = linear_apply_batched(d.w1, c_h_ffn, c_ffn_mid) &&
+                     nc_clamped_relu2(c_ffn_mid, C * cfg.dense_ffn_dim, false, c_ffn_act, err, stream) &&
+                     linear_apply_batched(d.w2, c_ffn_act, c_update);
+                if (do_prof) prof_add(t_dense, _pt0, prof_stamp());
+            } else {
+                const MoeW& m = bw.moe;
+                ok = nc_linear_batched(c_h_sc, m.gate, H, E, C, c_router_logits, err, stream) &&
+                     nc_moe_router_topk_batched(c_router_logits, m.biases_dev, E, TK, cfg.routed_scale, C,
+                                                c_router_ids, c_router_weights, err, stream);
+                if (!ok) break;
+                const size_t total_assign = (size_t) C * (size_t) TK;
+                if (cudaMemcpyAsync(a.h_rids, c_router_ids, total_assign * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(a.h_rwts, c_router_weights, total_assign * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                    cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: chunk router D2H failed";
+                    ok = false;
+                    break;
+                }
+                // Zero-alloc CSR counting sort of [C, TK] assignments into one pinned flat table.
+                std::fill(exp_counts.begin(), exp_counts.end(), 0);
+                for (size_t idx = 0; idx < total_assign; ++idx) {
+                    const int32_t eid = a.h_rids[idx];
+                    if (eid < 0 || eid >= E) {
+                        err = "NEMOCHONK: router expert id out of range in forward_chunk_batched";
+                        ok = false;
+                        break;
+                    }
+                    ++exp_counts[(size_t) eid];
+                }
+                if (!ok) break;
+                unique_experts.clear();
+                int running_off = 0;
+                for (int e = 0; e < E; ++e) {
+                    exp_offsets[(size_t) e] = running_off;
+                    exp_WritePos[(size_t) e] = running_off;
+                    if (exp_counts[(size_t) e] > 0) {
+                        unique_experts.push_back(e);
+                        running_off += exp_counts[(size_t) e];
+                    }
+                }
+                for (int t = 0; t < C; ++t) {
+                    for (int k = 0; k < TK; ++k) {
+                        const int eid = a.h_rids[(size_t) t * TK + k];
+                        const float wt = a.h_rwts[(size_t) t * TK + k];
+                        const int pos_out = exp_WritePos[(size_t) eid]++;
+                        a.h_flat_ids[pos_out] = (int32_t) t;
+                        a.h_flat_wts[pos_out] = wt;
+                    }
+                }
+
+                // ONE single async pinned H2D DMA for the entire layer's routing table!
+                if (cudaMemcpyAsync(a.c_flat_ids, a.h_flat_ids, total_assign * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(a.c_flat_weights, a.h_flat_wts, total_assign * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    err = "NEMOCHONK: flat routing metadata H2D failed";
+                    ok = false;
+                    break;
+                }
+
+                ok = nc_linear_batched(c_h_sc, m.down, H, LH, C, c_latent, err, stream) &&
+                     nc_zero(c_routed_sum, C * LH, err, stream);
+                if (!ok) break;
+
+                // Single batched cold-expert prefetch for the entire chunk!
+                const auto _mp0 = prof_stamp();
+                pager.begin_layer();
+                if (!pager.prefetch(m.ordinal, unique_experts.data(), (int) unique_experts.size(), err, stream)) {
+                    ok = false;
+                    break;
+                }
+                if (do_prof) prof_add(t_moe_pref, _mp0, prof_stamp());
+                const auto _mc0 = prof_stamp();
+                for (int e : unique_experts) {
+                    const uint8_t* rec = nullptr;
+                    if (!pager.fetch(m.ordinal, e, &rec, err, stream)) {
+                        ok = false;
+                        break;
+                    }
+                    const int off = exp_offsets[(size_t) e];
+                    const int bcnt = exp_counts[(size_t) e];
+                    const int32_t* d_bids = a.c_flat_ids + off;
+                    const float* d_bwts = a.c_flat_weights + off;
+                    const uint8_t* cs_w1 = rec;
+                    const uint8_t* cs_w2 = rec + cs_w1_bytes;
+                    ok = nc_gather_rows(c_latent, d_bids, LH, bcnt, c_bucket_x, err, stream) &&
+                         nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bcnt, EH,
+                                                            c_bucket_mid, err, stream) &&
+                         nc_clamped_relu2(c_bucket_mid, bcnt * EH, true, c_bucket_act, err, stream) &&
+                         nc_mxfp4_linear_codestrips_batched(cs_w2_desc, cs_w2_layout, cs_w2, c_bucket_act, bcnt, LH,
+                                                            c_bucket_y, err, stream) &&
+                         nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids, d_bwts, LH, bcnt, err, stream);
+                    if (!ok) break;
+                }
+                if (!ok) break;
+                ok = nc_rmsnorm_batched(c_routed_sum, m.routed_norm, LH, C, eps, c_routed_normed, err, stream) &&
+                     nc_linear_batched(c_routed_normed, m.up, LH, H, C, c_routed_out, err, stream) &&
+                     linear_apply_batched(m.shared_w1, c_h_ffn, c_shared_mid) &&
+                     nc_clamped_relu2(c_shared_mid, C * EH, false, c_shared_act, err, stream) &&
+                     linear_apply_batched(m.shared_w2, c_shared_act, c_shared_out) &&
+                     nc_copy(c_routed_out, C * H, c_update, err, stream) &&
+                     nc_scale_add(c_update, c_shared_out, 1.0f, C * H, err, stream);
+                if (do_prof) prof_add(t_moe_comp, _mc0, prof_stamp());
+            }
+            if (!ok) break;
+            ok = nc_wide_write_batched(c_S0, c_S1, c_S2, c_update, H, C, bw.ffn_ret_f[0], bw.ffn_ret_f[1],
+                                       bw.ffn_ret_f[2], bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err,
+                                       stream);
+        }
+    }
+
+    // 3. Final readout + lm_head ONLY on the last token (C - 1), saving (C - 1) * 1.50 GiB bandwidth!
+    if (ok) {
+        const auto _pl0 = prof_stamp();
+        const int64_t last_off = (int64_t) (C - 1) * H;
+        ok = nc_wide_read(c_S0 + last_off, c_S1 + last_off, c_S2 + last_off, H,
+                          readout_f[0], readout_f[1], readout_f[2], read_tmp, err, stream) &&
+             nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err, stream) &&
+             nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err, stream);
+        if (ok) {
+            if (cudaMemcpyAsync(logits_host.data(), logits_dev, (size_t) cfg.vocab_size * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = "NEMOCHONK: chunk logits sync failed";
+                ok = false;
+            }
+        }
+        if (do_prof) {
+            prof_add(t_lmhead, _pl0, std::chrono::steady_clock::now());
+            std::fprintf(stderr,
+                         "[nc_profile chunk C=%d] gdp=%.1f ms, attn=%.1f ms, dense=%.1f ms, "
+                         "moe_prefetch=%.1f ms, moe_compute=%.1f ms, lmhead=%.1f ms\n",
+                         C, t_gdp, t_attn, t_dense, t_moe_pref, t_moe_comp, t_lmhead);
+        }
+    }
+
+    if (!ok) return false;
+
+    int32_t arg = 0;
+    float best = logits_host[0];
+    for (int i = 1; i < cfg.vocab_size; ++i) {
+        if (logits_host[(size_t) i] > best) {
+            best = logits_host[(size_t) i];
+            arg = i;
+        }
+    }
+    prev_argmax = arg;
+    position_val += C;
+    return true;
+}
+
 bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
     if (!impl_) {
         err = "NEMOCHONK: engine not open";
@@ -1495,6 +1991,9 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
     if (toks == nullptr) {
         err = "NEMOCHONK: forward_chunk received null token pointer";
         return false;
+    }
+    if (n > 1 && impl_->bank_is_col4 && !impl_->dump.enabled() && impl_->use_batched_prefill) {
+        return impl_->forward_chunk_batched(toks, n, err);
     }
     for (int i = 0; i < n; ++i) {
         if (!impl_->forward(toks[i], err)) return false;

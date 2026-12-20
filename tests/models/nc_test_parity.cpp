@@ -54,7 +54,7 @@ bool write_logits(const std::string& path, const float* data, size_t count) {
 
 // Flags that take a following value; used only to tell "missing value" apart from a genuinely unknown argument.
 bool is_value_flag(const char* a) {
-    static const char* const kFlags[] = {"--model", "--native", "-m",   "--tokens", "--decode", "--out",
+    static const char* const kFlags[] = {"--model", "--native", "-m",   "--tokens", "--prompt-len", "--decode", "--out",
                                          "--max-context", "--ctx", "--ssd", "--bank", "--ssd2", "--bank2",
                                          "--ram-cache-gib", "--ram", "--vram-slots"};
     for (const char* f : kFlags) {
@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
     bool have_vram_slots = false;
     int decode = 4;
     int max_context = 0;
+    int prompt_len = 0;
+    bool batch_prefill = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         auto next = [&](const char* flag) -> const char* {
@@ -97,10 +99,14 @@ int main(int argc, char** argv) {
             model = v;
         } else if (const char* v = next("--tokens")) {
             tokens_text = v;
+        } else if (const char* v = next("--prompt-len")) {
+            prompt_len = std::atoi(v);
         } else if (const char* v = next("--decode")) {
             decode = std::atoi(v);
         } else if (const char* v = next("--out")) {
             out_dir = v;
+        } else if (std::strcmp(a, "--batch-prefill") == 0) {
+            batch_prefill = true;
         } else if (const char* v = next("--max-context")) {
             max_context = std::atoi(v);
         } else if (const char* v = next("--ctx")) {
@@ -138,7 +144,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (model.empty() || tokens_text.empty()) {
+    if (model.empty() || (tokens_text.empty() && prompt_len <= 0)) {
         std::fprintf(stderr,
                      "usage: nc_test_parity --model <dir> --tokens a,b,c,d [--decode N] [--out <dir>] [--max-context N]\n"
                      "                      [--ssd <bank>] [--ssd2 <bank2>] [--ram-cache-gib <GiB>]\n"
@@ -154,7 +160,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::vector<int32_t> prompt;
-    if (!parse_id_list(tokens_text, prompt)) {
+    if (prompt_len > 0) {
+        prompt.resize((size_t) prompt_len);
+        prompt[0] = 1;  // BOS
+        for (int i = 1; i < prompt_len; ++i) {
+            prompt[(size_t) i] = 100 + (int32_t) (((uint64_t) i * 1315423911ULL + 17ULL) % 8192ULL);
+        }
+    } else if (!parse_id_list(tokens_text, prompt)) {
         std::fprintf(stderr, "nc_test_parity: bad --tokens list\n");
         return 2;
     }
@@ -226,36 +238,53 @@ int main(int argc, char** argv) {
     bool ok = true;
     const auto t_prefill0 = std::chrono::steady_clock::now();
     int32_t last_pick = 0;
-    for (int32_t tok : prompt) {
-        if (!session->prefill(&tok, 1, sink)) {
-            std::fprintf(stderr, "nc_test_parity: prefill failed\n");
+    if (batch_prefill) {
+        if (!session->prefill(prompt.data(), (int64_t) prompt.size(), sink)) {
+            std::fprintf(stderr, "nc_test_parity: batched prefill failed\n");
             ok = false;
-            break;
-        }
-        if (!session->logits(0, logits.data(), vocab)) {
+        } else if (!session->logits(0, logits.data(), vocab)) {
             std::fprintf(stderr, "nc_test_parity: logits read failed\n");
             ok = false;
-            break;
+        } else {
+            last_pick = session->pick(0);
+            picks.push_back(last_pick);
+            pos = (int) prompt.size();
         }
-        last_pick = session->pick(0);
-        picks.push_back(last_pick);
-        if (have_summary) {
-            summary << "pos " << pos << " input " << tok << " pick " << last_pick << "\n";
-            char path[64];
-            std::snprintf(path, sizeof(path), "/logits_%04d.f32", pos);
-            if (!write_logits(out_dir + path, logits.data(), logits.size())) {
-                std::fprintf(stderr, "nc_test_parity: logits file write failed\n");
+    } else {
+        for (int32_t tok : prompt) {
+            if (!session->prefill(&tok, 1, sink)) {
+                std::fprintf(stderr, "nc_test_parity: prefill failed\n");
                 ok = false;
                 break;
             }
+            if (!session->logits(0, logits.data(), vocab)) {
+                std::fprintf(stderr, "nc_test_parity: logits read failed\n");
+                ok = false;
+                break;
+            }
+            last_pick = session->pick(0);
+            picks.push_back(last_pick);
+            if (have_summary) {
+                summary << "pos " << pos << " input " << tok << " pick " << last_pick << "\n";
+                char path[64];
+                std::snprintf(path, sizeof(path), "/logits_%04d.f32", pos);
+                if (!write_logits(out_dir + path, logits.data(), logits.size())) {
+                    std::fprintf(stderr, "nc_test_parity: logits file write failed\n");
+                    ok = false;
+                    break;
+                }
+            }
+            ++pos;
         }
-        ++pos;
     }
     const double prefill_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
     const auto t_decode0 = std::chrono::steady_clock::now();
+    auto t_decode_half = t_decode0;
+    const int half_step = decode / 2;
     if (ok) {
         for (int step = 0; step < decode; ++step) {
+            if (step == half_step) t_decode_half = std::chrono::steady_clock::now();
             const slender::runtime::Row row{0, {last_pick, 0}, 1};
             if (!session->step(&row, 1)) {
                 std::fprintf(stderr, "nc_test_parity: decode step failed\n");
@@ -282,17 +311,32 @@ int main(int argc, char** argv) {
             ++pos;
         }
     }
+    const auto t_decode_end = std::chrono::steady_clock::now();
     const double decode_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_decode0).count();
+        std::chrono::duration<double, std::milli>(t_decode_end - t_decode0).count();
+    const double decode_tail_ms =
+        std::chrono::duration<double, std::milli>(t_decode_end - t_decode_half).count();
     if (have_summary) summary.close();
     if (!ok) return 1;
 
     std::printf("argmax:");
-    for (int32_t p : picks) std::printf(" %d", p);
+    const size_t max_print = 64;
+    const size_t start_print = (picks.size() > max_print) ? (picks.size() - max_print) : 0;
+    if (start_print > 0) std::printf(" ...(%zu omitted)", start_print);
+    for (size_t i = start_print; i < picks.size(); ++i) std::printf(" %d", picks[i]);
     std::printf("\n");
-    std::printf("timing: prefill %zu tokens %.3f ms (%.3f ms/tok); decode %d steps %.3f ms (%.3f ms/step)\n",
-                prompt.size(), prefill_ms, prompt.empty() ? 0.0 : prefill_ms / (double) prompt.size(), decode,
-                decode_ms, decode > 0 ? decode_ms / (double) decode : 0.0);
+    std::printf("timing: prefill %zu tokens %.3f ms (%.3f ms/tok, %.2f tok/s); decode %d steps %.3f ms (%.3f ms/step, %.2f tok/s)",
+                prompt.size(), prefill_ms, prompt.empty() ? 0.0 : prefill_ms / (double) prompt.size(),
+                prefill_ms > 0.0 ? (1000.0 * (double) prompt.size() / prefill_ms) : 0.0,
+                decode, decode_ms, decode > 0 ? decode_ms / (double) decode : 0.0,
+                decode_ms > 0.0 ? (1000.0 * (double) decode / decode_ms) : 0.0);
+    if (decode >= 8 && decode - half_step > 0) {
+        const int tail_n = decode - half_step;
+        std::printf("; warm_tail %d steps %.3f ms (%.3f ms/step, %.2f tok/s)",
+                    tail_n, decode_tail_ms, decode_tail_ms / (double) tail_n,
+                    decode_tail_ms > 0.0 ? (1000.0 * (double) tail_n / decode_tail_ms) : 0.0);
+    }
+    std::printf("\n");
     backend->report(stderr);
     return 0;
 }

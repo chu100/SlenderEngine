@@ -21,6 +21,7 @@ bool nc_moe_router_topk(const float* logits, const float* biases, int num_expert
                         int32_t* out_ids, float* out_weights, std::string& err, void* stream = nullptr);
 bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream = nullptr);
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream = nullptr);
+bool nc_bf16_to_f32(const uint16_t* src, float* dst, int64_t n, std::string& err, void* stream = nullptr);
 bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err,
                 void* stream = nullptr);
 bool nc_layernorm(const float* x, const uint16_t* weight, const uint16_t* bias, int n, float eps, float* out,
@@ -62,6 +63,8 @@ bool nc_indexer_q_quant(const float* qraw, const float* weights, float wscale, i
                         uint8_t* qbytes, float* wprime, std::string& err, void* stream = nullptr);
 bool nc_indexer_scores(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim, const uint8_t* kcache,
                        const float* kscales, int n_positions, float* scores, std::string& err, void* stream = nullptr);
+// Phase S2: 100% GPU-resident top-k selector over scores[0..n-1] -> out_ids[0..k-1] (zero host sync).
+bool nc_dsa_topk_gpu(const float* scores, int n, int k, int32_t* out_ids, std::string& err, void* stream = nullptr);
 bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales, const uint8_t* vcache,
                     const float* vscales, const int32_t* selected, int sel_count, int n_heads, int head_dim,
                     int kv_block, float scale, float* out, std::string& err, void* stream = nullptr);
@@ -78,5 +81,31 @@ bool nc_mxfp4_pack_codestrips(const uint8_t* codes, const uint8_t* scales_e8m0, 
 bool nc_mxfp4_linear_codestrips(const slender::kernels::IntGroups& desc, const slender::kernels::StripLayout& layout,
                                 const uint8_t* d_buf, const float* d_x, int out, float alpha, float* d_y,
                                 std::string& err, void* stream = nullptr);
+
+// Phase 4b B1-B4 batched chunked-prefill kernels (M tokens contiguous row-major).
+bool nc_wide_read_batched(const float* s0, const float* s1, const float* s2, int h, int m,
+                          float f0, float f1, float f2, float* out, std::string& err, void* stream = nullptr);
+bool nc_wide_write_batched(float* s0, float* s1, float* s2, const float* update, int h, int m,
+                           float ret0, float ret1, float ret2, float w0, float w1, float w2,
+                           std::string& err, void* stream = nullptr);
+bool nc_rmsnorm_batched(const float* x, const uint16_t* weight, int h, int m, float eps, float* out,
+                        std::string& err, void* stream = nullptr);
+bool nc_linear_batched(const float* x, const uint16_t* W, int in, int out, int m, float* y,
+                       std::string& err, void* stream = nullptr);
+bool nc_linear_batched_strided(const float* x, const uint16_t* W, int in, int out, int m, float* y, int ldy,
+                               std::string& err, void* stream = nullptr);
+bool nc_linear_mxfp8_batched(const float* x, const uint8_t* Wq, const uint8_t* Ws, int in, int out, int m, float* y,
+                             std::string& err, void* stream = nullptr);
+bool nc_moe_router_topk_batched(const float* logits, const float* biases, int num_experts, int top_k,
+                                float routed_scale, int m, int32_t* out_ids, float* out_weights,
+                                std::string& err, void* stream = nullptr);
+bool nc_gather_rows(const float* src, const int32_t* ids, int dim, int count, float* dst,
+                    std::string& err, void* stream = nullptr);
+bool nc_scatter_add_rows(float* dst, const float* src, const int32_t* ids, const float* weights,
+                         int dim, int count, std::string& err, void* stream = nullptr);
+bool nc_mxfp4_linear_codestrips_batched(const slender::kernels::IntGroups& desc,
+                                        const slender::kernels::StripLayout& layout,
+                                        const uint8_t* d_buf, const float* d_x, int m, int out, float* d_y,
+                                        std::string& err, void* stream = nullptr);
 
 }  // namespace slender::nemochonk

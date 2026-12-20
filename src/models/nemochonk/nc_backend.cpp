@@ -177,9 +177,13 @@ public:
     bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         if (engine_ == nullptr) return false;
         std::string err;
-        constexpr int64_t kChunkSize = 64;
-        for (int64_t off = 0; off < n; off += kChunkSize) {
-            const int take = (int) std::min<int64_t>(kChunkSize, n - off);
+        int64_t chunk_size = 512;
+        if (const char* cs_env = std::getenv("SLENDER_NC_PREFILL_CHUNK")) {
+            const long v = std::strtol(cs_env, nullptr, 10);
+            if (v >= 1 && v <= 4096) chunk_size = (int64_t) v;
+        }
+        for (int64_t off = 0; off < n; off += chunk_size) {
+            const int take = (int) std::min<int64_t>(chunk_size, n - off);
             if (!engine_->forward_chunk(ids + off, take, err)) {
                 std::fprintf(stderr, "nemochonk: prefill failed: %s\n", err.c_str());
                 return false;

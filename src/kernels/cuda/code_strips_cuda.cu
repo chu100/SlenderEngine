@@ -600,4 +600,94 @@ bool cs_cuda_gemm_4bit_int8a(const IntGroups& desc, const StripLayout& layout, c
     return check_launch("cs_cuda_gemm_4bit_int8a", err);
 }
 
+// Tiled M >= 1 MXFP4 Col4Interleaved W4A16 kernel (16 rows per strip, TM=16 tokens per CTA).
+// Block: 128 threads = 16 rows x 8 K-lanes. Each lane loads one uint16_t (4 interleaved 4-bit codes)
+// and reuses the unpacked weights across all tokens in the tile.
+__global__ void k_mxfp4_tiled_w4a16(
+    const uint8_t* __restrict__ low,
+    const uint8_t* __restrict__ scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int64_t m, int64_t rows, int64_t cols, int64_t chunks, int64_t groups,
+    float scale_mul, DeviceCodeTableI8 tbl) {
+
+    __shared__ float smem_tbl[16];
+    __shared__ float smem_red[8][16];
+    const int tid = threadIdx.x;
+    if (tid < 16) smem_tbl[tid] = static_cast<float>(tbl.v[tid]) * scale_mul;
+    __syncthreads();
+
+    const int64_t strip = blockIdx.x;
+    const int64_t m_base = static_cast<int64_t>(blockIdx.y) * 16;
+    const int m_take = static_cast<int>((m - m_base < 16) ? (m - m_base) : 16);
+    const int r_local = tid & 15;
+    const int lane_k = tid >> 4;  // 0..7 -> 8 groups of 4 cols = 32 cols per chunk
+    const int64_t row = strip * 16 + r_local;
+
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
+
+    if (row < rows) {
+        const uint8_t* strip_low = low + strip * chunks * 256;
+        const uint8_t* strip_sc = scales + strip * groups * 16;
+        for (int64_t ch = 0; ch < chunks; ++ch) {
+            const uint8_t* chunk_ptr = strip_low + ch * 256;
+            const uint16_t packed = *reinterpret_cast<const uint16_t*>(chunk_ptr + lane_k * 32 + r_local * 2);
+            const uint8_t e8 = strip_sc[ch * 16 + r_local];
+            const float ws = (e8 == 0u) ? __uint_as_float(0x00400000u)
+                                        : __uint_as_float(static_cast<uint32_t>(e8) << 23);
+
+            const float w0 = smem_tbl[packed & 0xFu] * ws;
+            const float w1 = smem_tbl[(packed >> 4) & 0xFu] * ws;
+            const float w2 = smem_tbl[(packed >> 8) & 0xFu] * ws;
+            const float w3 = smem_tbl[(packed >> 12) & 0xFu] * ws;
+
+            const int64_t col_base = ch * 32 + lane_k * 4;
+            for (int t = 0; t < m_take; ++t) {
+                const float* xr = x + (m_base + t) * cols + col_base;
+                acc[t] += w0 * xr[0] + w1 * xr[1] + w2 * xr[2] + w3 * xr[3];
+            }
+        }
+    }
+
+    for (int t = 0; t < m_take; ++t) {
+        smem_red[lane_k][r_local] = acc[t];
+        __syncthreads();
+        if (lane_k == 0 && row < rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int lk = 0; lk < 8; ++lk) sum += smem_red[lk][r_local];
+            y[(m_base + t) * rows + row] = sum;
+        }
+        __syncthreads();
+    }
+}
+
+bool cs_cuda_gemm_mxfp4_tiled_w4a16(const IntGroups& desc, const StripLayout& layout, const uint8_t* d_buf,
+                                    const float* d_x, int64_t m, float* d_y, void* stream, std::string& err) {
+    if (!d_buf || !d_x || !d_y) {
+        err = "cs_cuda_gemm_mxfp4_tiled_w4a16: null device pointer";
+        return false;
+    }
+    if (m <= 0) return true;
+    if (desc.bits != 4 || desc.order != CodeOrder::Col4Interleaved ||
+        desc.scale_type != GroupScale::E8m0 || desc.group != 32 ||
+        desc.offset.kind != OffsetKind::None || desc.code_table.kind != CodeTableKind::I8) {
+        err = "cs_cuda_gemm_mxfp4_tiled_w4a16: requires MXFP4 Col4Interleaved g32 E8M0 descriptor";
+        return false;
+    }
+    if (m <= 8) {
+        return cs_cuda_gemm_4bit_w4a16(desc, layout, d_buf, d_x, m, d_y, stream, err);
+    }
+    DeviceCodeTableI8 tbl{};
+    for (int i = 0; i < 16; ++i) tbl.v[i] = desc.code_table.i8[i];
+    const dim3 grid(static_cast<unsigned>(layout.strips), static_cast<unsigned>((m + 15) / 16));
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    k_mxfp4_tiled_w4a16<<<grid, 128, 0, st>>>(
+        d_buf + layout.low_codes_off, d_buf + layout.scales_off, d_x, d_y,
+        m, layout.rows, layout.cols, layout.chunks, layout.groups, desc.scale_mul, tbl);
+    return check_launch("cs_cuda_gemm_mxfp4_tiled_w4a16", err);
+}
+
 }  // namespace slender::kernels
