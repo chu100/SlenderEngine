@@ -458,12 +458,27 @@ struct NcEngine::Impl {
         float *gdp_conv_tile = nullptr;
         float *gdp_qkn_tile = nullptr;
         float *gdp_gbeta_tile = nullptr;
-        // NC-2b: Fixed-tile (TQ=16) batched DSA indexer + parallel top-k scratch.
+        // NC-2b: Fixed-tile batched DSA indexer + parallel top-k scratch.
         uint8_t* idx_qbytes_tile = nullptr;
         float* idx_wprime_tile = nullptr;
         int32_t* idx_ids_tile = nullptr;
         float* scores_tile = nullptr;
         int cap_scores_ld = 0;
+        // Phase 1b: Batched sparse-attn/indexer tile scratch + Tensor Core E4M3->BF16 buffers.
+        float* idx_qin_tile = nullptr;
+        float* idx_qraw_tile = nullptr;
+        float* idx_kraw_tile = nullptr;
+        float* idx_w_tile = nullptr;
+        uint16_t* idx_k_bf16_cache = nullptr;
+        int cap_k_bf16_ld = 0;
+        uint16_t* idx_q_bf16_scratch = nullptr;
+        float* idx_dots_scratch = nullptr;
+        size_t cap_dots_f32 = 0;
+        // Phase 1b: Cached unpacked pal12 GDP weight matrices (unpack once per layer per C_win).
+        uint16_t* gdp_layer_bf16 = nullptr;
+        size_t cap_gdp_layer_bf16 = 0;
+        // Phase 1b+: Split-K (kSplits=8) scratch for MQA-shared sparse attention (2.02 MiB at tq=16).
+        float* sp_split_scratch = nullptr;
 
         int32_t* h_rids = nullptr;
         float* h_rwts = nullptr;
@@ -497,6 +512,15 @@ struct NcEngine::Impl {
             idx_ids_tile = nullptr;
             scores_tile = nullptr;
             cap_scores_ld = 0;
+            idx_qin_tile = idx_qraw_tile = idx_kraw_tile = idx_w_tile = nullptr;
+            idx_k_bf16_cache = nullptr;
+            cap_k_bf16_ld = 0;
+            idx_q_bf16_scratch = nullptr;
+            idx_dots_scratch = nullptr;
+            cap_dots_f32 = 0;
+            gdp_layer_bf16 = nullptr;
+            cap_gdp_layer_bf16 = 0;
+            sp_split_scratch = nullptr;
             h_rids = nullptr;
             h_rwts = nullptr;
             h_flat_ids = nullptr;
@@ -1763,6 +1787,9 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     const char* prof_env = std::getenv("SLENDER_NC_PROFILE");
     const bool do_prof = (prof_env != nullptr && prof_env[0] == '1');
     double t_gdp = 0.0, t_attn = 0.0, t_dense = 0.0, t_moe_pref = 0.0, t_moe_comp = 0.0, t_lmhead = 0.0;
+    double t_gdp_unp = 0.0, t_gdp_gemm = 0.0, t_gdp_rec = 0.0;
+    double t_attn_proj = 0.0, t_attn_idx = 0.0, t_attn_topk = 0.0, t_attn_sp = 0.0;
+    double t_moe_fetch = 0.0, t_moe_gemm = 0.0, t_moe_shared = 0.0;
     auto prof_stamp = [&]() {
         if (do_prof) cudaStreamSynchronize(stream);
         return std::chrono::steady_clock::now();
@@ -1784,6 +1811,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         PrefillArena* ar = nullptr;
         bool active = false;
         ~BorrowGuard() {
+            if (p) p->set_streaming_no_d2h(false);
             if (active) {
                 if (ar) ar->release();
                 if (p) p->restore_tail_vram();
@@ -1792,6 +1820,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     } borrow_guard;
     borrow_guard.p = &pager;
     borrow_guard.ar = &prefill_arena;
+    pager.set_streaming_no_d2h(true);
 
     const size_t work_max = (size_t) std::max({conv_dim, cfg.dense_ffn_dim, EH});
     const int want_cap = std::max(C, 512);
@@ -1803,8 +1832,8 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         auto add = [&](size_t b) { tot += align256(b); };
         const size_t f = sizeof(float);
         add((size_t) cap * H * f * 3);   // S0, S1, S2
-        add((size_t) cap * H * f * 6);   // read, h_mix, h_sc, h_ffn, update, mixer_out
-        add((size_t) cap * E * f);       // router_logits
+        add((size_t) tc * H * f * 6);    // read, h_mix, h_sc, h_ffn, update, mixer_out
+        add((size_t) tc * E * f);        // router_logits
         add((size_t) cap * TK * f * 2);  // router_weights, flat_weights
         add((size_t) cap * TK * sizeof(int32_t) * 2);
         add((size_t) cap * LH * f * 2);  // latent, routed_sum
@@ -1816,13 +1845,19 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         add((size_t) tc * heads * Hh * f);
         add((size_t) tc * sq_dim * f * 2);
         add((size_t) tc * cfg.head_dim * f * 2);
-        if (host_embed) add((size_t) cap * H * sizeof(uint16_t));
+        if (host_embed) add((size_t) tc * H * sizeof(uint16_t));
         add((size_t) tc * conv_dim * f);
         add((size_t) tc * (q_dim + k_dim) * f);
         add((size_t) tc * (heads + heads * Hh) * f);
-        add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim);
-        add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * f);
+        add((size_t) tc * H * f);                                                        // idx_qin_tile
+        add((size_t) tc * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim * f);  // idx_qraw_tile
+        add((size_t) tc * (size_t) cfg.dsa_head_dim * f);                                // idx_kraw_tile
+        add((size_t) tc * (size_t) cfg.dsa_indexer_heads * f);                           // idx_w_tile
+        add((size_t) tc * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim);   // idx_qbytes_tile
+        add((size_t) tc * (size_t) cfg.dsa_indexer_heads * f);                           // idx_wprime_tile
+        add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim * sizeof(uint16_t));
         add((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t));
+        add((size_t) 16 * 8u * 16u * 258u * f);  // sp_split_scratch (split_k=8)
         return tot + 4096u;
     };
 
@@ -1876,10 +1911,10 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         PrefillArena& a = prefill_arena;
         const bool ok_a =
             d_f32((size_t) cap * H, &a.c_S0) && d_f32((size_t) cap * H, &a.c_S1) && d_f32((size_t) cap * H, &a.c_S2) &&
-            d_f32((size_t) cap * H, &a.c_read) && d_f32((size_t) cap * H, &a.c_h_mix) &&
-            d_f32((size_t) cap * H, &a.c_h_sc) && d_f32((size_t) cap * H, &a.c_h_ffn) &&
-            d_f32((size_t) cap * H, &a.c_update) && d_f32((size_t) cap * H, &a.c_mixer_out) &&
-            d_f32((size_t) cap * E, &a.c_router_logits) && d_f32((size_t) cap * TK, &a.c_router_weights) &&
+            d_f32((size_t) tile_cap * H, &a.c_read) && d_f32((size_t) tile_cap * H, &a.c_h_mix) &&
+            d_f32((size_t) tile_cap * H, &a.c_h_sc) && d_f32((size_t) tile_cap * H, &a.c_h_ffn) &&
+            d_f32((size_t) tile_cap * H, &a.c_update) && d_f32((size_t) tile_cap * H, &a.c_mixer_out) &&
+            d_f32((size_t) tile_cap * E, &a.c_router_logits) && d_f32((size_t) cap * TK, &a.c_router_weights) &&
             d_i32((size_t) cap * TK, &a.c_router_ids) && d_i32((size_t) cap * TK, &a.c_flat_ids) &&
             d_f32((size_t) cap * TK, &a.c_flat_weights) &&
             d_f32((size_t) cap * LH, &a.c_latent) && d_f32((size_t) cap * LH, &a.c_routed_sum) &&
@@ -1892,20 +1927,26 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             d_f32((size_t) tile_cap * g_out_dim, &a.c_gdpo) && d_f32((size_t) tile_cap * g_out_dim, &a.c_gdpnorm) &&
             d_f32((size_t) tile_cap * sq_dim, &a.c_sq) && d_f32((size_t) tile_cap * cfg.head_dim, &a.c_sk) &&
             d_f32((size_t) tile_cap * cfg.head_dim, &a.c_sv) && d_f32((size_t) tile_cap * sq_dim, &a.c_sattn) &&
-            (!host_embed || d_u16((size_t) cap * H, &a.c_embed_dev)) &&
+            (!host_embed || d_u16((size_t) tile_cap * H, &a.c_embed_dev)) &&
             d_f32((size_t) std::min(cap, 512) * conv_dim, &a.gdp_conv_tile) &&
             d_f32((size_t) std::min(cap, 512) * (q_dim + k_dim), &a.gdp_qkn_tile) &&
             d_f32((size_t) std::min(cap, 512) * (heads + heads * Hh), &a.gdp_gbeta_tile) &&
-            d_alloc((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim,
+            d_f32((size_t) tile_cap * H, &a.idx_qin_tile) &&
+            d_f32((size_t) tile_cap * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim, &a.idx_qraw_tile) &&
+            d_f32((size_t) tile_cap * (size_t) cfg.dsa_head_dim, &a.idx_kraw_tile) &&
+            d_f32((size_t) tile_cap * (size_t) cfg.dsa_indexer_heads, &a.idx_w_tile) &&
+            d_alloc((size_t) tile_cap * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim,
                     reinterpret_cast<void**>(&a.idx_qbytes_tile)) &&
-            d_f32((size_t) 16 * (size_t) cfg.dsa_indexer_heads, &a.idx_wprime_tile) &&
+            d_f32((size_t) tile_cap * (size_t) cfg.dsa_indexer_heads, &a.idx_wprime_tile) &&
+            d_u16((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim, &a.idx_q_bf16_scratch) &&
             d_alloc((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t),
                     reinterpret_cast<void**>(&a.idx_ids_tile)) &&
+            d_f32((size_t) 16 * 8u * 16u * 258u, &a.sp_split_scratch) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_rids)) &&
             h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_rwts)) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_flat_ids)) &&
             h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_flat_wts)) &&
-            (!host_embed || h_pin((size_t) cap * H * sizeof(uint16_t), reinterpret_cast<void**>(&a.h_embed_stage)));
+            (!host_embed || h_pin((size_t) tile_cap * H * sizeof(uint16_t), reinterpret_cast<void**>(&a.h_embed_stage)));
         if (!ok_a) {
             prefill_arena.release();
             return false;
@@ -1941,25 +1982,35 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         return true;
     };
 
-    // 1. Gather embeddings for all C tokens into c_S0/c_S1/c_S2 via single pinned DMA (zero pageable syncs).
+    // 1. Gather embeddings for all C tokens into c_S0/c_S1/c_S2 via sub-tiled pinned DMA (zero OOM at C=32K).
     bool ok = true;
+    const int emb_tile = std::max(1, a.cap_gdp_tile);
     if (host_embed) {
-        for (int t = 0; t < C; ++t) {
-            const int32_t tok = toks[t];
-            if (tok < 0 || tok >= cfg.vocab_size) {
-                err = "NEMOCHONK: token id out of range in forward_chunk_batched";
+        for (int t0 = 0; t0 < C && ok; t0 += emb_tile) {
+            const int em = std::min(emb_tile, C - t0);
+            for (int dt = 0; dt < em; ++dt) {
+                const int32_t tok = toks[t0 + dt];
+                if (tok < 0 || tok >= cfg.vocab_size) {
+                    err = "NEMOCHONK: token id out of range in forward_chunk_batched";
+                    return false;
+                }
+                std::memcpy(a.h_embed_stage + (size_t) dt * (size_t) H,
+                            embed_host.data() + (size_t) tok * (size_t) H,
+                            (size_t) H * sizeof(uint16_t));
+            }
+            if (cudaMemcpyAsync(a.c_embed_dev, a.h_embed_stage, (size_t) em * (size_t) H * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                err = "NEMOCHONK: chunk pinned embedding H2D failed";
                 return false;
             }
-            std::memcpy(a.h_embed_stage + (size_t) t * (size_t) H,
-                        embed_host.data() + (size_t) tok * (size_t) H,
-                        (size_t) H * sizeof(uint16_t));
+            ok = nc_bf16_to_f32(a.c_embed_dev, c_S0 + (int64_t) t0 * H, (int64_t) em * H, err, stream);
+            if (ok && em == emb_tile && t0 + em < C) {
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: embed stage sync failed";
+                    ok = false;
+                }
+            }
         }
-        if (cudaMemcpyAsync(a.c_embed_dev, a.h_embed_stage, (size_t) C * (size_t) H * sizeof(uint16_t),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            err = "NEMOCHONK: chunk pinned embedding H2D failed";
-            return false;
-        }
-        ok = nc_bf16_to_f32(a.c_embed_dev, c_S0, (int64_t) C * H, err, stream);
     } else {
         for (int t = 0; t < C && ok; ++t) {
             const int32_t tok = toks[t];
@@ -1985,41 +2036,114 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     std::vector<int> exp_offsets((size_t) E);
     std::vector<int> exp_WritePos((size_t) E);
 
-    // 2. Block loop over all 40 blocks.
+    // 2. Block loop over all 40 blocks (T_tile = 512 sub-tiled inside C_win <= 32,768).
+    const int tile_n = std::max(1, a.cap_gdp_tile);
     for (size_t bi = 0; bi < blocks.size() && ok; ++bi) {
         const BlockW& bw = blocks[bi];
+        // MoE Sub-pass A: pre-mixer shortcut read -> router top-k + latent down-proj (strictly pre-mixer streams!).
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
-            ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, m.shortcut_read_f[0], m.shortcut_read_f[1],
-                                      m.shortcut_read_f[2], c_read, err, stream) &&
-                 nc_rmsnorm_batched(c_read, m.shortcut_norm, H, C, eps, c_h_sc, err, stream);
+            for (int t0 = 0; t0 < C && ok; t0 += tile_n) {
+                const int tm = std::min(tile_n, C - t0);
+                const int64_t h_off = (int64_t) t0 * H;
+                ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, tm,
+                                          m.shortcut_read_f[0], m.shortcut_read_f[1], m.shortcut_read_f[2],
+                                          c_read, err, stream) &&
+                     nc_rmsnorm_batched(c_read, m.shortcut_norm, H, tm, eps, c_h_sc, err, stream) &&
+                     nc_linear_batched(c_h_sc, m.gate, H, E, tm, c_router_logits, err, stream) &&
+                     nc_moe_router_topk_batched(c_router_logits, m.biases_dev, E, TK, cfg.routed_scale, tm,
+                                                c_router_ids + (int64_t) t0 * TK,
+                                                c_router_weights + (int64_t) t0 * TK, err, stream) &&
+                     nc_linear_batched(c_h_sc, m.down, H, LH, tm, c_latent + (int64_t) t0 * LH, err, stream);
+            }
             if (!ok) break;
         }
-        ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, bw.read_f[0], bw.read_f[1], bw.read_f[2], c_read, err,
-                                  stream) &&
-             nc_rmsnorm_batched(c_read, bw.attn_norm, H, C, eps, c_h_mix, err, stream);
-        if (!ok) break;
 
         if (bw.mixer == MixerKind::Gdp) {
             const auto _pt0 = prof_stamp();
             const GdpW& g = bw.gdp;
-            const int tile_n = std::max(1, a.cap_gdp_tile);
             const float qscale = 1.0f / std::sqrt((float) qk);
             float* t_qn = a.gdp_qkn_tile;
             float* t_kn = a.gdp_qkn_tile + (size_t) tile_n * g.q_dim;
             float* t_gg = a.gdp_gbeta_tile;
             float* t_gb = a.gdp_gbeta_tile + (size_t) tile_n * heads;
+            // Phase 1b: Unpack each valid pal12 GDP weight matrix ONCE per layer per C_win (64x less unpack at C=32K).
+            const size_t n_wq = (size_t) H * (size_t) g.q_dim;
+            const size_t n_wk = (size_t) H * (size_t) g.k_dim;
+            const size_t n_wv = (size_t) H * (size_t) g.v_dim;
+            const size_t n_wog = (size_t) H * (size_t) g.out_dim;
+            const size_t n_wd = (size_t) H * (size_t) heads;
+            const size_t n_wb = (size_t) H * (size_t) (heads * Hh);
+            const size_t n_wo = (size_t) g.out_dim * (size_t) H;
+            size_t total_pal_elems = 0;
+            if (g.wq_pal.valid()) total_pal_elems += n_wq;
+            if (g.wk_pal.valid()) total_pal_elems += n_wk;
+            if (g.wv_pal.valid()) total_pal_elems += n_wv;
+            if (g.wo_gate_pal.valid()) total_pal_elems += n_wog;
+            if (g.w_decay_pal.valid()) total_pal_elems += n_wd;
+            if (g.w_beta_pal.valid()) total_pal_elems += n_wb;
+            if (g.wo_pal.valid()) total_pal_elems += n_wo;
+            const uint16_t *w_wq = g.wq, *w_wk = g.wk, *w_wv = g.wv;
+            const uint16_t *w_wog = g.wo_gate, *w_wd = g.w_decay, *w_wb = g.w_beta, *w_wo = g.wo;
+            bool cached_pal = false;
+            if (total_pal_elems > 0) {
+                const auto _gu0 = prof_stamp();
+                if (total_pal_elems > a.cap_gdp_layer_bf16) {
+                    if (a.gdp_layer_bf16 != nullptr) {
+                        auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(), static_cast<void*>(a.gdp_layer_bf16));
+                        if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
+                        cudaFree(a.gdp_layer_bf16);
+                        a.gdp_layer_bf16 = nullptr;
+                        a.cap_gdp_layer_bf16 = 0;
+                    }
+                    void* gp = nullptr;
+                    if (cudaMalloc(&gp, total_pal_elems * sizeof(uint16_t)) == cudaSuccess) {
+                        a.dev_ptrs.push_back(gp);
+                        a.gdp_layer_bf16 = static_cast<uint16_t*>(gp);
+                        a.cap_gdp_layer_bf16 = total_pal_elems;
+                    }
+                }
+                if (a.gdp_layer_bf16 != nullptr && total_pal_elems <= a.cap_gdp_layer_bf16) {
+                    cached_pal = true;
+                    size_t off = 0;
+                    auto unp = [&](const NcPal12Dev& pal, size_t n, const uint16_t*& dst) -> bool {
+                        if (!pal.valid()) return true;
+                        uint16_t* p = a.gdp_layer_bf16 + off;
+                        off += n;
+                        dst = p;
+                        return nc_pal12_unpack_to_bf16(pal, p, err, stream);
+                    };
+                    ok = unp(g.wq_pal, n_wq, w_wq) && unp(g.wk_pal, n_wk, w_wk) && unp(g.wv_pal, n_wv, w_wv) &&
+                         unp(g.wo_gate_pal, n_wog, w_wog) && unp(g.w_decay_pal, n_wd, w_wd) &&
+                         unp(g.w_beta_pal, n_wb, w_wb) && unp(g.wo_pal, n_wo, w_wo);
+                }
+                if (do_prof) prof_add(t_gdp_unp, _gu0, prof_stamp());
+            }
+            auto lin_gdp = [&](const float* x, const uint16_t* cw, const uint16_t* rw, const NcPal12Dev& pw,
+                               int in_d, int out_d, int m, float* y, int ldy) -> bool {
+                if (cached_pal || !pw.valid()) {
+                    if (ldy == out_d) return nc_linear_batched(x, cw, in_d, out_d, m, y, err, stream);
+                    return nc_linear_batched_strided(x, cw, in_d, out_d, m, y, ldy, err, stream);
+                }
+                return gdp_linear_batched(x, rw, pw, in_d, out_d, m, y, ldy, err);
+            };
             for (int t0 = 0; t0 < C && ok; t0 += tile_n) {
                 const int m = std::min(tile_n, C - t0);
-                const float* hm = c_h_mix + (int64_t) t0 * H;
-                ok = gdp_linear_batched(hm, g.wq, g.wq_pal, H, g.q_dim, m, c_gmixed, g.conv_dim, err) &&
-                     gdp_linear_batched(hm, g.wk, g.wk_pal, H, g.k_dim, m, c_gmixed + g.q_dim, g.conv_dim, err) &&
-                     gdp_linear_batched(hm, g.wv, g.wv_pal, H, g.v_dim, m, c_gmixed + g.q_dim + g.k_dim, g.conv_dim,
-                                        err) &&
-                     gdp_linear_batched(hm, g.wo_gate, g.wo_gate_pal, H, g.out_dim, m, c_ggate, g.out_dim, err) &&
-                     gdp_linear_batched(hm, g.w_decay, g.w_decay_pal, H, heads, m, c_gdecay, heads, err) &&
-                     gdp_linear_batched(hm, g.w_beta, g.w_beta_pal, H, heads * Hh, m, c_gbeta, heads * Hh, err) &&
-                     nc_causal_conv_silu_batched(c_gmixed, g.conv_dim,
+                const int64_t h_off = (int64_t) t0 * H;
+                const auto _gg0 = prof_stamp();
+                ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, m,
+                                          bw.read_f[0], bw.read_f[1], bw.read_f[2], c_read, err, stream) &&
+                     nc_rmsnorm_batched(c_read, bw.attn_norm, H, m, eps, c_h_mix, err, stream) &&
+                     lin_gdp(c_h_mix, w_wq, g.wq, g.wq_pal, H, g.q_dim, m, c_gmixed, g.conv_dim) &&
+                     lin_gdp(c_h_mix, w_wk, g.wk, g.wk_pal, H, g.k_dim, m, c_gmixed + g.q_dim, g.conv_dim) &&
+                     lin_gdp(c_h_mix, w_wv, g.wv, g.wv_pal, H, g.v_dim, m, c_gmixed + g.q_dim + g.k_dim, g.conv_dim) &&
+                     lin_gdp(c_h_mix, w_wog, g.wo_gate, g.wo_gate_pal, H, g.out_dim, m, c_ggate, g.out_dim) &&
+                     lin_gdp(c_h_mix, w_wd, g.w_decay, g.w_decay_pal, H, heads, m, c_gdecay, heads) &&
+                     lin_gdp(c_h_mix, w_wb, g.w_beta, g.w_beta_pal, H, heads * Hh, m, c_gbeta, heads * Hh);
+                if (do_prof) prof_add(t_gdp_gemm, _gg0, prof_stamp());
+                if (!ok) break;
+                const auto _gr0 = prof_stamp();
+                ok = nc_causal_conv_silu_batched(c_gmixed, g.conv_dim,
                                                  g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, m,
                                                  a.gdp_conv_tile, err, stream) &&
                      nc_gdp_l2norm_gates_batched(a.gdp_conv_tile, c_gdecay, c_gbeta,
@@ -2030,9 +2154,15 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                                                a.gdp_conv_tile + g.q_dim + g.k_dim, g.conv_dim,
                                                t_gg, t_gb, gdp_state[bi],
                                                heads, Hh, qk, vd, m, c_gdpo, err, stream) &&
-                     nc_rmsnorm_gated_batched(c_gdpo, c_ggate, g.o_norm, heads, vd, m, eps, c_gdpnorm, err, stream) &&
-                     gdp_linear_batched(c_gdpnorm, g.wo, g.wo_pal, g.out_dim, H, m,
-                                        c_mixer_out + (int64_t) t0 * H, H, err);
+                     nc_rmsnorm_gated_batched(c_gdpo, c_ggate, g.o_norm, heads, vd, m, eps, c_gdpnorm, err, stream);
+                if (do_prof) prof_add(t_gdp_rec, _gr0, prof_stamp());
+                if (!ok) break;
+                const auto _gg1 = prof_stamp();
+                ok = lin_gdp(c_gdpnorm, w_wo, g.wo, g.wo_pal, g.out_dim, H, m, c_mixer_out, H) &&
+                     nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_mixer_out, H, m,
+                                           bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
+                                           bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
+                if (do_prof) prof_add(t_gdp_gemm, _gg1, prof_stamp());
             }
             if (do_prof) prof_add(t_gdp, _pt0, prof_stamp());
         } else {
@@ -2042,122 +2172,179 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                                  (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
             const int need_ld = base_pos + C;
-            if (sp.has_indexer && need_ld > cfg.dsa_topk && need_ld > a.cap_scores_ld) {
-                if (a.scores_tile != nullptr) {
-                    auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(), static_cast<void*>(a.scores_tile));
-                    if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
-                    cudaFree(a.scores_tile);
-                    a.scores_tile = nullptr;
-                    a.cap_scores_ld = 0;
+            // Strictly cap dots_scratch at 64 MiB so TQ adapts safely even at ctx=150K.
+            constexpr size_t k_dots_cap_f32 = 16u * 1024u * 1024u;
+            const size_t dots_per_tok = (size_t) std::max(1, cfg.dsa_indexer_heads) * (size_t) std::max(1, need_ld);
+            const int tq_step = (sp.has_indexer && need_ld > cfg.dsa_topk)
+                                    ? std::max(1, std::min(16, (int) (k_dots_cap_f32 / dots_per_tok)))
+                                    : 16;
+            if (sp.has_indexer && need_ld > cfg.dsa_topk) {
+                if (need_ld > a.cap_scores_ld) {
+                    if (a.scores_tile != nullptr) {
+                        auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(), static_cast<void*>(a.scores_tile));
+                        if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
+                        cudaFree(a.scores_tile);
+                        a.scores_tile = nullptr;
+                        a.cap_scores_ld = 0;
+                    }
+                    void* sp_p = nullptr;
+                    const size_t sbytes = (size_t) 16 * (size_t) need_ld * sizeof(float);
+                    if (cudaMalloc(&sp_p, sbytes) != cudaSuccess) {
+                        err = "NEMOCHONK: cudaMalloc failed (scores_tile)";
+                        ok = false;
+                    } else {
+                        a.dev_ptrs.push_back(sp_p);
+                        a.scores_tile = static_cast<float*>(sp_p);
+                        a.cap_scores_ld = need_ld;
+                    }
                 }
-                void* sp_p = nullptr;
-                const size_t sbytes = (size_t) 16 * (size_t) need_ld * sizeof(float);
-                if (cudaMalloc(&sp_p, sbytes) != cudaSuccess) {
-                    err = "NEMOCHONK: cudaMalloc failed (scores_tile)";
-                    ok = false;
-                } else {
-                    a.dev_ptrs.push_back(sp_p);
-                    a.scores_tile = static_cast<float*>(sp_p);
-                    a.cap_scores_ld = need_ld;
+                if (ok && need_ld > a.cap_k_bf16_ld) {
+                    if (a.idx_k_bf16_cache != nullptr) {
+                        auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(),
+                                            static_cast<void*>(a.idx_k_bf16_cache));
+                        if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
+                        cudaFree(a.idx_k_bf16_cache);
+                        a.idx_k_bf16_cache = nullptr;
+                        a.cap_k_bf16_ld = 0;
+                    }
+                    void* kp = nullptr;
+                    const size_t kbytes = (size_t) need_ld * (size_t) cfg.dsa_head_dim * sizeof(uint16_t);
+                    if (cudaMalloc(&kp, kbytes) != cudaSuccess) {
+                        err = "NEMOCHONK: cudaMalloc failed (idx_k_bf16_cache)";
+                        ok = false;
+                    } else {
+                        a.dev_ptrs.push_back(kp);
+                        a.idx_k_bf16_cache = static_cast<uint16_t*>(kp);
+                        a.cap_k_bf16_ld = need_ld;
+                    }
+                }
+                const size_t need_dots_f32 = (size_t) tq_step * dots_per_tok;
+                if (ok && need_dots_f32 > a.cap_dots_f32) {
+                    if (a.idx_dots_scratch != nullptr) {
+                        auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(),
+                                            static_cast<void*>(a.idx_dots_scratch));
+                        if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
+                        cudaFree(a.idx_dots_scratch);
+                        a.idx_dots_scratch = nullptr;
+                        a.cap_dots_f32 = 0;
+                    }
+                    void* dp = nullptr;
+                    if (cudaMalloc(&dp, need_dots_f32 * sizeof(float)) != cudaSuccess) {
+                        err = "NEMOCHONK: cudaMalloc failed (idx_dots_scratch)";
+                        ok = false;
+                    } else {
+                        a.dev_ptrs.push_back(dp);
+                        a.idx_dots_scratch = static_cast<float*>(dp);
+                        a.cap_dots_f32 = need_dots_f32;
+                    }
                 }
             }
-            const int sp_tile = std::max(1, a.cap_gdp_tile);
-            for (int sp0 = 0; sp0 < C && ok; sp0 += sp_tile) {
-                const int sm = std::min(sp_tile, C - sp0);
-                ok = linear_apply_batched_n(sp.wq, c_h_mix + (int64_t) sp0 * H, sm, c_sq) &&
-                     linear_apply_batched_n(sp.wk, c_h_mix + (int64_t) sp0 * H, sm, c_sk) &&
-                     linear_apply_batched_n(sp.wv, c_h_mix + (int64_t) sp0 * H, sm, c_sv);
-                for (int dt0 = 0; dt0 < sm && ok; dt0 += 16) {
-                    const int tq = std::min(16, sm - dt0);
-                    const int t0 = sp0 + dt0;
-                    const int tile_base = base_pos + t0;
-                    const bool need_score = sp.has_indexer && (tile_base + tq) > cfg.dsa_topk;
-                    for (int dt = 0; dt < tq && ok; ++dt) {
-                        const int t = t0 + dt;
-                        const int lt = dt0 + dt;
-                        const int POS = base_pos + t;
-                        const float* ht = c_h_mix + (int64_t) t * H;
-                        if (sp.has_indexer) {
-                            ok = nc_layernorm(ht, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream) &&
-                                 linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err) &&
-                                 linear_apply(sp.idx_wk, ht, idx_kraw, err) &&
-                                 linear_apply(sp.idx_weights, ht, idx_weights, err) &&
-                                 nc_indexer_q_quant(idx_qraw, idx_weights, wscale,
-                                                    cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                                    a.idx_qbytes_tile +
-                                                        (size_t) dt * cfg.dsa_indexer_heads * cfg.dsa_head_dim,
-                                                    a.idx_wprime_tile + (size_t) dt * cfg.dsa_indexer_heads,
-                                                    err, stream) &&
-                                 nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
-                                                    idx_k_cache[bi], idx_k_scales[bi], err, stream);
-                            if (!ok) break;
-                        }
-                        ok = nc_kv_quant_store(c_sk + (int64_t) lt * cfg.head_dim, c_sv + (int64_t) lt * cfg.head_dim,
-                                               cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
-                                               v_scales[bi], err, stream);
-                    }
-                    if (!ok) break;
-                    if (need_score) {
-                        ok = nc_indexer_scores_batched(a.idx_qbytes_tile, a.idx_wprime_tile,
-                                                       cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                                       idx_k_cache[bi], idx_k_scales[bi],
-                                                       tq, tile_base, a.cap_scores_ld, a.scores_tile,
-                                                       err, stream) &&
-                             nc_dsa_topk_gpu_batched(a.scores_tile, a.cap_scores_ld,
-                                                     tq, tile_base, cfg.dsa_topk, a.idx_ids_tile,
-                                                     err, stream);
-                        if (!ok) break;
-                    }
-                    for (int dt = 0; dt < tq && ok; ++dt) {
-                        const int t = t0 + dt;
-                        const int lt = dt0 + dt;
-                        const int POS = base_pos + t;
-                        int sel_count = 0;
-                        const int32_t* sel_ptr = selected;
-                        if (sp.has_indexer && (POS + 1) > cfg.dsa_topk) {
-                            sel_count = cfg.dsa_topk;
-                            sel_ptr = a.idx_ids_tile + (size_t) dt * cfg.dsa_topk;
-                        } else {
-                            ok = nc_iota_i32(selected, POS + 1, err, stream);
-                            sel_count = POS + 1;
-                        }
-                        if (!ok) break;
-                        ok = nc_sparse_attn(c_sq + (int64_t) lt * sq_dim, k_cache[bi], k_scales[bi], v_cache[bi],
-                                            v_scales[bi], sel_ptr, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block,
-                                            attn_scale, c_sattn + (int64_t) lt * sq_dim, err, stream);
-                    }
+            // Pre-convert already-cached indexer keys [0..base_pos) from E4M3 -> BF16 once per sparse layer.
+            if (ok && sp.has_indexer && need_ld > cfg.dsa_topk && base_pos > 0) {
+                const auto _ai0 = prof_stamp();
+                ok = nc_e4m3_to_bf16_u16(idx_k_cache[bi], a.idx_k_bf16_cache,
+                                         (int64_t) base_pos * (int64_t) cfg.dsa_head_dim, err, stream);
+                if (do_prof) prof_add(t_attn_idx, _ai0, prof_stamp());
+            }
+            for (int sp0 = 0; sp0 < C && ok; sp0 += tile_n) {
+                const int sm = std::min(tile_n, C - sp0);
+                const int64_t h_off = (int64_t) sp0 * H;
+                const int sp_base = base_pos + sp0;
+                const auto _ap0 = prof_stamp();
+                ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, sm,
+                                          bw.read_f[0], bw.read_f[1], bw.read_f[2], c_read, err, stream) &&
+                     nc_rmsnorm_batched(c_read, bw.attn_norm, H, sm, eps, c_h_mix, err, stream) &&
+                     linear_apply_batched_n(sp.wq, c_h_mix, sm, c_sq) &&
+                     linear_apply_batched_n(sp.wk, c_h_mix, sm, c_sk) &&
+                     linear_apply_batched_n(sp.wv, c_h_mix, sm, c_sv);
+                if (ok && sp.has_indexer) {
+                    ok = nc_layernorm_batched(c_h_mix, sp.qnorm_w, sp.qnorm_b, H, sm, dsa_eps, a.idx_qin_tile, err,
+                                              stream) &&
+                         linear_apply_batched_n(sp.idx_wq_b, a.idx_qin_tile, sm, a.idx_qraw_tile) &&
+                         linear_apply_batched_n(sp.idx_wk, c_h_mix, sm, a.idx_kraw_tile) &&
+                         linear_apply_batched_n(sp.idx_weights, c_h_mix, sm, a.idx_w_tile) &&
+                         nc_indexer_q_quant_batched(a.idx_qraw_tile, a.idx_w_tile, wscale,
+                                                    cfg.dsa_indexer_heads, cfg.dsa_head_dim, sm,
+                                                    a.idx_qbytes_tile, a.idx_wprime_tile, err, stream) &&
+                         nc_indexer_k_store_batched(a.idx_kraw_tile, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps,
+                                                    sp_base, sm, idx_k_cache[bi], idx_k_scales[bi], err, stream);
                 }
-                if (ok) ok = linear_apply_batched_n(sp.wo, c_sattn, sm, c_mixer_out + (int64_t) sp0 * H);
+                if (ok) {
+                    ok = nc_kv_quant_store_batched(c_sk, c_sv, cfg.head_dim, kv_block, sp_base, sm,
+                                                   k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], err, stream);
+                }
+                if (ok && sp.has_indexer && need_ld > cfg.dsa_topk) {
+                    const int64_t new_off = (int64_t) sp_base * (int64_t) cfg.dsa_head_dim;
+                    const int64_t new_n = (int64_t) sm * (int64_t) cfg.dsa_head_dim;
+                    ok = nc_e4m3_to_bf16_u16(idx_k_cache[bi] + new_off, a.idx_k_bf16_cache + new_off, new_n, err,
+                                             stream);
+                }
+                if (do_prof) prof_add(t_attn_proj, _ap0, prof_stamp());
+                if (!ok) break;
+                for (int dt0 = 0; dt0 < sm && ok; dt0 += tq_step) {
+                    const int tq = std::min(tq_step, sm - dt0);
+                    const int tile_base = sp_base + dt0;
+                    const bool need_score = sp.has_indexer && (tile_base + tq) > cfg.dsa_topk;
+                    if (need_score) {
+                        const auto _ai1 = prof_stamp();
+                        const uint8_t* qb = a.idx_qbytes_tile +
+                                            (size_t) dt0 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim;
+                        const float* wp = a.idx_wprime_tile + (size_t) dt0 * (size_t) cfg.dsa_indexer_heads;
+                        ok = nc_indexer_scores_tc_batched(qb, wp, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                          a.idx_k_bf16_cache, idx_k_scales[bi],
+                                                          tq, tile_base, a.cap_scores_ld, a.scores_tile,
+                                                          a.idx_q_bf16_scratch, a.idx_dots_scratch, err, stream);
+                        if (do_prof) prof_add(t_attn_idx, _ai1, prof_stamp());
+                        if (!ok) break;
+                        const auto _at0 = prof_stamp();
+                        ok = nc_dsa_topk_gpu_batched(a.scores_tile, a.cap_scores_ld,
+                                                     tq, tile_base, cfg.dsa_topk, a.idx_ids_tile, err, stream);
+                        if (do_prof) prof_add(t_attn_topk, _at0, prof_stamp());
+                        if (!ok) break;
+                    }
+                    const auto _as0 = prof_stamp();
+                    ok = nc_sparse_attn_batched(c_sq + (int64_t) dt0 * sq_dim,
+                                                k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi],
+                                                a.idx_ids_tile, cfg.dsa_topk, tq, tile_base, cfg.dsa_topk,
+                                                cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale,
+                                                c_sattn + (int64_t) dt0 * sq_dim, err, stream,
+                                                a.sp_split_scratch, 8);
+                    if (do_prof) prof_add(t_attn_sp, _as0, prof_stamp());
+                }
+                if (ok) {
+                    const auto _ap1 = prof_stamp();
+                    ok = linear_apply_batched_n(sp.wo, c_sattn, sm, c_mixer_out) &&
+                         nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_mixer_out, H, sm,
+                                               bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
+                                               bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
+                    if (do_prof) prof_add(t_attn_proj, _ap1, prof_stamp());
+                }
             }
             if (do_prof) prof_add(t_attn, _pt0, prof_stamp());
         }
         if (!ok) break;
-        ok = nc_wide_write_batched(c_S0, c_S1, c_S2, c_mixer_out, H, C, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
-                                   bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
-        if (!ok) break;
 
         if (bw.ffn != FfnKind::None) {
-            ok = nc_wide_read_batched(c_S0, c_S1, c_S2, H, C, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
-                                      c_read, err, stream) &&
-                 nc_rmsnorm_batched(c_read, bw.ffn_norm, H, C, eps, c_h_ffn, err, stream);
-            if (!ok) break;
             if (bw.ffn == FfnKind::Dense) {
                 const auto _pt0 = prof_stamp();
                 const DenseW& d = bw.dense;
-                const int dt_cap = std::max(1, a.cap_gdp_tile);
-                for (int d0 = 0; d0 < C && ok; d0 += dt_cap) {
-                    const int dm = std::min(dt_cap, C - d0);
-                    ok = linear_apply_batched_n(d.w1, c_h_ffn + (int64_t) d0 * H, dm, c_ffn_mid) &&
+                for (int d0 = 0; d0 < C && ok; d0 += tile_n) {
+                    const int dm = std::min(tile_n, C - d0);
+                    const int64_t h_off = (int64_t) d0 * H;
+                    ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, dm,
+                                              bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
+                                              c_read, err, stream) &&
+                         nc_rmsnorm_batched(c_read, bw.ffn_norm, H, dm, eps, c_h_ffn, err, stream) &&
+                         linear_apply_batched_n(d.w1, c_h_ffn, dm, c_ffn_mid) &&
                          nc_clamped_relu2(c_ffn_mid, dm * cfg.dense_ffn_dim, false, c_ffn_act, err, stream) &&
-                         linear_apply_batched_n(d.w2, c_ffn_act, dm, c_update + (int64_t) d0 * H);
+                         linear_apply_batched_n(d.w2, c_ffn_act, dm, c_update) &&
+                         nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_update, H, dm,
+                                               bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                               bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream);
                 }
                 if (do_prof) prof_add(t_dense, _pt0, prof_stamp());
             } else {
                 const MoeW& m = bw.moe;
-                ok = nc_linear_batched(c_h_sc, m.gate, H, E, C, c_router_logits, err, stream) &&
-                     nc_moe_router_topk_batched(c_router_logits, m.biases_dev, E, TK, cfg.routed_scale, C,
-                                                c_router_ids, c_router_weights, err, stream);
-                if (!ok) break;
                 const size_t total_assign = (size_t) C * (size_t) TK;
                 if (cudaMemcpyAsync(a.h_rids, c_router_ids, total_assign * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
@@ -2180,6 +2367,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     ++exp_counts[(size_t) eid];
                 }
                 if (!ok) break;
+                // Ascending expert_id order -> sequential QD4/QD8 reads on single-SSD D: (7.115 GB/s!).
                 unique_experts.clear();
                 int running_off = 0;
                 for (int e = 0; e < E; ++e) {
@@ -2210,8 +2398,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     break;
                 }
 
-                ok = nc_linear_batched(c_h_sc, m.down, H, LH, C, c_latent, err, stream) &&
-                     nc_zero(c_routed_sum, C * LH, err, stream);
+                ok = nc_zero(c_routed_sum, C * LH, err, stream);
                 if (!ok) break;
 
                 // Single batched cold-expert prefetch for the entire chunk!
@@ -2225,19 +2412,21 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 const auto _mc0 = prof_stamp();
                 for (int e : unique_experts) {
                     const uint8_t* rec = nullptr;
+                    const auto _mf0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (!pager.fetch(m.ordinal, e, &rec, err, stream)) {
                         ok = false;
                         break;
                     }
+                    if (do_prof) prof_add(t_moe_fetch, _mf0, std::chrono::steady_clock::now());
                     const int off = exp_offsets[(size_t) e];
                     const int bcnt = exp_counts[(size_t) e];
                     const int32_t* d_bids = a.c_flat_ids + off;
                     const float* d_bwts = a.c_flat_weights + off;
                     const uint8_t* cs_w1 = rec;
                     const uint8_t* cs_w2 = rec + cs_w1_bytes;
-                    const int b_tile = std::max(1, a.cap_gdp_tile);
-                    for (int b0 = 0; b0 < bcnt && ok; b0 += b_tile) {
-                        const int bm = std::min(b_tile, bcnt - b0);
+                    const auto _mg0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    for (int b0 = 0; b0 < bcnt && ok; b0 += tile_n) {
+                        const int bm = std::min(tile_n, bcnt - b0);
                         ok = nc_gather_rows(c_latent, d_bids + b0, LH, bm, c_bucket_x, err, stream) &&
                              nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bm, EH,
                                                                 c_bucket_mid, err, stream) &&
@@ -2247,27 +2436,33 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                              nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids + b0, d_bwts + b0, LH, bm, err,
                                                  stream);
                     }
+                    if (do_prof) prof_add(t_moe_gemm, _mg0, std::chrono::steady_clock::now());
                     if (!ok) break;
                 }
                 if (!ok) break;
-                const int m_tile = std::max(1, a.cap_gdp_tile);
-                for (int m0 = 0; m0 < C && ok; m0 += m_tile) {
-                    const int mm = std::min(m_tile, C - m0);
-                    ok = nc_rmsnorm_batched(c_routed_sum + (int64_t) m0 * LH, m.routed_norm, LH, mm, eps,
+                const auto _ms0 = prof_stamp();
+                for (int m0 = 0; m0 < C && ok; m0 += tile_n) {
+                    const int mm = std::min(tile_n, C - m0);
+                    const int64_t h_off = (int64_t) m0 * H;
+                    ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, mm,
+                                              bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
+                                              c_read, err, stream) &&
+                         nc_rmsnorm_batched(c_read, bw.ffn_norm, H, mm, eps, c_h_ffn, err, stream) &&
+                         nc_rmsnorm_batched(c_routed_sum + (int64_t) m0 * LH, m.routed_norm, LH, mm, eps,
                                             c_routed_normed, err, stream) &&
                          nc_linear_batched(c_routed_normed, m.up, LH, H, mm, c_routed_out, err, stream) &&
-                         linear_apply_batched_n(m.shared_w1, c_h_ffn + (int64_t) m0 * H, mm, c_shared_mid) &&
+                         linear_apply_batched_n(m.shared_w1, c_h_ffn, mm, c_shared_mid) &&
                          nc_clamped_relu2(c_shared_mid, mm * EH, false, c_shared_act, err, stream) &&
                          linear_apply_batched_n(m.shared_w2, c_shared_act, mm, c_shared_out) &&
-                         nc_copy(c_routed_out, mm * H, c_update + (int64_t) m0 * H, err, stream) &&
-                         nc_scale_add(c_update + (int64_t) m0 * H, c_shared_out, 1.0f, mm * H, err, stream);
+                         nc_copy(c_routed_out, mm * H, c_update, err, stream) &&
+                         nc_scale_add(c_update, c_shared_out, 1.0f, mm * H, err, stream) &&
+                         nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_update, H, mm,
+                                               bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                               bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream);
                 }
+                if (do_prof) prof_add(t_moe_shared, _ms0, prof_stamp());
                 if (do_prof) prof_add(t_moe_comp, _mc0, prof_stamp());
             }
-            if (!ok) break;
-            ok = nc_wide_write_batched(c_S0, c_S1, c_S2, c_update, H, C, bw.ffn_ret_f[0], bw.ffn_ret_f[1],
-                                       bw.ffn_ret_f[2], bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err,
-                                       stream);
         }
     }
 
@@ -2290,9 +2485,12 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         if (do_prof) {
             prof_add(t_lmhead, _pl0, std::chrono::steady_clock::now());
             std::fprintf(stderr,
-                         "[nc_profile chunk C=%d] gdp=%.1f ms, attn=%.1f ms, dense=%.1f ms, "
-                         "moe_prefetch=%.1f ms, moe_compute=%.1f ms, lmhead=%.1f ms\n",
-                         C, t_gdp, t_attn, t_dense, t_moe_pref, t_moe_comp, t_lmhead);
+                         "[nc_profile chunk C=%d] gdp=%.1f ms (unp=%.1f gemm=%.1f rec=%.1f), "
+                         "attn=%.1f ms (proj=%.1f idx=%.1f topk=%.1f sp=%.1f), dense=%.1f ms, "
+                         "moe_prefetch=%.1f ms, moe_compute=%.1f ms (fetch=%.1f gemm=%.1f sh=%.1f), lmhead=%.1f ms\n",
+                         C, t_gdp, t_gdp_unp, t_gdp_gemm, t_gdp_rec,
+                         t_attn, t_attn_proj, t_attn_idx, t_attn_topk, t_attn_sp, t_dense,
+                         t_moe_pref, t_moe_comp, t_moe_fetch, t_moe_gemm, t_moe_shared, t_lmhead);
         }
     }
 
@@ -2322,7 +2520,7 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
         return false;
     }
     if (n > 1 && impl_->bank_is_col4 && !impl_->dump.enabled() && impl_->use_batched_prefill) {
-        int win = 4096;
+        int win = 32768;
         if (const char* wenv = std::getenv("SLENDER_NC_PREFILL_WIN")) {
             const int parsed = std::atoi(wenv);
             if (parsed >= 2 && parsed <= 32768) win = parsed;

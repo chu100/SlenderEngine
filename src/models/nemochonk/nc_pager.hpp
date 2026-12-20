@@ -70,6 +70,8 @@ public:
                           void* stream = nullptr);
     /// Restores full VRAM expert cache slot count after a borrowed-arena prefill completes.
     void restore_tail_vram();
+    /// When enabled during wide-chunk prefill, exclusive RAM->VRAM promotions skip D2H eviction swaps (0 wasted PCIe D2H).
+    void set_streaming_no_d2h(bool enable);
     /// NC-4: Issues non-blocking background DirectFile reads into pinned RAM slots (e.g. d=+1/+2 lookahead)
     /// without waiting for completion; returns immediately. Call wait_prefetch_async() before using records.
     bool submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);

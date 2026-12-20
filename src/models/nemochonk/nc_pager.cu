@@ -225,6 +225,7 @@ struct NcExpertPager::Impl {
     int spare_buf_idx = -1;          // physical buffer index of the spare swap slot (exclusive mode)
     std::vector<int> ram_buf_idx;    // SLRU slot -> physical buffer index in ram_base
     bool exclusive = true;           // default ON (SLENDER_NC_INCLUSIVE_CACHE=1 to restore inclusive)
+    bool streaming_no_d2h = false;   // skip D2H eviction swaps during wide-chunk prefill streaming
     SlruCache ram_cache;
     void* staging_base = nullptr;
 
@@ -606,7 +607,7 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
         if (rhit >= 0) {
             uint8_t* rptr = m.ram_buf_ptr(rhit);
             ++m.ram_hits;
-            if (m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
+            if (!m.streaming_no_d2h && m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
                 uint8_t* spare = m.spare_buf_ptr();
                 const cudaError_t d2h = cudaMemcpyAsync(spare, dev, rec_bytes, cudaMemcpyDeviceToHost, s);
                 if (d2h != cudaSuccess) {
@@ -628,7 +629,7 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
             m.ram_cache.touch(rhit, m.layer_epoch);
             host_src = rptr;
         } else {
-            if (m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
+            if (!m.streaming_no_d2h && m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
                 bool ram_reused = false;
                 const int victim_rslot = m.ram_cache.acquire(evicted_vkey, m.layer_epoch, ram_reused);
                 if (ram_reused && s != nullptr) {
@@ -739,6 +740,10 @@ void NcExpertPager::restore_tail_vram() {
     m.vram_slots = m.full_vram_slots;
     m.vram_borrowed = false;
     m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+}
+
+void NcExpertPager::set_streaming_no_d2h(bool enable) {
+    if (impl_) impl_->streaming_no_d2h = enable;
 }
 
 bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err,

@@ -142,6 +142,33 @@ bool nc_indexer_scores_batched(const uint8_t* qbytes_tile, const float* wprime_t
 bool nc_dsa_topk_gpu_batched(const float* scores_tile, int ld_scores, int tq, int base_pos, int k,
                              int32_t* out_ids_tile, std::string& err, void* stream = nullptr);
 
+// Phase 1b: Fully batched Sparse MQA + DSA prefill helpers (eliminates 1.31M per-token launches at C=32K).
+bool nc_layernorm_batched(const float* x, const uint16_t* weight, const uint16_t* bias,
+                          int h, int m, float eps, float* out, std::string& err, void* stream = nullptr);
+bool nc_indexer_q_quant_batched(const float* qraw, const float* weights, float wscale,
+                                int heads, int idx_dim, int m,
+                                uint8_t* qbytes, float* wprime, std::string& err, void* stream = nullptr);
+bool nc_indexer_k_store_batched(const float* kraw, const uint16_t* ln_w, const uint16_t* ln_b,
+                                int idx_dim, float ln_eps, int base_pos, int m,
+                                uint8_t* cache, float* scales, std::string& err, void* stream = nullptr);
+bool nc_kv_quant_store_batched(const float* kvec, const float* vvec, int head_dim, int kv_block,
+                               int base_pos, int m, uint8_t* k_cache, float* k_scales,
+                               uint8_t* v_cache, float* v_scales, std::string& err, void* stream = nullptr);
+bool nc_e4m3_to_bf16_u16(const uint8_t* src, uint16_t* dst, int64_t n, std::string& err, void* stream = nullptr);
+bool nc_indexer_scores_tc_batched(const uint8_t* qbytes_tile, const float* wprime_tile,
+                                  int heads, int idx_dim,
+                                  const uint16_t* k_bf16_cache, const float* kscales,
+                                  int tq, int base_pos, int ld_scores, float* scores_tile,
+                                  uint16_t* q_bf16_scratch, float* dots_scratch,
+                                  std::string& err, void* stream = nullptr);
+bool nc_sparse_attn_batched(const float* q_tile, const uint8_t* kcache, const float* kscales,
+                            const uint8_t* vcache, const float* vscales,
+                            const int32_t* selected_tile, int ld_sel,
+                            int tq, int base_pos, int max_sel,
+                            int n_heads, int head_dim, int kv_block, float scale,
+                            float* out_tile, std::string& err, void* stream = nullptr,
+                            float* split_scratch = nullptr, int split_k = 1);
+
 // Phase 4b B1-B4 batched chunked-prefill kernels (M tokens contiguous row-major).
 bool nc_wide_read_batched(const float* s0, const float* s1, const float* s2, int h, int m,
                           float f0, float f1, float f2, float* out, std::string& err, void* stream = nullptr);

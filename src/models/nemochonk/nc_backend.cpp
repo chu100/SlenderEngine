@@ -177,10 +177,10 @@ public:
     bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         if (engine_ == nullptr) return false;
         std::string err;
-        int64_t chunk_size = 512;
+        int64_t chunk_size = 32768;
         if (const char* cs_env = std::getenv("SLENDER_NC_PREFILL_CHUNK")) {
             const long v = std::strtol(cs_env, nullptr, 10);
-            if (v >= 1 && v <= 4096) chunk_size = (int64_t) v;
+            if (v >= 1 && v <= 32768) chunk_size = (int64_t) v;
         }
         for (int64_t off = 0; off < n; off += chunk_size) {
             const int take = (int) std::min<int64_t>(chunk_size, n - off);
