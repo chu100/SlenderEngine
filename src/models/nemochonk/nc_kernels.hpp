@@ -24,6 +24,10 @@ bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::strin
 bool nc_bf16_to_f32(const uint16_t* src, float* dst, int64_t n, std::string& err, void* stream = nullptr);
 bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err,
                 void* stream = nullptr);
+// NC-3: Fused wide residual read + RMSNorm in one launch (eliminates global read_tmp round-trip).
+bool nc_wide_read_rmsnorm(const float* s0, const float* s1, const float* s2,
+                          float f0, float f1, float f2, const uint16_t* weight,
+                          int n, float eps, float* out, std::string& err, void* stream = nullptr);
 bool nc_layernorm(const float* x, const uint16_t* weight, const uint16_t* bias, int n, float eps, float* out,
                   std::string& err, void* stream = nullptr);
 bool nc_silu(const float* x, int n, float* out, std::string& err, void* stream = nullptr);
@@ -81,6 +85,62 @@ bool nc_mxfp4_pack_codestrips(const uint8_t* codes, const uint8_t* scales_e8m0, 
 bool nc_mxfp4_linear_codestrips(const slender::kernels::IntGroups& desc, const slender::kernels::StripLayout& layout,
                                 const uint8_t* d_buf, const float* d_x, int out, float alpha, float* d_y,
                                 std::string& err, void* stream = nullptr);
+
+// Lossless 12-bit BF16 exponent-palette (pal12_opt) representation + sparse CSR escapes.
+// Saves 25.0% VRAM on GDP BF16 weights with zero reconstruction loss and ~1.26x cold DRAM GEMV speedup.
+struct NcPal12Host {
+    int in = 0;
+    int out = 0;
+    uint32_t pal32[16] = {};
+    std::vector<uint8_t> sm;
+    std::vector<uint8_t> e4;
+    std::vector<uint32_t> esc_off;
+    std::vector<uint32_t> esc_col;
+    std::vector<uint8_t> esc_exp;
+};
+
+struct NcPal12Dev {
+    int in = 0;
+    int out = 0;
+    uint8_t* sm = nullptr;
+    uint8_t* e4 = nullptr;
+    uint32_t* pal32 = nullptr;
+    uint32_t* esc_off = nullptr;
+    uint32_t* esc_col = nullptr;
+    uint8_t* esc_exp = nullptr;
+    bool valid() const { return sm != nullptr && e4 != nullptr && pal32 != nullptr && esc_off != nullptr; }
+};
+
+bool nc_pal12_pack(const uint16_t* w_bf16, int in, int out, NcPal12Host& dst, std::string& err);
+bool nc_linear_pal12(const float* x, const NcPal12Dev& W, float* y, std::string& err, void* stream = nullptr);
+bool nc_pal12_unpack_to_bf16(const NcPal12Dev& W, uint16_t* out_bf16, std::string& err, void* stream = nullptr);
+
+// NC-2b: Batched GDP sequence prefill (eliminates 6*C serial kernel launches; keeps state[qk] in registers).
+bool nc_causal_conv_silu_batched(const float* x, int ld_x, const uint16_t* w, float* state, int conv_dim, int K,
+                                 int m, float* out, std::string& err, void* stream = nullptr);
+bool nc_gdp_l2norm_gates_batched(const float* gconv, const float* gdecay_in, const float* gbeta_in,
+                                 const uint16_t* dt_bias, const uint16_t* A_log,
+                                 int heads, int H, int qk, int vdim, int conv_dim, int m,
+                                 float qscale, float eps,
+                                 float* gqn_out, float* gkn_out, float* gg_out, float* gbeta_out,
+                                 std::string& err, void* stream = nullptr);
+bool nc_gdp_recurrence_batched(const float* qn, const float* kn, const float* v_base, int ld_v,
+                               const float* g, const float* beta,
+                               float* state, int heads, int H, int qk, int vdim, int m,
+                               float* out, std::string& err, void* stream = nullptr);
+bool nc_rmsnorm_gated_batched(const float* y, const float* gate, const uint16_t* weight,
+                              int heads, int vdim, int m, float eps, float* out,
+                              std::string& err, void* stream = nullptr);
+
+// NC-2b: Tiled batched DSA indexer scoring (loads each cached key row once per TQ query tile)
+// and multi-CTA parallel deterministic radix top-k across TQ query tokens.
+bool nc_indexer_scores_batched(const uint8_t* qbytes_tile, const float* wprime_tile,
+                               int heads, int idx_dim,
+                               const uint8_t* kcache, const float* kscales,
+                               int tq, int base_pos, int ld_scores, float* scores_tile,
+                               std::string& err, void* stream = nullptr);
+bool nc_dsa_topk_gpu_batched(const float* scores_tile, int ld_scores, int tq, int base_pos, int k,
+                             int32_t* out_ids_tile, std::string& err, void* stream = nullptr);
 
 // Phase 4b B1-B4 batched chunked-prefill kernels (M tokens contiguous row-major).
 bool nc_wide_read_batched(const float* s0, const float* s1, const float* s2, int h, int m,

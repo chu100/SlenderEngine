@@ -185,10 +185,16 @@ MgPlacementPlan compute_mg_placement(const MgWeights& w, size_t free_vram_bytes,
     size_t used = final_norm_bytes;
     if (used > budget) used = budget;
 
-    if (plan.embed_on_gpu && used + embed_bytes <= budget) {
-        used += embed_bytes;
-    } else if (host_embed_mode != 0) {
-        plan.embed_on_gpu = false;
+    if (plan.embed_on_gpu) {
+        if (used + embed_bytes <= budget) {
+            used += embed_bytes;
+        } else if (host_embed_mode == 0) {
+            // Explicit --no-host-embed: charge embed_bytes honestly so estimated_gpu_bytes reflects true VRAM demand
+            // and never silently overcommits layers/lm_head on top of an unaccounted embedding table.
+            used += embed_bytes;
+        } else {
+            plan.embed_on_gpu = false;
+        }
     }
 
     // Reserve lm_head on GPU if it fits alongside norms.

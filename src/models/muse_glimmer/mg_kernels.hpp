@@ -58,6 +58,22 @@ bool mg_add_inplace(float* d_dst, const float* d_src, int n, void* stream, std::
 bool mg_logit_mul_softcap(float* d_logits, int n, float output_mul, float softcap,
                           void* stream, std::string& err);
 
+/// Deterministic single-CTA device argmax over `d_logits[0..n-1]` (lowest index breaks ties).
+bool mg_argmax_f32(const float* d_logits, int n, int32_t* d_out_idx, void* stream, std::string& err);
+
+/// MG-4: Exact fractional_q4 g32 global KV store & decode attention (4,160 B/tok vs 8,192 B/tok BF16).
+/// Stores packed 4-bit codes (`kv_dim / 2` bytes per K/V) and F16 group scales + mins (`kv_dim / 32` each).
+bool mg_kv_store_q4g32(const float* d_k, const float* d_v, int kv_dim, int slot,
+                       uint8_t* d_k_q4, uint16_t* d_k_scales_f16, uint16_t* d_k_mins_f16,
+                       uint8_t* d_v_q4, uint16_t* d_v_scales_f16, uint16_t* d_v_mins_f16,
+                       void* stream, std::string& err);
+bool mg_gqa_attn_decode_q4g32(const float* d_q,
+                              const uint8_t* d_k_q4, const uint16_t* d_k_scales_f16, const uint16_t* d_k_mins_f16,
+                              const uint8_t* d_v_q4, const uint16_t* d_v_scales_f16, const uint16_t* d_v_mins_f16,
+                              int n_q_heads, int n_kv_heads, int head_dim,
+                              int pos, int start_pos, int kv_cap, float scale,
+                              float* d_out, void* stream, std::string& err);
+
 /// Linear projection `Y[m, rows] = X[m, cols] @ W[rows, cols]^T` via CodeStrips W4A16 on explicit stream.
 bool mg_linear_w4a16(const slender::kernels::IntGroups& desc, const slender::kernels::StripLayout& layout,
                      const uint8_t* d_w_buf, const float* d_x, int64_t m, float* d_y,

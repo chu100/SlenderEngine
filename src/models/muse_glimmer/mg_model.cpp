@@ -232,6 +232,7 @@ struct MuseGlimmerModel::Impl {
     float* d_mlp_mid = nullptr;     // [I]
     float* d_mlp_down = nullptr;    // [H]
     float* d_logits = nullptr;      // [V]
+    int32_t* d_argmax = nullptr;    // [1] device argmax (MG-3)
 
     ~Impl() {
         for (DevLayer& dl : dev_layers) {
@@ -258,6 +259,7 @@ struct MuseGlimmerModel::Impl {
         p = d_mlp_mid; cuda_free_safe(p);
         p = d_mlp_down; cuda_free_safe(p);
         p = d_logits; cuda_free_safe(p);
+        p = d_argmax; cuda_free_safe(p);
         if (stream != nullptr) {
             cudaStreamDestroy(stream);
             stream = nullptr;
@@ -323,6 +325,8 @@ std::unique_ptr<MuseGlimmerModel> MuseGlimmerModel::open(const MgOpenOptions& op
     if (!alloc_f32(impl.d_mlp_mid, I, "d_mlp_mid")) return nullptr;
     if (!alloc_f32(impl.d_mlp_down, H, "d_mlp_down")) return nullptr;
     if (!alloc_f32(impl.d_logits, V, "d_logits")) return nullptr;
+    if (!cuda_ok(cudaMalloc(reinterpret_cast<void**>(&impl.d_argmax), sizeof(int32_t)), "d_argmax", err))
+        return nullptr;
 
     // Upload final norm
     if (!alloc_and_copy(impl.host_weights.final_norm.bf16, impl.d_final_norm, impl.stream, "final_norm", err))
@@ -493,20 +497,15 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
     if (!mg_logit_mul_softcap(impl.d_logits, V, cfg.output_multiplier, cfg.final_logit_softcapping, s, err))
         return false;
 
-    // 4. Copy logits to host and compute greedy argmax
+    // 4. Deterministic device argmax (MG-3) + copy logits to host
+    if (!mg_argmax_f32(impl.d_logits, V, impl.d_argmax, s, err)) return false;
+    int32_t best_id = 0;
+    if (!cuda_ok(cudaMemcpyAsync(&best_id, impl.d_argmax, sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, impl.stream), "argmax D2H", err)) return false;
     if (!cuda_ok(cudaMemcpyAsync(impl.host_logits.data(), impl.d_logits,
                                  static_cast<size_t>(V) * sizeof(float),
                                  cudaMemcpyDeviceToHost, impl.stream), "logits D2H", err)) return false;
     if (!cuda_ok(cudaStreamSynchronize(impl.stream), "forward sync", err)) return false;
-
-    int32_t best_id = 0;
-    float best_val = impl.host_logits[0];
-    for (int32_t i = 1; i < V; ++i) {
-        if (impl.host_logits[static_cast<size_t>(i)] > best_val) {
-            best_val = impl.host_logits[static_cast<size_t>(i)];
-            best_id = i;
-        }
-    }
     impl.last_argmax = best_id;
     return true;
 }
@@ -558,9 +557,18 @@ public:
     int64_t capacity() const override { return model_.capacity(); }
 
     bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
+        if (n <= 0) return true;
+        if (!ids) return false;
+        constexpr int64_t kCancelChunk = 16;
         std::string err;
-        if (!model_.prefill(ids, n, err)) return false;
-        return sink.on_chunk(n);
+        int64_t done = 0;
+        while (done < n) {
+            const int64_t step = std::min<int64_t>(kCancelChunk, n - done);
+            if (!model_.prefill(ids + done, step, err)) return false;
+            done += step;
+            if (!sink.on_chunk(done)) return false;
+        }
+        return true;
     }
 
     bool step(const slender::runtime::Row* rows, int n_rows) override {

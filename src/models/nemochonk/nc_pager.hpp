@@ -64,6 +64,16 @@ public:
     bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream = nullptr);
     /// Host pointer corresponding to the most recent fetch() that missed VRAM (nullptr on a VRAM hit).
     const uint8_t* last_host_record() const;
+    /// NC-2: Temporarily borrows `min_bytes` from the tail of the VRAM expert cache for wide-chunk prefill
+    /// (zero permanent VRAM tax). Caller must ensure no in-flight GPU work uses borrowed slots.
+    bool borrow_tail_vram(size_t min_bytes, uint8_t** out_ptr, size_t* out_bytes, std::string& err,
+                          void* stream = nullptr);
+    /// Restores full VRAM expert cache slot count after a borrowed-arena prefill completes.
+    void restore_tail_vram();
+    /// NC-4: Issues non-blocking background DirectFile reads into pinned RAM slots (e.g. d=+1/+2 lookahead)
+    /// without waiting for completion; returns immediately. Call wait_prefetch_async() before using records.
+    bool submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);
+    bool wait_prefetch_async(std::string& err);
     void close();
     bool is_open() const;
     const NcExpertLayout& layout() const;

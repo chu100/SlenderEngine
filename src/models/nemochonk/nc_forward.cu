@@ -261,6 +261,13 @@ struct GdpW {
     uint16_t* wo = nullptr;
     uint16_t* w_decay = nullptr;
     uint16_t* w_beta = nullptr;
+    NcPal12Dev wq_pal;
+    NcPal12Dev wk_pal;
+    NcPal12Dev wv_pal;
+    NcPal12Dev wo_gate_pal;
+    NcPal12Dev wo_pal;
+    NcPal12Dev w_decay_pal;
+    NcPal12Dev w_beta_pal;
     uint16_t* conv = nullptr;
     uint16_t* A_log = nullptr;
     uint16_t* dt_bias = nullptr;
@@ -322,6 +329,9 @@ struct NcEngine::Impl {
     bool bank_is_col4 = false;
     bool use_cuda_graphs = true;
     bool use_batched_prefill = true;
+    bool use_pal12 = true;
+    uint16_t* pal12_unpack_dev = nullptr;
+    size_t pal12_unpack_cap = 0;
     std::vector<cudaGraphExec_t> gdp_graphs;
     std::vector<cudaGraphExec_t> ffn_graphs;
     slender::kernels::IntGroups cs_w1_desc;
@@ -443,6 +453,17 @@ struct NcEngine::Impl {
         float *c_gdpo = nullptr, *c_gdpnorm = nullptr;
         float *c_sq = nullptr, *c_sk = nullptr, *c_sv = nullptr, *c_sattn = nullptr;
         uint16_t* c_embed_dev = nullptr;
+        // NC-2b: Fixed-cap batched GDP tile scratch (T_gdp <= 512; zero growth with C_win).
+        int cap_gdp_tile = 0;
+        float *gdp_conv_tile = nullptr;
+        float *gdp_qkn_tile = nullptr;
+        float *gdp_gbeta_tile = nullptr;
+        // NC-2b: Fixed-tile (TQ=16) batched DSA indexer + parallel top-k scratch.
+        uint8_t* idx_qbytes_tile = nullptr;
+        float* idx_wprime_tile = nullptr;
+        int32_t* idx_ids_tile = nullptr;
+        float* scores_tile = nullptr;
+        int cap_scores_ld = 0;
 
         int32_t* h_rids = nullptr;
         float* h_rwts = nullptr;
@@ -469,6 +490,13 @@ struct NcEngine::Impl {
             c_gdpo = c_gdpnorm = nullptr;
             c_sq = c_sk = c_sv = c_sattn = nullptr;
             c_embed_dev = nullptr;
+            gdp_conv_tile = gdp_qkn_tile = gdp_gbeta_tile = nullptr;
+            cap_gdp_tile = 0;
+            idx_qbytes_tile = nullptr;
+            idx_wprime_tile = nullptr;
+            idx_ids_tile = nullptr;
+            scores_tile = nullptr;
+            cap_scores_ld = 0;
             h_rids = nullptr;
             h_rwts = nullptr;
             h_flat_ids = nullptr;
@@ -488,6 +516,11 @@ struct NcEngine::Impl {
             if (g != nullptr) cudaGraphExecDestroy(g);
         }
         ffn_graphs.clear();
+        if (pal12_unpack_dev != nullptr) {
+            cudaFree(pal12_unpack_dev);
+            pal12_unpack_dev = nullptr;
+            pal12_unpack_cap = 0;
+        }
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         if (stream != nullptr) {
@@ -551,6 +584,101 @@ struct NcEngine::Impl {
         allocs.push_back(p);
         *out = static_cast<uint16_t*>(p);
         return true;
+    }
+
+    bool upload_pal12(const NcPal12Host& hp, NcPal12Dev& dp, std::string& err) {
+        dp = NcPal12Dev{};
+        dp.in = hp.in;
+        dp.out = hp.out;
+        if (!upload_u8(hp.sm, &dp.sm, err)) return false;
+        if (!upload_u8(hp.e4, &dp.e4, err)) return false;
+        void* p_pal = nullptr;
+        if (cudaMalloc(&p_pal, 16 * sizeof(uint32_t)) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (pal12 palette)";
+            return false;
+        }
+        allocs.push_back(p_pal);
+        if (cudaMemcpy(p_pal, hp.pal32, 16 * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "NEMOCHONK: pal12 palette upload failed";
+            return false;
+        }
+        dp.pal32 = static_cast<uint32_t*>(p_pal);
+        void* p_off = nullptr;
+        if (cudaMalloc(&p_off, hp.esc_off.size() * sizeof(uint32_t)) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (pal12 esc_off)";
+            return false;
+        }
+        allocs.push_back(p_off);
+        if (cudaMemcpy(p_off, hp.esc_off.data(), hp.esc_off.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
+            err = "NEMOCHONK: pal12 esc_off upload failed";
+            return false;
+        }
+        dp.esc_off = static_cast<uint32_t*>(p_off);
+        if (!hp.esc_col.empty()) {
+            void* p_col = nullptr;
+            if (cudaMalloc(&p_col, hp.esc_col.size() * sizeof(uint32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMalloc failed (pal12 esc_col)";
+                return false;
+            }
+            allocs.push_back(p_col);
+            if (cudaMemcpy(p_col, hp.esc_col.data(), hp.esc_col.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) !=
+                cudaSuccess) {
+                err = "NEMOCHONK: pal12 esc_col upload failed";
+                return false;
+            }
+            dp.esc_col = static_cast<uint32_t*>(p_col);
+            if (!upload_u8(hp.esc_exp, &dp.esc_exp, err)) return false;
+        }
+        return true;
+    }
+
+    bool read_upload_gdp_mat(const NemochonkCheckpoint& ck, const std::string& name, int out_dim, int in_dim,
+                             uint16_t** raw_out, NcPal12Dev& pal_out, std::string& err) {
+        std::vector<uint16_t> host;
+        if (!read_host_bf16_bits(ck, name, {out_dim, in_dim}, host, err)) return false;
+        if (use_pal12 && (in_dim % 16) == 0) {
+            NcPal12Host hp;
+            if (!nc_pal12_pack(host.data(), in_dim, out_dim, hp, err)) return false;
+            return upload_pal12(hp, pal_out, err);
+        }
+        return upload_u16(host, raw_out, err);
+    }
+
+    bool ensure_pal12_unpack(size_t n_elems, std::string& err) {
+        if (n_elems <= pal12_unpack_cap && pal12_unpack_dev != nullptr) return true;
+        if (pal12_unpack_dev != nullptr) {
+            cudaFree(pal12_unpack_dev);
+            pal12_unpack_dev = nullptr;
+            pal12_unpack_cap = 0;
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, n_elems * sizeof(uint16_t)) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (pal12 unpack scratch)";
+            return false;
+        }
+        pal12_unpack_dev = static_cast<uint16_t*>(p);
+        pal12_unpack_cap = n_elems;
+        return true;
+    }
+
+    bool gdp_linear_m1(const float* x, const uint16_t* raw_w, const NcPal12Dev& pal_w, int in_dim, int out_dim,
+                       float* y, std::string& err) const {
+        if (pal_w.valid()) return nc_linear_pal12(x, pal_w, y, err, stream);
+        return nc_linear(x, raw_w, in_dim, out_dim, y, err, stream);
+    }
+
+    bool gdp_linear_batched(const float* x, const uint16_t* raw_w, const NcPal12Dev& pal_w, int in_dim, int out_dim,
+                            int m, float* y, int ldy, std::string& err) {
+        const uint16_t* wptr = raw_w;
+        if (pal_w.valid()) {
+            const size_t n = (size_t) in_dim * (size_t) out_dim;
+            if (!ensure_pal12_unpack(n, err)) return false;
+            if (!nc_pal12_unpack_to_bf16(pal_w, pal12_unpack_dev, err, stream)) return false;
+            wptr = pal12_unpack_dev;
+        }
+        if (ldy == out_dim) return nc_linear_batched(x, wptr, in_dim, out_dim, m, y, err, stream);
+        return nc_linear_batched_strided(x, wptr, in_dim, out_dim, m, y, ldy, err, stream);
     }
 
     bool upload_u16(const std::vector<uint16_t>& host, uint16_t** out, std::string& err) {
@@ -697,16 +825,23 @@ struct NcEngine::Impl {
                 g.v_dim = heads * Hh * vd;
                 g.out_dim = heads * vd;
                 g.conv_dim = g.q_dim + g.k_dim + g.v_dim;
-                // GDP projections are plain BF16 (no qscale_weight): keep them as BF16 bits in VRAM.
-                if (!read_upload_bf16(ck, mpre + "attention.wq.weight", {g.q_dim, H}, &g.wq, err)) return false;
-                if (!read_upload_bf16(ck, mpre + "attention.wk.weight", {g.k_dim, H}, &g.wk, err)) return false;
-                if (!read_upload_bf16(ck, mpre + "attention.wv.weight", {g.v_dim, H}, &g.wv, err)) return false;
-                if (!read_upload_bf16(ck, mpre + "attention.wo_gate.weight", {g.out_dim, H}, &g.wo_gate, err))
+                // GDP projections are plain BF16 (no qscale_weight): store in lossless pal12_opt when enabled (default).
+                if (!read_upload_gdp_mat(ck, mpre + "attention.wq.weight", g.q_dim, H, &g.wq, g.wq_pal, err))
                     return false;
-                if (!read_upload_bf16(ck, mpre + "attention.wo.weight", {H, g.out_dim}, &g.wo, err)) return false;
-                if (!read_upload_bf16(ck, mpre + "attention.w_decay.weight", {heads, H}, &g.w_decay, err))
+                if (!read_upload_gdp_mat(ck, mpre + "attention.wk.weight", g.k_dim, H, &g.wk, g.wk_pal, err))
                     return false;
-                if (!read_upload_bf16(ck, mpre + "attention.w_beta.weight", {heads * Hh, H}, &g.w_beta, err))
+                if (!read_upload_gdp_mat(ck, mpre + "attention.wv.weight", g.v_dim, H, &g.wv, g.wv_pal, err))
+                    return false;
+                if (!read_upload_gdp_mat(ck, mpre + "attention.wo_gate.weight", g.out_dim, H, &g.wo_gate,
+                                         g.wo_gate_pal, err))
+                    return false;
+                if (!read_upload_gdp_mat(ck, mpre + "attention.wo.weight", H, g.out_dim, &g.wo, g.wo_pal, err))
+                    return false;
+                if (!read_upload_gdp_mat(ck, mpre + "attention.w_decay.weight", heads, H, &g.w_decay, g.w_decay_pal,
+                                         err))
+                    return false;
+                if (!read_upload_gdp_mat(ck, mpre + "attention.w_beta.weight", heads * Hh, H, &g.w_beta, g.w_beta_pal,
+                                         err))
                     return false;
                 // depthwise conv weights [q|k|v, K] combined into one [conv_dim, K] BF16 tensor
                 const int K = cfg.gdp_conv_kernel;
@@ -1069,28 +1204,56 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const int b = (int) bi;
         const BlockW& bw = blocks[bi];
-        // Pre-attention shortcut read for MoE blocks.
+        // Pre-attention shortcut read + hoisted router/down/prefetch for MoE blocks (NC-3).
+        bool moe_hoisted = false;
+        int32_t ids_hoist_i32[64];
+        float w_hoist[64];
+        int ids_hoist[64];
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
-            TRY_K(nc_wide_read(S0, S1, S2, H, m.shortcut_read_f[0], m.shortcut_read_f[1],
-                               m.shortcut_read_f[2], read_tmp, err, stream));
-            TRY_K(nc_rmsnorm(read_tmp, m.shortcut_norm, H, eps, h_sc, err, stream));
+            TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, m.shortcut_read_f[0], m.shortcut_read_f[1],
+                                       m.shortcut_read_f[2], m.shortcut_norm, H, eps, h_sc, err, stream));
             if (dumping) dump.add_device(dname(b, "h_sc"), h_sc, (size_t) H);
+            if (!dumping && cfg.top_k <= 64) {
+                TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
+                TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
+                                         router_ids_dev, router_weights_dev, err, stream));
+                const cudaError_t ce_id = cudaMemcpyAsync(ids_hoist_i32, router_ids_dev,
+                                                          (size_t) cfg.top_k * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                                          stream);
+                const cudaError_t ce_w = cudaMemcpyAsync(w_hoist, router_weights_dev,
+                                                         (size_t) cfg.top_k * sizeof(float), cudaMemcpyDeviceToHost,
+                                                         stream);
+                if (ce_id != cudaSuccess || ce_w != cudaSuccess) {
+                    err = "NEMOCHONK: hoisted router top-k copy failed";
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: hoisted router sync failed";
+                    return false;
+                }
+                for (int k = 0; k < cfg.top_k; ++k) ids_hoist[k] = (int) ids_hoist_i32[k];
+                TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
+                                    err));
+                pager.begin_layer();
+                if (!pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
+                moe_hoisted = true;
+            }
         }
-        // Mixer input: wide read + RMSNorm.
-        TRY_K(nc_wide_read(S0, S1, S2, H, bw.read_f[0], bw.read_f[1], bw.read_f[2], read_tmp, err, stream));
-        TRY_K(nc_rmsnorm(read_tmp, bw.attn_norm, H, eps, h_mix, err, stream));
+        // Mixer input: fused wide read + RMSNorm (NC-3).
+        TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, bw.read_f[0], bw.read_f[1], bw.read_f[2],
+                                   bw.attn_norm, H, eps, h_mix, err, stream));
         if (dumping) dump.add_device(dname(b, "h_mix"), h_mix, (size_t) H);
 
         if (bw.mixer == MixerKind::Gdp) {
             const GdpW& g = bw.gdp;
             auto run_gdp = [&]() -> bool {
-                TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err, stream));
-                TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err, stream));
-                TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err, stream));
-                TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err, stream));
-                TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err, stream));
-                TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err, stream));
+                TRY_K(gdp_linear_m1(h_mix, g.wq, g.wq_pal, H, g.q_dim, gmixed, err));
+                TRY_K(gdp_linear_m1(h_mix, g.wk, g.wk_pal, H, g.k_dim, gmixed + g.q_dim, err));
+                TRY_K(gdp_linear_m1(h_mix, g.wv, g.wv_pal, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err));
+                TRY_K(gdp_linear_m1(h_mix, g.wo_gate, g.wo_gate_pal, H, g.out_dim, ggate, err));
+                TRY_K(gdp_linear_m1(h_mix, g.w_decay, g.w_decay_pal, H, heads, gdecay, err));
+                TRY_K(gdp_linear_m1(h_mix, g.w_beta, g.w_beta_pal, H, heads * Hh, gbeta, err));
                 TRY_K(nc_causal_conv_silu(gmixed, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv,
                                           err, stream));
                 const float* qc = gconv;
@@ -1102,7 +1265,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream));
                 TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err, stream));
                 TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err, stream));
-                TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err, stream));
+                TRY_K(gdp_linear_m1(gdpnorm, g.wo, g.wo_pal, g.out_dim, H, mixer_out, err));
                 return true;
             };
             if (use_cuda_graphs && !dumping && bi < gdp_graphs.size()) {
@@ -1214,9 +1377,8 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         }
 
         if (bw.ffn != FfnKind::None) {
-            TRY_K(nc_wide_read(S0, S1, S2, H, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2], read_tmp, err,
-                               stream));
-            TRY_K(nc_rmsnorm(read_tmp, bw.ffn_norm, H, eps, h_ffn, err, stream));
+            TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
+                                       bw.ffn_norm, H, eps, h_ffn, err, stream));
             if (dumping) dump.add_device(dname(b, "h_ffn"), h_ffn, (size_t) H);
             if (bw.ffn == FfnKind::Dense) {
                 const DenseW& d = bw.dense;
@@ -1225,40 +1387,65 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 TRY_K(linear_apply(d.w2, act_buf, update, err));
             } else {
                 const MoeW& m = bw.moe;
-                TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
-                TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
-                                         router_ids_dev, router_weights_dev, err, stream));
-                std::vector<int32_t> ids_i32((size_t) cfg.top_k);
-                std::vector<float> weights((size_t) cfg.top_k);
-                const cudaError_t ce_id = cudaMemcpyAsync(ids_i32.data(), router_ids_dev,
-                                                          ids_i32.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                                          stream);
-                const cudaError_t ce_w = cudaMemcpyAsync(weights.data(), router_weights_dev,
-                                                         weights.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                                         stream);
-                if (ce_id != cudaSuccess || ce_w != cudaSuccess) {
-                    err = "NEMOCHONK: router top-k copy failed";
-                    return false;
+                // NC-3: stack-local buffers (zero heap allocation across 28 MoE layers/tok).
+                int32_t ids_stack[64];
+                float w_stack[64];
+                int ids_int_stack[64];
+                std::vector<int32_t> ids_heap;
+                std::vector<float> w_heap;
+                std::vector<int> ids_int_heap;
+                int32_t* ids_i32_ptr = ids_stack;
+                float* w_ptr = w_stack;
+                int* ids_ptr = ids_int_stack;
+                if (moe_hoisted) {
+                    w_ptr = w_hoist;
+                    ids_ptr = ids_hoist;
+                } else {
+                    TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
+                    TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
+                                             router_ids_dev, router_weights_dev, err, stream));
+                    if (cfg.top_k > 64) {
+                        ids_heap.resize((size_t) cfg.top_k);
+                        w_heap.resize((size_t) cfg.top_k);
+                        ids_int_heap.resize((size_t) cfg.top_k);
+                        ids_i32_ptr = ids_heap.data();
+                        w_ptr = w_heap.data();
+                        ids_ptr = ids_int_heap.data();
+                    }
+                    const cudaError_t ce_id = cudaMemcpyAsync(ids_i32_ptr, router_ids_dev,
+                                                              (size_t) cfg.top_k * sizeof(int32_t),
+                                                              cudaMemcpyDeviceToHost, stream);
+                    const cudaError_t ce_w = cudaMemcpyAsync(w_ptr, router_weights_dev,
+                                                             (size_t) cfg.top_k * sizeof(float),
+                                                             cudaMemcpyDeviceToHost, stream);
+                    if (ce_id != cudaSuccess || ce_w != cudaSuccess) {
+                        err = "NEMOCHONK: router top-k copy failed";
+                        return false;
+                    }
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        err = "NEMOCHONK: router sync failed";
+                        return false;
+                    }
+                    for (int k = 0; k < cfg.top_k; ++k) ids_ptr[k] = (int) ids_i32_ptr[k];
+                    if (dumping) {
+                        std::vector<float> ids_f((size_t) cfg.top_k);
+                        for (int k = 0; k < cfg.top_k; ++k) ids_f[(size_t) k] = (float) ids_ptr[k];
+                        dump.add_host(dname(b, "router_ids"), ids_f.data(), ids_f.size());
+                        dump.add_host(dname(b, "router_weights"), w_ptr, (size_t) cfg.top_k);
+                    }
+                    TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
+                                        err));
+                    pager.begin_layer();
+                    if (!pager.prefetch(m.ordinal, ids_ptr, cfg.top_k, err, stream)) return false;
                 }
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    err = "NEMOCHONK: router sync failed";
-                    return false;
-                }
-                std::vector<int> ids(ids_i32.begin(), ids_i32.end());
-                if (dumping) {
-                    std::vector<float> ids_f(ids.size());
-                    for (size_t k = 0; k < ids.size(); ++k) ids_f[k] = (float) ids[k];
-                    dump.add_host(dname(b, "router_ids"), ids_f.data(), ids_f.size());
-                    dump.add_host(dname(b, "router_weights"), weights.data(), weights.size());
-                }
-                TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
-                                    err));
+                // NC-3: shared expert runs before routed expert loop.
+                TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
+                TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
+                TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
                 TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
-                pager.begin_layer();
-                if (!pager.prefetch(m.ordinal, ids.data(), (int) ids.size(), err, stream)) return false;
-                for (size_t k = 0; k < ids.size(); ++k) {
+                for (int k = 0; k < cfg.top_k; ++k) {
                     const uint8_t* rec = nullptr;
-                    if (!pager.fetch(m.ordinal, ids[k], &rec, err, stream)) return false;
+                    if (!pager.fetch(m.ordinal, ids_ptr[k], &rec, err, stream)) return false;
                     const uint8_t* w1c = rec;
                     const uint8_t* w1s = rec + expert_layout.w1_codes_bytes;
                     const uint8_t* w2c = rec + expert_layout.w1_codes_bytes + expert_layout.w1_scales_bytes;
@@ -1272,7 +1459,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                                                          1.0f, expert_mid, err, stream));
                         TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
                         TRY_K(nc_mxfp4_linear_codestrips(cs_w2_desc, cs_w2_layout, cs_w2, expert_act,
-                                                         cfg.expert_latent_dim, weights[k], expert_out, err, stream));
+                                                         cfg.expert_latent_dim, w_ptr[k], expert_out, err, stream));
                     } else if (use_codestrips_mxfp4) {
                         const uint8_t* hrec = pager.last_host_record();
                         if (hrec == nullptr) {
@@ -1300,7 +1487,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                                                          expert_mid, err, stream));
                         TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
                         TRY_K(nc_mxfp4_linear_codestrips(d2, l2, cs_w2_dev, expert_act, cfg.expert_latent_dim,
-                                                         weights[k], expert_out, err, stream));
+                                                         w_ptr[k], expert_out, err, stream));
                         if (cudaStreamSynchronize(stream) != cudaSuccess) {
                             err = "NEMOCHONK: CodeStrips expert sync failed";
                             return false;
@@ -1310,7 +1497,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                                               expert_mid, err, stream));
                         TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
                         TRY_K(nc_mxfp4_linear(expert_act, w2c, w2s, cfg.expert_hidden_dim, cfg.expert_latent_dim,
-                                              weights[k], expert_out, err, stream));
+                                              w_ptr[k], expert_out, err, stream));
                     }
                     TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err, stream));
                 }
@@ -1318,9 +1505,6 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
                     TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
                                         routed_out, err));
-                    TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
-                    TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
-                    TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
                     TRY_K(nc_copy(routed_out, H, update, err, stream));
                     TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
                     return true;
@@ -1414,6 +1598,8 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->use_cuda_graphs = !(cg_env != nullptr && cg_env[0] == '0');
     const char* bp_env = std::getenv("SLENDER_NC_BATCHED_PREFILL");
     impl->use_batched_prefill = !(bp_env != nullptr && bp_env[0] == '0');
+    const char* p12_env = std::getenv("SLENDER_NC_PAL12");
+    impl->use_pal12 = !(p12_env != nullptr && p12_env[0] == '0');
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
@@ -1593,10 +1779,77 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     const int g_out_dim = heads * vd;
     const int sq_dim = cfg.num_q_heads * cfg.head_dim;
 
-    if (C > prefill_arena.cap_c || (host_embed && prefill_arena.c_embed_dev == nullptr)) {
+    struct BorrowGuard {
+        NcExpertPager* p = nullptr;
+        PrefillArena* ar = nullptr;
+        bool active = false;
+        ~BorrowGuard() {
+            if (active) {
+                if (ar) ar->release();
+                if (p) p->restore_tail_vram();
+            }
+        }
+    } borrow_guard;
+    borrow_guard.p = &pager;
+    borrow_guard.ar = &prefill_arena;
+
+    const size_t work_max = (size_t) std::max({conv_dim, cfg.dense_ffn_dim, EH});
+    const int want_cap = std::max(C, 512);
+    const int tile_cap = std::min(want_cap, 512);
+    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+    auto calc_dev_bytes = [&](int cap) -> size_t {
+        const int tc = std::min(cap, 512);
+        size_t tot = 0;
+        auto add = [&](size_t b) { tot += align256(b); };
+        const size_t f = sizeof(float);
+        add((size_t) cap * H * f * 3);   // S0, S1, S2
+        add((size_t) cap * H * f * 6);   // read, h_mix, h_sc, h_ffn, update, mixer_out
+        add((size_t) cap * E * f);       // router_logits
+        add((size_t) cap * TK * f * 2);  // router_weights, flat_weights
+        add((size_t) cap * TK * sizeof(int32_t) * 2);
+        add((size_t) cap * LH * f * 2);  // latent, routed_sum
+        add((size_t) tc * LH * f * 3);   // routed_normed, bucket_x, bucket_y
+        add((size_t) tc * H * f * 2);    // routed_out, shared_out
+        add((size_t) tc * work_max * f * 2);
+        add((size_t) tc * g_out_dim * f * 3);
+        add((size_t) tc * heads * f);
+        add((size_t) tc * heads * Hh * f);
+        add((size_t) tc * sq_dim * f * 2);
+        add((size_t) tc * cfg.head_dim * f * 2);
+        if (host_embed) add((size_t) cap * H * sizeof(uint16_t));
+        add((size_t) tc * conv_dim * f);
+        add((size_t) tc * (q_dim + k_dim) * f);
+        add((size_t) tc * (heads + heads * Hh) * f);
+        add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim);
+        add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * f);
+        add((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t));
+        return tot + 4096u;
+    };
+
+    uint8_t* borrow_ptr = nullptr;
+    size_t borrow_bytes = 0;
+    size_t borrow_off = 0;
+    if (C > prefill_arena.cap_c && C > 512) {
+        std::string berr;
+        if (pager.borrow_tail_vram(calc_dev_bytes(want_cap), &borrow_ptr, &borrow_bytes, berr, stream)) {
+            borrow_guard.active = true;
+        }
+    }
+
+    if (borrow_guard.active || C > prefill_arena.cap_c || (host_embed && prefill_arena.c_embed_dev == nullptr)) {
         prefill_arena.release();
-        const int cap = std::max(C, 512);
+        const int cap = want_cap;
         auto d_alloc = [&](size_t bytes, void** out) -> bool {
+            if (borrow_guard.active) {
+                const size_t aligned = align256(bytes);
+                if (borrow_off + aligned > borrow_bytes) {
+                    err = "NEMOCHONK: borrowed prefill arena overflow";
+                    return false;
+                }
+                *out = borrow_ptr + borrow_off;
+                borrow_off += aligned;
+                return true;
+            }
             void* p = nullptr;
             if (cudaMalloc(&p, bytes) != cudaSuccess) {
                 err = "NEMOCHONK: PrefillArena cudaMalloc failed";
@@ -1620,7 +1873,6 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             return true;
         };
 
-        const size_t work_max = (size_t) std::max({conv_dim, cfg.dense_ffn_dim, EH});
         PrefillArena& a = prefill_arena;
         const bool ok_a =
             d_f32((size_t) cap * H, &a.c_S0) && d_f32((size_t) cap * H, &a.c_S1) && d_f32((size_t) cap * H, &a.c_S2) &&
@@ -1631,16 +1883,24 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             d_i32((size_t) cap * TK, &a.c_router_ids) && d_i32((size_t) cap * TK, &a.c_flat_ids) &&
             d_f32((size_t) cap * TK, &a.c_flat_weights) &&
             d_f32((size_t) cap * LH, &a.c_latent) && d_f32((size_t) cap * LH, &a.c_routed_sum) &&
-            d_f32((size_t) cap * LH, &a.c_routed_normed) && d_f32((size_t) cap * H, &a.c_routed_out) &&
-            d_f32((size_t) cap * H, &a.c_shared_out) &&
-            d_f32((size_t) cap * LH, &a.c_bucket_x) && d_f32((size_t) cap * LH, &a.c_bucket_y) &&
-            d_f32((size_t) cap * work_max, &a.c_work_a) && d_f32((size_t) cap * work_max, &a.c_work_b) &&
-            d_f32((size_t) cap * g_out_dim, &a.c_ggate) &&
-            d_f32((size_t) cap * heads, &a.c_gdecay) && d_f32((size_t) cap * heads * Hh, &a.c_gbeta) &&
-            d_f32((size_t) cap * g_out_dim, &a.c_gdpo) && d_f32((size_t) cap * g_out_dim, &a.c_gdpnorm) &&
-            d_f32((size_t) cap * sq_dim, &a.c_sq) && d_f32((size_t) cap * cfg.head_dim, &a.c_sk) &&
-            d_f32((size_t) cap * cfg.head_dim, &a.c_sv) && d_f32((size_t) cap * sq_dim, &a.c_sattn) &&
+            d_f32((size_t) tile_cap * LH, &a.c_routed_normed) && d_f32((size_t) tile_cap * H, &a.c_routed_out) &&
+            d_f32((size_t) tile_cap * H, &a.c_shared_out) &&
+            d_f32((size_t) tile_cap * LH, &a.c_bucket_x) && d_f32((size_t) tile_cap * LH, &a.c_bucket_y) &&
+            d_f32((size_t) tile_cap * work_max, &a.c_work_a) && d_f32((size_t) tile_cap * work_max, &a.c_work_b) &&
+            d_f32((size_t) tile_cap * g_out_dim, &a.c_ggate) &&
+            d_f32((size_t) tile_cap * heads, &a.c_gdecay) && d_f32((size_t) tile_cap * heads * Hh, &a.c_gbeta) &&
+            d_f32((size_t) tile_cap * g_out_dim, &a.c_gdpo) && d_f32((size_t) tile_cap * g_out_dim, &a.c_gdpnorm) &&
+            d_f32((size_t) tile_cap * sq_dim, &a.c_sq) && d_f32((size_t) tile_cap * cfg.head_dim, &a.c_sk) &&
+            d_f32((size_t) tile_cap * cfg.head_dim, &a.c_sv) && d_f32((size_t) tile_cap * sq_dim, &a.c_sattn) &&
             (!host_embed || d_u16((size_t) cap * H, &a.c_embed_dev)) &&
+            d_f32((size_t) std::min(cap, 512) * conv_dim, &a.gdp_conv_tile) &&
+            d_f32((size_t) std::min(cap, 512) * (q_dim + k_dim), &a.gdp_qkn_tile) &&
+            d_f32((size_t) std::min(cap, 512) * (heads + heads * Hh), &a.gdp_gbeta_tile) &&
+            d_alloc((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim,
+                    reinterpret_cast<void**>(&a.idx_qbytes_tile)) &&
+            d_f32((size_t) 16 * (size_t) cfg.dsa_indexer_heads, &a.idx_wprime_tile) &&
+            d_alloc((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t),
+                    reinterpret_cast<void**>(&a.idx_ids_tile)) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_rids)) &&
             h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_rwts)) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_flat_ids)) &&
@@ -1651,6 +1911,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             return false;
         }
         prefill_arena.cap_c = cap;
+        prefill_arena.cap_gdp_tile = std::min(cap, 512);
     }
 
     PrefillArena& a = prefill_arena;
@@ -1670,11 +1931,11 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     float *c_gdpo = a.c_gdpo, *c_gdpnorm = a.c_gdpnorm;
     float *c_sq = a.c_sq, *c_sk = a.c_sk, *c_sv = a.c_sv, *c_sattn = a.c_sattn;
 
-    auto linear_apply_batched = [&](const LinearW& w, const float* X, float* Y) -> bool {
-        if (!w.mxfp8) return nc_linear_batched(X, w.w, w.in, w.out, C, Y, err, stream);
-        if (C >= 2 && nc_linear_mxfp8_batched(X, w.wq, w.ws, w.in, w.out, C, Y, err, stream)) return true;
+    auto linear_apply_batched_n = [&](const LinearW& w, const float* X, int m, float* Y) -> bool {
+        if (!w.mxfp8) return nc_linear_batched(X, w.w, w.in, w.out, m, Y, err, stream);
+        if (m >= 2 && nc_linear_mxfp8_batched(X, w.wq, w.ws, w.in, w.out, m, Y, err, stream)) return true;
         err.clear();
-        for (int t = 0; t < C; ++t) {
+        for (int t = 0; t < m; ++t) {
             if (!linear_apply(w, X + (int64_t) t * w.in, Y + (int64_t) t * w.out, err)) return false;
         }
         return true;
@@ -1742,78 +2003,132 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         if (bw.mixer == MixerKind::Gdp) {
             const auto _pt0 = prof_stamp();
             const GdpW& g = bw.gdp;
-            ok = nc_linear_batched_strided(c_h_mix, g.wq, H, g.q_dim, C, c_gmixed, g.conv_dim, err, stream) &&
-                 nc_linear_batched_strided(c_h_mix, g.wk, H, g.k_dim, C, c_gmixed + g.q_dim, g.conv_dim, err, stream) &&
-                 nc_linear_batched_strided(c_h_mix, g.wv, H, g.v_dim, C, c_gmixed + g.q_dim + g.k_dim, g.conv_dim, err,
-                                           stream) &&
-                 nc_linear_batched(c_h_mix, g.wo_gate, H, g.out_dim, C, c_ggate, err, stream) &&
-                 nc_linear_batched(c_h_mix, g.w_decay, H, heads, C, c_gdecay, err, stream) &&
-                 nc_linear_batched(c_h_mix, g.w_beta, H, heads * Hh, C, c_gbeta, err, stream);
-            for (int t = 0; t < C && ok; ++t) {
-                const float* gm = c_gmixed + (int64_t) t * g.conv_dim;
-                const float qscale = 1.0f / std::sqrt((float) qk);
-                ok = nc_causal_conv_silu(gm, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv, err,
-                                         stream) &&
-                     nc_l2norm_rows(gconv, heads, qk, 1e-6f, qscale, gqn, err, stream) &&
-                     nc_l2norm_rows(gconv + g.q_dim, heads * Hh, qk, 1e-6f, 1.0f, gkn, err, stream) &&
-                     nc_gdp_gates(c_gdecay + (int64_t) t * heads, c_gbeta + (int64_t) t * heads * Hh,
-                                  g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream) &&
-                     nc_gdp_recurrence(gqn, gkn, gconv + g.q_dim + g.k_dim, gg, gbeta_s, gdp_state[bi],
-                                       heads, Hh, qk, vd, c_gdpo + (int64_t) t * g.out_dim, err, stream) &&
-                     nc_rmsnorm_gated(c_gdpo + (int64_t) t * g.out_dim, c_ggate + (int64_t) t * g.out_dim,
-                                      g.o_norm, heads, vd, eps, c_gdpnorm + (int64_t) t * g.out_dim, err, stream);
+            const int tile_n = std::max(1, a.cap_gdp_tile);
+            const float qscale = 1.0f / std::sqrt((float) qk);
+            float* t_qn = a.gdp_qkn_tile;
+            float* t_kn = a.gdp_qkn_tile + (size_t) tile_n * g.q_dim;
+            float* t_gg = a.gdp_gbeta_tile;
+            float* t_gb = a.gdp_gbeta_tile + (size_t) tile_n * heads;
+            for (int t0 = 0; t0 < C && ok; t0 += tile_n) {
+                const int m = std::min(tile_n, C - t0);
+                const float* hm = c_h_mix + (int64_t) t0 * H;
+                ok = gdp_linear_batched(hm, g.wq, g.wq_pal, H, g.q_dim, m, c_gmixed, g.conv_dim, err) &&
+                     gdp_linear_batched(hm, g.wk, g.wk_pal, H, g.k_dim, m, c_gmixed + g.q_dim, g.conv_dim, err) &&
+                     gdp_linear_batched(hm, g.wv, g.wv_pal, H, g.v_dim, m, c_gmixed + g.q_dim + g.k_dim, g.conv_dim,
+                                        err) &&
+                     gdp_linear_batched(hm, g.wo_gate, g.wo_gate_pal, H, g.out_dim, m, c_ggate, g.out_dim, err) &&
+                     gdp_linear_batched(hm, g.w_decay, g.w_decay_pal, H, heads, m, c_gdecay, heads, err) &&
+                     gdp_linear_batched(hm, g.w_beta, g.w_beta_pal, H, heads * Hh, m, c_gbeta, heads * Hh, err) &&
+                     nc_causal_conv_silu_batched(c_gmixed, g.conv_dim,
+                                                 g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, m,
+                                                 a.gdp_conv_tile, err, stream) &&
+                     nc_gdp_l2norm_gates_batched(a.gdp_conv_tile, c_gdecay, c_gbeta,
+                                                 g.dt_bias, g.A_log,
+                                                 heads, Hh, qk, vd, g.conv_dim, m, qscale, 1e-6f,
+                                                 t_qn, t_kn, t_gg, t_gb, err, stream) &&
+                     nc_gdp_recurrence_batched(t_qn, t_kn,
+                                               a.gdp_conv_tile + g.q_dim + g.k_dim, g.conv_dim,
+                                               t_gg, t_gb, gdp_state[bi],
+                                               heads, Hh, qk, vd, m, c_gdpo, err, stream) &&
+                     nc_rmsnorm_gated_batched(c_gdpo, c_ggate, g.o_norm, heads, vd, m, eps, c_gdpnorm, err, stream) &&
+                     gdp_linear_batched(c_gdpnorm, g.wo, g.wo_pal, g.out_dim, H, m,
+                                        c_mixer_out + (int64_t) t0 * H, H, err);
             }
-            if (ok) ok = nc_linear_batched(c_gdpnorm, g.wo, g.out_dim, H, C, c_mixer_out, err, stream);
             if (do_prof) prof_add(t_gdp, _pt0, prof_stamp());
         } else {
             const auto _pt0 = prof_stamp();
             const SparseW& sp = bw.sparse;
-            ok = linear_apply_batched(sp.wq, c_h_mix, c_sq) &&
-                 linear_apply_batched(sp.wk, c_h_mix, c_sk) &&
-                 linear_apply_batched(sp.wv, c_h_mix, c_sv);
-            for (int t = 0; t < C && ok; ++t) {
-                const int POS = base_pos + t;
-                const float* ht = c_h_mix + (int64_t) t * H;
-                int sel_count = 0;
-                if (sp.has_indexer) {
-                    ok = nc_layernorm(ht, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream) &&
-                         linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err) &&
-                         linear_apply(sp.idx_wk, ht, idx_kraw, err) &&
-                         linear_apply(sp.idx_weights, ht, idx_weights, err);
-                    if (!ok) break;
-                    const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
-                                         (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
-                    ok = nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                            idx_qbytes, idx_wprime, err, stream) &&
-                         nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
-                                            idx_k_cache[bi], idx_k_scales[bi], err, stream);
-                    if (!ok) break;
-                    if ((POS + 1) <= cfg.dsa_topk) {
-                        ok = nc_iota_i32(selected, POS + 1, err, stream);
-                        sel_count = POS + 1;
-                    } else {
-                        ok = nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                               idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream);
-                        if (!ok) break;
-                        const int kk = std::min(cfg.dsa_topk, POS + 1);
-                        ok = nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream);
-                        if (!ok) break;
-                        sel_count = kk;
-                    }
-                } else {
-                    ok = nc_iota_i32(selected, POS + 1, err, stream);
-                    sel_count = POS + 1;
+            const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                 (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+            const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+            const int need_ld = base_pos + C;
+            if (sp.has_indexer && need_ld > cfg.dsa_topk && need_ld > a.cap_scores_ld) {
+                if (a.scores_tile != nullptr) {
+                    auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(), static_cast<void*>(a.scores_tile));
+                    if (it != a.dev_ptrs.end()) a.dev_ptrs.erase(it);
+                    cudaFree(a.scores_tile);
+                    a.scores_tile = nullptr;
+                    a.cap_scores_ld = 0;
                 }
-                const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
-                ok = ok &&
-                     nc_kv_quant_store(c_sk + (int64_t) t * cfg.head_dim, c_sv + (int64_t) t * cfg.head_dim,
-                                       cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
-                                       v_scales[bi], err, stream) &&
-                     nc_sparse_attn(c_sq + (int64_t) t * sq_dim, k_cache[bi], k_scales[bi], v_cache[bi],
-                                    v_scales[bi], selected, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block,
-                                    attn_scale, c_sattn + (int64_t) t * sq_dim, err, stream);
+                void* sp_p = nullptr;
+                const size_t sbytes = (size_t) 16 * (size_t) need_ld * sizeof(float);
+                if (cudaMalloc(&sp_p, sbytes) != cudaSuccess) {
+                    err = "NEMOCHONK: cudaMalloc failed (scores_tile)";
+                    ok = false;
+                } else {
+                    a.dev_ptrs.push_back(sp_p);
+                    a.scores_tile = static_cast<float*>(sp_p);
+                    a.cap_scores_ld = need_ld;
+                }
             }
-            if (ok) ok = linear_apply_batched(sp.wo, c_sattn, c_mixer_out);
+            const int sp_tile = std::max(1, a.cap_gdp_tile);
+            for (int sp0 = 0; sp0 < C && ok; sp0 += sp_tile) {
+                const int sm = std::min(sp_tile, C - sp0);
+                ok = linear_apply_batched_n(sp.wq, c_h_mix + (int64_t) sp0 * H, sm, c_sq) &&
+                     linear_apply_batched_n(sp.wk, c_h_mix + (int64_t) sp0 * H, sm, c_sk) &&
+                     linear_apply_batched_n(sp.wv, c_h_mix + (int64_t) sp0 * H, sm, c_sv);
+                for (int dt0 = 0; dt0 < sm && ok; dt0 += 16) {
+                    const int tq = std::min(16, sm - dt0);
+                    const int t0 = sp0 + dt0;
+                    const int tile_base = base_pos + t0;
+                    const bool need_score = sp.has_indexer && (tile_base + tq) > cfg.dsa_topk;
+                    for (int dt = 0; dt < tq && ok; ++dt) {
+                        const int t = t0 + dt;
+                        const int lt = dt0 + dt;
+                        const int POS = base_pos + t;
+                        const float* ht = c_h_mix + (int64_t) t * H;
+                        if (sp.has_indexer) {
+                            ok = nc_layernorm(ht, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream) &&
+                                 linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err) &&
+                                 linear_apply(sp.idx_wk, ht, idx_kraw, err) &&
+                                 linear_apply(sp.idx_weights, ht, idx_weights, err) &&
+                                 nc_indexer_q_quant(idx_qraw, idx_weights, wscale,
+                                                    cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                    a.idx_qbytes_tile +
+                                                        (size_t) dt * cfg.dsa_indexer_heads * cfg.dsa_head_dim,
+                                                    a.idx_wprime_tile + (size_t) dt * cfg.dsa_indexer_heads,
+                                                    err, stream) &&
+                                 nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                                    idx_k_cache[bi], idx_k_scales[bi], err, stream);
+                            if (!ok) break;
+                        }
+                        ok = nc_kv_quant_store(c_sk + (int64_t) lt * cfg.head_dim, c_sv + (int64_t) lt * cfg.head_dim,
+                                               cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
+                                               v_scales[bi], err, stream);
+                    }
+                    if (!ok) break;
+                    if (need_score) {
+                        ok = nc_indexer_scores_batched(a.idx_qbytes_tile, a.idx_wprime_tile,
+                                                       cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                       idx_k_cache[bi], idx_k_scales[bi],
+                                                       tq, tile_base, a.cap_scores_ld, a.scores_tile,
+                                                       err, stream) &&
+                             nc_dsa_topk_gpu_batched(a.scores_tile, a.cap_scores_ld,
+                                                     tq, tile_base, cfg.dsa_topk, a.idx_ids_tile,
+                                                     err, stream);
+                        if (!ok) break;
+                    }
+                    for (int dt = 0; dt < tq && ok; ++dt) {
+                        const int t = t0 + dt;
+                        const int lt = dt0 + dt;
+                        const int POS = base_pos + t;
+                        int sel_count = 0;
+                        const int32_t* sel_ptr = selected;
+                        if (sp.has_indexer && (POS + 1) > cfg.dsa_topk) {
+                            sel_count = cfg.dsa_topk;
+                            sel_ptr = a.idx_ids_tile + (size_t) dt * cfg.dsa_topk;
+                        } else {
+                            ok = nc_iota_i32(selected, POS + 1, err, stream);
+                            sel_count = POS + 1;
+                        }
+                        if (!ok) break;
+                        ok = nc_sparse_attn(c_sq + (int64_t) lt * sq_dim, k_cache[bi], k_scales[bi], v_cache[bi],
+                                            v_scales[bi], sel_ptr, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block,
+                                            attn_scale, c_sattn + (int64_t) lt * sq_dim, err, stream);
+                    }
+                }
+                if (ok) ok = linear_apply_batched_n(sp.wo, c_sattn, sm, c_mixer_out + (int64_t) sp0 * H);
+            }
             if (do_prof) prof_add(t_attn, _pt0, prof_stamp());
         }
         if (!ok) break;
@@ -1829,9 +2144,13 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             if (bw.ffn == FfnKind::Dense) {
                 const auto _pt0 = prof_stamp();
                 const DenseW& d = bw.dense;
-                ok = linear_apply_batched(d.w1, c_h_ffn, c_ffn_mid) &&
-                     nc_clamped_relu2(c_ffn_mid, C * cfg.dense_ffn_dim, false, c_ffn_act, err, stream) &&
-                     linear_apply_batched(d.w2, c_ffn_act, c_update);
+                const int dt_cap = std::max(1, a.cap_gdp_tile);
+                for (int d0 = 0; d0 < C && ok; d0 += dt_cap) {
+                    const int dm = std::min(dt_cap, C - d0);
+                    ok = linear_apply_batched_n(d.w1, c_h_ffn + (int64_t) d0 * H, dm, c_ffn_mid) &&
+                         nc_clamped_relu2(c_ffn_mid, dm * cfg.dense_ffn_dim, false, c_ffn_act, err, stream) &&
+                         linear_apply_batched_n(d.w2, c_ffn_act, dm, c_update + (int64_t) d0 * H);
+                }
                 if (do_prof) prof_add(t_dense, _pt0, prof_stamp());
             } else {
                 const MoeW& m = bw.moe;
@@ -1916,23 +2235,33 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     const float* d_bwts = a.c_flat_weights + off;
                     const uint8_t* cs_w1 = rec;
                     const uint8_t* cs_w2 = rec + cs_w1_bytes;
-                    ok = nc_gather_rows(c_latent, d_bids, LH, bcnt, c_bucket_x, err, stream) &&
-                         nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bcnt, EH,
-                                                            c_bucket_mid, err, stream) &&
-                         nc_clamped_relu2(c_bucket_mid, bcnt * EH, true, c_bucket_act, err, stream) &&
-                         nc_mxfp4_linear_codestrips_batched(cs_w2_desc, cs_w2_layout, cs_w2, c_bucket_act, bcnt, LH,
-                                                            c_bucket_y, err, stream) &&
-                         nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids, d_bwts, LH, bcnt, err, stream);
+                    const int b_tile = std::max(1, a.cap_gdp_tile);
+                    for (int b0 = 0; b0 < bcnt && ok; b0 += b_tile) {
+                        const int bm = std::min(b_tile, bcnt - b0);
+                        ok = nc_gather_rows(c_latent, d_bids + b0, LH, bm, c_bucket_x, err, stream) &&
+                             nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bm, EH,
+                                                                c_bucket_mid, err, stream) &&
+                             nc_clamped_relu2(c_bucket_mid, bm * EH, true, c_bucket_act, err, stream) &&
+                             nc_mxfp4_linear_codestrips_batched(cs_w2_desc, cs_w2_layout, cs_w2, c_bucket_act, bm, LH,
+                                                                c_bucket_y, err, stream) &&
+                             nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids + b0, d_bwts + b0, LH, bm, err,
+                                                 stream);
+                    }
                     if (!ok) break;
                 }
                 if (!ok) break;
-                ok = nc_rmsnorm_batched(c_routed_sum, m.routed_norm, LH, C, eps, c_routed_normed, err, stream) &&
-                     nc_linear_batched(c_routed_normed, m.up, LH, H, C, c_routed_out, err, stream) &&
-                     linear_apply_batched(m.shared_w1, c_h_ffn, c_shared_mid) &&
-                     nc_clamped_relu2(c_shared_mid, C * EH, false, c_shared_act, err, stream) &&
-                     linear_apply_batched(m.shared_w2, c_shared_act, c_shared_out) &&
-                     nc_copy(c_routed_out, C * H, c_update, err, stream) &&
-                     nc_scale_add(c_update, c_shared_out, 1.0f, C * H, err, stream);
+                const int m_tile = std::max(1, a.cap_gdp_tile);
+                for (int m0 = 0; m0 < C && ok; m0 += m_tile) {
+                    const int mm = std::min(m_tile, C - m0);
+                    ok = nc_rmsnorm_batched(c_routed_sum + (int64_t) m0 * LH, m.routed_norm, LH, mm, eps,
+                                            c_routed_normed, err, stream) &&
+                         nc_linear_batched(c_routed_normed, m.up, LH, H, mm, c_routed_out, err, stream) &&
+                         linear_apply_batched_n(m.shared_w1, c_h_ffn + (int64_t) m0 * H, mm, c_shared_mid) &&
+                         nc_clamped_relu2(c_shared_mid, mm * EH, false, c_shared_act, err, stream) &&
+                         linear_apply_batched_n(m.shared_w2, c_shared_act, mm, c_shared_out) &&
+                         nc_copy(c_routed_out, mm * H, c_update + (int64_t) m0 * H, err, stream) &&
+                         nc_scale_add(c_update + (int64_t) m0 * H, c_shared_out, 1.0f, mm * H, err, stream);
+                }
                 if (do_prof) prof_add(t_moe_comp, _mc0, prof_stamp());
             }
             if (!ok) break;
@@ -1993,7 +2322,22 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
         return false;
     }
     if (n > 1 && impl_->bank_is_col4 && !impl_->dump.enabled() && impl_->use_batched_prefill) {
-        return impl_->forward_chunk_batched(toks, n, err);
+        int win = 4096;
+        if (const char* wenv = std::getenv("SLENDER_NC_PREFILL_WIN")) {
+            const int parsed = std::atoi(wenv);
+            if (parsed >= 2 && parsed <= 32768) win = parsed;
+        }
+        int done = 0;
+        while (done < n) {
+            const int step = std::min(win, n - done);
+            if (step == 1) {
+                if (!impl_->forward(toks[done], err)) return false;
+            } else {
+                if (!impl_->forward_chunk_batched(toks + done, step, err)) return false;
+            }
+            done += step;
+        }
+        return true;
     }
     for (int i = 0; i < n; ++i) {
         if (!impl_->forward(toks[i], err)) return false;

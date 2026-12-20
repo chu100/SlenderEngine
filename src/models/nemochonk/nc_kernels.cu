@@ -4,6 +4,7 @@
 // bit-level quant/dequant helpers shared with the PyTorch reference: none of these are fused or tuned; parity first.
 #include "nc_kernels.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -525,8 +526,9 @@ __global__ void k_indexer_q_quant(const float* qraw, const float* weights, float
     }
 }
 
-__global__ void k_indexer_scores(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim,
-                                 const uint8_t* kcache, const float* kscales, int n_positions, float* scores) {
+__global__ void k_indexer_scores(const uint8_t* __restrict__ qbytes, const float* __restrict__ wprime,
+                                 int heads, int idx_dim, const uint8_t* __restrict__ kcache,
+                                 const float* __restrict__ kscales, int n_positions, float* __restrict__ scores) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s >= n_positions) return;
     const uint8_t* krow = kcache + (size_t) s * idx_dim;
@@ -534,10 +536,22 @@ __global__ void k_indexer_scores(const uint8_t* qbytes, const float* wprime, int
     for (int h = 0; h < heads; ++h) {
         const uint8_t* qrow = qbytes + (size_t) h * idx_dim;
         float dot = 0.0f;
-        for (int d = 0; d < idx_dim; ++d) dot += e4m3_to_f32(qrow[d]) * e4m3_to_f32(krow[d]);
+        int d = 0;
+        for (; d + 3 < idx_dim; d += 4) {
+            const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(qrow + d));
+            const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(krow + d));
+            float qf0, qf1, qf2, qf3, kf0, kf1, kf2, kf3;
+            unpack_e4m3x4(q4, qf0, qf1, qf2, qf3);
+            unpack_e4m3x4(k4, kf0, kf1, kf2, kf3);
+            dot = fmaf(qf0, kf0, dot);
+            dot = fmaf(qf1, kf1, dot);
+            dot = fmaf(qf2, kf2, dot);
+            dot = fmaf(qf3, kf3, dot);
+        }
+        for (; d < idx_dim; ++d) dot += e4m3_to_f32(qrow[d]) * e4m3_to_f32(krow[d]);
         if (dot > 0.0f) sum += wprime[h] * dot;
     }
-    scores[s] = kscales[s] * sum;
+    scores[s] = __ldg(kscales + s) * sum;
 }
 
 __device__ float block_reduce_sum(float v, float* red) {
@@ -1538,6 +1552,750 @@ bool nc_mxfp4_linear_codestrips_batched(const slender::kernels::IntGroups& desc,
         }
     }
     return slender::kernels::cs_cuda_gemm_mxfp4_tiled_w4a16(desc, layout, d_buf, d_x, m, d_y, stream, err);
+}
+
+// ============================================================================
+// NC-1: Lossless 12-bit BF16 exponent-palette (pal12_opt) + sparse CSR escapes
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ bool any_nibble_15(uint32_t v) {
+    const uint32_t inv = ~v;
+    const uint32_t t = (((inv & 0x77777777u) + 0x77777777u) | inv) & 0x88888888u;
+    return t != 0x88888888u;
+}
+
+__device__ __forceinline__ uint32_t lookup_esc_exp32(const uint32_t* __restrict__ esc_off,
+                                                     const uint32_t* __restrict__ esc_col,
+                                                     const uint8_t* __restrict__ esc_exp,
+                                                     int row,
+                                                     uint32_t col) {
+    const uint32_t lo = esc_off[row];
+    const uint32_t hi = esc_off[row + 1];
+    for (uint32_t idx = lo; idx < hi; ++idx) {
+        if (esc_col[idx] == col) return static_cast<uint32_t>(esc_exp[idx]) << 23;
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ float pal12_dot8(uint2 smv, uint32_t ew,
+                                            const uint32_t* __restrict__ s_pal32,
+                                            const uint32_t* __restrict__ esc_off,
+                                            const uint32_t* __restrict__ esc_col,
+                                            const uint8_t* __restrict__ esc_exp,
+                                            int row, int k_base,
+                                            float4 x0, float4 x1, float acc) {
+    const float xf[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    if (!any_nibble_15(ew)) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t smb = (smv.x >> (j * 8)) & 0xFFu;
+            const uint32_t c = (ew >> (j * 4)) & 0x0Fu;
+            const uint32_t bits = ((smb & 0x80u) << 24) | ((smb & 0x7Fu) << 16) | s_pal32[c];
+            acc = fmaf(__uint_as_float(bits), xf[j], acc);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t smb = (smv.y >> (j * 8)) & 0xFFu;
+            const uint32_t c = (ew >> ((j + 4) * 4)) & 0x0Fu;
+            const uint32_t bits = ((smb & 0x80u) << 24) | ((smb & 0x7Fu) << 16) | s_pal32[c];
+            acc = fmaf(__uint_as_float(bits), xf[4 + j], acc);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t smb = (smv.x >> (j * 8)) & 0xFFu;
+            const uint32_t c = (ew >> (j * 4)) & 0x0Fu;
+            const uint32_t exp_bits = (c < 15u)
+                                          ? s_pal32[c]
+                                          : lookup_esc_exp32(esc_off, esc_col, esc_exp, row, (uint32_t) (k_base + j));
+            const uint32_t bits = ((smb & 0x80u) << 24) | ((smb & 0x7Fu) << 16) | exp_bits;
+            acc = fmaf(__uint_as_float(bits), xf[j], acc);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t smb = (smv.y >> (j * 8)) & 0xFFu;
+            const uint32_t c = (ew >> ((j + 4) * 4)) & 0x0Fu;
+            const uint32_t exp_bits = (c < 15u)
+                                          ? s_pal32[c]
+                                          : lookup_esc_exp32(esc_off, esc_col, esc_exp, row,
+                                                             (uint32_t) (k_base + 4 + j));
+            const uint32_t bits = ((smb & 0x80u) << 24) | ((smb & 0x7Fu) << 16) | exp_bits;
+            acc = fmaf(__uint_as_float(bits), xf[4 + j], acc);
+        }
+    }
+    return acc;
+}
+
+// Bitwise-exact match to k_bf16_gemv_warp_vec8 (same k = lane*8, stride 256, fmaf order, warp shuffle).
+__global__ void __launch_bounds__(128)
+k_bf16_gemv_pal12_opt(const uint8_t* __restrict__ sm,
+                      const uint8_t* __restrict__ e4,
+                      const uint32_t* __restrict__ pal32,
+                      const uint32_t* __restrict__ esc_off,
+                      const uint32_t* __restrict__ esc_col,
+                      const uint8_t* __restrict__ esc_exp,
+                      const float* __restrict__ x,
+                      float* __restrict__ y,
+                      int in_dim,
+                      int out_dim) {
+    __shared__ uint32_t s_pal32[16];
+    if (threadIdx.x < 16) s_pal32[threadIdx.x] = pal32[threadIdx.x];
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= out_dim) return;
+
+    const int64_t row_off = (int64_t) row * in_dim;
+    const uint8_t* sm_row = sm + row_off;
+    const uint8_t* e4_row = e4 + (row_off >> 1);
+
+    float acc = 0.0f;
+    for (int k = lane * 8; k < in_dim; k += 256) {
+        const uint2 smv = __ldg(reinterpret_cast<const uint2*>(sm_row + k));
+        const uint32_t ew = __ldg(reinterpret_cast<const uint32_t*>(e4_row + (k >> 1)));
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + k));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + k + 4));
+        acc = pal12_dot8(smv, ew, s_pal32, esc_off, esc_col, esc_exp, row, k, x0, x1, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+// Bitwise-exact match to k_bf16_gemv_split256 (same k = tid*8, stride 2048, fmaf order, s_red[8] reduction).
+__global__ void __launch_bounds__(256)
+k_bf16_gemv_pal12_split256(const uint8_t* __restrict__ sm,
+                           const uint8_t* __restrict__ e4,
+                           const uint32_t* __restrict__ pal32,
+                           const uint32_t* __restrict__ esc_off,
+                           const uint32_t* __restrict__ esc_col,
+                           const uint8_t* __restrict__ esc_exp,
+                           const float* __restrict__ x,
+                           float* __restrict__ y,
+                           int in_dim,
+                           int out_dim) {
+    __shared__ uint32_t s_pal32[16];
+    __shared__ float s_red[8];
+    const int tid = threadIdx.x;
+    if (tid < 16) s_pal32[tid] = pal32[tid];
+    __syncthreads();
+
+    const int row = blockIdx.x;
+    if (row >= out_dim) return;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int64_t row_off = (int64_t) row * in_dim;
+    const uint8_t* sm_row = sm + row_off;
+    const uint8_t* e4_row = e4 + (row_off >> 1);
+
+    float acc = 0.0f;
+    for (int k = tid * 8; k < in_dim; k += 2048) {
+        const uint2 smv = __ldg(reinterpret_cast<const uint2*>(sm_row + k));
+        const uint32_t ew = __ldg(reinterpret_cast<const uint32_t*>(e4_row + (k >> 1)));
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + k));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + k + 4));
+        acc = pal12_dot8(smv, ew, s_pal32, esc_off, esc_col, esc_exp, row, k, x0, x1, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_red[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) y[row] = v;
+    }
+}
+
+__global__ void k_pal12_unpack_to_bf16(const uint8_t* __restrict__ sm,
+                                       const uint8_t* __restrict__ e4,
+                                       const uint32_t* __restrict__ pal32,
+                                       const uint32_t* __restrict__ esc_off,
+                                       const uint32_t* __restrict__ esc_col,
+                                       const uint8_t* __restrict__ esc_exp,
+                                       uint16_t* __restrict__ out_bf16,
+                                       int in_dim,
+                                       int out_dim) {
+    __shared__ uint8_t s_pal8[16];
+    if (threadIdx.x < 16) s_pal8[threadIdx.x] = (uint8_t) (pal32[threadIdx.x] >> 23);
+    __syncthreads();
+
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) out_dim * (int64_t) in_dim;
+    if (idx >= total) return;
+
+    const int row = (int) (idx / in_dim);
+    const uint32_t col = (uint32_t) (idx - (int64_t) row * in_dim);
+    const uint8_t smb = sm[idx];
+    const uint8_t eb = e4[idx >> 1];
+    const uint32_t c = (idx & 1) ? ((eb >> 4) & 0x0Fu) : (eb & 0x0Fu);
+    uint8_t exp8 = 0;
+    if (c < 15u) {
+        exp8 = s_pal8[c];
+    } else {
+        const uint32_t lo = esc_off[row];
+        const uint32_t hi = esc_off[row + 1];
+        for (uint32_t k = lo; k < hi; ++k) {
+            if (esc_col[k] == col) {
+                exp8 = esc_exp[k];
+                break;
+            }
+        }
+    }
+    out_bf16[idx] = (uint16_t) ((((uint16_t) (smb & 0x80u)) << 8) | (((uint16_t) exp8) << 7) | (uint16_t) (smb & 0x7Fu));
+}
+
+}  // namespace
+
+bool nc_pal12_pack(const uint16_t* w_bf16, int in, int out, NcPal12Host& dst, std::string& err) {
+    if (w_bf16 == nullptr || in <= 0 || out <= 0 || (in % 16) != 0) {
+        err = "NEMOCHONK pal12_pack: invalid shape (in must be a positive multiple of 16)";
+        return false;
+    }
+    const size_t n = (size_t) in * (size_t) out;
+    // 1. Histogram all 256 exponents.
+    int64_t hist[256] = {};
+    for (size_t i = 0; i < n; ++i) {
+        ++hist[(w_bf16[i] >> 7) & 0xFFu];
+    }
+    // 2. Pick top-15 exponents.
+    int order[256];
+    for (int e = 0; e < 256; ++e) order[e] = e;
+    std::partial_sort(order, order + 15, order + 256,
+                      [&](int a, int b) { return hist[a] != hist[b] ? hist[a] > hist[b] : a < b; });
+    uint8_t exp_to_code[256];
+    std::memset(exp_to_code, 15, sizeof(exp_to_code));
+    std::memset(dst.pal32, 0, sizeof(dst.pal32));
+    for (int c = 0; c < 15; ++c) {
+        const uint8_t e = (uint8_t) order[c];
+        exp_to_code[e] = (uint8_t) c;
+        dst.pal32[c] = ((uint32_t) e) << 23;
+    }
+    // 3. Encode sm, e4, and sparse CSR escapes.
+    dst.in = in;
+    dst.out = out;
+    dst.sm.resize(n);
+    dst.e4.assign(n >> 1, 0u);
+    dst.esc_off.assign((size_t) out + 1, 0u);
+    dst.esc_col.clear();
+    dst.esc_exp.clear();
+    for (int r = 0; r < out; ++r) {
+        dst.esc_off[(size_t) r] = (uint32_t) dst.esc_col.size();
+        const size_t row_off = (size_t) r * (size_t) in;
+        for (int c = 0; c < in; ++c) {
+            const uint16_t b = w_bf16[row_off + (size_t) c];
+            const uint8_t exp8 = (uint8_t) ((b >> 7) & 0xFFu);
+            const uint8_t smb = (uint8_t) (((b >> 8) & 0x80u) | (b & 0x7Fu));
+            dst.sm[row_off + (size_t) c] = smb;
+            const uint8_t code = exp_to_code[exp8];
+            if ((c & 1) == 0) {
+                dst.e4[(row_off + (size_t) c) >> 1] = code;
+            } else {
+                dst.e4[(row_off + (size_t) c) >> 1] |= (uint8_t) (code << 4);
+            }
+            if (code == 15u) {
+                dst.esc_col.push_back((uint32_t) c);
+                dst.esc_exp.push_back(exp8);
+            }
+        }
+    }
+    dst.esc_off[(size_t) out] = (uint32_t) dst.esc_col.size();
+    return true;
+}
+
+bool nc_linear_pal12(const float* x, const NcPal12Dev& W, float* y, std::string& err, void* stream) {
+    if (!W.valid() || W.in <= 0 || W.out <= 0 || (W.in % 16) != 0) {
+        err = "NEMOCHONK linear_pal12: invalid matrix";
+        return false;
+    }
+    if (W.out <= 128 && W.in >= 512) {
+        k_bf16_gemv_pal12_split256<<<W.out, 256, 0, to_stream(stream)>>>(
+            W.sm, W.e4, W.pal32, W.esc_off, W.esc_col, W.esc_exp, x, y, W.in, W.out);
+    } else {
+        const int blocks = (W.out + 3) / 4;
+        k_bf16_gemv_pal12_opt<<<blocks, 128, 0, to_stream(stream)>>>(
+            W.sm, W.e4, W.pal32, W.esc_off, W.esc_col, W.esc_exp, x, y, W.in, W.out);
+    }
+    return check_cuda("linear_pal12", err);
+}
+
+bool nc_pal12_unpack_to_bf16(const NcPal12Dev& W, uint16_t* out_bf16, std::string& err, void* stream) {
+    if (!W.valid() || out_bf16 == nullptr || W.in <= 0 || W.out <= 0) {
+        err = "NEMOCHONK pal12_unpack_to_bf16: invalid matrix";
+        return false;
+    }
+    const int64_t total = (int64_t) W.out * (int64_t) W.in;
+    k_pal12_unpack_to_bf16<<<(int) ((total + 255) / 256), 256, 0, to_stream(stream)>>>(
+        W.sm, W.e4, W.pal32, W.esc_off, W.esc_col, W.esc_exp, out_bf16, W.in, W.out);
+    return check_cuda("pal12_unpack_to_bf16", err);
+}
+
+// ============================================================================
+// NC-2b: Batched GDP sequence prefill (eliminates 6*C serial kernel launches)
+// ============================================================================
+
+namespace {
+
+__global__ void k_causal_conv_silu_batched(const float* __restrict__ x, int ld_x,
+                                           const uint16_t* __restrict__ w, float* __restrict__ state,
+                                           int conv_dim, int K, int m, float* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const uint16_t* wc = w + (size_t) c * K;
+    float* sc = state + (size_t) c * (K - 1);
+    float hist[8];
+    const int km1 = K - 1;
+    const float w_last = bf16_bits_to_f32(wc[km1]);
+    float wk[8];
+    for (int j = 0; j < km1; ++j) {
+        hist[j] = sc[j];
+        wk[j] = bf16_bits_to_f32(wc[j]);
+    }
+    for (int t = 0; t < m; ++t) {
+        const float xt = x[(int64_t) t * ld_x + c];
+        float y = w_last * xt;
+        for (int j = 0; j < km1; ++j) y += wk[j] * hist[j];
+        for (int j = 0; j < km1 - 1; ++j) hist[j] = hist[j + 1];
+        if (km1 > 0) hist[km1 - 1] = xt;
+        out[(int64_t) t * conv_dim + c] = siluf_(y);
+    }
+    for (int j = 0; j < km1; ++j) sc[j] = hist[j];
+}
+
+__global__ void k_gdp_l2norm_gates_batched(const float* __restrict__ gconv,
+                                           const float* __restrict__ gdecay_in,
+                                           const float* __restrict__ gbeta_in,
+                                           const uint16_t* __restrict__ dt_bias,
+                                           const uint16_t* __restrict__ A_log,
+                                           int heads, int H, int qk, int vdim, int conv_dim, int m,
+                                           float qscale, float eps,
+                                           float* __restrict__ gqn_out, float* __restrict__ gkn_out,
+                                           float* __restrict__ gg_out, float* __restrict__ gbeta_out) {
+    const int t = blockIdx.x;
+    if (t >= m) return;
+    const int tid = threadIdx.x;
+    const int q_dim = heads * qk;
+    const int k_rows = heads * H;
+    const int total_norm_rows = heads + k_rows;
+    const float* conv_t = gconv + (int64_t) t * conv_dim;
+    for (int r = tid; r < total_norm_rows; r += blockDim.x) {
+        const bool is_q = (r < heads);
+        const float* xr = is_q ? (conv_t + (size_t) r * qk) : (conv_t + q_dim + (size_t) (r - heads) * qk);
+        float s = 0.0f;
+        for (int d = 0; d < qk; ++d) s += xr[d] * xr[d];
+        const float inv = rsqrtf(s + eps) * (is_q ? qscale : 1.0f);
+        float* orow = is_q ? (gqn_out + (int64_t) t * q_dim + (size_t) r * qk)
+                           : (gkn_out + (int64_t) t * (k_rows * qk) + (size_t) (r - heads) * qk);
+        for (int d = 0; d < qk; ++d) orow[d] = xr[d] * inv;
+    }
+    for (int i = tid; i < heads; i += blockDim.x) {
+        const float z = gdecay_in[(int64_t) t * heads + i] + bf16_bits_to_f32(dt_bias[i]);
+        const float sp = z > 20.0f ? z : log1pf(expf(z));
+        gg_out[(int64_t) t * heads + i] = -expf(bf16_bits_to_f32(A_log[i])) * sp;
+    }
+    for (int i = tid; i < k_rows; i += blockDim.x) {
+        gbeta_out[(int64_t) t * k_rows + i] = sigmoidf_(gbeta_in[(int64_t) t * k_rows + i]);
+    }
+}
+
+// One warp per (head, vdim) column keeps state[0..qk-1] 100% in registers across all m tokens!
+__global__ void k_gdp_recurrence_batched_warp(const float* __restrict__ qn,
+                                              const float* __restrict__ kn,
+                                              const float* __restrict__ v_base, int ld_v,
+                                              const float* __restrict__ g,
+                                              const float* __restrict__ beta,
+                                              float* __restrict__ state,
+                                              int heads, int H, int qk, int vdim, int m,
+                                              float* __restrict__ out) {
+    const int warp_global = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_cols = heads * vdim;
+    if (warp_global >= total_cols) return;
+    const int h = warp_global / vdim;
+    const int vd = warp_global - h * vdim;
+    const int q_stride = heads * qk;
+    const int k_stride = heads * H * qk;
+    const int b_stride = heads * H;
+
+    float* srow = state + ((size_t) h * vdim + vd) * qk;
+    constexpr int kMaxRegs = 8;  // supports up to qk = 256 (qk=128 uses 4 floats/lane)
+    float r[kMaxRegs];
+    const int n_regs = (qk + 31) >> 5;
+    for (int i = 0; i < n_regs; ++i) {
+        const int k = i * 32 + lane;
+        r[i] = (k < qk) ? srow[k] : 0.0f;
+    }
+
+    for (int t = 0; t < m; ++t) {
+        const float decay = expf(g[(int64_t) t * heads + h]);
+        for (int i = 0; i < n_regs; ++i) r[i] *= decay;
+        for (int j = 0; j < H; ++j) {
+            const float* kptr = kn + (int64_t) t * k_stride + ((size_t) h * H + j) * qk;
+            float dot = 0.0f;
+            float kv[kMaxRegs];
+            for (int i = 0; i < n_regs; ++i) {
+                const int k = i * 32 + lane;
+                kv[i] = (k < qk) ? __ldg(kptr + k) : 0.0f;
+                dot = fmaf(r[i], kv[i], dot);
+            }
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            const float v_val = __ldg(v_base + (int64_t) t * ld_v + ((size_t) h * H + j) * vdim + vd);
+            const float bv = (v_val - dot) * __ldg(beta + (int64_t) t * b_stride + h * H + j);
+            for (int i = 0; i < n_regs; ++i) r[i] = fmaf(bv, kv[i], r[i]);
+        }
+        const float* qptr = qn + (int64_t) t * q_stride + (size_t) h * qk;
+        float o = 0.0f;
+        for (int i = 0; i < n_regs; ++i) {
+            const int k = i * 32 + lane;
+            const float qv = (k < qk) ? __ldg(qptr + k) : 0.0f;
+            o = fmaf(r[i], qv, o);
+        }
+        for (int off = 16; off > 0; off >>= 1) o += __shfl_down_sync(0xFFFFFFFFu, o, off);
+        if (lane == 0) out[(int64_t) t * (heads * vdim) + h * vdim + vd] = o;
+    }
+
+    for (int i = 0; i < n_regs; ++i) {
+        const int k = i * 32 + lane;
+        if (k < qk) srow[k] = r[i];
+    }
+}
+
+__global__ void k_rmsnorm_gated_batched(const float* __restrict__ y, const float* __restrict__ gate,
+                                        const uint16_t* __restrict__ weight, int heads, int vdim,
+                                        float eps, float* __restrict__ out) {
+    extern __shared__ float smem[];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int vd = threadIdx.x;
+    if (h >= heads || vd >= vdim) return;
+    const int64_t off = (int64_t) t * (heads * vdim) + h * vdim + vd;
+    const float x = y[off] * siluf_(gate[off]);
+    smem[vd] = x * x;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (vd < s) smem[vd] += smem[vd + s];
+        __syncthreads();
+    }
+    const float mean = smem[0] / (float) vdim;
+    out[off] = x * rsqrtf(mean + eps) * bf16_bits_to_f32(weight[h * vdim + vd]);
+}
+
+}  // namespace
+
+bool nc_causal_conv_silu_batched(const float* x, int ld_x, const uint16_t* w, float* state, int conv_dim, int K,
+                                 int m, float* out, std::string& err, void* stream) {
+    if (m <= 0 || conv_dim <= 0) return true;
+    if (K < 1 || K > 9) {
+        for (int t = 0; t < m; ++t) {
+            if (!nc_causal_conv_silu(x + (int64_t) t * ld_x, w, state, conv_dim, K,
+                                     out + (int64_t) t * conv_dim, err, stream))
+                return false;
+        }
+        return true;
+    }
+    k_causal_conv_silu_batched<<<(conv_dim + 127) / 128, 128, 0, to_stream(stream)>>>(
+        x, ld_x, w, state, conv_dim, K, m, out);
+    return check_cuda("causal_conv_silu_batched", err);
+}
+
+bool nc_gdp_l2norm_gates_batched(const float* gconv, const float* gdecay_in, const float* gbeta_in,
+                                 const uint16_t* dt_bias, const uint16_t* A_log,
+                                 int heads, int H, int qk, int vdim, int conv_dim, int m,
+                                 float qscale, float eps,
+                                 float* gqn_out, float* gkn_out, float* gg_out, float* gbeta_out,
+                                 std::string& err, void* stream) {
+    (void) vdim;
+    if (m <= 0) return true;
+    k_gdp_l2norm_gates_batched<<<m, 128, 0, to_stream(stream)>>>(
+        gconv, gdecay_in, gbeta_in, dt_bias, A_log, heads, H, qk, vdim, conv_dim, m, qscale, eps,
+        gqn_out, gkn_out, gg_out, gbeta_out);
+    return check_cuda("gdp_l2norm_gates_batched", err);
+}
+
+bool nc_gdp_recurrence_batched(const float* qn, const float* kn, const float* v_base, int ld_v,
+                               const float* g, const float* beta,
+                               float* state, int heads, int H, int qk, int vdim, int m,
+                               float* out, std::string& err, void* stream) {
+    if (m <= 0 || heads <= 0 || vdim <= 0) return true;
+    if (qk > 256) {
+        err = "NEMOCHONK gdp_recurrence_batched: qk > 256 unsupported";
+        return false;
+    }
+    const int total_cols = heads * vdim;
+    const int warps_per_block = 4;
+    const int blocks = (total_cols + warps_per_block - 1) / warps_per_block;
+    k_gdp_recurrence_batched_warp<<<blocks, warps_per_block * 32, 0, to_stream(stream)>>>(
+        qn, kn, v_base, ld_v, g, beta, state, heads, H, qk, vdim, m, out);
+    return check_cuda("gdp_recurrence_batched", err);
+}
+
+bool nc_rmsnorm_gated_batched(const float* y, const float* gate, const uint16_t* weight,
+                              int heads, int vdim, int m, float eps, float* out,
+                              std::string& err, void* stream) {
+    if (m <= 0 || heads <= 0 || vdim <= 0) return true;
+    int threads = 1;
+    while (threads < vdim) threads <<= 1;
+    dim3 grid((unsigned) heads, (unsigned) m);
+    k_rmsnorm_gated_batched<<<grid, threads, (size_t) threads * sizeof(float), to_stream(stream)>>>(
+        y, gate, weight, heads, vdim, eps, out);
+    return check_cuda("rmsnorm_gated_batched", err);
+}
+
+// ============================================================================
+// NC-2b: Tiled batched DSA indexer scoring + multi-CTA parallel radix top-k
+// ============================================================================
+
+namespace {
+
+template <int kTileQ>
+__global__ void k_indexer_scores_batched(const uint8_t* __restrict__ qbytes_tile,
+                                         const float* __restrict__ wprime_tile,
+                                         int heads, int idx_dim,
+                                         const uint8_t* __restrict__ kcache,
+                                         const float* __restrict__ kscales,
+                                         int tq, int base_pos, int ld_scores,
+                                         float* __restrict__ scores_tile) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    const int max_pos = base_pos + tq;
+    if (s >= max_pos) return;
+    const uint8_t* krow = kcache + (size_t) s * idx_dim;
+    const float ks = __ldg(kscales + s);
+
+    float sums[kTileQ];
+    #pragma unroll
+    for (int t = 0; t < kTileQ; ++t) sums[t] = 0.0f;
+
+    const int q_stride_b = heads * idx_dim;
+    for (int h = 0; h < heads; ++h) {
+        float dots[kTileQ];
+        #pragma unroll
+        for (int t = 0; t < kTileQ; ++t) dots[t] = 0.0f;
+
+        int d = 0;
+        for (; d + 3 < idx_dim; d += 4) {
+            const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(krow + d));
+            float kf0, kf1, kf2, kf3;
+            unpack_e4m3x4(k4, kf0, kf1, kf2, kf3);
+            #pragma unroll
+            for (int t = 0; t < kTileQ; ++t) {
+                if (t < tq && s <= base_pos + t) {
+                    const uint8_t* qrow = qbytes_tile + (size_t) t * q_stride_b + (size_t) h * idx_dim + d;
+                    const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(qrow));
+                    float qf0, qf1, qf2, qf3;
+                    unpack_e4m3x4(q4, qf0, qf1, qf2, qf3);
+                    dots[t] = fmaf(qf0, kf0, dots[t]);
+                    dots[t] = fmaf(qf1, kf1, dots[t]);
+                    dots[t] = fmaf(qf2, kf2, dots[t]);
+                    dots[t] = fmaf(qf3, kf3, dots[t]);
+                }
+            }
+        }
+        for (; d < idx_dim; ++d) {
+            const float kv = e4m3_to_f32(krow[d]);
+            #pragma unroll
+            for (int t = 0; t < kTileQ; ++t) {
+                if (t < tq && s <= base_pos + t) {
+                    const uint8_t* qrow = qbytes_tile + (size_t) t * q_stride_b + (size_t) h * idx_dim + d;
+                    dots[t] += e4m3_to_f32(*qrow) * kv;
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < kTileQ; ++t) {
+            if (t < tq && dots[t] > 0.0f) {
+                sums[t] += __ldg(wprime_tile + (size_t) t * heads + h) * dots[t];
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kTileQ; ++t) {
+        if (t < tq && s <= base_pos + t) {
+            scores_tile[(int64_t) t * ld_scores + s] = ks * sums[t];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_dsa_topk_radix_batched(const float* __restrict__ scores_tile, int ld_scores,
+                         int base_pos, int k, int32_t* __restrict__ out_ids_tile) {
+    const int t = blockIdx.x;
+    const int n = base_pos + t + 1;
+    const float* scores = scores_tile + (int64_t) t * ld_scores;
+    int32_t* out_ids = out_ids_tile + (int64_t) t * k;
+    const int kk = (k < n) ? k : n;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_off[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t s_remaining;
+    __shared__ int32_t s_write_gt;
+
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_remaining = kk;
+        s_write_gt = 0;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = s_prefix;
+        const uint32_t pmask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t key = f32_to_desc_key(__ldg(scores + i));
+            if ((key & pmask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_remaining;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int cnt = (int) s_hist[b];
+                if (rem <= cnt) {
+                    chosen = (uint32_t) b;
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_remaining = rem;
+            s_prefix = prefix | (chosen << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int chunk_lo = (int) (((int64_t) tid * n) / 256);
+    const int chunk_hi = (int) (((int64_t) (tid + 1) * n) / 256);
+
+    uint32_t local_gt = 0u;
+    for (int i = chunk_lo; i < chunk_hi; ++i) {
+        if (f32_to_desc_key(__ldg(scores + i)) > thresh) ++local_gt;
+    }
+    s_cnt[tid] = local_gt;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        for (int i = 0; i < 256; ++i) {
+            s_off[i] = acc;
+            acc += s_cnt[i];
+        }
+        s_write_gt = (int32_t) acc;
+    }
+    __syncthreads();
+    int pos_gt = (int) s_off[tid];
+    for (int i = chunk_lo; i < chunk_hi; ++i) {
+        if (f32_to_desc_key(__ldg(scores + i)) > thresh) {
+            if (pos_gt < kk) out_ids[pos_gt++] = (int32_t) i;
+        }
+    }
+    __syncthreads();
+
+    const int gt_count = s_write_gt;
+    if (gt_count < kk) {
+        uint32_t local_eq = 0u;
+        for (int i = chunk_lo; i < chunk_hi; ++i) {
+            if (f32_to_desc_key(__ldg(scores + i)) == thresh) ++local_eq;
+        }
+        s_cnt[tid] = local_eq;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = (uint32_t) gt_count;
+            for (int i = 0; i < 256; ++i) {
+                s_off[i] = acc;
+                acc += s_cnt[i];
+            }
+        }
+        __syncthreads();
+        int pos_eq = (int) s_off[tid];
+        for (int i = chunk_lo; i < chunk_hi; ++i) {
+            if (f32_to_desc_key(__ldg(scores + i)) == thresh) {
+                if (pos_eq < kk) out_ids[pos_eq++] = (int32_t) i;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool nc_indexer_scores_batched(const uint8_t* qbytes_tile, const float* wprime_tile,
+                               int heads, int idx_dim,
+                               const uint8_t* kcache, const float* kscales,
+                               int tq, int base_pos, int ld_scores, float* scores_tile,
+                               std::string& err, void* stream) {
+    if (tq <= 0) return true;
+    const int max_pos = base_pos + tq;
+    const int blocks = (max_pos + 127) / 128;
+    if (tq <= 16) {
+        k_indexer_scores_batched<16><<<blocks, 128, 0, to_stream(stream)>>>(
+            qbytes_tile, wprime_tile, heads, idx_dim, kcache, kscales, tq, base_pos, ld_scores, scores_tile);
+    } else {
+        for (int t = 0; t < tq; ++t) {
+            if (!nc_indexer_scores(qbytes_tile + (size_t) t * heads * idx_dim,
+                                   wprime_tile + (size_t) t * heads,
+                                   heads, idx_dim, kcache, kscales, base_pos + t + 1,
+                                   scores_tile + (int64_t) t * ld_scores, err, stream))
+                return false;
+        }
+        return true;
+    }
+    return check_cuda("indexer_scores_batched", err);
+}
+
+bool nc_dsa_topk_gpu_batched(const float* scores_tile, int ld_scores, int tq, int base_pos, int k,
+                             int32_t* out_ids_tile, std::string& err, void* stream) {
+    if (tq <= 0 || k <= 0) return true;
+    k_dsa_topk_radix_batched<<<tq, 256, 0, to_stream(stream)>>>(
+        scores_tile, ld_scores, base_pos, k, out_ids_tile);
+    return check_cuda("dsa_topk_gpu_batched", err);
+}
+
+// ============================================================================
+// NC-3: Fused wide residual read + RMSNorm (kills read_tmp DRAM round-trip)
+// ============================================================================
+
+namespace {
+
+// Bitwise-exact match to k_wide_read + k_rmsnorm (same f0*s0+f1*s1+f2*s2, part += v*v, 256-elem shared tree).
+__global__ void __launch_bounds__(256)
+k_wide_read_rmsnorm(const float* __restrict__ s0, const float* __restrict__ s1, const float* __restrict__ s2,
+                    float f0, float f1, float f2, const uint16_t* __restrict__ w,
+                    int n, float eps, float* __restrict__ out) {
+    __shared__ float s[256];
+    float part = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = f0 * s0[i] + f1 * s1[i] + f2 * s2[i];
+        out[i] = v;
+        part += v * v;
+    }
+    s[threadIdx.x] = part;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if ((int) threadIdx.x < off) s[threadIdx.x] += s[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float mean = s[0] / (float) n;
+    const float inv = rsqrtf(mean + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        out[i] = out[i] * inv * bf16_bits_to_f32(w[i]);
+    }
+}
+
+}  // namespace
+
+bool nc_wide_read_rmsnorm(const float* s0, const float* s1, const float* s2,
+                          float f0, float f1, float f2, const uint16_t* weight,
+                          int n, float eps, float* out, std::string& err, void* stream) {
+    if (n <= 0) return true;
+    k_wide_read_rmsnorm<<<1, 256, 0, to_stream(stream)>>>(s0, s1, s2, f0, f1, f2, weight, n, eps, out);
+    return check_cuda("wide_read_rmsnorm", err);
 }
 
 }  // namespace slender::nemochonk

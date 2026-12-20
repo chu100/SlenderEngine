@@ -6,10 +6,12 @@
 #include "nc_pager.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -149,7 +151,7 @@ struct SlruCache {
 
     // Allocates a free slot or evicts an LRU victim (preferring probation, skipping slots pinned at `pin_epoch`).
     // Returns -1 only if all slots are pinned in the current layer. Sets `reused=true` when evicting an occupied slot.
-    int acquire(int64_t key, uint64_t pin_epoch, bool& reused) {
+    int acquire(int64_t key, uint64_t pin_epoch, bool& reused, int64_t* evicted_key = nullptr) {
         if (free_cursor < capacity) {
             const int slot = free_cursor++;
             Node& n = nodes[(size_t) slot];
@@ -159,6 +161,7 @@ struct SlruCache {
             list_push_front(prob, slot);
             key_to_slot[(size_t) key] = slot;
             reused = false;
+            if (evicted_key) *evicted_key = -1;
             return slot;
         }
         auto pick_from = [&](List& l) -> int {
@@ -179,6 +182,7 @@ struct SlruCache {
             from = (prob.tail != -1) ? &prob : &prot;
         }
         Node& n = nodes[(size_t) victim];
+        if (evicted_key) *evicted_key = n.key;
         list_remove(*from, victim);
         if (n.key >= 0 && (size_t) n.key < key_to_slot.size()) key_to_slot[(size_t) n.key] = -1;
         n.key = key;
@@ -188,6 +192,20 @@ struct SlruCache {
         key_to_slot[(size_t) key] = victim;
         reused = true;
         return victim;
+    }
+
+    // Replaces the key stored in `slot` (which already holds `old_key`) with `new_key` and moves it to probation MRU.
+    // Used by exclusive VRAM->RAM demotion swap (O(1), zero list churn / allocation).
+    void replace_key(int slot, int64_t new_key, uint64_t pin_epoch) {
+        Node& n = nodes[(size_t) slot];
+        if (n.key >= 0 && (size_t) n.key < key_to_slot.size()) key_to_slot[(size_t) n.key] = -1;
+        if (n.seg == 0) list_remove(prob, slot);
+        else if (n.seg == 1) list_remove(prot, slot);
+        n.key = new_key;
+        n.seg = 0;
+        n.pin_epoch = pin_epoch;
+        list_push_front(prob, slot);
+        if (new_key >= 0 && (size_t) new_key < key_to_slot.size()) key_to_slot[(size_t) new_key] = slot;
     }
 };
 
@@ -203,13 +221,62 @@ struct NcExpertPager::Impl {
     void* ram_base = nullptr;
     size_t ram_bytes = 0;
     int ram_slots = 0;
+    int ram_phys_slots = 0;          // ram_slots (+ 1 spare swap slot in exclusive mode)
+    int spare_buf_idx = -1;          // physical buffer index of the spare swap slot (exclusive mode)
+    std::vector<int> ram_buf_idx;    // SLRU slot -> physical buffer index in ram_base
+    bool exclusive = true;           // default ON (SLENDER_NC_INCLUSIVE_CACHE=1 to restore inclusive)
     SlruCache ram_cache;
     void* staging_base = nullptr;
+
+    uint8_t* ram_buf_ptr(int slot) const {
+        return static_cast<uint8_t*>(ram_base) + (size_t) ram_buf_idx[(size_t) slot] * (size_t) layout.record_bytes;
+    }
+    uint8_t* spare_buf_ptr() const {
+        return static_cast<uint8_t*>(ram_base) + (size_t) spare_buf_idx * (size_t) layout.record_bytes;
+    }
 
     // hot-VRAM expert cache with O(1) residency map + SLRU eviction
     uint8_t* vram_base = nullptr;
     int vram_slots = 0;
+    int full_vram_slots = 0;
+    bool vram_borrowed = false;
     SlruCache vram_cache;
+
+    // NC-4: Non-blocking background prefetch tracking (drained before reuse or fetch).
+    size_t pending_async0 = 0;
+    size_t pending_async1 = 0;
+
+    bool drain_file(slender::platform::DirectFile& src, size_t n_expected, std::string& err) {
+        if (n_expected == 0) return true;
+        std::vector<slender::platform::Completion> comps(n_expected);
+        size_t got_total = 0;
+        while (got_total < n_expected) {
+            const int got = src.wait(comps.data(), (int) (n_expected - got_total), -1);
+            if (got < 0) {
+                err = "NEMOCHONK pager: DirectFile batch wait failed";
+                return false;
+            }
+            for (int j = 0; j < got; ++j) {
+                if (!comps[(size_t) j].ok || comps[(size_t) j].bytes != (uint32_t) layout.record_bytes) {
+                    err = "NEMOCHONK pager: short or failed DirectFile batch read";
+                    return false;
+                }
+                ++nvme_reads;
+            }
+            got_total += (size_t) got;
+        }
+        return true;
+    }
+
+    bool drain_async(std::string& err) {
+        const size_t p0 = pending_async0;
+        const size_t p1 = pending_async1;
+        pending_async0 = 0;
+        pending_async1 = 0;
+        if (p0 > 0 && !drain_file(file, p0, err)) return false;
+        if (dual && p1 > 0 && !drain_file(file2, p1, err)) return false;
+        return true;
+    }
 
     uint64_t layer_epoch = 1;
     uint64_t nvme_reads = 0;
@@ -259,9 +326,16 @@ struct NcExpertPager::Impl {
             ram_base = nullptr;
         }
         ram_slots = 0;
+        ram_phys_slots = 0;
+        spare_buf_idx = -1;
+        ram_buf_idx.clear();
         ram_bytes = 0;
         ram_cache.clear();
         vram_slots = 0;
+        full_vram_slots = 0;
+        vram_borrowed = false;
+        pending_async0 = 0;
+        pending_async1 = 0;
         vram_cache.clear();
         layer_epoch = 1;
         last_host_src = nullptr;
@@ -332,6 +406,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     // Hot-VRAM expert cache.
     impl->vram_slots = vram_slots;
     if ((uint64_t) impl->vram_slots > impl->total_records) impl->vram_slots = (int) impl->total_records;
+    impl->full_vram_slots = impl->vram_slots;
     const size_t vram_bytes = (size_t) impl->vram_slots * (size_t) layout.record_bytes;
     const cudaError_t alloc = cudaMalloc(&impl->vram_base, vram_bytes);
     if (alloc != cudaSuccess) {
@@ -343,12 +418,23 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     }
     impl->vram_cache.reset(impl->vram_slots, (size_t) impl->total_records);
     // Pinned RAM cache (bounded) or a single pinned staging record for pure cold streaming.
+    const char* inc_env = std::getenv("SLENDER_NC_INCLUSIVE_CACHE");
+    impl->exclusive = !(inc_env != nullptr && inc_env[0] == '1');
     const size_t max_slots = (size_t) impl->total_records;
     size_t want_slots = ram_cache_bytes / (size_t) layout.record_bytes;
     if (want_slots > max_slots) want_slots = max_slots;
-    impl->ram_slots = (int) want_slots;
+    if (impl->exclusive && want_slots >= 2 && (size_t) impl->vram_slots < max_slots) {
+        impl->ram_phys_slots = (int) want_slots;
+        impl->ram_slots = (int) (want_slots - 1);
+        impl->spare_buf_idx = impl->ram_slots;
+    } else {
+        impl->exclusive = false;
+        impl->ram_phys_slots = (int) want_slots;
+        impl->ram_slots = (int) want_slots;
+        impl->spare_buf_idx = -1;
+    }
     if (impl->ram_slots > 0) {
-        impl->ram_bytes = (size_t) impl->ram_slots * (size_t) layout.record_bytes;
+        impl->ram_bytes = (size_t) impl->ram_phys_slots * (size_t) layout.record_bytes;
         void* base = slender::platform::DirectFile::alloc_aligned(impl->ram_bytes);
         if (base == nullptr) {
             err = "NEMOCHONK pager: cannot allocate the " + std::to_string(impl->ram_bytes) +
@@ -363,6 +449,8 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
             return false;
         }
         impl->ram_base = base;
+        impl->ram_buf_idx.resize((size_t) impl->ram_slots);
+        for (int s_i = 0; s_i < impl->ram_slots; ++s_i) impl->ram_buf_idx[(size_t) s_i] = s_i;
         impl->ram_cache.reset(impl->ram_slots, (size_t) impl->total_records);
     } else {
         impl->ram_bytes = (size_t) layout.record_bytes;
@@ -399,6 +487,8 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
         err = "NEMOCHONK pager: expert block out of range";
         return false;
     }
+    // Drain any in-flight lookahead prefetch before issuing a layer prefetch.
+    if (!m.drain_async(err)) return false;
     // Pure cold streaming (ram_slots == 0) uses a single staging record, so batch prefetch is a no-op.
     if (m.ram_slots <= 0 || experts == nullptr || count <= 0) return true;
 
@@ -412,7 +502,6 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
     pending0.reserve((size_t) count);
     if (m.dual) pending1.reserve((size_t) count);
 
-    const size_t rec_bytes = (size_t) m.layout.record_bytes;
     bool synced_for_reuse = false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
 
@@ -422,7 +511,9 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
             err = "NEMOCHONK pager: expert index out of range";
             return false;
         }
-        const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+        // Drain any in-flight async lookahead prefetch before reading cache metadata.
+    if (!m.drain_async(err)) return false;
+    const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
         if (m.vram_cache.find(key) >= 0) continue;  // already in VRAM
         const int rhit = m.ram_cache.find(key);
         if (rhit >= 0) {
@@ -439,7 +530,7 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
             }
             synced_for_reuse = true;
         }
-        uint8_t* dst = static_cast<uint8_t*>(m.ram_base) + (size_t) rslot * rec_bytes;
+        uint8_t* dst = m.ram_buf_ptr(rslot);
         slender::platform::DirectFile& src = (m.dual && (expert & 1) != 0) ? m.file2 : m.file;
         const uint64_t offset = (uint64_t) key * m.layout.record_bytes;
         const uint64_t tag = (uint64_t) (i + 1);
@@ -484,6 +575,8 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
         err = "NEMOCHONK pager: expert index out of range";
         return false;
     }
+    // Drain any in-flight async lookahead prefetch before reading cache metadata.
+    if (!m.drain_async(err)) return false;
     const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
     const uint64_t record = (uint64_t) key;
     const size_t rec_bytes = (size_t) m.layout.record_bytes;
@@ -495,16 +588,15 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
         ++m.vram_hits;
         ++m.records_fetched;
         const int rhit = (m.ram_slots > 0) ? m.ram_cache.find(key) : -1;
-        m.last_host_src = (rhit >= 0)
-                              ? (static_cast<const uint8_t*>(m.ram_base) + (size_t) rhit * rec_bytes)
-                              : nullptr;
+        m.last_host_src = (rhit >= 0) ? m.ram_buf_ptr(rhit) : nullptr;
         *device_record = m.vram_base + (size_t) vhit * rec_bytes;
         return true;
     }
 
     // 2. VRAM miss: acquire a VRAM slot (SLRU eviction, protecting experts pinned in current layer).
     bool vram_reused = false;
-    const int vslot = m.vram_cache.acquire(key, m.layer_epoch, vram_reused);
+    int64_t evicted_vkey = -1;
+    const int vslot = m.vram_cache.acquire(key, m.layer_epoch, vram_reused, &evicted_vkey);
     uint8_t* dev = m.vram_base + (size_t) vslot * rec_bytes;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -512,10 +604,65 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
     if (m.ram_slots > 0) {
         const int rhit = m.ram_cache.find(key);
         if (rhit >= 0) {
-            m.ram_cache.touch(rhit, m.layer_epoch);
-            host_src = static_cast<const uint8_t*>(m.ram_base) + (size_t) rhit * rec_bytes;
+            uint8_t* rptr = m.ram_buf_ptr(rhit);
             ++m.ram_hits;
+            if (m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
+                uint8_t* spare = m.spare_buf_ptr();
+                const cudaError_t d2h = cudaMemcpyAsync(spare, dev, rec_bytes, cudaMemcpyDeviceToHost, s);
+                if (d2h != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: exclusive D2H demote failed: ") + cudaGetErrorString(d2h);
+                    return false;
+                }
+                const cudaError_t h2d = cudaMemcpyAsync(dev, rptr, rec_bytes, cudaMemcpyHostToDevice, s);
+                if (h2d != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: cudaMemcpyAsync failed: ") + cudaGetErrorString(h2d);
+                    return false;
+                }
+                std::swap(m.spare_buf_idx, m.ram_buf_idx[(size_t) rhit]);
+                m.ram_cache.replace_key(rhit, evicted_vkey, m.layer_epoch);
+                m.last_host_src = rptr;
+                ++m.records_fetched;
+                *device_record = dev;
+                return true;
+            }
+            m.ram_cache.touch(rhit, m.layer_epoch);
+            host_src = rptr;
         } else {
+            if (m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
+                bool ram_reused = false;
+                const int victim_rslot = m.ram_cache.acquire(evicted_vkey, m.layer_epoch, ram_reused);
+                if (ram_reused && s != nullptr) {
+                    const cudaError_t se = cudaStreamSynchronize(s);
+                    if (se != cudaSuccess) {
+                        err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+                        return false;
+                    }
+                }
+                uint8_t* spare = m.spare_buf_ptr();
+                uint8_t* vptr = m.ram_buf_ptr(victim_rslot);
+                const cudaError_t d2h = cudaMemcpyAsync(vptr, dev, rec_bytes, cudaMemcpyDeviceToHost, s);
+                if (d2h != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: exclusive D2H demote failed: ") + cudaGetErrorString(d2h);
+                    return false;
+                }
+                if (!ram_reused && s != nullptr) {
+                    const cudaError_t se = cudaStreamSynchronize(s);
+                    if (se != cudaSuccess) {
+                        err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+                        return false;
+                    }
+                }
+                if (!m.read_record(record, expert, spare, err)) return false;
+                const cudaError_t h2d = cudaMemcpyAsync(dev, spare, rec_bytes, cudaMemcpyHostToDevice, s);
+                if (h2d != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: cudaMemcpyAsync failed: ") + cudaGetErrorString(h2d);
+                    return false;
+                }
+                m.last_host_src = spare;
+                ++m.records_fetched;
+                *device_record = dev;
+                return true;
+            }
             bool ram_reused = false;
             const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
             if (ram_reused && s != nullptr) {
@@ -525,7 +672,7 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
                     return false;
                 }
             }
-            uint8_t* dst = static_cast<uint8_t*>(m.ram_base) + (size_t) rslot * rec_bytes;
+            uint8_t* dst = m.ram_buf_ptr(rslot);
             if (!m.read_record(record, expert, dst, err)) return false;
             host_src = dst;
         }
@@ -552,6 +699,98 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
 }
 
 const uint8_t* NcExpertPager::last_host_record() const { return impl_ ? impl_->last_host_src : nullptr; }
+
+bool NcExpertPager::borrow_tail_vram(size_t min_bytes, uint8_t** out_ptr, size_t* out_bytes, std::string& err,
+                                     void* stream) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (m.vram_borrowed) {
+        err = "NEMOCHONK pager: VRAM tail already borrowed";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    const size_t rec_b = (size_t) m.layout.record_bytes;
+    const size_t borrow_slots = (min_bytes + rec_b - 1) / rec_b;
+    const int keep_slots = m.full_vram_slots - (int) borrow_slots;
+    if (borrow_slots == 0 || keep_slots < 16) {
+        return false;  // not enough spare VRAM cache slots to borrow safely
+    }
+    if (stream != nullptr) {
+        const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+        if (se != cudaSuccess) {
+            err = std::string("NEMOCHONK pager: borrow sync failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    m.vram_slots = keep_slots;
+    m.vram_borrowed = true;
+    m.vram_cache.reset(keep_slots, (size_t) m.total_records);
+    *out_ptr = m.vram_base + (size_t) keep_slots * rec_b;
+    if (out_bytes) *out_bytes = borrow_slots * rec_b;
+    return true;
+}
+
+void NcExpertPager::restore_tail_vram() {
+    if (!impl_ || !impl_->open || !impl_->vram_borrowed) return;
+    Impl& m = *impl_;
+    m.vram_slots = m.full_vram_slots;
+    m.vram_borrowed = false;
+    m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+}
+
+bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err,
+                                          void* stream) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (moe_block < 0 || moe_block >= m.num_moe_blocks) {
+        err = "NEMOCHONK pager: async prefetch block out of range";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    if (m.ram_slots <= 0 || experts == nullptr || count <= 0) return true;
+    bool synced_for_reuse = false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    for (int i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (expert < 0 || expert >= m.layout.num_experts) continue;
+        const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+        if (m.vram_cache.find(key) >= 0) continue;
+        const int rhit = m.ram_cache.find(key);
+        if (rhit >= 0) {
+            m.ram_cache.touch(rhit, m.layer_epoch + 1);
+            continue;
+        }
+        bool ram_reused = false;
+        const int rslot = m.ram_cache.acquire(key, m.layer_epoch + 1, ram_reused);
+        if (ram_reused && !synced_for_reuse && s != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(s);
+            if (se != cudaSuccess) {
+                err = std::string("NEMOCHONK pager: async prefetch sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+            synced_for_reuse = true;
+        }
+        uint8_t* dst = m.ram_buf_ptr(rslot);
+        slender::platform::DirectFile& src = (m.dual && (expert & 1) != 0) ? m.file2 : m.file;
+        const uint64_t offset = (uint64_t) key * m.layout.record_bytes;
+        const uint64_t tag = (uint64_t) (i + 1);
+        if (!src.submit(offset, dst, (uint32_t) m.layout.record_bytes, tag, err)) return false;
+        if (m.dual && (expert & 1) != 0) ++m.pending_async1;
+        else ++m.pending_async0;
+    }
+    return true;
+}
+
+bool NcExpertPager::wait_prefetch_async(std::string& err) {
+    if (!impl_ || !impl_->open) return true;
+    return impl_->drain_async(err);
+}
 
 void NcExpertPager::close() {
     if (impl_) {

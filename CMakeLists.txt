@@ -1403,6 +1403,7 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   add_library(slender_nemochonk STATIC src/models/nemochonk/nc_config.cpp
                                       src/models/nemochonk/nc_weights.cpp
                                       src/models/nemochonk/nc_expert_bank.cpp
+                                      src/models/nemochonk/nc_cpu_expert.cpp
                                       src/platform/direct_file.cpp
                                       src/models/nemochonk/nc_pager.cu
                                       src/models/nemochonk/nc_kernels.cu
@@ -1434,11 +1435,18 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   endif()
   add_library(slender_muse_glimmer STATIC src/models/muse_glimmer/mg_config.cpp
                                           src/models/muse_glimmer/mg_weights.cpp
+                                          src/models/muse_glimmer/mg_wdown_split.cpp
                                           src/models/muse_glimmer/mg_kernels.cu
                                           src/models/muse_glimmer/mg_model.cpp)
   target_include_directories(slender_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_slender_gpu_include_directories})
   target_link_libraries(slender_muse_glimmer PUBLIC slender_runtime slender_artifact slender_native_ckpt slender_kernels slender_warnings ${_slender_gpu_runtime_target})
+  if(SLENDER_BUILD_TESTS)
+    add_executable(mg_parity_test tests/models/mg_parity_test.cpp)
+    target_include_directories(mg_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mg_parity_test PRIVATE slender_muse_glimmer slender_artifact slender_runtime slender_warnings ${_slender_gpu_runtime_target})
+  endif()
   # UX Pass 1: the family manifest (src/models/backends.cpp) is its own library.  It names the factory each family
   # exports, so it links the family modules with the same HIP opt-in / non-HIP logic the old engine library used.
   add_library(slender_backends STATIC src/models/backends.cpp)

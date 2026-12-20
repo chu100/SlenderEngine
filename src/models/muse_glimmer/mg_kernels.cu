@@ -260,6 +260,49 @@ __global__ void k_logit_mul_softcap(float* __restrict__ logits, int n, float out
     logits[i] = (softcap > 0.0f) ? (softcap * tanhf(v / softcap)) : v;
 }
 
+__global__ void k_argmax_f32(const float* __restrict__ logits, int n, int32_t* __restrict__ out_idx) {
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float best_v = -FLT_MAX;
+    int32_t best_i = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < (blockDim.x >> 5)) ? s_val[lane] : -FLT_MAX;
+        int32_t wi = (lane < (blockDim.x >> 5)) ? s_idx[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) *out_idx = wi;
+    }
+}
+
 }  // namespace
 
 bool mg_embed_lookup_q4(const uint8_t* d_packed, const uint16_t* d_scales_f16, const uint16_t* d_offsets_f16,
@@ -347,6 +390,175 @@ bool mg_logit_mul_softcap(float* d_logits, int n, float output_mul, float softca
     const int blocks = (n + threads - 1) / threads;
     k_logit_mul_softcap<<<blocks, threads, 0, to_stream(stream)>>>(d_logits, n, output_mul, softcap);
     return check_launch("mg_logit_mul_softcap", err);
+}
+
+bool mg_argmax_f32(const float* d_logits, int n, int32_t* d_out_idx, void* stream, std::string& err) {
+    if (d_logits == nullptr || d_out_idx == nullptr || n <= 0) {
+        err = "muse_glimmer: invalid arguments to mg_argmax_f32";
+        return false;
+    }
+    k_argmax_f32<<<1, 256, 0, to_stream(stream)>>>(d_logits, n, d_out_idx);
+    return check_launch("mg_argmax_f32", err);
+}
+
+// ============================================================================
+// MG-4: Exact fractional_q4 g32 global KV cache (4,160 B/tok vs 8,192 B/tok BF16)
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ uint16_t f32_to_f16_bits(float v) {
+    __half h = __float2half_rn(v);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+
+__global__ void k_kv_store_q4g32_one(const float* __restrict__ src, int kv_dim, int64_t slot,
+                                     uint8_t* __restrict__ q4, uint16_t* __restrict__ scales_f16,
+                                     uint16_t* __restrict__ mins_f16) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n_groups = kv_dim >> 5;
+    if (g >= n_groups) return;
+    const int base = g << 5;
+    float mn = src[base];
+    float mx = mn;
+    for (int i = 1; i < 32; ++i) {
+        const float v = src[base + i];
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+    }
+    const float span = mx - mn;
+    const float scale = (span > 0.0f) ? (span / 15.0f) : 1.0f;
+    const float inv_scale = (span > 0.0f) ? (15.0f / span) : 0.0f;
+    scales_f16[slot * n_groups + g] = f32_to_f16_bits(scale);
+    mins_f16[slot * n_groups + g] = f32_to_f16_bits(mn);
+    uint8_t* dst = q4 + slot * (kv_dim >> 1) + (g << 4);
+    for (int i = 0; i < 16; ++i) {
+        float q0 = rintf((src[base + i * 2] - mn) * inv_scale);
+        float q1 = rintf((src[base + i * 2 + 1] - mn) * inv_scale);
+        q0 = fminf(fmaxf(q0, 0.0f), 15.0f);
+        q1 = fminf(fmaxf(q1, 0.0f), 15.0f);
+        dst[i] = static_cast<uint8_t>(static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 4));
+    }
+}
+
+__global__ void k_gqa_attn_decode_q4g32(const float* __restrict__ q,
+                                        const uint8_t* __restrict__ k_q4,
+                                        const uint16_t* __restrict__ k_sc,
+                                        const uint16_t* __restrict__ k_mn,
+                                        const uint8_t* __restrict__ v_q4,
+                                        const uint16_t* __restrict__ v_sc,
+                                        const uint16_t* __restrict__ v_mn,
+                                        int n_q_heads, int n_kv_heads, int head_dim,
+                                        int pos, int start_pos, int kv_cap, float scale,
+                                        float* __restrict__ out) {
+    extern __shared__ float smem[];
+    const int qh = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (qh >= n_q_heads) return;
+    const int group_size = n_q_heads / n_kv_heads;
+    const int kvh = qh / group_size;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int n_groups = kv_dim >> 5;
+    const int head_groups = head_dim >> 5;
+    const int kvh_g_off = kvh * head_groups;
+
+    float* s_q = smem;
+    float* s_acc = smem + head_dim;
+    float* s_red = smem + 2 * head_dim;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        s_q[d] = q[qh * head_dim + d];
+        s_acc[d] = 0.0f;
+    }
+    __syncthreads();
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    for (int p = start_pos; p <= pos; ++p) {
+        const int64_t slot = static_cast<int64_t>(p % kv_cap);
+        const uint8_t* kb = k_q4 + slot * (kv_dim >> 1) + kvh * (head_dim >> 1);
+        const uint8_t* vb = v_q4 + slot * (kv_dim >> 1) + kvh * (head_dim >> 1);
+        float dot = 0.0f;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            const int g = kvh_g_off + (d >> 5);
+            const float sc = f16_bits_to_f32(k_sc[slot * n_groups + g]);
+            const float mn = f16_bits_to_f32(k_mn[slot * n_groups + g]);
+            const uint8_t byte = kb[d >> 1];
+            const float qv = static_cast<float>((d & 1) ? ((byte >> 4) & 0x0Fu) : (byte & 0x0Fu));
+            dot += s_q[d] * (qv * sc + mn);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) s_red[warp] = dot;
+        __syncthreads();
+        if (warp == 0) {
+            float total = (lane < n_warps) ? s_red[lane] : 0.0f;
+            total = warp_reduce_sum(total);
+            if (lane == 0) s_red[0] = total * scale;
+        }
+        __syncthreads();
+        const float score = s_red[0];
+        const float new_max = fmaxf(m_max, score);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float w_p = expf(score - new_max);
+        l_sum = l_sum * alpha + w_p;
+        m_max = new_max;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            const int g = kvh_g_off + (d >> 5);
+            const float sc = f16_bits_to_f32(v_sc[slot * n_groups + g]);
+            const float mn = f16_bits_to_f32(v_mn[slot * n_groups + g]);
+            const uint8_t byte = vb[d >> 1];
+            const float qv = static_cast<float>((d & 1) ? ((byte >> 4) & 0x0Fu) : (byte & 0x0Fu));
+            s_acc[d] = s_acc[d] * alpha + w_p * (qv * sc + mn);
+        }
+        __syncthreads();
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        out[qh * head_dim + d] = s_acc[d] * inv_l;
+    }
+}
+
+}  // namespace
+
+bool mg_kv_store_q4g32(const float* d_k, const float* d_v, int kv_dim, int slot,
+                       uint8_t* d_k_q4, uint16_t* d_k_scales_f16, uint16_t* d_k_mins_f16,
+                       uint8_t* d_v_q4, uint16_t* d_v_scales_f16, uint16_t* d_v_mins_f16,
+                       void* stream, std::string& err) {
+    if (kv_dim <= 0 || (kv_dim % 32) != 0) {
+        err = "muse_glimmer: kv_dim must be a positive multiple of 32 for Q4g32 KV";
+        return false;
+    }
+    const int n_groups = kv_dim >> 5;
+    const int threads = 64;
+    const int blocks = (n_groups + threads - 1) / threads;
+    k_kv_store_q4g32_one<<<blocks, threads, 0, to_stream(stream)>>>(
+        d_k, kv_dim, static_cast<int64_t>(slot), d_k_q4, d_k_scales_f16, d_k_mins_f16);
+    if (!check_launch("mg_kv_store_q4g32 (K)", err)) return false;
+    k_kv_store_q4g32_one<<<blocks, threads, 0, to_stream(stream)>>>(
+        d_v, kv_dim, static_cast<int64_t>(slot), d_v_q4, d_v_scales_f16, d_v_mins_f16);
+    return check_launch("mg_kv_store_q4g32 (V)", err);
+}
+
+bool mg_gqa_attn_decode_q4g32(const float* d_q,
+                              const uint8_t* d_k_q4, const uint16_t* d_k_scales_f16, const uint16_t* d_k_mins_f16,
+                              const uint8_t* d_v_q4, const uint16_t* d_v_scales_f16, const uint16_t* d_v_mins_f16,
+                              int n_q_heads, int n_kv_heads, int head_dim,
+                              int pos, int start_pos, int kv_cap, float scale,
+                              float* d_out, void* stream, std::string& err) {
+    if (n_kv_heads <= 0 || (n_q_heads % n_kv_heads) != 0 || (head_dim % 32) != 0 ||
+        kv_cap <= 0 || start_pos < 0 || pos < start_pos) {
+        err = "muse_glimmer: invalid parameters to mg_gqa_attn_decode_q4g32";
+        return false;
+    }
+    const int threads = 128;
+    const size_t smem = static_cast<size_t>(2 * head_dim + 32) * sizeof(float);
+    k_gqa_attn_decode_q4g32<<<n_q_heads, threads, smem, to_stream(stream)>>>(
+        d_q, d_k_q4, d_k_scales_f16, d_k_mins_f16, d_v_q4, d_v_scales_f16, d_v_mins_f16,
+        n_q_heads, n_kv_heads, head_dim, pos, start_pos, kv_cap, scale, d_out);
+    return check_launch("mg_gqa_attn_decode_q4g32", err);
 }
 
 bool mg_linear_w4a16(const slender::kernels::IntGroups& desc, const slender::kernels::StripLayout& layout,
