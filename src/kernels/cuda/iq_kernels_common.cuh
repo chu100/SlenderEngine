@@ -1,26 +1,26 @@
 // src/kernels/cuda/iq_kernels_common.cuh - shared device helpers & internal dispatch for iq_kernels TUs.
 #pragma once
-// src/kernels/cuda/iq_kernels.cu - see include/strata/kernels/iq_kernels.hpp.
+// src/kernels/cuda/iq_kernels.cu - see include/slender/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
-#include "strata/kernels/iq_kernels.hpp"
-#if defined(STRATA_USE_HIP)
-#include "strata/kernels/hip_moe_decode.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#if defined(SLENDER_USE_HIP)
+#include "slender/kernels/hip_moe_decode.hpp"
 #endif
-#include "strata/core/defaults_026.hpp"
-#include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/dispatch_stats.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
-#if defined(STRATA_HAVE_LORA)
-#include "strata/kernels/lora.hpp"
+#include "slender/core/defaults_026.hpp"
+#include "slender/core/expert_nibble.hpp"
+#include "slender/core/sm75_series.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/dispatch_stats.hpp"
+#include "slender/kernels/gfx_arch.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/q8_1_finite.hpp"
+#if defined(SLENDER_HAVE_LORA)
+#include "slender/kernels/lora.hpp"
 #endif
 #include "s26_tsum.cuh"
 
@@ -43,7 +43,7 @@
 #include <tuple>
 #include <type_traits>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 void check(const char* what) {
@@ -205,7 +205,7 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 #endif
 }
-#define ggml_cuda_dp4a(a, b, c) STRATA_DP4A((a), (b), (c))
+#define ggml_cuda_dp4a(a, b, c) SLENDER_DP4A((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -473,7 +473,7 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
 
 // ---------------------------------------------------------------- Unsloth's UD-Q4_K_XL experts
 // Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down: llama.cpp's vec_dot_*_q8_1 (vecdotq.cuh, VDR 2 each), transcribed; the
-// Q5_1 min term is the one departure (below).  Via eddoursul/Strata 8029fa9 (iq_dot.cuh) and #255 (Q8_0,
+// Q5_1 min term is the one departure (below).  Via eddoursul/Slender 8029fa9 (iq_dot.cuh) and #255 (Q8_0,
 // gopinath87607), which agree with llama.cpp and with each other.
 constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q4_1 = 2, VDR_Q4_0 = 2, VDR_Q8_0 = 2, VDR_Q6_K = 1, VDR_Q3_K = 1, VDR_Q2_K = 1;
 
@@ -583,7 +583,7 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
 // Q5_1: llama.cpp's integer chain, but the min term multiplies the sum of the QUANTIZED activations (dp4a with
 // 0x01010101, times d8) instead of the q8_1 block's `ds.y`, which our quantizer (like llama.cpp's) fills with the sum
 // of the ORIGINAL activations.  That is ggml-cpu's convention (its q8_1 `s` is d * sum(q)) and the one the K-quant
-// mins above use; the scaled and the min term then see the same activation (eddoursul/Strata measured 1.1-1.2%
+// mins above use; the scaled and the min term then see the same activation (eddoursul/Slender measured 1.1-1.2%
 // against 1.9% relative error per expert).  Result: sumi * (d5 * d8) + sumu * (m5 * d8).
 // Q5_0: llama.cpp's integer chain (vecdotq.cuh vec_dot_q5_0_q8_1_impl), but the constant -16 per-weight offset multiplies
 // the sum of the QUANTIZED activations (dp4a with 0x01010101, times d8), like the Q5_1 and Q4_0 paths and ggml-cpu's q8_0
@@ -626,7 +626,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
 // centring is the same idea as the Q5_1 min term above: the offset is applied to the activations' own int8 codes.
 __device__ __forceinline__ int q4_0_centred(const int v) {
     // Unsigned: (b & 0x08080808) * 0x1E reaches 0xF0F0F0F0, which overflows a signed int - undefined behaviour the
-    // sm_60 build (no __dp4a, strata_dp4a fallback) optimised into a wrong value (native_expert_parity gpu rel 1.7e4).
+    // sm_60 build (no __dp4a, slender_dp4a fallback) optimised into a wrong value (native_expert_parity gpu rel 1.7e4).
     const uint32_t b = (uint32_t) v ^ 0x08080808u;   // per byte: 0..15 -> (q - 8) as a 4-bit two's complement value
     return (int) (b | ((b & 0x08080808u) * 0x1Eu));  // sign-extend each nibble into its byte (0x08 * 0x1E = 0xF0)
 }
@@ -700,7 +700,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const
         const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);   // vi = (vil | vih) - 32
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf += d8[i] * (SLENDER_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
 }
@@ -772,7 +772,7 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
         const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
         const int u = get_int_b4(bq8i->qs, q8_i);
         const float d8 = __low2float(bq8i->ds);
-        sumf += d8 * (STRATA_DP4A(vi, u, 0) * sc);
+        sumf += d8 * (SLENDER_DP4A(vi, u, 0) * sc);
     }
     return __half2float(bq3_K->d) * sumf;
 }
@@ -874,15 +874,15 @@ __device__ __forceinline__ void tq_step(uint32_t s, float2& a, float2& b) {
 // pointer made these LD.E), and TQK6's lane window needs only three words (34 bits from a bit offset of 0 or 8), TQK7's
 // four.  The same bits either way.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#define STRATA_TQ_LD16(p) ((uint32_t) __ldg((const unsigned short*) (p)))
+#define SLENDER_TQ_LD16(p) ((uint32_t) __ldg((const unsigned short*) (p)))
 #else
-#define STRATA_TQ_LD16(p) ((uint32_t) *(p))
+#define SLENDER_TQ_LD16(p) ((uint32_t) *(p))
 #endif
 template<int TY>
 __device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[4]) {
     const uint16_t* qs16 = (const uint16_t*) qs;
     if constexpr (TY == 144) {   // s_t = qs[(t + 31) % 32] << 8 | qs[t]
-        const uint32_t w01 = STRATA_TQ_LD16(qs16 + 2 * l + 0), w23 = STRATA_TQ_LD16(qs16 + 2 * l + 1);
+        const uint32_t w01 = SLENDER_TQ_LD16(qs16 + 2 * l + 0), w23 = SLENDER_TQ_LD16(qs16 + 2 * l + 1);
         const uint32_t prev = qs[(4 * l + 31) & 31];
         const uint32_t b0 = w01 & 0xFF, b1 = w01 >> 8, b2 = w23 & 0xFF, b3 = w23 >> 8;
         s[0] = (prev << 8) | b0;
@@ -897,13 +897,13 @@ __device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[
         const int wi1 = wb + 1 >= nwords ? wb + 1 - nwords : wb + 1;
         const int wi2 = wb + 2 >= nwords ? wb + 2 - nwords : wb + 2;
         const int wi3 = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
-        uint64_t v = (uint64_t) STRATA_TQ_LD16(qs16 + wb) | ((uint64_t) STRATA_TQ_LD16(qs16 + wi1) << 16) |
-                     ((uint64_t) STRATA_TQ_LD16(qs16 + wi2) << 32);
+        uint64_t v = (uint64_t) SLENDER_TQ_LD16(qs16 + wb) | ((uint64_t) SLENDER_TQ_LD16(qs16 + wi1) << 16) |
+                     ((uint64_t) SLENDER_TQ_LD16(qs16 + wi2) << 32);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
         if constexpr (K == 6) {   // r is 0 or 8 here: bits r .. r + 33 < 48, the fourth word is never read
         } else
 #endif
-        v |= (uint64_t) STRATA_TQ_LD16(qs16 + wi3) << 48;
+        v |= (uint64_t) SLENDER_TQ_LD16(qs16 + wi3) << 48;
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] = (uint32_t) (v >> (r + (3 - i) * K)) & 0xFFFFu;
     }
@@ -942,7 +942,7 @@ __device__ __forceinline__ TqLane tq_load(const void* __restrict__ vbq, int kbx,
         const uint32_t x = (s[i] & TQ_STATE_MASK) * 0x9e3779b1u;
         r.q[i] = (int) ((uint32_t) lut[x >> 21] | ((uint32_t) lut[(x >> 10) & 2047u] << 16));
     }
-    r.d = tq_h2f(STRATA_TQ_LD16(&b->d));
+    r.d = tq_h2f(SLENDER_TQ_LD16(&b->d));
     return r;
 }
 __device__ __forceinline__ float tq_apply(const TqLane& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1076,30 +1076,30 @@ template<> struct Fmt<145> { static constexpr int qk = 128, ipb = 8, step = 4;
 template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<146>(v, y, kbx, iqs); } };
 // Gyro-L pair trellis: 8 lanes of 8 steps (16 values) per 128-value block
-#define STRATA_TQP_FMT(T) template<> struct Fmt<T> { static constexpr int qk = 128, ipb = 8, step = 4; \
+#define SLENDER_TQP_FMT(T) template<> struct Fmt<T> { static constexpr int qk = 128, ipb = 8, step = 4; \
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tqp_q8_1<T>(v, y, kbx, iqs); } };
-STRATA_TQP_FMT(147)
-STRATA_TQP_FMT(148)
-STRATA_TQP_FMT(149)
-#undef STRATA_TQP_FMT
+SLENDER_TQP_FMT(147)
+SLENDER_TQP_FMT(148)
+SLENDER_TQP_FMT(149)
+#undef SLENDER_TQP_FMT
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
+#ifdef SLENDER_Q6K_EXPERTS   // opt-in build (-DSLENDER_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+#define SLENDER_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
+#define SLENDER_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
 // Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ1-IQ3 / MXFP4 downs: Qwen3.6 / Qwen4 (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-#ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
+#ifdef SLENDER_Q6K_EXPERTS
+#define SLENDER_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
+#define SLENDER_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(39) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
-#ifdef STRATA_Q6K_EXPERTS
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#ifdef SLENDER_Q6K_EXPERTS
+#define SLENDER_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define SLENDER_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #endif
 template<> struct Fmt<39> { static constexpr int qk = 32, ipb = 1, step = 1;     // MXFP4: 1 call of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
@@ -1132,25 +1132,25 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x
 // scale as a float) and `apply` (the activation loads, the dp4a chain in the same order, the same integer scale
 // step and the same float expression).  `apply(load(...))` does the dot's integer and float operations in the same
 // order on the same values, so a column of the kernels below is BITWISE equal to the same column of mmvq_kernel /
-// native_gu_kernel / native_down_kernel (iq_multi_parity checks it; STRATA_OLD_IQ_MMVQ=1 keeps the old kernels).
+// native_gu_kernel / native_down_kernel (iq_multi_parity checks it; SLENDER_OLD_IQ_MMVQ=1 keeps the old kernels).
 template<int TY> struct Split;
 // Formats with a Split below take the decode-once kernels; the others (Q4_K, Q5_K, Q5_1, Q8_0: UD-Q4_K_XL) the
 // per-entry ones, which call Fmt<TY>::dot per column exactly as before #242 (the launchers test kSplit at compile
 // time, so the multi kernels are never instantiated for a type without a Split).
 template<int TY> inline constexpr bool kSplit = false;
 // The K-quant formats (Q4_K / Q5_K / Q6_K) run decode-once multi kernels ON by default on CUDA
-// (STRATA_KQ_SPLIT=0 forces them off; bitwise identical); opt-in on HIP (STRATA_KQ_SPLIT=1).
-// Q8_0 (type 8) runs decode-once multi kernels ON by default everywhere (STRATA_KQ_SPLIT=0 forces it off; bitwise identical).
+// (SLENDER_KQ_SPLIT=0 forces them off; bitwise identical); opt-in on HIP (SLENDER_KQ_SPLIT=1).
+// Q8_0 (type 8) runs decode-once multi kernels ON by default everywhere (SLENDER_KQ_SPLIT=0 forces it off; bitwise identical).
 template<int TY> inline constexpr bool kq_type = (TY == 12 || TY == 13 || TY == 14);   // not Q5_1: its Split apply is not bitwise the old dot (FMA contraction), see notes-151-amd
 inline bool g_kq_split = [] {
-    const char* v = std::getenv("STRATA_KQ_SPLIT");
+    const char* v = std::getenv("SLENDER_KQ_SPLIT");
 #if defined(__HIPCC__)
     return v != nullptr && v[0] == '1';
 #else
     return v == nullptr || v[0] != '0';
 #endif
 }();
-inline bool g_kq_split_q8 = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return v == nullptr || v[0] != '0'; }();
+inline bool g_kq_split_q8 = [] { const char* v = std::getenv("SLENDER_KQ_SPLIT"); return v == nullptr || v[0] != '0'; }();
 template<int TY> inline bool split_off() {
     if constexpr (TY == 8) return !g_kq_split_q8;
     return kq_type<TY> && !g_kq_split;
@@ -1696,7 +1696,7 @@ template<> struct S27<11> {   // Q3_K: matches vec_dot_q3_K_q8_1 bitwise (L2::ev
             const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
             const int u = get_int_b4(bq8i->qs, q8_i);
             const float d8 = __low2float(bq8i->ds);
-            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
+            sumf += d8 * (SLENDER_DP4A(r.vi[i], u, 0) * r.sc[i]);
         }
         return r.d * sumf;
     }
@@ -1830,7 +1830,7 @@ template<> struct S27<14> {   // Q6_K: matches vec_dot_q6_K_q8_1 bitwise (L2::ev
         for (int i = 0; i < QR6_K; ++i) {
             const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, q8_i);
             const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
-            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
+            sumf += d8 * (SLENDER_DP4A(r.vi[i], u, 0) * r.sc[i]);
         }
         return r.d * sumf;
     }
@@ -2004,7 +2004,7 @@ template<> inline constexpr bool kSplit<10> = true;
 template<> inline constexpr bool kSplit<11> = true;
 template<> inline constexpr bool kSplit<12> = true;
 template<> inline constexpr bool kSplit<13> = true;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
 template<> inline constexpr bool kSplit<14> = true;
 #endif
 template<> inline constexpr bool kSplit<8> = true;
@@ -2016,7 +2016,7 @@ template<> struct Split<10> : SplitK<10> {};
 template<> struct Split<11> : SplitK<11> {};
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
 template<> struct Split<14> : SplitK<14> {};
 #endif
 template<> struct Split<8> : SplitK<8> {};
@@ -2539,7 +2539,7 @@ __device__ __forceinline__ void row_dot2_k_sub16(const uint8_t* ra, const uint8_
 // The sign-mask tables that follow the codebook words in a staged IQ3_XXS / IQ3_S table (see stage_iq_grid): the byte
 // masks of every 7-bit sign field (IQ3_XXS, 2 x 128 words at +256) and of a sign byte's bits 0-3 and 4-7 (IQ3_S, 2 x 256
 // words at +512).  Split<18>::load<true> and Split<21>::load<true> read them, so every kernel that stages these two
-// codebooks (the default kernels through stage_iq_grid, the STRATA_EXPDEC window kernels through EdGrid) fills them too.
+// codebooks (the default kernels through stage_iq_grid, the SLENDER_EXPDEC window kernels through EdGrid) fills them too.
 __device__ __forceinline__ void stage_iq3xxs_masks(uint32_t* s_buf, int tid, int nthreads) {
     for (int u = tid; u < 128; u += nthreads) {
         const uint32_t s = (uint32_t) u | ((__popc((uint32_t) u) & 1u) << 7);   // 8th sign = parity of the 7
@@ -2634,9 +2634,9 @@ struct IqGridWords {
 // #778: `__shared__ alignas(16)` does not compile for gfx1030 (HIP); the attribute after the declarator does, but nvcc
 // with MSVC as host does not take it.  Same layout either way.
 #if defined(__HIPCC__)
-#define STRATA_SHARED_ALIGN16_U32(name, ...) __shared__ uint32_t name[__VA_ARGS__] __attribute__((aligned(16)))
+#define SLENDER_SHARED_ALIGN16_U32(name, ...) __shared__ uint32_t name[__VA_ARGS__] __attribute__((aligned(16)))
 #else
-#define STRATA_SHARED_ALIGN16_U32(name, ...) __shared__ alignas(16) uint32_t name[__VA_ARGS__]
+#define SLENDER_SHARED_ALIGN16_U32(name, ...) __shared__ alignas(16) uint32_t name[__VA_ARGS__]
 #endif
 
 constexpr int GU_ROWS = 8;
@@ -2661,7 +2661,7 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
 #else
            t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
@@ -2669,58 +2669,58 @@ bool is_iq(int t) {
 }
 int64_t gu_dots(int t, int64_t n_embd) {
     switch (t) {
-#define STRATA_DOTS(T) case T: return (n_embd / Fmt<T>::qk) * Fmt<T>::ipb;
-        STRATA_GU_FMTS(STRATA_DOTS)
-#undef STRATA_DOTS
+#define SLENDER_DOTS(T) case T: return (n_embd / Fmt<T>::qk) * Fmt<T>::ipb;
+        SLENDER_GU_FMTS(SLENDER_DOTS)
+#undef SLENDER_DOTS
         default: return 0;
     }
 }
 bool gu_sub16_2048_ok(int t) {
     switch (t) {
-#define STRATA_S16(T) case T: return kGuSub16_2048<T>;
-        STRATA_GU_FMTS(STRATA_S16)
-#undef STRATA_S16
+#define SLENDER_S16(T) case T: return kGuSub16_2048<T>;
+        SLENDER_GU_FMTS(SLENDER_S16)
+#undef SLENDER_S16
         default: return false;
     }
 }
 bool d_sub16_512_ok(int t) {
     switch (t) {
-#define STRATA_D512(T) case T: return kSub16D512<T>;
-        STRATA_D_FMTS(STRATA_D512)
-#undef STRATA_D512
+#define SLENDER_D512(T) case T: return kSub16D512<T>;
+        SLENDER_D_FMTS(SLENDER_D512)
+#undef SLENDER_D512
         default: return false;
     }
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
     switch (t) {
-#define STRATA_QK(T) case T: return Fmt<T>::qk;
-        STRATA_GU_FMTS(STRATA_QK)
-#undef STRATA_QK
+#define SLENDER_QK(T) case T: return Fmt<T>::qk;
+        SLENDER_GU_FMTS(SLENDER_QK)
+#undef SLENDER_QK
         default: return 0;
     }
 }
 int d_qk(int t) {
     switch (t) {
-#define STRATA_QK(T) case T: return Fmt<T>::qk;
-        STRATA_D_FMTS(STRATA_QK)
-#undef STRATA_QK
+#define SLENDER_QK(T) case T: return Fmt<T>::qk;
+        SLENDER_D_FMTS(SLENDER_QK)
+#undef SLENDER_QK
         default: return 0;
     }
 }
 bool gu_split(int t) {
     switch (t) {
-#define STRATA_SP(T) case T: return kSplit<T> && !split_off<T>();
-        STRATA_GU_FMTS(STRATA_SP)
-#undef STRATA_SP
+#define SLENDER_SP(T) case T: return kSplit<T> && !split_off<T>();
+        SLENDER_GU_FMTS(SLENDER_SP)
+#undef SLENDER_SP
         default: return false;
     }
 }
 bool d_split(int t) {
     switch (t) {
-#define STRATA_SP(T) case T: return kSplit<T> && !split_off<T>();
-        STRATA_D_FMTS(STRATA_SP)
-#undef STRATA_SP
+#define SLENDER_SP(T) case T: return kSplit<T> && !split_off<T>();
+        SLENDER_D_FMTS(SLENDER_SP)
+#undef SLENDER_SP
         default: return false;
     }
 }
@@ -2758,7 +2758,7 @@ bool dispatch_expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_g
                           const unsigned long long* grp_ptr, const int32_t* grp_start,
                           const int32_t* n_groups, const int32_t* ent_dst,
                           const block_q8_1* hq, float* out);
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
 void dispatch_gu_nib(const NativeExpertLayout& L, dim3 grid, cudaStream_t s,
                      const unsigned long long* grp_ptr, const int32_t* grp_start,
                      const int32_t* n_groups, const int32_t* ent_tok,
@@ -2775,7 +2775,7 @@ namespace {
 bool stage_tables_on() {
     if (!g_stage_grid) return false;
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_IQ_STAGE_TABLES");
+        const char* v = std::getenv("SLENDER_IQ_STAGE_TABLES");
         return v && v[0] && v[0] != '0';
     }();
     return on;
@@ -2784,9 +2784,9 @@ bool stage_tables_on() {
 // The trellis types (Gyro: TQ2_T / TQK6 / TQK7) read a 4 KB int8 codebook with 8 random lookups per 16 weights.  The
 // grouped expert kernels stage it in shared memory on compute capability 6.0 (Tesla P100: no dp4a, ~28 ALU ops per
 // weight in the decode, the global lookups are replayed per distinct line) and leave it in global memory elsewhere
-// (the newer cards' L1 absorbs it).  STRATA_TQ_STAGE=1 / 0 forces it either way; bitwise the same result both ways.
+// (the newer cards' L1 absorbs it).  SLENDER_TQ_STAGE=1 / 0 forces it either way; bitwise the same result both ways.
 bool tq_stage_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_TQ_STAGE"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
+    static const int env = [] { const char* v = std::getenv("SLENDER_TQ_STAGE"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
     if (env >= 0) return env == 1 && g_stage_grid;
 #if defined(__HIPCC__)
     return false;
@@ -2807,35 +2807,35 @@ bool tq_stage_on() {
 }
 // Everywhere but cc 6.0 (tq_stage_on) the trellis kernels stage the codebook too, and the 160-dot gate/up rows are 8-lane rows (4 per
 // warp, 32 per block, row_dot_160_sub8) while the down rows are the staged 8-lane rows above: on an RTX 3060 (Gyro-M, 24 groups of one
-// token) gate/up 221 -> 140 us and down 182 -> 86 us.  Bitwise the same sums as before.  STRATA_TQ_STAGE=0 or STRATA_TQ_SUB8=0 turn it off
-// (CUDA only: the AMD builds keep the old kernels), STRATA_IQ_STAGE_GRID=0 as for every staged table.
+// token) gate/up 221 -> 140 us and down 182 -> 86 us.  Bitwise the same sums as before.  SLENDER_TQ_STAGE=0 or SLENDER_TQ_SUB8=0 turn it off
+// (CUDA only: the AMD builds keep the old kernels), SLENDER_IQ_STAGE_GRID=0 as for every staged table.
 bool tq_sub8_on() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_TQ_STAGE");
+        const char* v = std::getenv("SLENDER_TQ_STAGE");
         if (v != nullptr && v[0] == '0') return false;
-        v = std::getenv("STRATA_TQ_SUB8");
+        v = std::getenv("SLENDER_TQ_SUB8");
         return !(v != nullptr && v[0] == '0');
     }();
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
-// row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
+// row chunks per block of the staged trellis gate/up and down kernels (SLENDER_TQ_ROWCH, default 4)
 int tq_row_chunks() {
     static const int n = [] {
-        const char* v = std::getenv("STRATA_TQ_ROWCH");
+        const char* v = std::getenv("SLENDER_TQ_ROWCH");
         const int k = v != nullptr ? std::atoi(v) : 4;
         return k < 1 ? 1 : k > 32 ? 32 : k;
     }();
     return n;
 }
 
-// STRATA_EXPERT_NIBBLE: whether a layout's gate/up is a converted slot's 4-bit codes (constant false in a build
+// SLENDER_EXPERT_NIBBLE: whether a layout's gate/up is a converted slot's 4-bit codes (constant false in a build
 // without the kernels, so its dispatch below is today's code)
 constexpr bool nib_layout(const NativeExpertLayout& L) {
-#if STRATA_EXPERT_NIBBLE_BUILT
+#if SLENDER_EXPERT_NIBBLE_BUILT
     return L.gu_nib;
 #else
     static_cast<void>(L);
@@ -2844,4 +2844,4 @@ constexpr bool nib_layout(const NativeExpertLayout& L) {
 }
 
 }  // namespace
-}  // namespace strata::kernels
+}  // namespace slender::kernels

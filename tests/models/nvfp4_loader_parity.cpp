@@ -35,7 +35,7 @@
 
 namespace {
 
-using namespace strata::ink2nvfp4;
+using namespace slender::ink2nvfp4;
 
 int g_checks = 0;
 int g_failures = 0;

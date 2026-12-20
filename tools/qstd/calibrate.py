@@ -1,4 +1,4 @@
-"""Q-STD calibration (docs/fork/QUALITY.md): the accepted setup's reference (R), its repeat (R2), the prompt-chunk controls
+"""Q-STD calibration (docs/models/QUALITY.md): the accepted setup's reference (R), its repeat (R2), the prompt-chunk controls
 (P1-P3), the window-size sentinel (S1) and the placement stress panel (D1-D3, X1-X2) on the production replay; R, R2 and the
 placement panel on the BF16 lane (prompt controls do not touch that lane: it reads everything through verify windows); then the
 self-check of the controls. Needs an idle PC; about 2.5-3 h on the reference PC (estimate). Redo it after a setup is adopted.

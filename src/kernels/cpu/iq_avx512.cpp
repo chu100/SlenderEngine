@@ -8,8 +8,8 @@
 //
 // Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).  IQ1_M stays on ggml-cpu
 // (no shipped model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
-#include "strata/kernels/cpu/iq_avx512.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/iq_avx512.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -27,7 +27,7 @@
 #include <cstring>
 #include <vector>
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -36,24 +36,24 @@ inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retur
 inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
 // E-2: the IQ3 grids by one AVX-512 gather (the same words, the same results) - measured 3-5% SLOWER than the scalar
-// lookups on a Ryzen 5 7600 (Zen 4 gathers are microcoded), so opt-in: STRATA_IQ_GATHER=1
+// lookups on a Ryzen 5 7600 (Zen 4 gathers are microcoded), so opt-in: SLENDER_IQ_GATHER=1
 // 0.2.5: DEFAULT on where gathers are fast (Intel server and HEDT cores with AVX-512: cpu_gather_fast), off on Zen 4 (microcoded);
-// STRATA_IQ_GATHER=1 / 0 force it either way.  The same words are loaded, so the results are bit for bit the scalar decode's.
+// SLENDER_IQ_GATHER=1 / 0 force it either way.  The same words are loaded, so the results are bit for bit the scalar decode's.
 // Function-local statics (never namespace-scope constructors): this TU is compiled with AVX-512 (#2324).
 bool gather_on() {
     static const bool g = [] {
-        const char* v = std::getenv("STRATA_IQ_GATHER");
+        const char* v = std::getenv("SLENDER_IQ_GATHER");
         return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : cpu_gather_fast();
     }();
     return g;
 }
 // the grid lookups by one 64-bit gather of eight entries (IQ2_XXS / IQ2_XS / IQ2_S): `idx` = eight 32-bit indices
 inline __m512i gather64(__m256i idx, const void* grid) { return _mm512_i32gather_epi64(idx, grid, 8); }
-// E-2: software prefetch distance in bytes (STRATA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
+// E-2: software prefetch distance in bytes (SLENDER_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
 int prefetch_ahead_bytes() {
     static const int p = [] {
-        const char* v = std::getenv("STRATA_IQ_PREFETCH");
+        const char* v = std::getenv("SLENDER_IQ_PREFETCH");
         return v ? std::atoi(v) : 2048;
     }();
     return p;
@@ -86,7 +86,7 @@ inline __m512i scales4(int s0, int s1, int s2, int s3) {
 inline __mmask64 sign_mask_from_idx(__m256i si);
 inline __m256i sign_idx_xxs(uint32_t lo4, uint32_t hi4);
 
-// fork: STRATA_IQ3_VBMI=1 (opt-in; needs AVX512_VBMI and VPOPCNTDQ): the IQ3_S / IQ3_XXS grids of a whole block by byte
+// fork: SLENDER_IQ3_VBMI=1 (opt-in; needs AVX512_VBMI and VPOPCNTDQ): the IQ3_S / IQ3_XXS grids of a whole block by byte
 // permutes of nibble tables held in registers, instead of 16 scalar lookups and a set_epi32 per 64 values (IQ3_XXS's signs
 // and scales per block too: one multishift + one ksigns_iq2xs byte permute).  The same grid bytes and sign bits, so the results are bit for bit the scalar decode's.
 // Ryzen 7 8845HS microbench, one core: IQ3_S 3.3 -> 6.5-8.2 GB/s, IQ3_XXS 4.6 -> 6.3 GB/s; 8 threads from DRAM
@@ -131,11 +131,11 @@ struct Iq3Tables {
 };
 // Filled only once the switch is on and the CPU check has passed: this file is compiled with AVX-512, and code run at load would
 // reach CPUs without it (#2324).  Trivial zero-initialized BSS + function-local static init on first use behind cpu_avx512_ok().
-// Default ON on AVX512-VBMI + VPOPCNTDQ CPUs (bit-exact 1.4-2.0x speedup on IQ3_XXS/IQ3_S); STRATA_IQ3_VBMI=0 opts out.
+// Default ON on AVX512-VBMI + VPOPCNTDQ CPUs (bit-exact 1.4-2.0x speedup on IQ3_XXS/IQ3_S); SLENDER_IQ3_VBMI=0 opts out.
 Iq3Tables iq3t;
 bool vbmi3_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_IQ3_VBMI");
+        const char* v = std::getenv("SLENDER_IQ3_VBMI");
         if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
         if (!cpu_vbmi_popcnt()) return false;
         iq3t.init();
@@ -254,7 +254,7 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
 template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    // pre: grid18_vbmi's grid chunks, scales and sign bytes for the whole block (STRATA_IQ3_VBMI)
+    // pre: grid18_vbmi's grid chunks, scales and sign bytes for the whole block (SLENDER_IQ3_VBMI)
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, const __m512i* pre = nullptr) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a = u32(b + 2 + 64 + 8 * j), c = u32(b + 2 + 64 + 8 * j + 4);
@@ -286,7 +286,7 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, const __m512i* pre = nullptr) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (pre) {   // grid21_vbmi (STRATA_IQ3_VBMI)
+        if (pre) {   // grid21_vbmi (SLENDER_IQ3_VBMI)
             g = pre[j];
         } else if (gather_on()) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
             __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q));
@@ -999,4 +999,4 @@ void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
     }
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

@@ -43,7 +43,7 @@ import exl3_ref_parity as EXL3  # noqa: E402
 import gguf_reader as GR  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# EXL3 Format IDs & Header Packing (matches include/strata/kernels/exl3_common.hpp)
+# EXL3 Format IDs & Header Packing (matches include/slender/kernels/exl3_common.hpp)
 # ---------------------------------------------------------------------------
 EXL3_HEADER_MAGIC = b"EXL3"
 EXL3_HEADER_VERSION = 1
@@ -103,7 +103,7 @@ class BlobOffsets:
 
 
 def compute_blob_offsets(n_embd: int, n_ff: int, bpw_g_x2: int, bpw_u_x2: int, bpw_d_x2: int) -> BlobOffsets:
-    """Exact mirror of `exl3_expert_blob_offsets` in `include/strata/kernels/exl3_common.hpp`."""
+    """Exact mirror of `exl3_expert_blob_offsets` in `include/slender/kernels/exl3_common.hpp`."""
     embd_f16 = n_embd * 2
     ff_f16 = n_ff * 2
     cur = 64
@@ -437,7 +437,7 @@ def pack_experts(repo: LazySafetensorsRepo, inv: ExpertInventory, out_dir: pathl
     quants_bin = out_dir / "expert_quants.bin"
 
     lines: List[str] = [
-        f"# strata native experts v8: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...] "
+        f"# slender native experts v8: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...] "
         f"(n_expert {inv.n_expert})"
     ]
     tier_classes = bytearray(inv.n_layers * inv.n_expert) if inv.any_multi_tier else None

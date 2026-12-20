@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 class G4Tier;
 struct G4ColdCand;
@@ -76,4 +76,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

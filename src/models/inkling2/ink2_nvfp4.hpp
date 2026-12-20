@@ -14,7 +14,7 @@
 //
 // `ink2_nvfp4_ref()` is the SCALAR ORACLE: decode a native blob to FP32, per expert, exactly (a 64-value block, its four
 // UE4M3 sub-block scales, the E2M1 table), and apply the FP32 tail {s_gate, s_up, s_down, 0}.  The decode kernels must
-// agree with it; `STRATA_INK2_NVFP4_REF=1` makes the device model take the oracle's path, which is the parity gate's
+// agree with it; `SLENDER_INK2_NVFP4_REF=1` makes the device model take the oracle's path, which is the parity gate's
 // other side.
 #pragma once
 
@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::ink2nvfp4 {
+namespace slender::ink2nvfp4 {
 
 /// Values a block: the engine's NVFP4 block holds 64 values in 36 bytes.
 constexpr int kBlockVals = 64;
@@ -317,4 +317,4 @@ inline float mxfp8_matrix_global_scale(const uint8_t* codes, const uint8_t* scal
 /// The default global scale when no per-matrix scale is applied.
 inline float mx_global_scale() { return 1.0f; }
 
-}  // namespace strata::ink2nvfp4
+}  // namespace slender::ink2nvfp4

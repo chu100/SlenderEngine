@@ -19,7 +19,7 @@ def _mock_argv(*extra: str) -> list[str]:
 @pytest.mark.asyncio
 async def test_bco_coalesces_four_concurrent_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("SLENDER_COALESCE_PREFILL", raising=False)
-    monkeypatch.delenv("STRATA_COALESCE_PREFILL", raising=False)
+    monkeypatch.delenv("SLENDER_COALESCE_PREFILL", raising=False)
     log_file = tmp_path / "bco4.log"
 
     eng = AsyncEngineSupervisor()

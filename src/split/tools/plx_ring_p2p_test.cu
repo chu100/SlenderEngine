@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "kernels.hpp"
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 
 using namespace FNX_NS;
 
@@ -385,7 +385,7 @@ int main() {
     std::vector<int> devs;
     for (int c = 0; c < NCARD; ++c) devs.push_back(c);
     std::string why;
-    if (!strata::kernels::strata_cuda_peer_enable_and_probe(devs, why)) {
+    if (!slender::kernels::slender_cuda_peer_enable_and_probe(devs, why)) {
         std::fprintf(stderr, "FAIL: CUDA P2P probe failed on %d GPUs: %s\n", NCARD, why.c_str());
         return 1;
     }
@@ -395,7 +395,7 @@ int main() {
     int pxb_peer[4] = {2, 3, 0, 1};
     bool is_2x2 = false;
     if constexpr (NCARD == 4) {
-        is_2x2 = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix_peer, pxb_peer);
+        is_2x2 = slender::kernels::slender_cuda_peer_detect_2x2_pix(devs, pix_peer, pxb_peer);
         if (!is_2x2) {
             pix_peer[0] = 1; pix_peer[1] = 0; pix_peer[2] = 3; pix_peer[3] = 2;
             pxb_peer[0] = 2; pxb_peer[1] = 3; pxb_peer[2] = 0; pxb_peer[3] = 1;
@@ -413,7 +413,7 @@ int main() {
         cards[c].ring.rows = MAXT;
         ck(cudaHostAlloc(&cards[c].ring.in, ring_in_words(MAXT) * sizeof(unsigned long long), cudaHostAllocMapped), "in");
         ck(cudaHostAlloc(&cards[c].ring.ag, ring_ag_words(MAXT) * sizeof(unsigned long long), cudaHostAllocMapped), "ag");
-        cards[c].ring.pk = strata::kernels::strata_cuda_peer_alloc(PK_BYTES);
+        cards[c].ring.pk = slender::kernels::slender_cuda_peer_alloc(PK_BYTES);
         if (!cards[c].ring.pk) { std::fprintf(stderr, "pk alloc failed\n"); return 1; }
         ck(cudaMalloc(&cards[c].ring.err, sizeof(unsigned)), "err");
         ck(cudaMalloc(&cards[c].x, (size_t) MAXT * N * sizeof(float)), "x");
@@ -756,7 +756,7 @@ int main() {
         ck(cudaSetDevice(c), "set");
         cudaFreeHost(cards[c].ring.in);
         cudaFreeHost(cards[c].ring.ag);
-        strata::kernels::strata_cuda_peer_free(cards[c].ring.pk);
+        slender::kernels::slender_cuda_peer_free(cards[c].ring.pk);
         cudaFree(cards[c].ring.err);
         cudaFree(cards[c].x);
         cudaFree(cards[c].part);

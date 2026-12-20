@@ -18,10 +18,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "strata/kernels/native_ple_postops.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/kernels/native_gr_norm.hpp"
-#include "strata/kernels/ngram.hpp"
+#include "slender/kernels/native_ple_postops.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/kernels/native_gr_norm.hpp"
+#include "slender/kernels/ngram.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -31,7 +31,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 constexpr int HISTORY = 9;
 // On CUDA, __fmul_rn / __fadd_rn emit non-contracted mul.rn / add.rn. On HIP/Clang, they expand to plain
@@ -564,4 +564,4 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     default: throw std::invalid_argument("native PLE postops batch (snapshots): unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
     }
 }
-} // namespace strata::kernels
+} // namespace slender::kernels

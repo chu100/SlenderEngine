@@ -2,7 +2,7 @@
 #include "qsa_prompt_attn_common.cuh"
 
 #if !defined(__HIPCC__)
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 template <int G, int KV_MODE, bool PF = false, bool GATE = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
@@ -688,7 +688,7 @@ prompt_attn_fp16_union_kernel(const float* __restrict__ q, QsaAttnPools p, const
                               const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16,
                               bool dense_fast, int stripe_lo, int stripe_hi,
                               float* __restrict__ stripe_acc, float2* __restrict__ stripe_ml) {
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads; (void) kvh_arg; (void) page_size;
     (void) scale_log2; (void) attn; (void) cap; (void) n_q; (void) qf; (void) o16; (void) ld16;
     (void) dense_fast; (void) stripe_lo; (void) stripe_hi; (void) stripe_acc; (void) stripe_ml;
@@ -1165,7 +1165,7 @@ prompt_attn_fp16_union_kernel(const float* __restrict__ q, QsaAttnPools p, const
 
 inline bool fp16_union_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_FP16_UNION");
+        const char* v = std::getenv("SLENDER_QSA_FP16_UNION");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1173,7 +1173,7 @@ inline bool fp16_union_on() {
 
 inline bool fp16_l2_stripe_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_L2_STRIPE");
+        const char* v = std::getenv("SLENDER_QSA_L2_STRIPE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1181,7 +1181,7 @@ inline bool fp16_l2_stripe_on() {
 
 inline bool fp16_dense_fast_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_DENSE_FAST");
+        const char* v = std::getenv("SLENDER_QSA_DENSE_FAST");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1197,7 +1197,7 @@ inline int fp16_device_cc(int dev) {
             cudaGetLastError();
             return 0;
         }
-        cached[dev] = 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr);
+        cached[dev] = 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr);
     }
     return cached[dev];
 }
@@ -1286,7 +1286,7 @@ bool launch_fp16_union(const float* q, const QsaAttnPools& pools, const int32_t*
 
 
 // PR #600: compiled into Volta (sm_70) and experimental sm_60/sm_70 builds; sm_75+ CUDA 13 builds omit it.
-#if !defined(__HIPCC__) && (defined(STRATA_EXPERIMENTAL_SM60) || defined(STRATA_SM70_BUILT))
+#if !defined(__HIPCC__) && (defined(SLENDER_EXPERIMENTAL_SM60) || defined(SLENDER_SM70_BUILT))
 // ---- sm_70 (Volta): v1's structure on mma.m8n8k4 ------------------------------------------------------------------
 // Volta's tensor cores only have m8n8k4 (FP16 in, FP32 accumulate): per warp FOUR independent 8x8x4 products, one per
 // quad-pair (QP q = lanes 4q..4q+3 and 4q+16..4q+19; thread j = (lane & 3) + 4 * (lane >> 4) within it). Layout, measured on
@@ -1299,13 +1299,13 @@ bool launch_fp16_union(const float* q, const QsaAttnPools& pools, const int32_t*
 //   p.v: warp w owns dims [64w, 64w+64) again; QP q takes the 16 dims 64w+16q.. (two n-tiles of 8); k = the 32 cells in
 //        steps of 4; p carries the V scale (as v1) and is split into hi + lo halves.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
-#define STRATA_PA_VOLTA 1
+#define SLENDER_PA_VOLTA 1
 #else
-#define STRATA_PA_VOLTA 0
+#define SLENDER_PA_VOLTA 0
 #endif
 
 __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-#if STRATA_PA_VOLTA
+#if SLENDER_PA_VOLTA
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
                  "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
@@ -1702,7 +1702,7 @@ bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
               int64_t, cudaStream_t) {
     return false;
 }
-#endif  // !__HIPCC__ && (STRATA_EXPERIMENTAL_SM60 || STRATA_SM70_BUILT)
+#endif  // !__HIPCC__ && (SLENDER_EXPERIMENTAL_SM60 || SLENDER_SM70_BUILT)
 
 }  // namespace
 
@@ -1752,5 +1752,5 @@ bool launch_v70_dispatch(int g, int kv_mode, const float* q, const QsaAttnPools&
     return g == 12 ? run_g(std::integral_constant<int, 12>{}) : run_g(std::integral_constant<int, 8>{});
 }
 }  // namespace qsa_pa_detail
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 #endif  // !__HIPCC__

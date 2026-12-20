@@ -3,29 +3,29 @@
 This is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). Since 2026-11-06 it's based on upstream `v0.2.11` (engine 0.1.57); before that it was based on commit `c62d5e3` (engine 0.1.55). It makes Qwen3.8-Flash-Next IQ3_S
 generate faster on one PC by changing software only: same model, quant, context and RAM tier size.
 
-**The move to 0.2.11** is a merge of upstream `v0.2.11` into this branch, with this fork's engine commits replayed on top. The first merge left some out; they're back, all still off by default: PR #1 (`771cd474`, `effb88b9`, `382c3f11`), the engine part of `f0c9a5b3` (`STRATA_ROUTE_TAIL_SKIP_FILE`, `STRATA_PARK_TAIL_MAX`, `STRATA_TIER_*_MIB`) and `STRATA_SPEC_CUM_MIN`, which now only cuts the MTP's min-p window, never DFlash2's. With the MTP drafter, the 0.2.11 build measured the same as the 0.1.55 one (3 runs each, worklog).
+**The move to 0.2.11** is a merge of upstream `v0.2.11` into this branch, with this fork's engine commits replayed on top. The first merge left some out; they're back, all still off by default: PR #1 (`771cd474`, `effb88b9`, `382c3f11`), the engine part of `f0c9a5b3` (`SLENDER_ROUTE_TAIL_SKIP_FILE`, `SLENDER_PARK_TAIL_MAX`, `SLENDER_TIER_*_MIB`) and `SLENDER_SPEC_CUM_MIN`, which now only cuts the MTP's min-p window, never DFlash2's. With the MTP drafter, the 0.2.11 build measured the same as the 0.1.55 one (3 runs each, worklog).
 
 **See every changed line:** [compare with upstream v0.2.11](https://github.com/rafid-dev/SlenderEngine/compare/c3b3f50...speed-fork).
-**See every test, including what failed:** [docs/fork/WORKLOG.md](docs/fork/WORKLOG.md).
-**How long prompts read in fewer passes (the prompt room):** [docs/fork/PROMPT-ROOM.md](docs/fork/PROMPT-ROOM.md).
+**See every test, including what failed:** [docs/models/WORKLOG.md](docs/models/WORKLOG.md).
+**How long prompts read in fewer passes (the prompt room):** [docs/models/PROMPT-ROOM.md](docs/models/PROMPT-ROOM.md).
 
 ## Defaults
 
-Since 2026-11-07 the engine applies the fork's own settings by itself, so a plain start runs what the fork's launcher ran. A variable you set yourself, or one in a config's `"env"`, always wins. `STRATA_FORK_DEFAULTS=0` turns all of them off and gives upstream's defaults. The engine names what it set in one line at start (`strata: fork defaults: ...`).
+Since 2026-11-07 the engine applies the fork's own settings by itself, so a plain start runs what the fork's launcher ran. A variable you set yourself, or one in a config's `"env"`, always wins. `SLENDER_FORK_DEFAULTS=0` turns all of them off and gives upstream's defaults. The engine names what it set in one line at start (`slender: fork defaults: ...`).
 
 | Where | Set when unset | Why |
 |---|---|---|
-| Every build | `STRATA_ROUTE_TAIL_SKIP=0`, `STRATA_PREFILL_CPU_SHARE_MAX=1024`, `STRATA_PF_SMALL=0` | No expert skipped, and 0.2.11's two prompt rules that change answers turned off. Answers are the full model's |
-| Windows, NVIDIA, an IQ pack (`--pack`) | `STRATA_UNBUFFERED_LOAD`, `STRATA_RAM_ADAPT`, `STRATA_COLD_OVERLAP`, `STRATA_COLD_KEPT_READERS`, `STRATA_PARTIAL_PIN`, `STRATA_RAM_ADAPT_PAR`, `STRATA_RAM_ADAPT_BG`, `STRATA_KV_LEND`, `STRATA_DIRECT_BATCH`, `STRATA_STAGER_IN_PLACE`, `STRATA_DENSE_ARENA` (all `=1`), `STRATA_STAGER_RING=128`, `STRATA_STAGER_THREADS=3`, `STRATA_STAGER_BATCH=1`; a prompt lend cap of 90% | Measured lossless on the PC under Result. Each switch steps aside by itself where it doesn't apply (for example K/V lending without streamed int8 K/V, the arena when one allocation fails) |
-| The same, with `--resident-budget-gib` (any size) | `STRATA_RAM_THROUGH=1` | Read-through needs the RAM tier. Its loss at 14 GiB here came from memory pressure, not the size (see Read-through) |
-| The same, with `--resident-budget-gib` on a PC with 28 GB of RAM or more | `STRATA_PREFILL_AUTO_MAX=16384` | 50K prompts in 6 expert passes instead of 7 (+7.9%). An explicit ceiling skips the #2090 RAM guard, which was measured with the full `--resident-experts` copy, so smaller PCs keep the guard |
-| Windows, NVIDIA, an IQ pack (`--pack`) | `STRATA_HC_UPMIX=1` | The prompt path's hyper-connection up GEMM and mix as one kernel (sm_80+): 50K +4.3%, logits byte-identical. See [the prompt room page](docs/fork/PROMPT-ROOM.md#also-on-by-default-since-2026-11-09-the-fused-hyper-connection-read) |
-| The same, with `--serve` and `--draft dflash2` | `STRATA_DF2_ROOM_MIN=4096`, `STRATA_DF2_ROOM_CHUNK=1`, `STRATA_DF2_ROOM_HEAD=1` | A prompt of 4,096+ new tokens borrows the drafter's weights and the output head for its buffers and reads in larger chunks: 50K +10-11%, 29K +14%. First-token KL 0.0003-0.0022. See [the prompt room page](docs/fork/PROMPT-ROOM.md) |
-| The same, with `--serve` and `--mtp` (no `--batch`) | `STRATA_MTP_ROOM_MIN=4096`, `STRATA_MTP_ROOM_CHUNK=1`, `STRATA_MTP_ROOM_HEAD=1` | The same with the MTP drafter's experts: 50K +10-19.5%. A room that can't apply is left out with a note |
+| Every build | `SLENDER_ROUTE_TAIL_SKIP=0`, `SLENDER_PREFILL_CPU_SHARE_MAX=1024`, `SLENDER_PF_SMALL=0` | No expert skipped, and 0.2.11's two prompt rules that change answers turned off. Answers are the full model's |
+| Windows, NVIDIA, an IQ pack (`--pack`) | `SLENDER_UNBUFFERED_LOAD`, `SLENDER_RAM_ADAPT`, `SLENDER_COLD_OVERLAP`, `SLENDER_COLD_KEPT_READERS`, `SLENDER_PARTIAL_PIN`, `SLENDER_RAM_ADAPT_PAR`, `SLENDER_RAM_ADAPT_BG`, `SLENDER_KV_LEND`, `SLENDER_DIRECT_BATCH`, `SLENDER_STAGER_IN_PLACE`, `SLENDER_DENSE_ARENA` (all `=1`), `SLENDER_STAGER_RING=128`, `SLENDER_STAGER_THREADS=3`, `SLENDER_STAGER_BATCH=1`; a prompt lend cap of 90% | Measured lossless on the PC under Result. Each switch steps aside by itself where it doesn't apply (for example K/V lending without streamed int8 K/V, the arena when one allocation fails) |
+| The same, with `--resident-budget-gib` (any size) | `SLENDER_RAM_THROUGH=1` | Read-through needs the RAM tier. Its loss at 14 GiB here came from memory pressure, not the size (see Read-through) |
+| The same, with `--resident-budget-gib` on a PC with 28 GB of RAM or more | `SLENDER_PREFILL_AUTO_MAX=16384` | 50K prompts in 6 expert passes instead of 7 (+7.9%). An explicit ceiling skips the #2090 RAM guard, which was measured with the full `--resident-experts` copy, so smaller PCs keep the guard |
+| Windows, NVIDIA, an IQ pack (`--pack`) | `SLENDER_HC_UPMIX=1` | The prompt path's hyper-connection up GEMM and mix as one kernel (sm_80+): 50K +4.3%, logits byte-identical. See [the prompt room page](docs/models/PROMPT-ROOM.md#also-on-by-default-since-2026-11-09-the-fused-hyper-connection-read) |
+| The same, with `--serve` and `--draft dflash2` | `SLENDER_DF2_ROOM_MIN=4096`, `SLENDER_DF2_ROOM_CHUNK=1`, `SLENDER_DF2_ROOM_HEAD=1` | A prompt of 4,096+ new tokens borrows the drafter's weights and the output head for its buffers and reads in larger chunks: 50K +10-11%, 29K +14%. First-token KL 0.0003-0.0022. See [the prompt room page](docs/models/PROMPT-ROOM.md) |
+| The same, with `--serve` and `--mtp` (no `--batch`) | `SLENDER_MTP_ROOM_MIN=4096`, `SLENDER_MTP_ROOM_CHUNK=1`, `SLENDER_MTP_ROOM_HEAD=1` | The same with the MTP drafter's experts: 50K +10-19.5%. A room that can't apply is left out with a note |
 
 Per-PC settings stay in `FAST-SETUP.bat`: the RAM tier and headroom, worker and reader cores, and the second SSD. Linux, AMD and GGUF files get only the first row.
 
-`FAST-SETUP.bat` asks whether to skip experts. No (the default) keeps skip 0. Yes writes `STRATA_ROUTE_TAIL_SKIP=7` to its launcher: about 22% faster on the PC under Result, but answers change (KL 0.081). `--skip N` answers without asking.
+`FAST-SETUP.bat` asks whether to skip experts. No (the default) keeps skip 0. Yes writes `SLENDER_ROUTE_TAIL_SKIP=7` to its launcher: about 22% faster on the PC under Result, but answers change (KL 0.081). `--skip N` answers without asking.
 
 ## Result
 
@@ -47,9 +47,9 @@ Measured 2026-11-05 on Windows 11 26H2. Model card sampling, thinking on, a fres
 - **Same settings:** +75% at `--spec 3` with 13 workers, +68% at `--spec 4` with 7. These flatter the fork. Upstream's read overlap creates threads for every layer, and upstream ran faster with overlap and page locking off. Which of the two costs it wasn't tested. The fork arms also have its own switches on.
 - **The second SSD alone:** text +17%, prompt reading +51%. On one SSD the fork's code doesn't speed up prompt reading.
 - **The gain is time per step, not tokens per step.** Tokens per step were 1.7-2.0 on every row.
-- **Expert skip:** both engines ran upstream's default `STRATA_ROUTE_TAIL_SKIP=7`. With it off, the fork's daily setup went from 45.9 to 35.9 tok/s (-22%), 3 runs each, mixed order. `tools/quant_quality.py` against skip 0, 4,995 positions, repeatable: KL 0.081, top-1 agreement 90.7%, perplexity 4.035 to 4.148, and on the agent text KL 0.196, 89.5%, 4.699 to 5.109. Upstream reports KL 0.003-0.006 on other packs and cards; the reason for the gap isn't established. A tool-call test like upstream #5225's was clean at both settings, 60 requests each. No task suite was run.
+- **Expert skip:** both engines ran upstream's default `SLENDER_ROUTE_TAIL_SKIP=7`. With it off, the fork's daily setup went from 45.9 to 35.9 tok/s (-22%), 3 runs each, mixed order. `tools/quant_quality.py` against skip 0, 4,995 positions, repeatable: KL 0.081, top-1 agreement 90.7%, perplexity 4.035 to 4.148, and on the agent text KL 0.196, 89.5%, 4.699 to 5.109. Upstream reports KL 0.003-0.006 on other packs and cards; the reason for the gap isn't established. A tool-call test like upstream #5225's was clean at both settings, 60 requests each. No task suite was run.
 
-The three memory switches are `STRATA_UNBUFFERED_LOAD`, `STRATA_RESIDENT_HEADROOM_GIB=1.5` and `STRATA_RAM_ADAPT`. Strata 0.2.10 hasn't been compared this way.
+The three memory switches are `SLENDER_UNBUFFERED_LOAD`, `SLENDER_RESIDENT_HEADROOM_GIB=1.5` and `SLENDER_RAM_ADAPT`. Slender 0.2.10 hasn't been compared this way.
 
 This has only been measured on the PC above. Other cards and CPUs may gain less or lose speed. The placement settings below are for this CPU's layout.
 
@@ -57,43 +57,43 @@ This has only been measured on the PC above. Other cards and CPUs may gain less 
 
 | Change | How to use it | On by default in this fork? | Where |
 |---|---|---|---|
-| **RTX 40 speed switches:** a `sm_89` table for 7 exact kernels the family had no table for | `STRATA_SM89_PERF=0` turns it off | **Yes** | `src/core/nv_defaults.cpp` |
-| **No extra copy on unbuffered reads:** a blob is read straight into its aligned buffer | `STRATA_DIRECT_IN_PLACE=0` turns it off | **Yes, on Windows** | `src/core/expert_source.cpp` |
-| **Reads split across two SSDs:** with a copy of `experts.bin` on a second drive, each read of 256 KiB or more takes half from each | `STRATA_EXPERTS_MIRROR=<path>` | No | `src/core/expert_source.cpp` |
-| **Kept reader threads:** read overlap no longer creates threads for every layer, which had used up its gain | `STRATA_COLD_KEPT_READERS=1`, `STRATA_COLD_READER_CPU=<first cpu>` | No | `src/core/expert_source.cpp` |
-| **Parallel RAM moves during the draft** | `STRATA_RAM_ADAPT_PAR=1`, `STRATA_RAM_ADAPT_BG=1` | No | `src/program/generate.cpp`, `src/core/expert_source.cpp` |
-| **Read-through RAM tier:** a missed expert's read lands straight in the RAM place of the layer's least used expert, instead of being copied there later. +5-13% at 10 GiB here, -19% at 14 GiB under memory pressure | `STRATA_RAM_THROUGH=1`, `STRATA_RAM_THROUGH_VERIFY=N` checks the tier against the file | Yes, with a RAM tier, since 2026-11-07 (see Defaults) | `src/core/expert_source.cpp`, `src/program/generate.cpp` |
-| **K/V-tail lending:** the part of the pinned K/V copy that a request can't reach holds extra RAM-tier experts, so no new RAM is used. SSD misses -27%, short decode +11%, answers byte-identical at temperature 0 | `STRATA_KV_LEND=1` | No | `src/core/expert_source.cpp`, `src/program/generate.cpp` |
-| **In-place prompt stager:** while a prompt is read, a file-tier blob is read unbuffered straight into its pinned stage buffer, with no copy in between. With fewer, smaller reads it's +8.5% to +13.9% on prompt reading, and the CPU drops from 87% to 10% busy. Answers byte-identical at temperature 0 | `STRATA_STAGER_IN_PLACE=1`, with `STRATA_STAGER_THREADS=3`, `STRATA_STAGER_BATCH=1`, `STRATA_STAGER_RING=128` (tuned for two 990 PROs) | No | `src/core/expert_source.cpp`, `src/prefill/prefill.cpp` |
+| **RTX 40 speed switches:** a `sm_89` table for 7 exact kernels the family had no table for | `SLENDER_SM89_PERF=0` turns it off | **Yes** | `src/core/nv_defaults.cpp` |
+| **No extra copy on unbuffered reads:** a blob is read straight into its aligned buffer | `SLENDER_DIRECT_IN_PLACE=0` turns it off | **Yes, on Windows** | `src/core/expert_source.cpp` |
+| **Reads split across two SSDs:** with a copy of `experts.bin` on a second drive, each read of 256 KiB or more takes half from each | `SLENDER_EXPERTS_MIRROR=<path>` | No | `src/core/expert_source.cpp` |
+| **Kept reader threads:** read overlap no longer creates threads for every layer, which had used up its gain | `SLENDER_COLD_KEPT_READERS=1`, `SLENDER_COLD_READER_CPU=<first cpu>` | No | `src/core/expert_source.cpp` |
+| **Parallel RAM moves during the draft** | `SLENDER_RAM_ADAPT_PAR=1`, `SLENDER_RAM_ADAPT_BG=1` | No | `src/program/generate.cpp`, `src/core/expert_source.cpp` |
+| **Read-through RAM tier:** a missed expert's read lands straight in the RAM place of the layer's least used expert, instead of being copied there later. +5-13% at 10 GiB here, -19% at 14 GiB under memory pressure | `SLENDER_RAM_THROUGH=1`, `SLENDER_RAM_THROUGH_VERIFY=N` checks the tier against the file | Yes, with a RAM tier, since 2026-11-07 (see Defaults) | `src/core/expert_source.cpp`, `src/program/generate.cpp` |
+| **K/V-tail lending:** the part of the pinned K/V copy that a request can't reach holds extra RAM-tier experts, so no new RAM is used. SSD misses -27%, short decode +11%, answers byte-identical at temperature 0 | `SLENDER_KV_LEND=1` | No | `src/core/expert_source.cpp`, `src/program/generate.cpp` |
+| **In-place prompt stager:** while a prompt is read, a file-tier blob is read unbuffered straight into its pinned stage buffer, with no copy in between. With fewer, smaller reads it's +8.5% to +13.9% on prompt reading, and the CPU drops from 87% to 10% busy. Answers byte-identical at temperature 0 | `SLENDER_STAGER_IN_PLACE=1`, with `SLENDER_STAGER_THREADS=3`, `SLENDER_STAGER_BATCH=1`, `SLENDER_STAGER_RING=128` (tuned for two 990 PROs) | No | `src/core/expert_source.cpp`, `src/prefill/prefill.cpp` |
 
 ## Settings used for the result
 
 `FAST-SETUP.bat` works these out for your PC ([README](README.md#easy-setup)). By hand, they are upstream options plus the switches above. Adjust the CPU numbers and the path for your PC.
 
 ```bat
-set STRATA_UNBUFFERED_LOAD=1
-set STRATA_RESIDENT_HEADROOM_GIB=1.5
-set STRATA_RAM_ADAPT=1
-set STRATA_RAM_THROUGH=1
-set STRATA_EXPERTS_MIRROR=C:\StrataMirror\experts.bin
+set SLENDER_UNBUFFERED_LOAD=1
+set SLENDER_RESIDENT_HEADROOM_GIB=1.5
+set SLENDER_RAM_ADAPT=1
+set SLENDER_RAM_THROUGH=1
+set SLENDER_EXPERTS_MIRROR=C:\SlenderMirror\experts.bin
 rem P-cores only, the host thread on the eighth
-set STRATA_POOL_CORES=2,4,6,8,10,12,14
-set STRATA_COLD_OVERLAP=1
-set STRATA_COLD_KEPT_READERS=1
-set STRATA_COLD_READER_CPU=22
-set STRATA_PARTIAL_PIN=1
-set STRATA_RAM_ADAPT_PAR=1
-set STRATA_RAM_ADAPT_BG=1
+set SLENDER_POOL_CORES=2,4,6,8,10,12,14
+set SLENDER_COLD_OVERLAP=1
+set SLENDER_COLD_KEPT_READERS=1
+set SLENDER_COLD_READER_CPU=22
+set SLENDER_PARTIAL_PIN=1
+set SLENDER_RAM_ADAPT_PAR=1
+set SLENDER_RAM_ADAPT_BG=1
 rem each SSD read is handed over as it lands, not in batches of 16
-set STRATA_DIRECT_BATCH=1
+set SLENDER_DIRECT_BATCH=1
 rem skip 0: no missed expert is skipped, so answers aren't changed by it
-set STRATA_ROUTE_TAIL_SKIP=0
+set SLENDER_ROUTE_TAIL_SKIP=0
 rem not written by FAST-SETUP: K/V lending and the in-place prompt stager (tuned for two 990 PROs)
-set STRATA_KV_LEND=1
-set STRATA_STAGER_IN_PLACE=1
-set STRATA_STAGER_THREADS=3
-set STRATA_STAGER_BATCH=1
-set STRATA_STAGER_RING=128
+set SLENDER_KV_LEND=1
+set SLENDER_STAGER_IN_PLACE=1
+set SLENDER_STAGER_THREADS=3
+set SLENDER_STAGER_BATCH=1
+set SLENDER_STAGER_RING=128
 ```
 
 Engine args: `--pool-workers 7 --spec 4 --spec-min-p 0.5 --adapt-swaps 24 --resident-budget-gib 10 --conversation-cache-mib 0 --max-context 262144 --kv int8 --pcie-frac 0`.
@@ -108,7 +108,7 @@ The dual SSD copy must be the same file as the pack's `experts.bin`. The engine 
 |---|---|
 | Experts cached in RAM | **10 GiB**, or what you choose |
 | Saved conversation checkpoints in RAM | **Off** |
-| Drafting | DFlash2 (`"drafting": "dflash2"`, the server sets `--draft dflash2 --spec 6 --draft-conf 0.8`) when its drafter is in `Strata-data\dflash2`, else the MTP layer with `--spec 4 --spec-min-p 0.5`. The DFlash2 drafter is CC BY-NC-ND |
+| Drafting | DFlash2 (`"drafting": "dflash2"`, the server sets `--draft dflash2 --spec 6 --draft-conf 0.8`) when its drafter is in `Slender-data\dflash2`, else the MTP layer with `--spec 4 --spec-min-p 0.5`. The DFlash2 drafter is CC BY-NC-ND |
 | CPU workers | One per P-core, leaving the first for the host (7 here) |
 | SSDs | Two if you pick a second drive |
 | Read-through | **On at 10 GiB or below** |
@@ -142,7 +142,7 @@ From an earlier stage of this fork, two 990 PRO, 4 runs each. With everything on
 | Follow-up question | 34.5 tok/s | 41.5 tok/s | +20% |
 | Answering about an image | 24.8 tok/s | 31.6 tok/s | +28% |
 
-Setup refuses a second partition of the same disk, hard disks and USB drives. To turn it off, run `FAST-SETUP.bat --no-mirror` and delete the `StrataMirror` folder.
+Setup refuses a second partition of the same disk, hard disks and USB drives. To turn it off, run `FAST-SETUP.bat --no-mirror` and delete the `SlenderMirror` folder.
 
 The copy is written with its whole size reserved first, so it lands in a few large pieces. A copy written as it goes on a well-used system drive came out in 68,990 pieces here, and about 880 experts (layers 27-36) read 3x slower from it: 820-1,048 µs against 283-304 µs one at a time, 2 GB/s against 7 with 3 threads. In the suite that showed no change in prompt reading, and decode after a 50K prompt was within noise (mean +14%). FAST-SETUP warns when an existing copy has more than 1,000 pieces; delete it and run setup again to rewrite it.
 
@@ -152,9 +152,9 @@ With Roblox Studio open using about 12 GiB, these settings kept writes to the pa
 
 ## Answers
 
-With `STRATA_IQ_MT_MIN=1`, `STRATA_ROUTE_TAIL_SKIP=0`, `STRATA_PREFILL_CPU_SHARE=0` and `--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0`, upstream, this fork
+With `SLENDER_IQ_MT_MIN=1`, `SLENDER_ROUTE_TAIL_SKIP=0`, `SLENDER_PREFILL_CPU_SHARE=0` and `--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0`, upstream, this fork
 and the tuned setup at `--spec 3` gave byte-identical answers on 3 short prompts. `--spec 4` changes the wording on upstream and this fork alike. Partial page-locking's
-PCIe path and the RAM moves did not run in that check. In normal use answers can vary between runs on any engine: `STRATA_PREFILL_CPU_SHARE` splits short prompts by measured timing, and upstream's reproducibility list does not turn it off.
+PCIe path and the RAM moves did not run in that check. In normal use answers can vary between runs on any engine: `SLENDER_PREFILL_CPU_SHARE` splits short prompts by measured timing, and upstream's reproducibility list does not turn it off.
 
 ## Disk parking (opt-in)
 
@@ -173,7 +173,7 @@ replaces it, and the next turn of the first conversation reads its whole history
   (`park_budget_gib`), at least 50 GB free on the drive (`park_min_free_gb`), a daily write cap (`park_write_cap_gb`, 200). `"park_private": true`
   halves the lifetimes and deletes the folder on a clean stop. The index keeps lengths, times and block hashes, never token ids or text; the files do
   hold the conversation, so keep the folder out of shared places.
-- **Namespaces:** a request with `X-Strata-Park-Space: sandbox` parks apart (30-minute lifetimes) and never restores or evicts another's file.
+- **Namespaces:** a request with `X-Slender-Park-Space: sandbox` parks apart (30-minute lifetimes) and never restores or evicts another's file.
 - **Control:** `GET /v1/park` lists the files (sizes, ages), `POST /v1/park/clear` and `POST /v1/park/delete {"id": ...}` remove them; `/metrics` has a `park` block.
 - **Not with `--parallel`** (the engine refuses session files there), and not for conversations with images.
 - **Add `--session-save-reclaim` to the engine's args.** A save needs about 350 MB of RAM for a moment on top of the engine's 2.5 GiB free-RAM
@@ -186,20 +186,20 @@ replaces it, and the next turn of the first conversation reads its whole history
 
 | Switch | What it is | Result |
 |---|---|---|
-| `STRATA_ROUTE_TRACE`, `STRATA_WINDOW_TRACE`, `STRATA_PROMPT_TRACE`, `STRATA_ADAPT_TIMING` | Measurement only | |
-| `STRATA_MTP_TOP2` | Counts how often the draft's second choice was right (the calls were missing) | Measurement only |
-| `STRATA_RAM_ADAPT_ANY`, `STRATA_RAM_ADAPT_ROUTED`, `_UNUSED`, `_PER` | More RAM moves | No gain: fewer file reads, but copying costs more |
-| `STRATA_SPEC_CUM_MIN` | Stops drafting on a low joint chance | Within noise or worse |
-| `STRATA_ADAPT_TAIL_WEIGHT`, `STRATA_ADAPT_SSD_BOOST` | Cache scoring | Not used |
-| `STRATA_DIRECT_AHEAD` | Read-ahead from the router's prediction | The first version was about 18% slower. With `STRATA_LOOKAHEAD_K=5`: +2.7% here, no gain on top of read-through, 45% of its reads wasted. More on an RTX 4060 laptop |
-| `STRATA_POOL_FUSED`, `STRATA_IQ3_VBMI`, `STRATA_LM_CPU_ROWS`, `STRATA_HEAD_FAST_LOAD`, `STRATA_HEAD_ALIAS_SHORT`, `STRATA_REFILL_PINNED`, `STRATA_EXPERTS_MIRROR_SHARE`, `STRATA_POOL_PHASE_TIMING` | From PR #1, for 8 GB cards, see [its report](docs/fork/LAPTOP-RTX4060.md) | Here `STRATA_POOL_FUSED` gave about 0.5% over a whole run, and `STRATA_IQ3_VBMI` can't run on this CPU. The others aren't measured alone here |
-| `STRATA_HEAD_ALIAS_NARROW` | With `--prefill-head-alias`, lends only the slots the chunk needs | About 9% faster than the full loan at the same chunk. With layer-major, long prompts are 6-18% faster, but its answers differ (KL 0.02 at 50K), so that stays off |
-| `STRATA_DIRECT_POLL`, `STRATA_PROC_HIGH` | Polling and process priority | No gain |
-| `STRATA_PARK_TAIL_MAX` | Skips saving a conversation when only its last tokens were rewritten | Saved nothing: the RAM floor already refused those saves |
-| `STRATA_TIER_LOW_MIB`, `_HIGH_MIB`, `_STEP_MIB` | Resizes the RAM tier while running | Not used, no result recorded |
-| `STRATA_ROUTE_TAIL_SKIP_FILE=R` | The route tail skip from rank R, only for experts that would be read from the file. Changes answers | 10 GiB, 2 runs: about +12% at short context, +21% at 50K. Quality not measured |
-| `STRATA_DF2_ROOM_VERIFY=1` | Checks the output head's bytes after every reload by the prompt room (the room is on by default, see Defaults; this check is off) | Matched in every run |
-| `STRATA_DF2_PARK=N` | From the RX 6600 branch: parks the DFlash2 drafter in RAM while a long prompt's super-chunks read (layer-major, HIP) | Not measured on CUDA |
+| `SLENDER_ROUTE_TRACE`, `SLENDER_WINDOW_TRACE`, `SLENDER_PROMPT_TRACE`, `SLENDER_ADAPT_TIMING` | Measurement only | |
+| `SLENDER_MTP_TOP2` | Counts how often the draft's second choice was right (the calls were missing) | Measurement only |
+| `SLENDER_RAM_ADAPT_ANY`, `SLENDER_RAM_ADAPT_ROUTED`, `_UNUSED`, `_PER` | More RAM moves | No gain: fewer file reads, but copying costs more |
+| `SLENDER_SPEC_CUM_MIN` | Stops drafting on a low joint chance | Within noise or worse |
+| `SLENDER_ADAPT_TAIL_WEIGHT`, `SLENDER_ADAPT_SSD_BOOST` | Cache scoring | Not used |
+| `SLENDER_DIRECT_AHEAD` | Read-ahead from the router's prediction | The first version was about 18% slower. With `SLENDER_LOOKAHEAD_K=5`: +2.7% here, no gain on top of read-through, 45% of its reads wasted. More on an RTX 4060 laptop |
+| `SLENDER_POOL_FUSED`, `SLENDER_IQ3_VBMI`, `SLENDER_LM_CPU_ROWS`, `SLENDER_HEAD_FAST_LOAD`, `SLENDER_HEAD_ALIAS_SHORT`, `SLENDER_REFILL_PINNED`, `SLENDER_EXPERTS_MIRROR_SHARE`, `SLENDER_POOL_PHASE_TIMING` | From PR #1, for 8 GB cards, see [its report](docs/models/LAPTOP-RTX4060.md) | Here `SLENDER_POOL_FUSED` gave about 0.5% over a whole run, and `SLENDER_IQ3_VBMI` can't run on this CPU. The others aren't measured alone here |
+| `SLENDER_HEAD_ALIAS_NARROW` | With `--prefill-head-alias`, lends only the slots the chunk needs | About 9% faster than the full loan at the same chunk. With layer-major, long prompts are 6-18% faster, but its answers differ (KL 0.02 at 50K), so that stays off |
+| `SLENDER_DIRECT_POLL`, `SLENDER_PROC_HIGH` | Polling and process priority | No gain |
+| `SLENDER_PARK_TAIL_MAX` | Skips saving a conversation when only its last tokens were rewritten | Saved nothing: the RAM floor already refused those saves |
+| `SLENDER_TIER_LOW_MIB`, `_HIGH_MIB`, `_STEP_MIB` | Resizes the RAM tier while running | Not used, no result recorded |
+| `SLENDER_ROUTE_TAIL_SKIP_FILE=R` | The route tail skip from rank R, only for experts that would be read from the file. Changes answers | 10 GiB, 2 runs: about +12% at short context, +21% at 50K. Quality not measured |
+| `SLENDER_DF2_ROOM_VERIFY=1` | Checks the output head's bytes after every reload by the prompt room (the room is on by default, see Defaults; this check is off) | Matched in every run |
+| `SLENDER_DF2_PARK=N` | From the RX 6600 branch: parks the DFlash2 drafter in RAM while a long prompt's super-chunks read (layer-major, HIP) | Not measured on CUDA |
 
 ## Limits
 
@@ -211,6 +211,6 @@ replaces it, and the next turn of the first conversation reads its whole history
 
 ## Qwen3.6-35B-A3B on a 12 GB card
 
-The `src/qwen35` path runs Qwen3.6-35B-A3B in hybrid mode on a 12 GB card with 32 GB of RAM at the full 262K context with an 8-bit K/V cache, short decode ~94-96 tok/s without MTP and ~134 with `--mtp 2` (one run, 2026-11-15; 106-119 on 2026-11-13), ~80-88 after a 50K-token prompt, a 50K prompt read at ~4,500 tok/s, and a follow-up that reads only its new tokens (~0.2 s) (RTX 4070 Ti, i7-14700KF, DDR5). `FAST-SETUP-35B.bat` installs and tunes it. The switches (all opt-in), the configuration and the measurements: [docs/fork/QWEN36-12GB.md](docs/fork/QWEN36-12GB.md).
+The `src/qwen35` path runs Qwen3.6-35B-A3B in hybrid mode on a 12 GB card with 32 GB of RAM at the full 262K context with an 8-bit K/V cache, short decode ~94-96 tok/s without MTP and ~134 with `--mtp 2` (one run, 2026-11-15; 106-119 on 2026-11-13), ~80-88 after a 50K-token prompt, a 50K prompt read at ~4,500 tok/s, and a follow-up that reads only its new tokens (~0.2 s) (RTX 4070 Ti, i7-14700KF, DDR5). `FAST-SETUP-35B.bat` installs and tunes it. The switches (all opt-in), the configuration and the measurements: [docs/archive/QWEN36-12GB.md](docs/archive/QWEN36-12GB.md).
 
 The license is upstream's MIT license, unchanged.

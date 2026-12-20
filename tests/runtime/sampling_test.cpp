@@ -9,7 +9,7 @@
 //   4. the same seed reproduces the same draw;
 //   5. the empirical distribution of many draws matches the softmax of the candidate logits;
 //   6. penalty_history_start's two windows, and apply_penalties ignoring out-of-range history ids (#3911).
-#include "strata/runtime/sampling.hpp"
+#include "slender/runtime/sampling.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -17,7 +17,7 @@
 #include <random>
 #include <vector>
 
-using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
+using namespace slender::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
 namespace {
 

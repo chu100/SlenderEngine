@@ -6,17 +6,17 @@
 // across 1..3 peer GPUs (2..4 GPUs total) with full-duplex multi-slice pipelined binary-tree
 // broadcast & reduction (`s_in`, `s_comp`, `s_out`).
 
-#include "strata/prefill/p2p_prefill_pool.hpp"
+#include "slender/prefill/p2p_prefill_pool.hpp"
 
-#if STRATA_P2P_PREFILL_POOL_ENABLED
+#if SLENDER_P2P_PREFILL_POOL_ENABLED
 
-#include "strata/core/p2p.hpp"
-#include "strata/core/peer_experts.hpp"
-#include "strata/core/remote_experts.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/prefill/moe_fused.hpp"
-#include "strata/prefill/moe_fused_iq.hpp"
+#include "slender/core/p2p.hpp"
+#include "slender/core/peer_experts.hpp"
+#include "slender/core/remote_experts.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/prefill/moe_fused.hpp"
+#include "slender/prefill/moe_fused_iq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,7 +27,7 @@
 #include <cstring>
 #include <vector>
 
-namespace strata::prefill {
+namespace slender::prefill {
 namespace {
 
 constexpr int kMaxP2pPeers = 3;          // up to 3 peers (+ 1 primary = 4 GPUs)
@@ -38,7 +38,7 @@ constexpr size_t kPeerHeadroomBytes = 256ull << 20;  // keep >= 256 MiB free on 
 
 inline int64_t target_slice_for_peers(int n_peers) {
     static const int64_t env_slice = []() -> int64_t {
-        const char* v = std::getenv("STRATA_P2P_SLICE_T");
+        const char* v = std::getenv("SLENDER_P2P_SLICE_T");
         if (v == nullptr || v[0] == '\0') return 0;
         const int64_t n = std::atoll(v);
         return n >= 128 ? n : 0;
@@ -505,7 +505,7 @@ bool P2pPrefillPool::env_disabled() {
         const char* v = std::getenv(name);
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     };
-    return flag_on("STRATA_NO_P2P_PREFILL") || flag_on("STRATA_NO_P2P") || flag_on("STRATA_PEER_NO_P2P");
+    return flag_on("SLENDER_NO_P2P_PREFILL") || flag_on("SLENDER_NO_P2P") || flag_on("SLENDER_PEER_NO_P2P");
 }
 
 void P2pPrefillPool::close() {
@@ -606,7 +606,7 @@ bool P2pPrefillPool::init(int primary_dev,
         min_slice_T, std::min<int64_t>(max_T, target_slice_for_peers(static_cast<int>(verified.size()))));
 
     const size_t act_exl3_b = static_cast<size_t>(max_T) * static_cast<size_t>(n_embd) * sizeof(uint16_t);
-#if defined(STRATA_PREFILL_FUSED)
+#if defined(SLENDER_PREFILL_FUSED)
     const size_t act_fz_b = fused::act_bytes(max_T, n_embd);
     const size_t h_row_fz = fused::act_bytes(1, n_ff);
 #else
@@ -666,12 +666,12 @@ bool P2pPrefillPool::init(int primary_dev,
         const int64_t fit_T = static_cast<int64_t>(avail_slice_bytes / (static_cast<size_t>(K) * per_row_bytes));
         P.slice_cap_T = std::max<int64_t>(min_slice_T, std::min<int64_t>(want_slice_T, fit_T));
         const size_t slice_rows = static_cast<size_t>(P.slice_cap_T) * static_cast<size_t>(K);
-#if defined(STRATA_PREFILL_FUSED)
+#if defined(SLENDER_PREFILL_FUSED)
         const size_t grp_fz_b = fused::group_bytes(static_cast<int64_t>(slice_rows), static_cast<int>(n_expert));
 #else
         const size_t grp_fz_b = 0;
 #endif
-        const size_t grp_exl3_b = strata::kernels::exl3_prefill_group_bytes(
+        const size_t grp_exl3_b = slender::kernels::exl3_prefill_group_bytes(
             static_cast<int64_t>(slice_rows), static_cast<int>(n_expert));
         const size_t grp_bytes = (std::max<size_t>(grp_exl3_b, grp_fz_b) + 255u) & ~size_t(255u);
 
@@ -876,12 +876,12 @@ bool P2pPrefillPool::launch_layer(int64_t layer,
     if (layer < 0 || layer >= im.n_layers || !im.h_layer_has_peer[static_cast<size_t>(layer)]) return false;
     if (act_dev == nullptr || ids_dev == nullptr || w_dev == nullptr) return false;
 
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     size_t act_row_stride = 0;
     if (mode == P2pLayerMode::Exl3Fused) {
         act_row_stride = static_cast<size_t>(im.N) * sizeof(uint16_t);
     } else if (mode == P2pLayerMode::GgufFusedNative) {
-#if defined(STRATA_PREFILL_FUSED)
+#if defined(SLENDER_PREFILL_FUSED)
         act_row_stride = fused::act_bytes(1, im.N);
 #else
         return false;
@@ -1004,13 +1004,13 @@ bool P2pPrefillPool::launch_layer(int64_t layer,
                 ids_in, layer_mask_dev, P.d_ids_filt, nr, static_cast<int>(im.n_expert));
 
             if (mode == P2pLayerMode::Exl3Fused) {
-                strata::kernels::exl3_prefill_group(
+                slender::kernels::exl3_prefill_group(
                     P.d_ids_filt, nr, static_cast<int>(im.K), static_cast<int>(im.n_expert),
                     P.d_grp, P.d_slot, P.d_src, ps);
 
-                for (int e0 = 0; e0 < static_cast<int>(im.n_expert); e0 += strata::kernels::kExl3PrefillMaxBatch) {
-                    const int e1 = std::min<int>(static_cast<int>(im.n_expert), e0 + strata::kernels::kExl3PrefillMaxBatch);
-                    strata::kernels::Exl3PrefillBatch eb;
+                for (int e0 = 0; e0 < static_cast<int>(im.n_expert); e0 += slender::kernels::kExl3PrefillMaxBatch) {
+                    const int e1 = std::min<int>(static_cast<int>(im.n_expert), e0 + slender::kernels::kExl3PrefillMaxBatch);
+                    slender::kernels::Exl3PrefillBatch eb;
                     eb.e0 = e0;
                     eb.e1 = e1;
                     eb.keep_unrotated_h = false;
@@ -1021,14 +1021,14 @@ bool P2pPrefillPool::launch_layer(int64_t layer,
                         any_e = any_e || (bp != nullptr);
                     }
                     if (any_e) {
-                        strata::kernels::exl3_prefill_experts(
+                        slender::kernels::exl3_prefill_experts(
                             eb, static_cast<int>(im.n_expert), nr, im.N, im.FF, 0,
                             P.d_grp, reinterpret_cast<const uint16_t*>(act_in), P.d_src,
                             reinterpret_cast<uint16_t*>(P.d_h), P.d_dm, ps);
                     }
                 }
             } else {
-#if defined(STRATA_PREFILL_FUSED)
+#if defined(SLENDER_PREFILL_FUSED)
                 fused::group(P.d_ids_filt, nr, static_cast<int>(im.K), static_cast<int>(im.n_expert),
                              P.d_grp, P.d_slot, P.d_src, ps);
 
@@ -1253,6 +1253,6 @@ void P2pPrefillPool::sync_all() {
     }
 }
 
-}  // namespace strata::prefill
+}  // namespace slender::prefill
 
-#endif  // STRATA_P2P_PREFILL_POOL_ENABLED
+#endif  // SLENDER_P2P_PREFILL_POOL_ENABLED

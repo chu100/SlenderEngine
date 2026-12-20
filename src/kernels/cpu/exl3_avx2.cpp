@@ -16,7 +16,7 @@
 //       - FMA accumulates up to 4 tokens per pass (2 passes for 5..8 tokens), keeping all
 //         accumulators 100% in YMM registers with zero spills and 0-ULP window invariance.
 //   * Clean portable scalar fallback whenever AVX2+FMA+F16C is not enabled at compile time.
-#include "strata/kernels/cpu/exl3_cpu.hpp"
+#include "slender/kernels/cpu/exl3_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,29 +26,29 @@
 #include <vector>
 
 #if (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)) || (defined(_MSC_VER) && defined(__AVX2__))
-#define STRATA_EXL3_AVX2 1
+#define SLENDER_EXL3_AVX2 1
 #include <immintrin.h>
 #else
-#define STRATA_EXL3_AVX2 0
+#define SLENDER_EXL3_AVX2 0
 #endif
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
-using strata::kernels::Exl3ExpertHeader;
-using strata::kernels::exl3_codebook_f16_bits;
-using strata::kernels::exl3_f16_bits_to_f32;
-using strata::kernels::exl3_perm_inv;
-using strata::kernels::kExl3Cb3Inst;
-using strata::kernels::kExl3CbMcg;
-using strata::kernels::kExl3CbMul1;
-using strata::kernels::kExl3FlagSharedGuSuh;
-using strata::kernels::kExl3HadBlock;
-using strata::kernels::kExl3HadScale;
-using strata::kernels::kExl3Inst3Add;
-using strata::kernels::kExl3Inst3Mult;
-using strata::kernels::kExl3McgMult;
-using strata::kernels::kExl3Mul1Mult;
+using slender::kernels::Exl3ExpertHeader;
+using slender::kernels::exl3_codebook_f16_bits;
+using slender::kernels::exl3_f16_bits_to_f32;
+using slender::kernels::exl3_perm_inv;
+using slender::kernels::kExl3Cb3Inst;
+using slender::kernels::kExl3CbMcg;
+using slender::kernels::kExl3CbMul1;
+using slender::kernels::kExl3FlagSharedGuSuh;
+using slender::kernels::kExl3HadBlock;
+using slender::kernels::kExl3HadScale;
+using slender::kernels::kExl3Inst3Add;
+using slender::kernels::kExl3Inst3Mult;
+using slender::kernels::kExl3McgMult;
+using slender::kernels::kExl3Mul1Mult;
 
 // ---------------------------------------------------------------------------
 // Lazy Thread-Safe 128 KiB FP16 LUTs (one per codebook: 0=3inst, 1=mcg, 2=mul1)
@@ -99,7 +99,7 @@ inline void hadamard128_block_scalar(float* v) noexcept {
     }
 }
 
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
 inline __m256 fwht8_in_reg(__m256 v, __m256 sign_odd, __m256 sign_23) noexcept {
     // Stage 1 (len = 1)
     const __m256 a = _mm256_moveldup_ps(v);
@@ -357,7 +357,7 @@ inline void decode_tile_f16_lut(const uint8_t* tile_bytes, const uint16_t* lut,
 // ---------------------------------------------------------------------------
 // AVX2/FMA/F16C In-Register Codebook Decode & Tile MatVec (0-ULP Exact, Zero LUT Misses)
 // ---------------------------------------------------------------------------
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
 
 // Bit-exact (0-ULP across all 65,536 states) 8-wide EXL3 codebook decode into __m256 (FP32).
 // Input `st`: 8 x uint16 states zero-extended into 32-bit lanes of __m256i.
@@ -1246,7 +1246,7 @@ inline float apply_act_pair(float g, float u, int act_fn) noexcept {
 }  // namespace
 
 bool exl3_cpu_has_avx2_kernel() noexcept {
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     return true;
 #else
     return false;
@@ -1270,7 +1270,7 @@ void hadamard128_f32_scalar(float* x, int n) {
 }
 
 void hadamard128_f32(float* x, int n) {
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     for (int off = 0; off < n; off += kExl3HadBlock) {
         hadamard128_block_avx2(x + off, nullptr, nullptr, x + off);
     }
@@ -1280,7 +1280,7 @@ void hadamard128_f32(float* x, int n) {
 }
 
 void exl3_apply_suh_had128(const float* x, const uint16_t* suh_f16, float* out, int n) {
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     for (int off = 0; off < n; off += kExl3HadBlock) {
         hadamard128_block_avx2(x + off, suh_f16 + off, nullptr, out + off);
     }
@@ -1293,7 +1293,7 @@ void exl3_apply_suh_had128(const float* x, const uint16_t* suh_f16, float* out, 
 }
 
 void exl3_apply_had128_svh(const float* in, const uint16_t* svh_f16, float* out, int n) {
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     for (int off = 0; off < n; off += kExl3HadBlock) {
         hadamard128_block_avx2(in + off, nullptr, svh_f16 + off, out + off);
     }
@@ -1310,7 +1310,7 @@ void exl3_apply_had128_svh(const float* in, const uint16_t* svh_f16, float* out,
 
 void exl3_reduce_add_had128_svh(const float* acc_lo, const float* acc_hi,
                                 const uint16_t* svh_f16, float* dst, int n) {
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     for (int off = 0; off < n; off += kExl3HadBlock) {
         hadamard128_block_add_avx2(acc_lo + off, acc_hi + off, svh_f16 + off, dst + off);
     }
@@ -1332,7 +1332,7 @@ void exl3_apply_act_pair_row(const float* g, const float* u, float* out, int n, 
         }
         return;
     }
-#if STRATA_EXL3_AVX2
+#if SLENDER_EXL3_AVX2
     apply_swiglu_row_avx2(g, u, out, n);
 #else
     for (int i = 0; i < n; ++i) {
@@ -1476,9 +1476,9 @@ void exl3_matvec_scalar(const float* x_f32, const uint16_t* trellis, const uint1
                            (tile_words * sizeof(uint32_t));
             std::memcpy(tile_u32.data(), tb, tile_words * sizeof(uint32_t));
             for (int idx = 0; idx < 256; ++idx) {
-                const uint16_t state = strata::kernels::exl3_extract_state(tile_u32.data(), idx, bpw_x2);
+                const uint16_t state = slender::kernels::exl3_extract_state(tile_u32.data(), idx, bpw_x2);
                 const float w = exl3_f16_bits_to_f32(lut[state]);
-                const uint8_t perm = strata::kernels::kExl3TensorCorePerm[idx];
+                const uint8_t perm = slender::kernels::kExl3TensorCorePerm[idx];
                 const int r = perm >> 4;
                 const int c = perm & 15;
                 acc[static_cast<size_t>(n_base + c)] += x_rot[static_cast<size_t>(k_base + r)] * w;
@@ -1688,4 +1688,4 @@ void exl3_expert_down_nt(const uint8_t* blob, const float* h_f32, int nt, int n_
     }
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

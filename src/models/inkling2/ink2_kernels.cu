@@ -17,7 +17,7 @@
 // The activation quantization (Q8_1) is llama.cpp's block layout, so an integer GEMV can be added later without moving
 // the interface; MR-7a's gated path is `gemv_f32`, which is what the parity gates compare.
 #include "ink2_kernels.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,20 +32,20 @@
 // MR-7c P7a: the dp4a decode reuses the two existing public dp4a kernels rather than adding a third copy of the same
 // arithmetic.  `iq_mmvq` covers NVFP4 (type 40) and `native_mmvq` covers Q8_0 / Q5_0 / Q4_K / Q5_K / Q6_K / IQ4_XS;
 // both take llama.cpp's q8_1 activation blocks, which is what `quantize_q8_1` above writes.
-#include <strata/kernels/iq_kernels.hpp>
-#include <strata/kernels/native_mmvq.hpp>
-#include <strata/kernels/dp4a.hpp>
+#include <slender/kernels/iq_kernels.hpp>
+#include <slender/kernels/native_mmvq.hpp>
+#include <slender/kernels/dp4a.hpp>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "../../../third_party/ggml/ggml-common.h"
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 namespace {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Block decoders.  Each returns element `i` of one block; the host functions they mirror are in
-// include/strata/artifact/dequant.hpp (transcribed from ggml) and inkling2.cu's dequant_nvfp4.
+// include/slender/artifact/dequant.hpp (transcribed from ggml) and inkling2.cu's dequant_nvfp4.
 // ---------------------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ float ue4m3f(unsigned x) {
@@ -476,7 +476,7 @@ __device__ __forceinline__ T block_sum(T v, T* scratch) {
 //
 // Every type Inkling 2 Mini's GGUF actually carries has a body below (see gates/mr7b2-p2/gguf_types.log: NVFP4 72.9 %
 // of the weight bytes, Q8_0 6.9 %, Q5_K 6.0 %, Q5_0 4.5 %, Q6_K 2.8 %, Q4_K 2.4 %, IQ4_XS 2.3 %, IQ4_NL 1.2 %,
-// F32 0.9 %, BF16).  Anything else - and everything, when STRATA_INK2_SCALAR_GEMV=1 - falls through to the exact
+// F32 0.9 %, BF16).  Anything else - and everything, when SLENDER_INK2_SCALAR_GEMV=1 - falls through to the exact
 // scalar `row_at` loop, so no type is ever uncovered.
 //
 // Loads stay coalesced at the warp level: 32 lanes reading the same byte of 32 consecutive blocks is one 32-byte
@@ -844,7 +844,7 @@ __device__ __forceinline__ Acc dot_mxfp4(const unsigned char* __restrict__ rowp,
     return acc;
 }
 
-/// One lane's contribution over a row of `type`.  `scalar` is the process-wide STRATA_INK2_SCALAR_GEMV oracle: it
+/// One lane's contribution over a row of `type`.  `scalar` is the process-wide SLENDER_INK2_SCALAR_GEMV oracle: it
 /// takes the untouched `row_at` loop for every type, so the fast path can be gated against the exact path it replaces.
 template <class Acc>
 __device__ __forceinline__ Acc dot_row(bool scalar, int type, const unsigned char* __restrict__ rowp,
@@ -885,8 +885,8 @@ __device__ __forceinline__ Acc dot_row(bool scalar, int type, const unsigned cha
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 bool g_acc_double = false;
-bool g_scalar_gemv = false;   ///< MR-7b.2 P2: STRATA_INK2_SCALAR_GEMV=1 keeps the exact scalar row_at loop (the oracle)
-bool g_nvfp4_ref = false;     ///< MR-7c P8: STRATA_INK2_NVFP4_REF=1 forces unfused FP32 reference decode (Q-STD oracle)
+bool g_scalar_gemv = false;   ///< MR-7b.2 P2: SLENDER_INK2_SCALAR_GEMV=1 keeps the exact scalar row_at loop (the oracle)
+bool g_nvfp4_ref = false;     ///< MR-7c P8: SLENDER_INK2_NVFP4_REF=1 forces unfused FP32 reference decode (Q-STD oracle)
 }  // namespace
 
 void set_acc_double(bool on) { g_acc_double = on; }
@@ -1691,7 +1691,7 @@ void quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stre
 //
 // MR-7b.2 P2: the per-element `row_at` call is now `dot_row`, which picks a decoder specialised for the row's type
 // (see the block decoders above).  The index order is unchanged, so every path here stays bit-identical to the scalar
-// one; STRATA_INK2_SCALAR_GEMV=1 restores the scalar loop for use as an oracle.
+// one; SLENDER_INK2_SCALAR_GEMV=1 restores the scalar loop for use as an oracle.
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 
@@ -1738,7 +1738,7 @@ void gemv_f32(int ggml_type, const void* w, const float* x, float* y, int n_in, 
 // decode, an E2M1 table lookup and an FP32 multiply-add (`dot_nvfp4`), and a K-quant costs its own bit unpacking.  The
 // weights are 4-5 bits a value: two cards' worth of FLOPs per byte fetched.
 //
-// `strata::kernels::iq_mmvq` (NVFP4, type 40) and `strata::kernels::native_mmvq` (Q8_0, Q5_0, Q4_K, Q5_K, Q6_K,
+// `slender::kernels::iq_mmvq` (NVFP4, type 40) and `slender::kernels::native_mmvq` (Q8_0, Q5_0, Q4_K, Q5_K, Q6_K,
 // IQ4_XS) already run a dp4a chain over llama.cpp's q8_1 blocks.  Both take the SAME activation contract - `block_q8_1`
 // is 36 bytes (fp16 d, fp16 s, 32 int8), 32 values a block, no row padding - which is exactly what this file's
 // `quantize_q8_1` writes.  So the fast path is: quantize the column's activations once, then dispatch to whichever of
@@ -1785,10 +1785,10 @@ bool gemv_q8_supported(int ggml_type, int n_in) noexcept {
 
 void gemv_q8(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     ink2_launch();
-    if (strata::kernels::native_mmvq_supported(ggml_type))
-        strata::kernels::native_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
+    if (slender::kernels::native_mmvq_supported(ggml_type))
+        slender::kernels::native_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
     else
-        strata::kernels::iq_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
+        slender::kernels::iq_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2047,10 +2047,10 @@ __device__ __forceinline__ float nvfp4_apply(const NvFp4Split& r, const Q8_1Blk*
         const int is = (iqs + 2 * i) >> 1;
         const Q8_1Blk* bq8 = bq8_1 + (is >> 1);
         const int i8 = (is & 1) << 2;
-        int sumi = STRATA_DP4A(r.v0[i].x, *(const int*) (bq8->qs + 4 * (i8 + 0)), 0);
-        sumi = STRATA_DP4A(r.v0[i].y, *(const int*) (bq8->qs + 4 * (i8 + 2)), sumi);
-        sumi = STRATA_DP4A(r.v1[i].x, *(const int*) (bq8->qs + 4 * (i8 + 1)), sumi);
-        sumi = STRATA_DP4A(r.v1[i].y, *(const int*) (bq8->qs + 4 * (i8 + 3)), sumi);
+        int sumi = SLENDER_DP4A(r.v0[i].x, *(const int*) (bq8->qs + 4 * (i8 + 0)), 0);
+        sumi = SLENDER_DP4A(r.v0[i].y, *(const int*) (bq8->qs + 4 * (i8 + 2)), sumi);
+        sumi = SLENDER_DP4A(r.v1[i].x, *(const int*) (bq8->qs + 4 * (i8 + 1)), sumi);
+        sumi = SLENDER_DP4A(r.v1[i].y, *(const int*) (bq8->qs + 4 * (i8 + 3)), sumi);
         sum += r.sc[i] * __low2float(*reinterpret_cast<const half2*>(&bq8->d)) * (float) sumi;
     }
     return sum;
@@ -2717,7 +2717,7 @@ void attention_captured(int mode, const float* q, const void* ck, const void* cv
 // the virtual zero sink, the GGUF `tau` (applied by the caller) - is this file's, unchanged.
 //
 // Summation order changes (lanes, tiles, splits), so a flash result is the tiled kernel's to rounding, never claimed
-// bit-identical: `STRATA_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the same binary as the oracle.
+// bit-identical: `SLENDER_INK2_NO_FLASH_ATTN=1` keeps the legacy kernel on the same binary as the oracle.
 // ===============================================================================================================
 namespace {
 
@@ -3965,7 +3965,7 @@ constexpr int kMixDepthMax = 8;
 
 // MR-7b.2 P2 tried two things here and BOTH ARE NOT IN THIS BUILD, because neither was measured faster:
 //
-//   1. Reading each depth entry as float4 in the forward pass.  Two A/B runs on one binary (STRATA_INK2_MIX_LEGACY)
+//   1. Reading each depth entry as float4 in the forward pass.  Two A/B runs on one binary (SLENDER_INK2_MIX_LEGACY)
 //      put the float4 version at 14.803 and 13.544 ms/step against the scalar one's 13.509 and 10.693 ms/step on the
 //      same box in the same session - no win, and possibly a loss.  The reason is in the numbers: a mix block is only
 //      24 x 2304 values, so it is a launch of a few hundred small blocks, not a bandwidth problem, and the depth axis
@@ -5660,12 +5660,12 @@ void control_bf16_fused(float* dst, const float* cur, const float* msg,
         if (sm80_ok[dev] == 0) {
             int major = 0;
             const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
-                            (strata::cc_major_of(major) >= 8);
+                            (slender::cc_major_of(major) >= 8);
             if (!ok) (void) cudaGetLastError();
             sm80_ok[dev] = ok ? 2 : 1;
         }
         use_tc = (sm80_ok[dev] == 2);
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
         use_tc = false;   // NVIDIA assembly; HIP's compute capability is the gfx major
 #endif
     } else {
@@ -6733,4 +6733,4 @@ void kv_store_q8_vec(const float* k_in, const float* v_in,
         ncols, kv_dim, pos0, cap, ring ? 1 : 0);
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

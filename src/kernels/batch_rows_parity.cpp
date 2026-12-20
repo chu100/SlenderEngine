@@ -1,5 +1,5 @@
-// src/kernels/batch_rows_parity.cpp - the batch window's one-launch-for-all-rows kernels (#2234, STRATA_BATCH_ATTN_ROWS /
-// STRATA_BATCH_GDN_GROUPS) against the per-row launches they replace, bitwise (GPU, synthetic, no model).
+// src/kernels/batch_rows_parity.cpp - the batch window's one-launch-for-all-rows kernels (#2234, SLENDER_BATCH_ATTN_ROWS /
+// SLENDER_BATCH_GDN_GROUPS) against the per-row launches they replace, bitwise (GPU, synthetic, no model).
 //
 //   1. qsa_block_scores_rows   == qsa_block_scores, one call per row, each row with its OWN indexer keys;
 //   2. qsa_decode_attn_batch_rows == qsa_decode_attn_batch, one call per row, each row over its OWN K/V pools
@@ -7,10 +7,10 @@
 //   3. gdn_step_norm_groups    == gdn_step_norm_multi, one call per slot group, in the window (all outputs, the state
 //      untouched) and in the 1-row commit (the state written after `keep` tokens).
 // Every case compares with memcmp, not a tolerance. Usage: batch_rows_parity
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_select.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/kernels/qsa_select.hpp"
+#include "slender/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,7 +23,7 @@
 #include <random>
 #include <vector>
 
-namespace k = strata::kernels;
+namespace k = slender::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {

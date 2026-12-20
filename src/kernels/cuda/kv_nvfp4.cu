@@ -1,9 +1,9 @@
 // src/kernels/cuda/kv_nvfp4.cu - Native NVFP4 (E2M1 + UE4M3 micro-scales) KV append & gather kernels.
 // Universal CUDA (sm_70..sm_120/sm_120a) + HIP (wave32/wave64) compatible; zero register spills.
-#include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/pdl.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/kv_stream.hpp"
+#include "slender/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -16,12 +16,12 @@
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
      defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-#define STRATA_HAS_SM120A_FP4 1
+#define SLENDER_HAS_SM120A_FP4 1
 #else
-#define STRATA_HAS_SM120A_FP4 0
+#define SLENDER_HAS_SM120A_FP4 0
 #endif
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 void check(const char* what) {
@@ -53,7 +53,7 @@ __device__ __forceinline__ uint8_t f32_to_ue4m3_dev(float x) {
 }
 
 __device__ __forceinline__ uint8_t quant_pair_e2m1(float x0, float x1, float inv) {
-#if STRATA_HAS_SM120A_FP4
+#if SLENDER_HAS_SM120A_FP4
     unsigned short c;
     asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
         : "=h"(c) : "f"(x0 * inv), "f"(x1 * inv));
@@ -100,10 +100,10 @@ __global__ void __launch_bounds__(512) kv_append_nvfp4_kernel(
     int step_stride, int planes, const float* __restrict__ kcur, const float* __restrict__ vcur,
     int kv_heads, int head_dim, int page_size, uint8_t* host_k_, uint8_t* host_v_, bool vram_only) {
     pdl_wait();
-    uint8_t* STRATA_PDL_RESTRICT k_nvfp4 = k_nvfp4_;
-    uint8_t* STRATA_PDL_RESTRICT v_nvfp4 = v_nvfp4_;
-    const int32_t* STRATA_PDL_RESTRICT table = table_;
-    const int32_t* STRATA_PDL_RESTRICT step = step_;
+    uint8_t* SLENDER_PDL_RESTRICT k_nvfp4 = k_nvfp4_;
+    uint8_t* SLENDER_PDL_RESTRICT v_nvfp4 = v_nvfp4_;
+    const int32_t* SLENDER_PDL_RESTRICT table = table_;
+    const int32_t* SLENDER_PDL_RESTRICT step = step_;
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
@@ -251,4 +251,4 @@ void kv_gather_nvfp4_step(const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, const 
     check("kv_gather_nvfp4_step launch");
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -20,12 +20,12 @@ slenderengine --serve --model <model.gguf> --draft <dflash2.pack> --max-context 
 ### Zero-Config Serving, In-Process Vision, LoRA & Multi-GPU TP
 
 - **Zero-config GGUF & native `safetensors` directory loading:** Pass `-m <model.gguf>` **or** a HuggingFace `safetensors` checkpoint directory (such as `Inkling-2-Mini`) directly to `python -m server`. For GGUFs, the server reads the tokenizer and Jinja chat template straight from the file and auto-discovers sibling `pack*` directories and `*mmproj*.gguf` vision projectors. For `safetensors` directories, the server peeks `config.json` (`arch`, `context_length`, `block_count`), loads `tokenizer.json` / `vocab.json` directly (never invoking the GGUF reader on a directory), and activates the built-in **Inkling-2-Mini** streaming & non-streaming control-tag parser (`<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, `<|content_tool_call|>`, `<|end_message|>`).
-- **In-process Vision everywhere on CUDA (`libstrata_vision`, 0 MiB VRAM at rest):** Works out of the box over `MediaManager` (`server/media.py`) + `GENI`/`BGENI` with no separate `strata-vision` executable or 2 GiB VRAM reserve. Pass `--mmproj <path>` to pick a specific projector or `--no-mmproj` to suppress sibling auto-discovery. See [VISION.md](VISION.md).
+- **In-process Vision everywhere on CUDA (`libslender_vision`, 0 MiB VRAM at rest):** Works out of the box over `MediaManager` (`server/media.py`) + `GENI`/`BGENI` with no separate `slender-vision` executable or 2 GiB VRAM reserve. Pass `--mmproj <path>` to pick a specific projector or `--no-mmproj` to suppress sibling auto-discovery. See [VISION.md](VISION.md).
 - **Stacked LoRAs (`--lora`, single-GPU & Multi-GPU TP2/TP4):** Pass `--lora <file.gguf>[:scale]` (repeatable) to stack dense and 3D MoE GGUF LoRAs with `0.00 ms` overhead when unused — including zero-extra-communication TP-sharded LoRA across `--tp 2` and `--tp 4` (exact TP1=TP2=TP4 parity, works with DFlash2).
 - **Multi-GPU Tensor Parallel & Mismatched GPUs (`--tp` / `--tp-weights`, Linux & Windows):** Multi-GPU TP2/TP4 is embedded directly into the single unified `slenderengine` / `slenderengine.exe` binary (`server/presets.py` invokes `slenderengine --serve --tp N` in-process, falling back to legacy standalone `slenderengine-split-*` only if the unified binary is absent). Pass `--tp 2`, `--tp 4`, or `--tp auto` (with optional `--tp-weights auto` or `56,44`) on CLI or in a preset / `/v1/engine/load` payload to run Weighted Asymmetric TP or Smart Asymmetric Layer-Split on both Linux and Windows MSVC + WDDM.
 - **Native `--kv nvfp4` (alias `fp4`):** Select `nvfp4` via `--kv nvfp4` or in the Web UI KV selector (`-45%` KV VRAM vs `int8`, better KL than `int8` on Qwen4-35B-A3B, zero Hadamard rotation, works across single-GPU CUDA/HIP, multi-GPU TP2/TP4, and RAM/SSD `--park` snapshots).
 - **Startup & logging behavior:** `SLENDER_BG_COMPLEMENT=0` is the default so resident expert staging completes synchronously before `READY` (opt-in `SLENDER_BG_COMPLEMENT=1` for background complement staging). The server forwards post-`READY` engine stderr lines while warming and on resident complement / `WARNING` lines so background activity and memory warnings remain visible.
-- **Environment variables:** Run `slenderengine --help-env` to inspect canonical `SLENDER_*` variables (`STRATA_*` aliases remain accepted). Set `SLENDER_COALESCE_PREFILL` (default `4`; `0`/`1` disables) to control BCO/BCOK single-pass multi-prompt coalesced prefill when `--batch > 1`.
+- **Environment variables:** Run `slenderengine --help-env` to inspect canonical `SLENDER_*` variables (`SLENDER_*` aliases remain accepted). Set `SLENDER_COALESCE_PREFILL` (default `4`; `0`/`1` disables) to control BCO/BCOK single-pass multi-prompt coalesced prefill when `--batch > 1`.
 
 ---
 
@@ -115,7 +115,7 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--draft-vocab SPEC` | *(none)* | Draft vocabulary file or preset (forwards `--draft-vocab` to split binaries or `--mtp-draft-vocab` to `slenderengine`). |
 | `--draft-fallback MODE` | engine auto | Drafter fallback policy (`none`, `mtp`; boolean `true`/`false` in presets maps to `mtp`/`none`). |
 | `--lora SPEC` | *(none, repeatable)* | Stack GGUF LoRA adapter(s) as `<path>[:scale]` (works on single-GPU and TP2/TP4). |
-| `--mmproj PATH` | auto sibling `*mmproj*.gguf` | Explicit `mmproj` GGUF for in-process `libstrata_vision` (0 MiB VRAM at rest). |
+| `--mmproj PATH` | auto sibling `*mmproj*.gguf` | Explicit `mmproj` GGUF for in-process `libslender_vision` (0 MiB VRAM at rest). |
 | `--no-mmproj` | off | Disable vision and suppress automatic sibling `*mmproj*.gguf` discovery. |
 | `--batch N` | `1` | Simultaneous continuous-batching slots (`--batch`; coalesces up to `SLENDER_COALESCE_PREFILL`, default `4`, prompts via BCO/BCOK). |
 | `--batch-mtp` | off | Enable per-slot MTP speculative decoding in `--batch` mode. |
@@ -214,7 +214,7 @@ For concurrent requests (Qwen4 / Qwen3.6 / Flash-Next):
 ```
 
 - `context.native` reflects the model's native context length (peeked from the GGUF header or `safetensors` directory `config.json`), while `context.max` is the active engine `--max-context`.
-- `vision` reports whether in-process CUDA vision (`libstrata_vision`) is enabled, available without error, running in-process, and any `vision_error` diagnostic string if projector loading failed.
+- `vision` reports whether in-process CUDA vision (`libslender_vision`) is enabled, available without error, running in-process, and any `vision_error` diagnostic string if projector loading failed.
 
 ```bash
 # OpenAI Chat Completions

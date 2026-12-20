@@ -1,9 +1,9 @@
-#include "strata/core/auto_cache.hpp"
+#include "slender/core/auto_cache.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 
-using namespace strata::core;
+using namespace slender::core;
 namespace {
 int checks = 0;
 void check(bool ok, const char* label) {
@@ -44,7 +44,7 @@ int main() {
     check(effective_late_alloc_mib(/*reserve_given=*/true, /*defaults_026=*/false) == 0,
           "explicit --vram-reserve-mib does not stack kLateAllocMib");
     check(effective_late_alloc_mib(/*reserve_given=*/false, /*defaults_026=*/true) == 0,
-          "STRATA_DEFAULTS=026 disables kLateAllocMib");
+          "SLENDER_DEFAULTS=026 disables kLateAllocMib");
     const int64_t explicit_res_b = 180 * MiB;
     const AutoCacheSlots exp_slots = auto_cache_slots(
         free_b, explicit_res_b, blob, min_slots, effective_late_alloc_mib(/*reserve_given=*/true));

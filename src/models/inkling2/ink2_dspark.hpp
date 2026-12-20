@@ -11,14 +11,14 @@
 //     `v_i = h_{i+1} + hidden_out @ latent_i + hidden_out.bias` -> batched 2-bit `head_proxy` (~116.7 MiB VRAM,
 //     scanned ONCE across all `n_drafts` rows) + precomputed 2-bit `fold_proxy = output @ hidden_out.weight` (~13.0 MiB)
 //     + FP16 `fold_b = output @ hidden_out.bias` (0.38 MiB) -> top-128 exact Q8_0 target `output.weight` rescore ->
-//     zero host syncs across drafts `0..n_drafts-1`. (`STRATA_INK2_DSPARK_UNBATCHED_HEAD=1` or tight 8 GB VRAM falls
-//     back cleanly to the unbatched path with 0 extra MiB; `STRATA_INK2_DSPARK_KV_CAP` overrides layer-1 KV capacity.)
+//     zero host syncs across drafts `0..n_drafts-1`. (`SLENDER_INK2_DSPARK_UNBATCHED_HEAD=1` or tight 8 GB VRAM falls
+//     back cleanly to the unbatched path with 0 extra MiB; `SLENDER_INK2_DSPARK_KV_CAP` overrides layer-1 KV capacity.)
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 constexpr int kDsLayers = 3;
 constexpr int kDsTargets = 4;
@@ -74,4 +74,4 @@ private:
     size_t host_bytes_ = 0;
 };
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

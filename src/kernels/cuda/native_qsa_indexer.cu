@@ -18,9 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "strata/kernels/native_qsa_indexer.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/kernels/mrope.hpp"
+#include "slender/kernels/native_qsa_indexer.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/kernels/mrope.hpp"
 #include "qsa_wht_indexer.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -31,12 +31,12 @@
 #include <limits>
 #include <stdexcept>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 std::atomic<bool> enabled{false};
 std::atomic<bool> bitplane_split{false};
 constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
-static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && R == strata::core::kCompiledGeometry.idx_block && ROT == strata::core::kCompiledGeometry.n_rot,
+static_assert(D == slender::core::kCompiledGeometry.idx_key_dim && R == slender::core::kCompiledGeometry.idx_block && ROT == slender::core::kCompiledGeometry.n_rot,
               "native_qsa_indexer is compiled for core/geometry.hpp");
 __device__ float warp_sum(float x) {
 #pragma unroll
@@ -57,7 +57,7 @@ __device__ __forceinline__ void store_pooled(float* __restrict__ pooled, std::si
         pooled[blk * D + d] = y;
     }
 }
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
+// TAB (#280, SLENDER_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB, bool FP16 = false, bool SPLIT = false, bool WHT = false>
@@ -140,10 +140,10 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         const int b = pos / R;
                         if (warp == 0) {
                             const float4 v = *reinterpret_cast<const float4*>(values + wlane * 4);
-                            strata::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, b, wlane);
+                            slender::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, b, wlane);
                         } else if (warp == 1 && pos != 0) {
                             const float4 vd = *reinterpret_cast<const float4*>(dead + wlane * 4);
-                            strata::kernels::wht128::pack_wht128_block_warp(vd, wht_q8, wht_meta, b + 1, wlane);
+                            slender::kernels::wht128::pack_wht128_block_warp(vd, wht_q8, wht_meta, b + 1, wlane);
                         }
                         __syncthreads();
                     }
@@ -261,7 +261,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
         if ((d >> 5) == 0) {
             const int wlane = d & 31;
             const float4 v = *reinterpret_cast<const float4*>(values + wlane * 4);
-            strata::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, 0, wlane);
+            slender::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, 0, wlane);
         }
     }
 #else
@@ -315,10 +315,10 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
         const int wlane = d & 31;
         if (warp == 0) {
             const float4 v = *reinterpret_cast<const float4*>(values + wlane * 4);
-            strata::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, b, wlane);
+            slender::kernels::wht128::pack_wht128_block_warp(v, wht_q8, wht_meta, b, wlane);
         } else if (warp == 1 && b == last_block) {
             const float4 vd = *reinterpret_cast<const float4*>(dead + wlane * 4);
-            strata::kernels::wht128::pack_wht128_block_warp(vd, wht_q8, wht_meta, b + 1, wlane);
+            slender::kernels::wht128::pack_wht128_block_warp(vd, wht_q8, wht_meta, b + 1, wlane);
         }
     }
 #else
@@ -524,4 +524,4 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-} // namespace strata::kernels
+} // namespace slender::kernels

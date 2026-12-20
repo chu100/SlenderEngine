@@ -1,9 +1,9 @@
-// src/vision/mrope_positions.cpp - see include/strata/vision/mrope_positions.hpp.
-#include "strata/vision/mrope_positions.hpp"
+// src/vision/mrope_positions.cpp - see include/slender/vision/mrope_positions.hpp.
+#include "slender/vision/mrope_positions.hpp"
 
 #include <algorithm>
 
-namespace strata::vision {
+namespace slender::vision {
 
 std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int64_t>& pads,
                             const std::vector<MediaGrid>& grids, int64_t cells, int32_t* pos,
@@ -52,4 +52,4 @@ std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int
     return "";
 }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

@@ -13,10 +13,10 @@
 #include "selftest.hpp"
 #endif
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
-#include "strata/kernels/q80_screen.hpp"
+#include "slender/kernels/q80_screen.hpp"
 #endif
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 #endif
 #if !FNX_HIP && !FNX_27B
 #define FNX_SPLIT_WHT_BUILD_IMPL
@@ -182,7 +182,7 @@ void check_cards() {
 #endif
     }
 #if FNX_HIP
-    // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
+    // a card Slender has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
     {
         cudaDeviceProp prop;
         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
@@ -1618,7 +1618,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                          " gate rows and 1 shared row k_router_route reads");
             const bool router_bf16 = env_int("FNX_ROUTER_BF16", 0) != 0;
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
-            const char* no_p2p = env_raw("STRATA_NO_P2P");
+            const char* no_p2p = env_raw("SLENDER_NO_P2P");
             const bool router_shard = !router_bf16 && (NEXP % NCARD == 0) &&
                                       env_int("FNX_ROUTER_SHARD", 1) != 0 &&
                                       env_int("FNX_PEER", 1) != 0 &&
@@ -1832,14 +1832,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     }
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
-    if (store == nullptr && c.out.s.q != nullptr && strata::kernels::q80_screen_supported(N) &&
+    if (store == nullptr && c.out.s.q != nullptr && slender::kernels::q80_screen_supported(N) &&
         env_int("FNX_DF2_SHARD_HEAD", 1) != 0) {
         up.sync();
         const int64_t n_rows = (int64_t) (c.v1 - c.v0);
-        const size_t sb = strata::kernels::q80_screen_bytes(N, n_rows);
+        const size_t sb = slender::kernels::q80_screen_bytes(N, n_rows);
         void* sp = nullptr;
         if (cudaMalloc(&sp, sb) == cudaSuccess && sp != nullptr) {
-            strata::kernels::q8s_screen_pack(c.out.s.q, c.out.s.d, N, n_rows, sp, nullptr);
+            slender::kernels::q8s_screen_pack(c.out.s.q, c.out.s.d, N, n_rows, sp, nullptr);
             ck(cudaDeviceSynchronize(), "q8s_screen_pack");
             c.head_screen = sp;
             c.head_screen_bytes = sb;
@@ -1877,7 +1877,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
 }
 
 // ---------------------------------------------------------------- the draft layer
-// Strata's runtime files: dense.txt lines "name kind rows cols offset bytes" into dense.bin (kind q8_0 | bf16 | f32)
+// Slender's runtime files: dense.txt lines "name kind rows cols offset bytes" into dense.bin (kind q8_0 | bf16 | f32)
 struct MtpFiles {
     std::map<std::string, Tensor> t;
     FnxMmap map;
@@ -1909,11 +1909,11 @@ struct MtpFiles {
             if (off + bytes > map.size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
             t[name] = x;
         }
-        // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
+        // FNX_MTP_EXPERTS: q2_0 is Slender's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
         // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
         // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
         const char* ex_s = env_raw("FNX_MTP_EXPERTS");
-        const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
+        const std::string ex = ex_s ? ex_s : "q2_0";   // slender-split: Slender's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
         if (ex == "q2_0") experts(dir + "/experts.bin");
         else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
         else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
@@ -1936,7 +1936,7 @@ struct MtpFiles {
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
 #if !FNX_27B && !FNX_QWEN4
-        static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
+        static_assert(BLOB == 1382400, "Slender's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + path);
@@ -2416,7 +2416,7 @@ Mtp::~Mtp() {
 }
 
 // Block-FP8 (F8_E4M3 + FP32 weight_scale_inv) tensor-type and metadata recognition (non-breaking; preserves all
-// existing GGUF/IQ/Q8 paths).  Matches strata::kernels::fp8blk::kGgmlTypeFp8Block (43) and raw 1-byte I8 (24)
+// existing GGUF/IQ/Q8 paths).  Matches slender::kernels::fp8blk::kGgmlTypeFp8Block (43) and raw 1-byte I8 (24)
 // paired with `<name>_scale_inv`.
 namespace {
 constexpr uint32_t kGgmlTypeI8Raw = 24;
@@ -2503,7 +2503,7 @@ Fp8BlockMeta detect_fp8_block_meta(const Gguf& g) {
 }  // namespace
 
 // A file whose routed experts the engine has no kernel for is refused here, in one plain line, before anything is read into RAM or placed on
-// the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
+// the cards (the app's rule, slender_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
     const Fp8BlockMeta fp8 = detect_fp8_block_meta(g);
@@ -2866,10 +2866,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(cards[c].dev);
         std::string peer_why;
-        if (strata::kernels::strata_cuda_peer_enable_and_probe(devs, peer_why)) {
+        if (slender::kernels::slender_cuda_peer_enable_and_probe(devs, peer_why)) {
             p2p_bcast = true;
             if (NCARD == 4) {
-                is_2x2_pix = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix_peer, pxb_peer);
+                is_2x2_pix = slender::kernels::slender_cuda_peer_detect_2x2_pix(devs, pix_peer, pxb_peer);
             }
         }
     }

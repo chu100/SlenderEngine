@@ -1,0 +1,181 @@
+// src/models/nemochonk/nc_expert_bank.cpp - aligned routed-expert bank reader and packer.
+#include "nc_expert_bank.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace slender::nemochonk {
+
+uint64_t expert_record_offset(int moe_block_ordinal, int expert) {
+    if (moe_block_ordinal < 0 || moe_block_ordinal >= kNumMoEBlocks)
+        throw std::out_of_range("expert bank: MoE block ordinal out of range");
+    if (expert < 0 || expert >= kExpertsPerBlock) throw std::out_of_range("expert bank: expert index out of range");
+    return ((uint64_t) moe_block_ordinal * (uint64_t) kExpertsPerBlock + (uint64_t) expert) * kExpertRecordBytes;
+}
+
+bool validate_expert_bank_size(uint64_t bytes, int num_moe_blocks, std::string& err) {
+    if (num_moe_blocks < 0 || num_moe_blocks > kNumMoEBlocks) {
+        err = "expert bank: MoE block count out of range";
+        return false;
+    }
+    const uint64_t expected = (uint64_t) num_moe_blocks * kMoEBlockBytes;
+    if (bytes != expected) {
+        err = "expert bank: expected " + std::to_string(expected) + " bytes for " + std::to_string(num_moe_blocks) +
+              " MoE blocks, got " + std::to_string(bytes);
+        return false;
+    }
+    return true;
+}
+
+bool ExpertBank::open(const std::string& path, int num_moe_blocks, std::string& err) {
+    if (num_moe_blocks < 0 || num_moe_blocks > kNumMoEBlocks) {
+        err = "expert bank: MoE block count out of range";
+        return false;
+    }
+    return open_records(path, (uint64_t) num_moe_blocks * (uint64_t) kExpertsPerBlock, err);
+}
+
+bool ExpertBank::open_records(const std::string& path, uint64_t expected_records, std::string& err) {
+    close();
+    std::string open_err;
+    if (!file_.open(path, open_err)) {
+        err = "expert bank: " + open_err;
+        return false;
+    }
+    const uint64_t expected_bytes = expected_records * kExpertRecordBytes;
+    const uint64_t actual = file_.size();
+    if (actual != expected_bytes) {
+        err = "expert bank: expected " + std::to_string(expected_bytes) + " bytes for " +
+              std::to_string(expected_records) + " records, got " + std::to_string(actual);
+        file_.close();
+        return false;
+    }
+    size_ = actual;
+    records_ = expected_records;
+    open_ = true;
+    return true;
+}
+
+void ExpertBank::close() {
+    if (open_) file_.close();
+    open_ = false;
+    size_ = 0;
+    records_ = 0;
+}
+
+bool ExpertBank::read_at(uint64_t offset, uint64_t length, uint8_t* dst, std::string& err) {
+    if (!open_) {
+        err = "expert bank: not open";
+        return false;
+    }
+    if (dst == nullptr) {
+        err = "expert bank: null destination";
+        return false;
+    }
+    if (offset % slender::platform::DirectFile::alignment() != 0 || length % slender::platform::DirectFile::alignment() != 0 ||
+        (reinterpret_cast<uintptr_t>(dst) % slender::platform::DirectFile::alignment()) != 0) {
+        err = "expert bank: offset, length and destination must be 4K-aligned";
+        return false;
+    }
+    if (length > std::numeric_limits<uint32_t>::max()) {
+        err = "expert bank: read is too large for DirectFile";
+        return false;
+    }
+    if (offset > size_ || length > size_ - offset) {
+        err = "expert bank: read is past the end of the bank";
+        return false;
+    }
+    if (!file_.submit(offset, dst, (uint32_t) length, 0, err)) return false;
+    slender::platform::Completion completion;
+    while (true) {
+        const int got = file_.wait(&completion, 1, -1);
+        if (got > 0) break;
+        if (got < 0) {
+            err = "expert bank: DirectFile wait failed";
+            return false;
+        }
+    }
+    if (!completion.ok || completion.bytes != (uint32_t) length) {
+        err = "expert bank: short or failed DirectFile read";
+        return false;
+    }
+    return true;
+}
+
+bool ExpertBank::read_record(uint64_t record, uint8_t* dst, std::string& err) {
+    if (!open_ || record >= records_) {
+        err = "expert bank: record index out of range";
+        return false;
+    }
+    return read_at(record * kExpertRecordBytes, kExpertRecordBytes, dst, err);
+}
+
+bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
+                      int first_moe_block, int moe_block_count, std::string& err,
+                      const std::function<void(int, int)>& on_block) {
+    if (first_moe_block < 0 || moe_block_count < 0 || first_moe_block + moe_block_count > kNumMoEBlocks) {
+        err = "expert bank packer: block range out of range";
+        return false;
+    }
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        err = "expert bank packer: cannot create " + out_path;
+        return false;
+    }
+    struct Part {
+        const char* suffix;
+        uint64_t bytes;
+    };
+    static const Part kParts[] = {
+        {"w1.weight", kExpertW1CodesBytes},
+        {"w1.weight_scale", kExpertW1ScalesBytes},
+        {"w2.weight", kExpertW2CodesBytes},
+        {"w2.weight_scale", kExpertW2ScalesBytes},
+    };
+    int ordinal = -1;
+    for (const BlockDesc& block : cfg.blocks) {
+        if (!block.is_moe()) continue;
+        ++ordinal;
+        if (ordinal < first_moe_block || ordinal >= first_moe_block + moe_block_count) continue;
+        const std::string prefix = "layers." + std::to_string(block.mixer_sublayer) + ".experts.";
+        for (int expert = 0; expert < kExpertsPerBlock; ++expert) {
+            const std::string base = prefix + std::to_string(expert) + ".";
+            for (const Part& part : kParts) {
+                const std::string name = base + part.suffix;
+                const StTensor* tensor = nullptr;
+                const uint8_t* data = checkpoint.tensor_bytes(name, &tensor, err);
+                if (data == nullptr) return false;
+                if (tensor->dtype != StDtype::U8 || tensor->bytes != part.bytes) {
+                    err = "expert bank packer: unexpected dtype/shape for " + name;
+                    return false;
+                }
+                out.write(reinterpret_cast<const char*>(data), (std::streamsize) part.bytes);
+                if (!out) {
+                    err = "expert bank packer: write failed for " + name;
+                    return false;
+                }
+            }
+        }
+        if (on_block) on_block(ordinal, ordinal - first_moe_block + 1);
+    }
+    out.close();
+    if (!out) {
+        err = "expert bank packer: failed to close " + out_path;
+        return false;
+    }
+    return true;
+}
+
+bool pack_expert_bank(const std::string& checkpoint_dir, const std::string& out_path, std::string& err) {
+    NemochonkConfig cfg;
+    if (!load_nemochonk_params((std::filesystem::path(checkpoint_dir) / "params.json").string(), cfg, err))
+        return false;
+    NemochonkCheckpoint checkpoint;
+    if (!checkpoint.open_dir(checkpoint_dir, err)) return false;
+    return pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, err);
+}
+
+}  // namespace slender::nemochonk

@@ -6,12 +6,12 @@
 
 #include <cstdint>
 
-#if !defined(STRATA_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
+#if !defined(SLENDER_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 #endif
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 
 /// Pre-load CUDA module & configure dynamic SMEM attribute at model open.
 void mcpm5_attn_prompt_warmup();
@@ -26,4 +26,4 @@ void mcpm5_attn_prompt_q8_tc(const float* q, const void* k_cache, const void* v_
                              const float* gate, float* out,
                              int ncols, int64_t pos0, cudaStream_t s);
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

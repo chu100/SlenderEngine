@@ -4,7 +4,7 @@
 #include "mcpm5_kernels.hpp"
 #include "memory/detail.hpp"
 
-#include <strata/artifact/gguf_reader.hpp>
+#include <slender/artifact/gguf_reader.hpp>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -33,7 +33,7 @@ __device__ __forceinline__ int mcpm5_ds_dp4a_sw(int a, int b, int c) {
 #define MCPM5_DS_DP4A(a, b, c) mcpm5_ds_dp4a_sw((a), (b), (c))
 #endif
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 namespace {
 
 constexpr int kLayers = 5;
@@ -957,7 +957,7 @@ __global__ void ds_markov_screen_nvfp4_kernel(const __half* __restrict__ base_i,
     }
 }
 
-// Optional exact full-vocab screen (`STRATA_MCPM5_DSPARK_EXACT_HEAD=1`) for debugging/parity checks:
+// Optional exact full-vocab screen (`SLENDER_MCPM5_DSPARK_EXACT_HEAD=1`) for debugging/parity checks:
 // evaluates exact Q8_0 `output.weight` + exact NVFP4 `markov_w2` over all `n_vocab`, emits 128 exact chunk winners.
 // Grid: kScreenChunks (128), Block: 256 (8 warps).
 __global__ void ds_exact_screen_q8_markov_kernel(const uint8_t* __restrict__ head_q8,
@@ -1509,7 +1509,7 @@ struct Mcpm5Dspark::Impl {
     int32_t* d_cands = nullptr;        // [kScreenTopK]
     int32_t* d_block_toks = nullptr;   // [kMaxBlock] (used for non-Q8_0 embed_rows_any)
     float* d_rescore_rows = nullptr;   // [kScreenTopK][kNE] (1.0 MiB, allocated only when target output != Q8_0)
-    float* d_exact_base_f32 = nullptr; // [vocab] (lazy, only when STRATA_MCPM5_DSPARK_EXACT_HEAD=1 and output != Q8_0)
+    float* d_exact_base_f32 = nullptr; // [vocab] (lazy, only when SLENDER_MCPM5_DSPARK_EXACT_HEAD=1 and output != Q8_0)
     int32_t* d_pos0 = nullptr;         // [1]
     DraftOutPack* d_out_pack = nullptr;  // 64B device output pack (ids[8] + confs[8])
     DraftOutPack* h_out_pack = nullptr;  // 64B pinned host readback buffer
@@ -1541,23 +1541,23 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output, 
         target_output_row_bytes = q8_0_row_bytes(kNE);
     }
 
-    std::unique_ptr<strata::GgufModel> model;
+    std::unique_ptr<slender::GgufModel> model;
     try {
-        model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(gguf_path));
+        model = std::make_unique<slender::GgufModel>(slender::GgufModel::open(gguf_path));
     } catch (const std::exception& e) {
         err = std::string("Mcpm5Dspark: cannot open GGUF '") + gguf_path + "': " + e.what();
         return false;
     }
 
-    const strata::GgufFile& meta = model->meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufFile& meta = model->meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "dflash") {
         err = "Mcpm5Dspark: expected general.architecture == 'dflash', got '" + (arch ? arch->s : "<missing>") + "'";
         return false;
     }
 
     auto check_u = [&](const char* key, uint64_t expected) -> bool {
-        const strata::MetaValue* v = meta.get(key);
+        const slender::MetaValue* v = meta.get(key);
         if (v && v->is_num() && v->u != expected) {
             err = std::string("Mcpm5Dspark: ") + key + " mismatch (got " + std::to_string(v->u) +
                   ", expected " + std::to_string(expected) + ")";
@@ -1576,8 +1576,8 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output, 
 
     // Parse target_layers (GGUF stores 1-based / llama.cpp layer-input IDs [2, 8, 14, 20, 26] -> 0-based outputs [1, 7, 13, 19, 25]).
     tap_layers_[0] = 1; tap_layers_[1] = 7; tap_layers_[2] = 13; tap_layers_[3] = 19; tap_layers_[4] = 25;
-    if (const strata::MetaValue* tl = meta.get("dflash.target_layers")) {
-        if (tl->type != strata::MetaType::ARRAY || tl->count != kNumTaps || tl->items.size() < kNumTaps) {
+    if (const slender::MetaValue* tl = meta.get("dflash.target_layers")) {
+        if (tl->type != slender::MetaType::ARRAY || tl->count != kNumTaps || tl->items.size() < kNumTaps) {
             err = "Mcpm5Dspark: dflash.target_layers must have 5 entries";
             return false;
         }
@@ -1592,44 +1592,44 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output, 
     }
 
     block_size_ = kMaxDrafts;
-    if (const strata::MetaValue* bs = meta.get("dflash.block_size")) {
+    if (const slender::MetaValue* bs = meta.get("dflash.block_size")) {
         if (bs->is_num() && bs->u > 0 && bs->u <= kMaxBlock) block_size_ = (int) bs->u;
     }
 
     // Match llama.cpp/src/models/dspark.cpp:258: default true when absent.
     sample_from_anchor_ = true;
-    if (const strata::MetaValue* sfa = meta.get("dflash.sample_from_anchor")) {
-        if (sfa->type == strata::MetaType::BOOL) sample_from_anchor_ = (sfa->u != 0);
-        else if (sfa->type == strata::MetaType::STRING) sample_from_anchor_ = (sfa->s == "true");
+    if (const slender::MetaValue* sfa = meta.get("dflash.sample_from_anchor")) {
+        if (sfa->type == slender::MetaType::BOOL) sample_from_anchor_ = (sfa->u != 0);
+        else if (sfa->type == slender::MetaType::STRING) sample_from_anchor_ = (sfa->s == "true");
         else if (sfa->is_num()) sample_from_anchor_ = (sfa->u != 0);
     }
 
     mask_token_id_ = 5;
-    if (const strata::MetaValue* mt = meta.get("tokenizer.ggml.mask_token_id")) {
+    if (const slender::MetaValue* mt = meta.get("tokenizer.ggml.mask_token_id")) {
         if (mt->is_num()) mask_token_id_ = (int) mt->u;
-    } else if (const strata::MetaValue* mt2 = meta.get("dflash.mask_token_id")) {
+    } else if (const slender::MetaValue* mt2 = meta.get("dflash.mask_token_id")) {
         if (mt2->is_num()) mask_token_id_ = (int) mt2->u;
     }
 
     impl_ = new Impl();
     impl_->vocab = vocab;
     impl_->cap = (std::min)((std::max)(max_ctx, 2048), 65536) + 16;
-    if (const strata::MetaValue* v = meta.get("dflash.attention.layer_norm_rms_epsilon")) {
+    if (const slender::MetaValue* v = meta.get("dflash.attention.layer_norm_rms_epsilon")) {
         if (v->is_num() && v->num() > 0.0) impl_->eps = (float) v->num();
     }
-    if (const strata::MetaValue* v = meta.get("dflash.rope.freq_base")) {
+    if (const slender::MetaValue* v = meta.get("dflash.rope.freq_base")) {
         if (v->is_num() && v->num() > 0.0) impl_->rope_theta = (float) v->num();
     }
-    if (const strata::MetaValue* v = meta.get("dflash.embedding_scale")) {
+    if (const slender::MetaValue* v = meta.get("dflash.embedding_scale")) {
         if (v->is_num() && v->num() > 0.0) impl_->embd_scale = (float) v->num();
     }
-    if (const strata::MetaValue* v = meta.get("dflash.attention.scale")) {
+    if (const slender::MetaValue* v = meta.get("dflash.attention.scale")) {
         if (v->is_num() && v->num() > 0.0) impl_->kq_scale = (float) v->num();
     }
-    if (const strata::MetaValue* v = meta.get("dflash.attention.value_scale")) {
+    if (const slender::MetaValue* v = meta.get("dflash.attention.value_scale")) {
         if (v->is_num() && v->num() > 0.0) impl_->val_scale = (float) v->num();
     }
-    if (const strata::MetaValue* v = meta.get("dflash.final_logit_softcapping")) {
+    if (const slender::MetaValue* v = meta.get("dflash.final_logit_softcapping")) {
         if (v->is_num() && v->num() > 0.0) impl_->softcap = (float) v->num();
     }
 
@@ -1637,12 +1637,12 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output, 
     host_bytes_ = 0;
 
     struct FoundTensor {
-        const strata::TensorInfo* info = nullptr;
+        const slender::TensorInfo* info = nullptr;
         const uint8_t* data = nullptr;
     };
     auto find_tensor = [&](const std::string& name, bool required) -> FoundTensor {
         size_t shard = 0;
-        const strata::TensorInfo* ti = model->find(name, &shard);
+        const slender::TensorInfo* ti = model->find(name, &shard);
         if (!ti) {
             if (required) err = "Mcpm5Dspark: missing tensor '" + name + "'";
             return {};
@@ -1951,8 +1951,8 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     if (target_embd_row_bytes == 0 && target_embd_type == 8) target_embd_row_bytes = q8_0_row_bytes(kNE);
     if (target_output_row_bytes == 0 && target_output_type == 8) target_output_row_bytes = q8_0_row_bytes(kNE);
 
-    static const bool exact_head = std::getenv("STRATA_MCPM5_DSPARK_EXACT_HEAD") != nullptr;
-    static const bool no_graph = std::getenv("STRATA_MCPM5_DSPARK_NO_GRAPH") != nullptr;
+    static const bool exact_head = std::getenv("SLENDER_MCPM5_DSPARK_EXACT_HEAD") != nullptr;
+    static const bool no_graph = std::getenv("SLENDER_MCPM5_DSPARK_NO_GRAPH") != nullptr;
     if (exact_head && target_output_type != 8 && impl_->d_exact_base_f32 == nullptr) {
         CK(cudaMalloc((void**) &impl_->d_exact_base_f32, (size_t) impl_->vocab * sizeof(float)));
     }
@@ -2130,4 +2130,4 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     }
 }
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

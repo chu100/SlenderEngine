@@ -20,7 +20,7 @@ SlenderEngine extends and combines these SGLang Paged Experts techniques with it
 
 ## Quick start
 
-Safe, universally positive switches (`SLENDER_PCIE_OVERLAP=1` and auto `SLENDER_ZERO_DOORBELL` when `pcie_frac >= 0.85 && T <= 4`) enable automatically on NVIDIA CUDA GPUs. Situational switches for PCIe Gen5 x16 / high-locality / high-doorbell-latency hosts are opt-in (legacy `STRATA_*` aliases remain accepted transparently; run `slenderengine --help-env` for all public env vars):
+Safe, universally positive switches (`SLENDER_PCIE_OVERLAP=1` and auto `SLENDER_ZERO_DOORBELL` when `pcie_frac >= 0.85 && T <= 4`) enable automatically on NVIDIA CUDA GPUs. Situational switches for PCIe Gen5 x16 / high-locality / high-doorbell-latency hosts are opt-in (legacy `SLENDER_*` aliases remain accepted transparently; run `slenderengine --help-env` for all public env vars):
 
 ```bash
 # Default (SLENDER_PCIE_OVERLAP=1 + auto SLENDER_ZERO_DOORBELL at pcie_frac >= 0.85)
@@ -42,7 +42,7 @@ To compare against the pre-Queue 9 baseline, set all five environment variables 
 | Environment variable | Subsystem | Range / values | Default | 0-ULP / numeric safety |
 | --- | --- | --- | --- | --- |
 | `SLENDER_PCIE_OVERLAP` | Narrow-grid side-stream UVA copy overlapped with VRAM-hit MoE compute (`pcie_mode == 2`, Item 9.1) | `0`, `1` | **`1` on CUDA** (`0` on HIP/Metal) | **0-ULP bit-exact.** Fork/join CUDA graph events strictly synchronize the side-stream UVA staging copy before the PCIe MoE kernel reads the staged buffer. Measured **`+7.5%` on `Q8_0`** (`60.61 -> 65.13 tok/s`, identical 69 windows / 2,280 PCIe reads) and **`+6.9%` per window on `UD-Q4_K_M`** (`26.70 -> 24.98 ms/win`) on RTX 5060 Ti 16 GB. |
-| `SLENDER_EXPERT_LOOKAHEAD` | Layer-pipelined `L -> L+1` router lookahead pre-copy into a 2-buffer ping-pong VRAM staging region on `pcie_cs_` (Item 9.2 + Wave 2D; legacy alias `STRATA_LOOKAHEAD_PRECOPY` / `SLENDER_LOOKAHEAD_PRECOPY` maps non-zero -> `2`) | `0` (off), `1` (post-MoE pre-attn), `2` (post-attn) | **`0` (opt-in)**; try **`2`** on PCIe x16 / Gen5 hosts | **0-ULP bit-exact** (0 spills, 64/64 greedy parity). Supports speculative verify (`T=1..8`), `STRATA_GPU_HIT_OVERLAP=1`, `ADAPT_FETCH=2` (VRAM D2D admit hits), and `--resident-experts` dynamic complement pointer patching. Pre-copy tags each entry with its exact 64-bit UVA pointer; layer `L+1` validates exact pointer equality and falls back cleanly on misprediction. Kept opt-in (`0`) because ~38–41% hit precision wastes x8 bus bandwidth on PCIe 4.0 x8 hosts. |
+| `SLENDER_EXPERT_LOOKAHEAD` | Layer-pipelined `L -> L+1` router lookahead pre-copy into a 2-buffer ping-pong VRAM staging region on `pcie_cs_` (Item 9.2 + Wave 2D; legacy alias `SLENDER_LOOKAHEAD_PRECOPY` / `SLENDER_LOOKAHEAD_PRECOPY` maps non-zero -> `2`) | `0` (off), `1` (post-MoE pre-attn), `2` (post-attn) | **`0` (opt-in)**; try **`2`** on PCIe x16 / Gen5 hosts | **0-ULP bit-exact** (0 spills, 64/64 greedy parity). Supports speculative verify (`T=1..8`), `SLENDER_GPU_HIT_OVERLAP=1`, `ADAPT_FETCH=2` (VRAM D2D admit hits), and `--resident-experts` dynamic complement pointer patching. Pre-copy tags each entry with its exact 64-bit UVA pointer; layer `L+1` validates exact pointer equality and falls back cleanly on misprediction. Kept opt-in (`0`) because ~38–41% hit precision wastes x8 bus bandwidth on PCIe 4.0 x8 hosts. |
 | `SLENDER_EXPERT_LOOKAHEAD_CAP` | Max predicted miss experts pre-copied per layer under `SLENDER_EXPERT_LOOKAHEAD` | Integer in `[1, 8]` | **`4`** | Caps speculative PCIe copy volume per layer. |
 | `SLENDER_EXPERT_LOOKAHEAD_MIN_VOTES` | Minimum multi-token verify votes required before pre-copying a predicted expert (`T > 1`) | Integer `>= 1` | **`1`** | Higher values trade recall for higher precision when verifying wide draft windows (`T=4..8`). |
 | `SLENDER_EXPERT_LOOKAHEAD_STATS` | Log lookahead pre-copy hit / precision diagnostics | `0`, `1` | **`0`** | Diagnostic logging only; no numeric effect. |
@@ -66,7 +66,7 @@ While layer `L` executes, a two-phase device predictor (`lookahead_gemv_kernel` 
 
 - **`SLENDER_EXPERT_LOOKAHEAD=0` (default):** Disabled so speculative copies do not contend with PCIe 4.0 x8 or DDR4 buses.
 - **`SLENDER_EXPERT_LOOKAHEAD=1` (post-MoE, pre-attn):** Forks in `pre(l)` right after `gr_read_group(0)` to overlap with layer `L` attention/GDN.
-- **`SLENDER_EXPERT_LOOKAHEAD=2` (post-attn, recommended opt-in on PCIe x16 / Gen5):** Forks in `post(l)` right after `ev_pcie_join_` to overlap with layer `L` combine + layer `L+1` attention/GDN. (Legacy `STRATA_LOOKAHEAD_PRECOPY!=0` / `SLENDER_LOOKAHEAD_PRECOPY!=0` aliases to mode `2`.)
+- **`SLENDER_EXPERT_LOOKAHEAD=2` (post-attn, recommended opt-in on PCIe x16 / Gen5):** Forks in `post(l)` right after `ev_pcie_join_` to overlap with layer `L` combine + layer `L+1` attention/GDN. (Legacy `SLENDER_LOOKAHEAD_PRECOPY!=0` / `SLENDER_LOOKAHEAD_PRECOPY!=0` aliases to mode `2`.)
 
 When layer `L+1` reaches its own MoE dispatch, `lookahead_match_kernel` matches actual PCIe miss UVA pointers against the ping-pong staging buffer by exact 64-bit pointer equality (including `ADAPT_FETCH=2` VRAM D2D admit rewrites), avoiding any PCIe wait on hits and falling back bit-identically on mispredictions. Enable `SLENDER_EXPERT_LOOKAHEAD_STATS=1` to inspect per-run precision and hit counts.
 

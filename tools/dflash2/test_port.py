@@ -3,7 +3,7 @@ sys.path.insert(0, r"C:\dflash2-work")
 import dflash2_ref as R
 torch.manual_seed(0)
 # the reference (z-lab) model on transformers 4.57
-spec = importlib.util.spec_from_file_location("ghm", r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\ornith_tmp\gh_model.py")
+spec = importlib.util.spec_from_file_location("ghm", r"C:\Users\AI-Server\Desktop\Slender\phaseA-tests\ornith_tmp\gh_model.py")
 ghm = importlib.util.module_from_spec(spec); spec.loader.exec_module(ghm)
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 cfgd = json.load(open(r"C:\dflash2-work\drafter_config.json"))

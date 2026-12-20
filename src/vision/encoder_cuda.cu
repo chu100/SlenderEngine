@@ -1,8 +1,8 @@
-// src/vision/encoder_cuda.cu - see include/strata/vision/encoder_cuda.hpp.
-#include "strata/vision/encoder_cuda.hpp"
+// src/vision/encoder_cuda.cu - see include/slender/vision/encoder_cuda.hpp.
+#include "slender/vision/encoder_cuda.hpp"
 
-#include "strata/core/emulate.hpp"
-#include "strata/core/on_device.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/on_device.hpp"
 #include "vision_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -29,7 +29,7 @@
 #  include <immintrin.h>
 #endif
 
-namespace strata::vision {
+namespace slender::vision {
 
 const char* exec_mode_name(ExecMode mode) {
     switch (mode) {
@@ -238,7 +238,7 @@ bool run_pack_tasks(const std::vector<PackTask>& tasks, const std::atomic<bool>&
 
 bool lazy_vision_enabled() {
     const char* v = std::getenv("SLENDER_LAZY_VISION");
-    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_LAZY_VISION");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_LAZY_VISION");
     if (v == nullptr || v[0] == '\0') return true;
     return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
            std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 &&
@@ -257,7 +257,7 @@ bool probe_device(std::string& err) {
     return true;
 }
 
-#if !defined(STRATA_USE_HIP)   // HIP has no driver entry points (and nothing here calls this)
+#if !defined(SLENDER_USE_HIP)   // HIP has no driver entry points (and nothing here calls this)
 void* current_context() {
     if (cudaFree(nullptr) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -403,7 +403,7 @@ struct CudaEncoder::Impl {
     ~Impl() {
         cancel_stage.store(true, std::memory_order_release);
         if (stage_thread.joinable()) stage_thread.join();
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         detach();
         if (own_arena) {
             cudaFree(own_arena);
@@ -422,7 +422,7 @@ struct CudaEncoder::Impl {
         staged_atomic.store(false, std::memory_order_release);
         if (!image) return;
         if (image_pinned.load(std::memory_order_acquire)) {
-            const strata::core::OnDevice od(image_device >= 0 ? image_device : device);
+            const slender::core::OnDevice od(image_device >= 0 ? image_device : device);
             cudaFreeHost(image);
         } else {
 #if defined(_WIN32)
@@ -773,7 +773,7 @@ struct CudaEncoder::Impl {
     }
 
     void compute_use_fp16_gemm(int dev_hint) {
-        const char* env = std::getenv("STRATA_VISION_FP16");
+        const char* env = std::getenv("SLENDER_VISION_FP16");
         if (env != nullptr && env[0] != '\0') {
             use_fp16_gemm = (std::atoi(env) != 0);
             return;
@@ -782,7 +782,7 @@ struct CudaEncoder::Impl {
         int major = 8;
         if (dev_hint < 0 && device < 0) (void) cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            use_fp16_gemm = (strata::cc_major_of(major) < 8);
+            use_fp16_gemm = (slender::cc_major_of(major) < 8);
         } else {
             (void) cudaGetLastError();
             use_fp16_gemm = false;
@@ -1090,7 +1090,7 @@ struct CudaEncoder::Impl {
             return false;
         }
 
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         struct AttachGuard {
             Impl* self;
             bool ok = false;
@@ -1208,7 +1208,7 @@ struct CudaEncoder::Impl {
 
     void detach() {
         if (!arena) return;
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (blas) {
@@ -1232,7 +1232,7 @@ struct CudaEncoder::Impl {
 
     bool init(const Mmproj& m, int max_tokens_req, std::string& e, ExecMode req_mode, void* external_cublas) {
         if (own_arena) {
-            const strata::core::OnDevice od(device);
+            const slender::core::OnDevice od(device);
             detach();
             cudaFree(own_arena);
             own_arena = nullptr;
@@ -1244,7 +1244,7 @@ struct CudaEncoder::Impl {
             release_image();
             return false;
         }
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         const size_t bytes = arena_bytes(max_tokens_req, eff_mode);
         if (bytes == 0) {
             release_image();
@@ -1450,7 +1450,7 @@ struct CudaEncoder::Impl {
         const int m = n / (K * K);
         out_rows = m;
 
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         StreamSyncOnFail guard{stream, copy_stream};
         void* transient_alloc = nullptr;
 
@@ -1606,7 +1606,7 @@ struct CudaEncoder::Impl {
         const int n = (int) n64;
         out_rows = n / 4;
 
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         StreamSyncOnFail guard{stream, copy_stream};
         void* transient_alloc = nullptr;
 
@@ -1671,7 +1671,7 @@ struct CudaEncoder::Impl {
             return false;
         }
 
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         StreamSyncOnFail guard{stream, copy_stream};
 
         if (!owns_blas) {
@@ -1707,7 +1707,7 @@ struct CudaEncoder::Impl {
             return true;
         }
         if (!create(e, nullptr, nullptr)) return false;
-        const strata::core::OnDevice od(device);
+        const slender::core::OnDevice od(device);
         const size_t src_bytes = (size_t) sw * (size_t) sh * 3;
         const size_t dst_bytes = (size_t) dw * (size_t) dh * 3;
         const size_t sc_bytes = resize_rgb_scratch_bytes(sw, sh, dw, dh);
@@ -1917,4 +1917,4 @@ void CudaEncoder::set_fused_epilogue(bool enable) { impl_->fused_epilogue = enab
 bool CudaEncoder::fused_epilogue() const { return impl_->fused_epilogue; }
 std::string CudaEncoder::last_error() const { return impl_->err; }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

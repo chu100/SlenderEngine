@@ -9,7 +9,7 @@
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 #include "ple_p2p.cuh"
 #endif
-#include "strata/kernels/lora.hpp"
+#include "slender/kernels/lora.hpp"
 #include "win_compat.hpp"
 
 #include <cuda_runtime.h>
@@ -864,7 +864,7 @@ void Engine::materialize_head_logits(int T) const {
         ck(cudaSetDevice(b.dev), "set");
         dense(w.out, b.xq, b.head_logits, b, n);
         if (lora_ && lora_->card(c).output_weight) {
-            strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, n, b.lora_h, N, w.v1 - w.v0, b.st);
+            slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, n, b.lora_h, N, w.v1 - w.v0, b.st);
         }
     }
     for (int c = 0; c < NCARD; ++c) {
@@ -939,7 +939,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         if (need_mat) {
             dense(w.out, b.xq, b.head_logits, b, mat_T);
             if (lora_ && lora_->card(c).output_weight) {
-                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, mat_T, b.lora_h, N, w.v1 - w.v0, b.st);
+                slender::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, mat_T, b.lora_h, N, w.v1 - w.v0, b.st);
             }
         }
         ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");

@@ -1,10 +1,10 @@
 // src/core/lora.cpp - canonical llama.cpp GGUF LoRA adapter loader (2D dense + 3D MoE).
-#include "strata/core/lora.hpp"
+#include "slender/core/lora.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/weights.hpp"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/f16_bits.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/core/weights.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
-namespace strata::core {
+namespace slender::core {
 namespace {
 
 constexpr uint64_t kFnvOffset = 14695981039346656037ull;
@@ -66,11 +66,11 @@ inline uint16_t read_elem_as_f16(const uint8_t* base, uint32_t dtype, size_t idx
     if (dtype == 30u) {
         uint16_t v = 0;
         std::memcpy(&v, base + idx * 2u, 2u);
-        return strata::kernels::f16_from_f32(strata::kernels::f32_from_bf16(v));
+        return slender::kernels::f16_from_f32(slender::kernels::f32_from_bf16(v));
     }
     float f = 0.0f;
     std::memcpy(&f, base + idx * 4u, 4u);
-    return strata::kernels::f16_from_f32(f);
+    return slender::kernels::f16_from_f32(f);
 }
 
 inline float read_scalar_f32(const uint8_t* base, uint32_t dtype) noexcept {
@@ -82,11 +82,11 @@ inline float read_scalar_f32(const uint8_t* base, uint32_t dtype) noexcept {
     if (dtype == 1u) {
         uint16_t v = 0;
         std::memcpy(&v, base, 2u);
-        return strata::kernels::f32_from_f16(v);
+        return slender::kernels::f32_from_f16(v);
     }
     uint16_t v = 0;
     std::memcpy(&v, base, 2u);
-    return strata::kernels::f32_from_bf16(v);
+    return slender::kernels::f32_from_bf16(v);
 }
 
 bool file_stat_sig(const std::string& path, uint64_t& fsize, int64_t& mtime) noexcept {
@@ -106,15 +106,15 @@ bool file_stat_sig(const std::string& path, uint64_t& fsize, int64_t& mtime) noe
 }
 
 struct AdapterPair {
-    const strata::GgufFile* file = nullptr;
-    const strata::TensorInfo* a = nullptr;
-    const strata::TensorInfo* b = nullptr;
+    const slender::GgufFile* file = nullptr;
+    const slender::TensorInfo* a = nullptr;
+    const slender::TensorInfo* b = nullptr;
     float alpha = 0.0f;
     float user_scale = 1.0f;
 };
 
 struct LoadedFile {
-    std::unique_ptr<strata::GgufFile> gguf;
+    std::unique_ptr<slender::GgufFile> gguf;
     float alpha = 0.0f;
     float user_scale = 1.0f;
 };
@@ -334,32 +334,32 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
         LoadedFile lf;
         lf.user_scale = user_scale;
         try {
-            lf.gguf = std::make_unique<strata::GgufFile>(path);
+            lf.gguf = std::make_unique<slender::GgufFile>(path);
         } catch (const std::exception& e) {
             err = "LoRA '" + path + "': " + e.what();
             return false;
         }
-        const strata::GgufFile& g = *lf.gguf;
+        const slender::GgufFile& g = *lf.gguf;
 
-        const strata::MetaValue* gt = g.get("general.type");
-        if (!gt || gt->type != strata::MetaType::STRING || gt->s != "adapter") {
+        const slender::MetaValue* gt = g.get("general.type");
+        if (!gt || gt->type != slender::MetaType::STRING || gt->s != "adapter") {
             err = "LoRA '" + path + "': general.type must be \"adapter\"";
             return false;
         }
-        const strata::MetaValue* at = g.get("adapter.type");
-        if (!at || at->type != strata::MetaType::STRING || at->s != "lora") {
+        const slender::MetaValue* at = g.get("adapter.type");
+        if (!at || at->type != slender::MetaType::STRING || at->s != "lora") {
             err = "LoRA '" + path + "': adapter.type must be \"lora\"";
             return false;
         }
         if (!expected_arch.empty()) {
-            const strata::MetaValue* arch = g.get("general.architecture");
-            if (!arch || arch->type != strata::MetaType::STRING || arch->s != expected_arch) {
+            const slender::MetaValue* arch = g.get("general.architecture");
+            if (!arch || arch->type != slender::MetaType::STRING || arch->s != expected_arch) {
                 err = "LoRA '" + path + "': architecture '" + (arch ? arch->s : std::string("<missing>")) +
                       "' does not match model architecture '" + expected_arch + "'";
                 return false;
             }
         }
-        const strata::MetaValue* alpha_mv = g.get("adapter.lora.alpha");
+        const slender::MetaValue* alpha_mv = g.get("adapter.lora.alpha");
         if (alpha_mv && alpha_mv->is_num()) {
             lf.alpha = static_cast<float>(alpha_mv->num());
         } else {
@@ -378,7 +378,7 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
         fnv_mix_pod(h, scale_bits);
 
         const uint64_t payload = g.file_size() - g.data_start();
-        std::map<std::string, const strata::TensorInfo*> map_a, map_b, map_alpha;
+        std::map<std::string, const slender::TensorInfo*> map_a, map_b, map_alpha;
         for (const auto& t : g.tensors()) {
             if (ends_with(t.name, ".lora_a")) {
                 const std::string base = t.name.substr(0, t.name.size() - 7);
@@ -387,7 +387,7 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
                           " (supported: F16, BF16, F32)";
                     return false;
                 }
-                const uint64_t bytes = strata::tensor_payload_bytes(t);
+                const uint64_t bytes = slender::tensor_payload_bytes(t);
                 if (bytes == 0 || t.offset > payload || bytes > payload - t.offset) {
                     err = "LoRA '" + path + "': tensor '" + t.name + "' payload out of bounds";
                     return false;
@@ -400,7 +400,7 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
                           " (supported: F16, BF16, F32)";
                     return false;
                 }
-                const uint64_t bytes = strata::tensor_payload_bytes(t);
+                const uint64_t bytes = slender::tensor_payload_bytes(t);
                 if (bytes == 0 || t.offset > payload || bytes > payload - t.offset) {
                     err = "LoRA '" + path + "': tensor '" + t.name + "' payload out of bounds";
                     return false;
@@ -409,7 +409,7 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
             } else if (ends_with(t.name, ".alpha")) {
                 const std::string base = t.name.substr(0, t.name.size() - 6);
                 if (supported_lora_dtype(t.type) && t.elements() == 1) {
-                    const uint64_t bytes = strata::tensor_payload_bytes(t);
+                    const uint64_t bytes = slender::tensor_payload_bytes(t);
                     if (bytes != 0 && t.offset <= payload && bytes <= payload - t.offset) {
                         map_alpha[base] = &t;
                     }
@@ -430,7 +430,7 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
             }
         }
 
-        const strata::GgufFile* gptr = lf.gguf.get();
+        const slender::GgufFile* gptr = lf.gguf.get();
         const float file_alpha = lf.alpha;
         for (const auto& kv : map_a) {
             const std::string& base = kv.first;
@@ -862,4 +862,4 @@ bool LoraSet::load(const std::vector<std::pair<std::string, float>>& specs,
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

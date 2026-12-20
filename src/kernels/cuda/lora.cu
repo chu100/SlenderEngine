@@ -2,9 +2,9 @@
 //
 // All kernels are CUDA-graph-capture-safe (zero allocations, zero host sync) and avoid dynamically indexed
 // register arrays to guarantee STACK 0 / LOCAL 0 across sm_60..sm_120 and AMD HIP/gfx906.
-#include "strata/kernels/lora.hpp"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/prefill/gemm.hpp"
+#include "slender/kernels/lora.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/prefill/gemm.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 struct alignas(8) Half4 {
@@ -677,7 +677,7 @@ inline void check_blas(cublasStatus_t st, const char* what) {
 
 }  // namespace
 
-void lora_add_f32(const float* x, const strata::core::LoraTensor& lt, float* y, int n_tok,
+void lora_add_f32(const float* x, const slender::core::LoraTensor& lt, float* y, int n_tok,
                   float* scratch_h, int ldx, int ldy, void* stream) {
     if (n_tok <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !x || !y || !scratch_h) {
@@ -698,7 +698,7 @@ void lora_add_f32(const float* x, const strata::core::LoraTensor& lt, float* y, 
     check_cuda_launch("lora_add_f32 (stage B)");
 }
 
-void lora_embd_add_f32(const int32_t* tok, const strata::core::LoraTensor& lt, float* emb, int n_tok,
+void lora_embd_add_f32(const int32_t* tok, const slender::core::LoraTensor& lt, float* emb, int n_tok,
                        void* stream, int ld_emb) {
     if (n_tok <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !tok || !emb) {
@@ -716,7 +716,7 @@ void lora_embd_add_f32(const int32_t* tok, const strata::core::LoraTensor& lt, f
 
 void lora_moe_grouped_add(const float* x_rows, bool x_by_tok, const int32_t* ent_tok, const int32_t* ent_dst,
                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_ids,
-                          int cap_groups, const strata::core::LoraMoeTensor& lt, float* out_rows,
+                          int cap_groups, const slender::core::LoraMoeTensor& lt, float* out_rows,
                           int out_stride, void* stream) {
     if (cap_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !x_rows || !grp_start || !n_groups || !ent_ids || !out_rows) {
@@ -739,7 +739,7 @@ void lora_moe_grouped_add(const float* x_rows, bool x_by_tok, const int32_t* ent
     check_cuda_launch("lora_moe_grouped_add");
 }
 
-void lora_prefill_add_f16(const void* x_f16, const strata::core::LoraTensor& lt, float* y, int n_tok,
+void lora_prefill_add_f16(const void* x_f16, const slender::core::LoraTensor& lt, float* y, int n_tok,
                           void* pf_h, int ldx, int ldy, void* blas, void* stream) {
     if (n_tok <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !x_f16 || !y || !pf_h || !blas) {
@@ -788,7 +788,7 @@ void lora_prefill_add_f16(const void* x_f16, const strata::core::LoraTensor& lt,
                "lora_prefill_add_f16 stage2");
 }
 
-void lora_prefill_add_bf16(const void* x_bf16, const strata::core::LoraTensor& lt, float* y, int n_tok,
+void lora_prefill_add_bf16(const void* x_bf16, const slender::core::LoraTensor& lt, float* y, int n_tok,
                            void* pf_h, int ldx, int ldy, void* blas, void* stream) {
     if (n_tok <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 ||
         !lt.d_a || !lt.d_b_t || !lt.d_scales || !x_bf16 || !y || !pf_h || !blas) {
@@ -821,7 +821,7 @@ void lora_prefill_add_bf16(const void* x_bf16, const strata::core::LoraTensor& l
 }
 
 void lora_moe_prefill_add_kind(const void* x, LoraXKind x_kind, const int32_t* expert_ids, const int32_t* row_bounds,
-                               int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
+                               int n_groups, const slender::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
                                void* stream, const int32_t* src_idx, int out_col_stride,
                                int x_row_base, int y_row_base) {
     if (n_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
@@ -858,7 +858,7 @@ void lora_moe_prefill_add_kind(const void* x, LoraXKind x_kind, const int32_t* e
 }
 
 void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_ids, const int32_t* row_bounds,
-                          int n_groups, const strata::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
+                          int n_groups, const slender::core::LoraMoeTensor& lt, float* y, int ldx, int ldy,
                           void* stream, const int32_t* src_idx, int out_col_stride,
                           int x_row_base, int y_row_base) {
     lora_moe_prefill_add_kind(x, x_is_f16 ? LoraXKind::F16 : LoraXKind::F32, expert_ids, row_bounds,
@@ -866,7 +866,7 @@ void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_id
 }
 
 void lora_moe_prefill_add_imma2(const void* x_imma2, bool /*per32_scale*/, const int32_t* expert_ids,
-                                const int32_t* row_bounds, int n_groups, const strata::core::LoraMoeTensor& lt,
+                                const int32_t* row_bounds, int n_groups, const slender::core::LoraMoeTensor& lt,
                                 float* y, int ldx, int ldy, void* stream, const int32_t* src_idx,
                                 int out_col_stride, int x_row_base, int y_row_base) {
     if (n_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
@@ -887,4 +887,4 @@ void lora_moe_prefill_add_imma2(const void* x_imma2, bool /*per32_scale*/, const
     check_cuda_launch("lora_moe_prefill_add_imma2");
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <string>
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 
 class Mcpm5Dspark {
 public:
@@ -76,4 +76,4 @@ private:
     size_t host_bytes_ = 0;
 };
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

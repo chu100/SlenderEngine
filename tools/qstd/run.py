@@ -1,4 +1,4 @@
-"""Q-STD runner (docs/fork/QUALITY.md). The engine's logits stream through a named pipe and are scored as they arrive: nothing
+"""Q-STD runner (docs/models/QUALITY.md). The engine's logits stream through a named pipe and are scored as they arrive: nothing
 but compact results reaches the disk. A broken run is marked invalid and can never pass.
 
 lanes:
@@ -114,7 +114,7 @@ def check_reads(rec):
 
 def run_arm(name, spec, is_ref, ref, audit_in):
     if qc.other_engine():
-        sys.exit("another strata.exe is running: stopped before " + name)
+        sys.exit("another slender.exe is running: stopped before " + name)
     got, bgot, dup, audit, heaps = {}, {}, [], {}, {}
 
     def on_row(tag, pos, row):

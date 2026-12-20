@@ -1,4 +1,4 @@
-// strata-split: load-time conversion of the small tensors of a GGUF whose types the engine does not read, to the types it does
+// slender-split: load-time conversion of the small tensors of a GGUF whose types the engine does not read, to the types it does
 // (what Unsloth's UD-Q4_K_XL file carries: Q8_0 for every dense matrix, the shared experts, the embeddings, the hyper-connection
 // and PLE projections; F32 for the routers, the injections and the SSM gates). A set with other types for them (the ISTA-DAS IQ3_S
 // set keeps K-quants, IQ4_XS and BF16 there) is dequantized to float and quantized again, once, at load. A tensor that already has the
@@ -499,7 +499,7 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     t.offset = 0;
 }
 
-// Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two
+// Slender's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two
 // Q4_0 blocks (32 values in 18 bytes: f16 d, nibble i of the low half = value i, of the high half = value i + 16, meaning (nibble - 8) * d).
 // Lossless: nibble = code + 7 gives (code + 7 - 8) * d, the same product. The engine's Q4_0 kernels then read it (the draft layer's
 // experts.bin goes the same way, model.cpp Mtp::experts). Twice the bytes.

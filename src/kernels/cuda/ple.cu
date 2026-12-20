@@ -1,6 +1,6 @@
 // src/kernels/cuda/ple.cu - P2.S4: the PLE block's GPU half.
 //
-// See include/strata/kernels/ple.hpp for the structure and for the `normalized`-is-the-conv-input finding.
+// See include/slender/kernels/ple.hpp for the structure and for the `normalized`-is-the-conv-input finding.
 //
 // The legacy arithmetic below follows the captured CPU ggml graph
 // (`bench/micro/ple_in.bin` / `ple_out.bin`, produced by `ple_layer_xcheck.cpp`):
@@ -13,14 +13,14 @@
 //
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
-#include "strata/kernels/ple.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/ngram.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_gemv_q8.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/native_ple_postops.hpp"
+#include "slender/kernels/ple.hpp"
+#include "slender/kernels/bf16_gemv.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/ngram.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_gemv_q8.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/native_ple_postops.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -32,7 +32,7 @@
 #include <string>
 #include <utility>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int THREADS = 256;
@@ -474,7 +474,7 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
 namespace {
 
 // Q8_0 block: 2-byte FP16 scale `d` + 32 signed int8 values = 34 bytes per 32 elements.
-// Bitwise identical to `strata::dequantize_q8_0` (`out[j] = d * (float) qs[j]`).
+// Bitwise identical to `slender::dequantize_q8_0` (`out[j] = d * (float) qs[j]`).
 template <int HeadDim>
 __global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     (void) HeadDim;
@@ -505,7 +505,7 @@ __global__ void ple_q8_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int6
 }
 
 // Q5_0 block: 2-byte FP16 scale `d` + 4-byte `qh` (32 high bits) + 16-byte `qs` (nibbles) = 22 bytes per 32 elements.
-// Bitwise identical to `strata::dequantize_q5_0`: out[j] = (float)(val - 16) * d.
+// Bitwise identical to `slender::dequantize_q5_0`: out[j] = (float)(val - 16) * d.
 template <int HeadDim>
 __global__ void ple_q5_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     (void) HeadDim;
@@ -563,7 +563,7 @@ __global__ void ple_bf16_dequant_kernel(const uint16_t* __restrict__ raw, int64_
 
 bool ple_async_quant_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PLE_ASYNC_QUANT");
+        const char* v = std::getenv("SLENDER_PLE_ASYNC_QUANT");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -785,4 +785,4 @@ void ple_wait_async_ready(void* compute_stream, void* ready_event) {
        "ple_wait_async_ready");
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

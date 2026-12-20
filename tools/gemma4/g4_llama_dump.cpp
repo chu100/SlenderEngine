@@ -1,10 +1,10 @@
 // tools/gemma4/g4_llama_dump.cpp - llama.cpp's side of the Gemma 4 parity check (MM2a), from tools/qwen35/q36_llama_dump.cpp:
 // the same GGUF,
 // the same token ids, llama.cpp's own graph.  Prints the prompt's ids and the greedy ids, and dumps every processed
-// position's layer outputs ("l_out-N", through the scheduler's eval callback) in strata-q36ref's format
+// position's layer outputs ("l_out-N", through the scheduler's eval callback) in slender-q36ref's format
 // ([pos][layer][n_embd] f32) plus each greedy step's top-2 (id, logit).
 //
-// Built against a llama.cpp checkout (not part of Strata's build):
+// Built against a llama.cpp checkout (not part of Slender's build):
 //   g++ -O2 -std=c++17 q36_llama_dump.cpp -I<llama>/include -I<llama>/ggml/include -L<llama>/build/bin -lllama -lggml
 //       -lggml-base -Wl,-rpath,<llama>/build/bin -o q36_llama_dump
 // Usage: q36_llama_dump --model GGUF (--prompt TEXT | --tokens ID,ID,...) [--n 64] [--ngl 99] [--dump-layers F]
@@ -12,7 +12,7 @@
 //   --force feeds that continuation instead of the greedy ids (teacher forcing); --dump-full-logits writes every
 //   step's logits (f32, [step][vocab]).
 //   --prompt is tokenized with special tokens parsed and BOS added (Gemma's <bos>).
-//   STRATA_DUMP_NCMOE=N keeps the routed experts of layers 0..N-1 in host memory (the file mapping, llama-server's
+//   SLENDER_DUMP_NCMOE=N keeps the routed experts of layers 0..N-1 in host memory (the file mapping, llama-server's
 //   --n-cpu-moe), so the file fits a 12 GB card.
 #include "llama.h"
 #include "ggml-backend.h"
@@ -73,9 +73,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-full-logits") dump_full = v;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
-    // STRATA_DUMP_NGL: the GPU layers when the caller asks for the GPU (--ngl > 0) but the file does not fit (UD-Q4_K_XL
+    // SLENDER_DUMP_NGL: the GPU layers when the caller asks for the GPU (--ngl > 0) but the file does not fit (UD-Q4_K_XL
     // on a 12 GB card); the other layers run on llama.cpp's CPU backend
-    if (const char* g = std::getenv("STRATA_DUMP_NGL"); g != nullptr && ngl > 0) ngl = std::atoi(g);
+    if (const char* g = std::getenv("SLENDER_DUMP_NGL"); g != nullptr && ngl > 0) ngl = std::atoi(g);
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     mp.load_mode = LLAMA_LOAD_MODE_NONE;
     std::string ncmoe_pat;
     llama_model_tensor_buft_override ov[2] = {{nullptr, nullptr}, {nullptr, nullptr}};
-    if (const char* nc = std::getenv("STRATA_DUMP_NCMOE"); nc != nullptr && std::atoi(nc) > 0) {
+    if (const char* nc = std::getenv("SLENDER_DUMP_NCMOE"); nc != nullptr && std::atoi(nc) > 0) {
         ncmoe_pat = R"(^blk\.()";
         for (int l = 0; l < std::atoi(nc); ++l) ncmoe_pat += (l ? "|" : "") + std::to_string(l);
         ncmoe_pat += R"x()\.ffn_(gate_up|up|gate|down)_exps)x";
@@ -107,17 +107,17 @@ int main(int argc, char** argv) {
     cap.n_embd = llama_model_n_embd(mdl);
     cap.n_layer = llama_model_n_layer(mdl);
     llama_context_params cp = llama_context_default_params();
-    // STRATA_DUMP_CTX: a smaller context / batch (the parity sequences are a few hundred tokens) for a file whose
+    // SLENDER_DUMP_CTX: a smaller context / batch (the parity sequences are a few hundred tokens) for a file whose
     // weights leave no VRAM for the 4096-token compute buffers (UD-Q6_K_XL on a 32 GB card)
-    const char* cx = std::getenv("STRATA_DUMP_CTX");
+    const char* cx = std::getenv("SLENDER_DUMP_CTX");
     const int nctx = cx ? std::atoi(cx) : 4096;
     cp.n_ctx = nctx;
     cp.n_batch = nctx;
     cp.n_ubatch = std::min(nctx, 512);   // the 12 GB card: a 4096-row compute buffer does not fit beside the weights
     cp.op_offload = ngl > 0;   // --ngl 0 is the CPU backend: no prompt matmuls offloaded to a GPU either
-    // STRATA_DUMP_EXACT=1: f32 K / V cells and no flash attention (the f16 path rounds Q and K before the product,
+    // SLENDER_DUMP_EXACT=1: f32 K / V cells and no flash attention (the f16 path rounds Q and K before the product,
     // which Gemma's attention scale of 1 makes visible), the closer reference
-    if (const char* ex = std::getenv("STRATA_DUMP_EXACT"); ex != nullptr && ex[0] == '1') {
+    if (const char* ex = std::getenv("SLENDER_DUMP_EXACT"); ex != nullptr && ex[0] == '1') {
         cp.type_k = cp.type_v = GGML_TYPE_F32;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }

@@ -19,14 +19,14 @@
 //       x = (x1 + rms(d + e) * post_ffw_norm) * layer_output_scale
 //   logits = 30 tanh(W_embd (rms(x) * output_norm) / 30)          (the head is tied to token_embd)
 //
-// Usage: strata-g4ref --model gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --tokens 2,105,... [--n 32] [--ctx 4096]
+// Usage: slender-g4ref --model gemma-4-26B-A4B-it-UD-Q4_K_M.gguf --tokens 2,105,... [--n 32] [--ctx 4096]
 //                     [--dump-layers F] [--dump-logits F] [--force IDS] [--dump-full-logits F] [--act q8|f32]
 //                     [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M] [--experts plain|native]
 //   --experts native (MM2b): the routed experts as native blobs [gate | up | down] through the engine's
 //   native_expert_grouped with the GeGLU activation (NativeExpertLayout::act 1); the rest stays the plain path.
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -321,7 +321,7 @@ struct Tensor {
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (!slender::block_geometry((uint32_t) type, be, bb)) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -363,7 +363,7 @@ void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, i
     case T_Q4_K: gemv_t<T_Q4_K>(w, eb, ids, n_sel, x, x_stride, y); break;
     case T_Q6_K: gemv_t<T_Q6_K>(w, eb, ids, n_sel, x, x_stride, y); break;
     default:
-        std::fprintf(stderr, "g4ref: no kernel for ggml type %d (%s)\n", w.type, strata::ggml_type_name((uint32_t) w.type));
+        std::fprintf(stderr, "g4ref: no kernel for ggml type %d (%s)\n", w.type, slender::ggml_type_name((uint32_t) w.type));
         std::exit(1);
     }
     CK(cudaGetLastError());
@@ -379,7 +379,7 @@ struct Model {
     std::map<std::string, float*> f32;
     double gpu_gib = 0, host_gib = 0;
     // --experts native: per layer the blobs (device, or the device-mapped address of pinned host memory)
-    std::vector<strata::kernels::NativeExpertLayout> nl;
+    std::vector<slender::kernels::NativeExpertLayout> nl;
     std::vector<const uint8_t*> blobs;
     std::vector<size_t> stride;
     int gpu_exp_layers = 0;
@@ -420,11 +420,11 @@ void trim(const uint8_t* p, size_t n) {
 #endif
 }
 
-bool meta_arr(const strata::GgufFile& f, const std::string& k, int n, std::vector<int>& out) {
-    const strata::MetaValue* v = f.get(k);
+bool meta_arr(const slender::GgufFile& f, const std::string& k, int n, std::vector<int>& out) {
+    const slender::MetaValue* v = f.get(k);
     if (!v) return false;
     out.assign((size_t) n, 0);
-    if (v->type == strata::MetaType::ARRAY) {
+    if (v->type == slender::MetaType::ARRAY) {
         if ((int) v->items.size() < n) return false;
         for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
     } else
@@ -450,16 +450,16 @@ float* dalloc(size_t n) {
 bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, double host_cap_gib, size_t reserve,
           std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
-    const strata::GgufModel gm = strata::GgufModel::open(path);
-    const strata::GgufFile& meta = gm.meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufModel gm = slender::GgufModel::open(path);
+    const slender::GgufFile& meta = gm.meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "gemma4") {
         err = "this reference path is for Gemma 4 (gemma4) files only";
         return false;
     }
     const std::string p = "gemma4.";
     auto num = [&](const char* k, double dflt) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         return v && v->is_num() ? v->num() : dflt;
     };
     m.n_layers = (int) num("block_count", 0);
@@ -482,7 +482,7 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
         err = "per-layer embeddings / shared-KV layers (the E2B / E4B models) are not in this path";
         return false;
     }
-    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) m.n_vocab = (int) v->count;
+    if (const slender::MetaValue* v = meta.get("tokenizer.ggml.tokens")) m.n_vocab = (int) v->count;
     std::vector<int> pat;
     if (!meta_arr(meta, p + "attention.head_count_kv", m.n_layers, m.n_kv) ||
         !meta_arr(meta, p + "attention.sliding_window_pattern", m.n_layers, pat)) {
@@ -498,12 +498,12 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
 
     // pass 1: everything but the routed experts, on the GPU
     uint64_t bytes = 0;
-    auto is_exp = [](const strata::TensorInfo& ti) { return ti.shape.size() == 3; };
+    auto is_exp = [](const slender::TensorInfo& ti) { return ti.shape.size() == 3; };
     for (size_t sh = 0; sh < gm.size(); ++sh) {
-        const strata::GgufFile& f = gm.shard(sh);
-        for (const strata::TensorInfo& ti : f.tensors()) {
+        const slender::GgufFile& f = gm.shard(sh);
+        for (const slender::TensorInfo& ti : f.tensors()) {
             if (is_exp(ti)) continue;
-            const uint64_t nb = strata::tensor_payload_bytes(ti);
+            const uint64_t nb = slender::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
             if (ti.shape.size() == 1) {
                 if (ti.type != T_F32) {
@@ -542,8 +542,8 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
     g_act_buf = dalloc(kActBuf);
     if (g_native) {
         CK(cudaStreamCreate(&g_st));
-        CK(cudaMalloc(&g_q8, strata::kernels::native_q8_1_bytes(m.N, 1)));
-        CK(cudaMalloc(&g_escr, strata::kernels::native_expert_scratch_bytes(16, m.n_ff_exp)));
+        CK(cudaMalloc(&g_q8, slender::kernels::native_q8_1_bytes(m.N, 1)));
+        CK(cudaMalloc(&g_escr, slender::kernels::native_expert_scratch_bytes(16, m.n_ff_exp)));
         CK(cudaMalloc(&g_grp_ptr, 16 * sizeof(unsigned long long)));
         CK(cudaMalloc(&g_grp_start, 17 * sizeof(int32_t)));
         CK(cudaMalloc(&g_n_groups, sizeof(int32_t)));
@@ -568,13 +568,13 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
     // pass 2: the routed experts, layer by layer: VRAM while `reserve` bytes stay free (or the first
     // --gpu-exp-layers layers), then pinned host memory up to --host-cap
     for (int l = 0; l < m.n_layers; ++l) {
-        std::vector<std::pair<const strata::TensorInfo*, size_t>> ex;
+        std::vector<std::pair<const slender::TensorInfo*, size_t>> ex;
         uint64_t lb = 0;
         for (size_t sh = 0; sh < gm.size(); ++sh)
-            for (const strata::TensorInfo& ti : gm.shard(sh).tensors())
+            for (const slender::TensorInfo& ti : gm.shard(sh).tensors())
                 if (is_exp(ti) && ti.name.rfind(L(l, ""), 0) == 0) {
                     ex.emplace_back(&ti, sh);
-                    lb += strata::tensor_payload_bytes(ti);
+                    lb += slender::tensor_payload_bytes(ti);
                 }
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
@@ -587,7 +587,7 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
             return false;
         }
         if (g_native) {
-            const strata::TensorInfo *tgu = nullptr, *tdn = nullptr;
+            const slender::TensorInfo *tgu = nullptr, *tdn = nullptr;
             size_t sgu = 0, sdn = 0;
             for (const auto& [ti, sh] : ex) {
                 if (ti->name == L(l, "ffn_gate_up_exps.weight")) { tgu = ti; sgu = sh; }
@@ -597,7 +597,7 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
                 err = L(l, "ffn_gate_up_exps / ffn_down_exps missing");
                 return false;
             }
-            namespace K = strata::kernels;
+            namespace K = slender::kernels;
             if (!K::native_expert_supported((int) tgu->type, (int) tdn->type, m.N, m.n_ff_exp)) {
                 err = L(l, "experts: ") + tgu->type_name() + " / " + tdn->type_name() + " not in the native kernels";
                 return false;
@@ -605,8 +605,8 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
             K::NativeExpertLayout el = K::native_expert_layout((int) tgu->type, (int) tdn->type, m.N, m.n_ff_exp);
             el.act = 1;
             int be = 0, bg = 0, bd = 0;
-            strata::block_geometry(tgu->type, be, bg);
-            strata::block_geometry(tdn->type, be, bd);
+            slender::block_geometry(tgu->type, be, bg);
+            slender::block_geometry(tdn->type, be, bd);
             size_t al = 16;
             for (size_t b : {(size_t) bg, (size_t) bd}) {
                 size_t x = al, y = b;
@@ -645,7 +645,7 @@ bool load(const std::string& path, Model& m, State& s, int force_gpu_layers, dou
             continue;
         }
         for (const auto& [ti, sh] : ex) {
-            const uint64_t nb = strata::tensor_payload_bytes(*ti);
+            const uint64_t nb = slender::tensor_payload_bytes(*ti);
             const uint8_t* src = gm.shard(sh).tensor_data(*ti);
             Tensor w;
             w.type = (int) ti->type;
@@ -754,7 +754,7 @@ void forward(const Model& m, State& s, int tok, float* layers) {
         // routed experts
         k_rms<<<1, kThreads>>>(s.x1, m.F(L(l, "pre_ffw_norm_2.weight")), s.he, N, m.eps);
         if (g_native) {
-            namespace KN = strata::kernels;
+            namespace KN = slender::kernels;
             std::vector<unsigned long long> gp((size_t) K);
             for (int i = 0; i < K; ++i)
                 gp[(size_t) i] = (unsigned long long) (m.blobs[(size_t) l] + (size_t) idx[(size_t) i] * m.stride[(size_t) l]);
@@ -842,7 +842,7 @@ int main(int argc, char** argv) {
             if (v != "q8" && v != "f32") { std::fprintf(stderr, "g4ref: --act q8 or f32\n"); return 2; }
             g_act_q8 = v == "q8";
         } else {
-            std::fprintf(stderr, "usage: strata-g4ref --model GGUF --tokens ID,ID,... | --tokens-file F [--n 32] [--ctx 4096] "
+            std::fprintf(stderr, "usage: slender-g4ref --model GGUF --tokens ID,ID,... | --tokens-file F [--n 32] [--ctx 4096] "
                                  "[--dump-layers F] [--dump-logits F] [--force IDS] [--dump-full-logits F] [--act q8|f32] "
                                  "[--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n");
             return 2;

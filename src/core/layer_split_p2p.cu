@@ -1,5 +1,5 @@
-#include "strata/core/layer_split_p2p.hpp"
-#include "strata/core/p2p.hpp"
+#include "slender/core/layer_split_p2p.hpp"
+#include "slender/core/p2p.hpp"
 
 #include <cuda_runtime.h>
 
@@ -10,7 +10,7 @@
 #include <mutex>
 #include <vector>
 
-namespace strata::core::layer_split_p2p {
+namespace slender::core::layer_split_p2p {
 
 namespace {
 
@@ -440,9 +440,9 @@ bool probe_directed_pair(int src_dev, int dst_dev, double& oneway_us) {
 }  // namespace
 
 bool enabled_by_env() {
-    if (env_is_one("STRATA_NO_P2P") || env_is_one("STRATA_PEER_NO_P2P") || env_is_one("STRATA_NO_P2P_HANDOFF"))
+    if (env_is_one("SLENDER_NO_P2P") || env_is_one("SLENDER_PEER_NO_P2P") || env_is_one("SLENDER_NO_P2P_HANDOFF"))
         return false;
-    if (env_is_zero("STRATA_LAYER_SPLIT_P2P")) return false;
+    if (env_is_zero("SLENDER_LAYER_SPLIT_P2P")) return false;
     return true;
 }
 
@@ -457,7 +457,7 @@ bool enable_and_probe(const std::vector<int>& devs, std::string& summary) {
         return false;
     }
     // Ensure CUDA peer access + p2p_verified() matrix are populated first.
-    (void) strata::core::enable_p2p_matrix(devs, /*probe_bw=*/false);
+    (void) slender::core::enable_p2p_matrix(devs, /*probe_bw=*/false);
 
     bool all_ok = true;
     size_t ok_links = 0;
@@ -470,7 +470,7 @@ bool enable_and_probe(const std::vector<int>& devs, std::string& summary) {
             all_ok = false;
             continue;
         }
-        if (!strata::core::p2p_verified(a, b)) {
+        if (!slender::core::p2p_verified(a, b)) {
             all_ok = false;
             continue;
         }
@@ -654,4 +654,4 @@ void wait_flag(uint32_t* dev_flag, uint32_t value, const uint32_t* abort_host_fl
         dev_flag, value, abort_host_flag, err_mapped, timeout_ns);
 }
 
-}  // namespace strata::core::layer_split_p2p
+}  // namespace slender::core::layer_split_p2p

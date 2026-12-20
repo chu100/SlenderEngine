@@ -1,6 +1,6 @@
 // src/spec/suffix_drafter_test.cpp - suffix-lookup drafter tests (v2/v3, ShadowSam, B1-B5) and offline simulation.
-#include "strata/spec/suffix_drafter.hpp"
-#include "strata/spec/pack_bpe_codec.hpp"
+#include "slender/spec/suffix_drafter.hpp"
+#include "slender/spec/pack_bpe_codec.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-using strata::spec::SuffixDrafter;
+using slender::spec::SuffixDrafter;
 
 namespace {
 int g_fail = 0;
@@ -101,8 +101,8 @@ struct ToyCodec {
             }
         }
     }
-    strata::spec::ShadowCodec api() {
-        strata::spec::ShadowCodec c;
+    slender::spec::ShadowCodec api() {
+        slender::spec::ShadowCodec c;
         c.ctx = this;
         c.piece = [](void* ctx, int32_t id, const char** d, size_t* l) -> bool {
             auto* tc = static_cast<ToyCodec*>(ctx);
@@ -243,7 +243,7 @@ void unit_tests() {
     }
     {   // 10. shadow_json_escape exactness
         const std::string raw = std::string("a\"b\\c\nd\re\tf") + std::string(1, '\x01') + std::string(1, '\x1f');
-        const std::string esc = strata::spec::shadow_json_escape(raw);
+        const std::string esc = slender::spec::shadow_json_escape(raw);
         check(esc == "a\\\"b\\\\c\\nd\\re\\tf\\u0001\\u001f", "shadow_json_escape handles quotes, backslashes, controls");
     }
     {   // 11a. Zero decode/encode on plain prose & bare Markdown ---\n
@@ -297,7 +297,7 @@ void unit_tests() {
         const std::string code = "int compute_val(int x) {\n  int y = x + 1;\n  return y;\n}\n";
         std::vector<int32_t> prompt, esc_toks;
         tc.encode_str(code, prompt);
-        tc.encode_str("{\"content\": \"" + strata::spec::shadow_json_escape(code), esc_toks);
+        tc.encode_str("{\"content\": \"" + slender::spec::shadow_json_escape(code), esc_toks);
         SuffixDrafter d(3, 32, 1024);
         d.set_shadow_codec(tc.api());
         d.append(prompt.data(), prompt.size());
@@ -519,7 +519,7 @@ void unit_tests() {
             "    int y = x + 1;\n"
             "    return y;\n"
             "}\n";
-        check(strata::spec::shadow_strip_line_numbers(colon_code, &stripped) == clean_expected && stripped,
+        check(slender::spec::shadow_strip_line_numbers(colon_code, &stripped) == clean_expected && stripped,
               "monotonic '123: code' stripping preserves exact indentation");
 
         const std::string pipe_nosp =
@@ -527,7 +527,7 @@ void unit_tests() {
             "101|    int y = x + 1;\n"
             "102|    return y;\n"
             "103|}\n";
-        check(strata::spec::shadow_strip_line_numbers(pipe_nosp, &stripped) == clean_expected && stripped,
+        check(slender::spec::shadow_strip_line_numbers(pipe_nosp, &stripped) == clean_expected && stripped,
               "monotonic '123|code' (no separator space) preserves exact indentation");
 
         const std::string pipe_sp =
@@ -535,7 +535,7 @@ void unit_tests() {
             " 101|     int y = x + 1;\n"
             " 102|     return y;\n"
             " 103| }\n";
-        check(strata::spec::shadow_strip_line_numbers(pipe_sp, &stripped) == clean_expected && stripped,
+        check(slender::spec::shadow_strip_line_numbers(pipe_sp, &stripped) == clean_expected && stripped,
               "monotonic '123| code' (with separator space) preserves exact indentation");
 
         const std::string tab_code =
@@ -543,7 +543,7 @@ void unit_tests() {
             "   2\t    int y = x + 1;\n"
             "   3\t    return y;\n"
             "   4\t}\n";
-        check(strata::spec::shadow_strip_line_numbers(tab_code, &stripped) == clean_expected && stripped,
+        check(slender::spec::shadow_strip_line_numbers(tab_code, &stripped) == clean_expected && stripped,
               "monotonic '123\\tcode' preserves exact indentation");
 
         const std::string arrow_code =
@@ -551,7 +551,7 @@ void unit_tests() {
             "   2\xE2\x86\x92    int y = x + 1;\n"
             "   3\xE2\x86\x92    return y;\n"
             "   4\xE2\x86\x92}\n";
-        check(strata::spec::shadow_strip_line_numbers(arrow_code, &stripped) == clean_expected && stripped,
+        check(slender::spec::shadow_strip_line_numbers(arrow_code, &stripped) == clean_expected && stripped,
               "monotonic '123→code' preserves exact indentation");
 
         const std::string non_mono =
@@ -560,7 +560,7 @@ void unit_tests() {
             "10: dup_a\n"
             "10: dup_b\n"
             "10: dup_c\n";
-        check(strata::spec::shadow_strip_line_numbers(non_mono, &stripped) == non_mono && !stripped,
+        check(slender::spec::shadow_strip_line_numbers(non_mono, &stripped) == non_mono && !stripped,
               "non-monotonic numbers are NOT stripped (zero false positives)");
 
         // End-to-end SuffixDrafter LineNumShadow (source 5) + JSON shadow over numbered prompt
@@ -642,7 +642,7 @@ void unit_tests() {
             tc.encode_str("Create a new file with compute_crc.\n", prompt);
             const std::string new_code = "uint32_t compute_crc(uint32_t v) {\n  return v ^ 0xEDB88320;\n}\n";
             tc.encode_str("<think>\nI will write:\n" + new_code + "</think>\n", think_toks);
-            tc.encode_str("{\"content\": \"" + strata::spec::shadow_json_escape(new_code), json_post);
+            tc.encode_str("{\"content\": \"" + slender::spec::shadow_json_escape(new_code), json_post);
 
             SuffixDrafter d(3, 32, 4096);
             d.set_shadow_codec(tc.api());
@@ -727,7 +727,7 @@ void unit_tests() {
         const std::string seam_src =
             "val_1000 = fn_1000(x);\nval_1001 = fn_1001(x);\nval_1002 = fn_1002(x);\n";
         std::vector<int32_t> json_toks;
-        tc.encode_str("{\"code\": \"" + strata::spec::shadow_json_escape(seam_src), json_toks);
+        tc.encode_str("{\"code\": \"" + slender::spec::shadow_json_escape(seam_src), json_toks);
 
         SuffixDrafter d(3, 32, p_toks.size() + 2048);
         d.set_shadow_codec(tc.api());
@@ -764,7 +764,7 @@ void unit_tests() {
 
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--bpe-encode") == 0) {
-        strata::spec::PackBpeCodec codec;
+        slender::spec::PackBpeCodec codec;
         std::string err;
         if (!codec.load(argv[2], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         std::string input((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
@@ -775,7 +775,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc >= 6 && std::strcmp(argv[1], "--replay-shadow") == 0) {
-        strata::spec::PackBpeCodec codec;
+        slender::spec::PackBpeCodec codec;
         std::string err;
         if (!codec.load(argv[2], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         const int K = (std::max)(1, std::atoi(argv[3]));

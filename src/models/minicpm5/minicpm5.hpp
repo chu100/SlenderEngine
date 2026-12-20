@@ -6,11 +6,11 @@
 #include <string>
 #include <vector>
 
-namespace strata {
+namespace slender {
 class GgufModel;
 }
 
-namespace strata::mcpm5 {
+namespace slender::mcpm5 {
 
 /// Hyperparameters read from GGUF (`minicpm5_moe.*`) with exact MiniCPM5-15B-A2.5B defaults.
 struct Mcpm5Hparams {
@@ -88,7 +88,7 @@ struct Mcpm5Layer {
 
 /// Loaded MiniCPM5 model (mmap-backed tensor views + validated hparams).
 struct Mcpm5Model {
-    std::shared_ptr<const strata::GgufModel> gm;
+    std::shared_ptr<const slender::GgufModel> gm;
     std::string model_path;
     Mcpm5Hparams hp;
 
@@ -99,7 +99,7 @@ struct Mcpm5Model {
     std::vector<Mcpm5Layer> layers;
 };
 
-/// Stateful FP32 KV cache for the CPU reference oracle (`STRATA_MCPM5_HOST=1`).
+/// Stateful FP32 KV cache for the CPU reference oracle (`SLENDER_MCPM5_HOST=1`).
 struct Mcpm5HostState {
     int n_layer = 0;
     int kv_dim = 0;
@@ -115,7 +115,7 @@ struct Mcpm5HostState {
 };
 
 /// Validates `general.architecture == "minicpm5_moe"`, reads hyperparameters, and binds all layer tensors.
-bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& path,
+bool load_model(std::shared_ptr<const slender::GgufModel> gm, const std::string& path,
                 Mcpm5Model& out, std::string& err);
 
 /// Dequantizes `n` elements of any supported GGML type (`0,1,2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,30,39,40,42`)
@@ -134,4 +134,4 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
 /// CPU FP32 reference oracle: runs `n_tokens` tokens from `st.pos`, writing the final token's logits if `logits_out != nullptr`.
 bool host_prefill(const Mcpm5Model& model, Mcpm5HostState& st, const int32_t* tokens, int n_tokens, float* logits_out);
 
-}  // namespace strata::mcpm5
+}  // namespace slender::mcpm5

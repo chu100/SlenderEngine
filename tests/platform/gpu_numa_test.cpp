@@ -4,11 +4,11 @@
 #include <fstream>
 #include <string>
 
-#define STRATA_GPU_NUMA_CPU_ONLY 1
-#include "strata/platform/gpu_numa.hpp"
-#include "strata/platform/test_temp.hpp"
+#define SLENDER_GPU_NUMA_CPU_ONLY 1
+#include "slender/platform/gpu_numa.hpp"
+#include "slender/platform/test_temp.hpp"
 
-using namespace strata::platform;
+using namespace slender::platform;
 namespace fs = std::filesystem;
 
 static int failed = 0;
@@ -33,7 +33,7 @@ int main() {
     CHECK(sysfs_pci_bdf("0000:zz:00.0").empty());
 
     // 2. Synthetic sysfs PCI + NUMA topology (V100 on Socket 0, 2x P100 on Socket 1)
-    const fs::path root = strata::test_util::unique_temp_path("strata_gpu_numa_test");
+    const fs::path root = slender::test_util::unique_temp_path("slender_gpu_numa_test");
     std::error_code ec;
     fs::remove_all(root, ec);
 

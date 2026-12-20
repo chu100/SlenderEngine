@@ -1,31 +1,31 @@
-# AI Reference (Legacy Upstream Strata Reference — See SlenderEngine Guides First)
+# AI Reference (Legacy Upstream Slender Reference — See SlenderEngine Guides First)
 
 > [!WARNING]
 > **This repository is SlenderEngine**, a major fork of upstream `Niko1221/Strata`.
-> Do **not** rely on the upstream Strata 0.2.5 product matrix below for SlenderEngine's current model families, CLI flags, vision architecture, or benchmarks!
+> Do **not** rely on the upstream Slender 0.2.5 product matrix below for SlenderEngine's current model families, CLI flags, vision architecture, or benchmarks!
 >
 > **Authoritative SlenderEngine references for AI agents:**
 > - **All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI, `--kv nvfp4`, mixed `gate != up` GGUFs, Gemma 4 Speed Pack, `--lora`, `--help-env` (`SLENDER_*`):** [MODELS_QUICKREF.md](MODELS_QUICKREF.md) & [README.md](../README.md)
-> - **Unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows MSVC + WDDM, `FNX_CUDA_MEMOP=auto`, `-DSTRATA_SPLIT_ARCHS`):** [SPLIT_ENGINE.md](SPLIT_ENGINE.md) & [MULTI_GPU.md](MULTI_GPU.md)
-> - **AMD Radeon HIP (Windows 11 & Linux RX 6600 `gfx1032`, Wave 1–4 native kernels, `STRATA_USE_HIPBLASLT=OFF`, opt-in `-DSTRATA_HIP_{INKLING2,MINICPM5,GEMMA4,VISION}=ON`):** [AMD_HIP.md](AMD_HIP.md)
-> - **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `MediaManager` (`server/media.py`) + `GENI`):** [VISION.md](VISION.md)
+> - **Unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows MSVC + WDDM, `FNX_CUDA_MEMOP=auto`, `-DSLENDER_SPLIT_ARCHS`):** [SPLIT_ENGINE.md](SPLIT_ENGINE.md) & [MULTI_GPU.md](MULTI_GPU.md)
+> - **AMD Radeon HIP (Windows 11 & Linux RX 6600 `gfx1032`, Wave 1–4 native kernels, `SLENDER_USE_HIPBLASLT=OFF`, opt-in `-DSLENDER_HIP_{INKLING2,MINICPM5,GEMMA4,VISION}=ON`):** [AMD_HIP.md](AMD_HIP.md)
+> - **In-process Vision (`libslender_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `MediaManager` (`server/media.py`) + `GENI`):** [VISION.md](VISION.md)
 > - **Hardware tiers (4 GB GTX 1650 → 4× GPU, RTX 20, V100 CUDA 12.8, RX 6600, Strix Halo):** [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) & [NVIDIA_V100.md](NVIDIA_V100.md)
 > - **Serving (`python -m server` port `8080` vs `slenderengine --serve`):** [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)
 > - **Current verified benchmarks & verification checklist:** [BENCHMARKS.md](BENCHMARKS.md)
 
-The legacy upstream Strata 0.2.5 reference below is kept only as historical context.
+The legacy upstream Slender 0.2.5 reference below is kept only as historical context.
 
 ## Product facts and sources
 
-- Strata runs supported language models locally, with a desktop app, a terminal app, and an inference engine.
+- Slender runs supported language models locally, with a desktop app, a terminal app, and an inference engine.
 - The engine uses the GPU, system RAM and, for applicable models and memory modes, SSD storage.
   See [how it works](HOW_IT_WORKS.md) and [engine details](DETAILS.md).
 - There is one app installer per system (`Strata-0.2.9-windows-x64-setup.exe`, `Strata-0.2.9-linux-x86_64.AppImage`,
   `Strata-0.2.9-macos-arm64.dmg`). The Windows and Linux installers carry no engine: the app downloads the engine for the
   graphics card on first start, or installs a file the user already has. The Mac dmg keeps its Metal engine inside.
-  The Terminal's `strata launch` downloads the appropriate engine and model.
+  The Terminal's `slender launch` downloads the appropriate engine and model.
   See [installation](INSTALL.md) and [Terminal launch](TERMINAL_LAUNCH.md).
-- Strata's code is MIT licensed. Model weights and third-party components have separate licenses.
+- Slender's code is MIT licensed. Model weights and third-party components have separate licenses.
   See [LICENSE](../LICENSE) and [component/model licensing](HOW_IT_WORKS.md#license).
 - Local inference does not mean every feature is offline. Downloads, updates, remote tools and user-enabled
   network access have separate behavior. Use [SAFETY.md](SAFETY.md) for privacy and network claims.
@@ -41,7 +41,7 @@ not additional top-level families.
 | --- | --- | --- |
 | DeepSeekV4.1-Flash-1017 | `deepseek41` in `MULTI_FILE_FAMILIES` in [setup.py](../setup.py); Terminal since 0.2.4, desktop app since 0.2.5 | [MODELS.md](MODELS.md#deepseek-v41-flash): ISTA-DAS 1.75 bpw (239 GB), 2.00 bpw (257 GB) and 2.25 bpw (274 GB), 8K context, a Speed choice (Faster or Full quality). NVIDIA RTX 30, 40 and 50 (Windows, Linux), AMD Radeon AI PRO R9700 (Linux) and Ryzen AI Max / Strix Halo (Windows, gfx1151). Not on Mac, Intel Arc or Strix Halo on Linux yet. |
 | Qwen3.8-Flash-Next | Catalog entries in [setup.py](../setup.py), model guides and backend documentation | [MODELS.md](MODELS.md), [QUANTS.md](QUANTS.md), [GYRO.md](GYRO.md), [NVFP4.md](NVFP4.md), [ORCA.md](ORCA.md) |
-| Qwen3.6-35B-A3B | `qwen36` in `OWN_PATH_FAMILIES` in [setup.py](../setup.py) | [QWEN36.md](QWEN36.md): NVIDIA and AMD; not the Intel or Mac engine |
+| Qwen3.6-35B-A3B | `qwen36` in `OWN_PATH_FAMILIES` in [setup.py](../setup.py) | [QWEN36.md](archive/QWEN36.md): NVIDIA and AMD; not the Intel or Mac engine |
 
 Do not reuse Qwen quant names, model sizes or performance figures for DeepSeek. A field this page does not state is
 **unknown**, not zero and not unsupported. DeepSeek Harness is a coding tool; its presence does not establish support
@@ -67,7 +67,7 @@ on some memory tiers. Read its plan and select the intended family explicitly.
 ## Quantization and variant index
 
 Rows follow the recommendation order. Family selectors are those documented in this checkout; confirm them
-with the installed release's `strata launch --help` and a plan before a download.
+with the installed release's `slender launch --help` and a plan before a download.
 
 | Parent model | Provider / variant | Family selector | Quantizations or packs |
 | --- | --- | --- | --- |
@@ -110,9 +110,9 @@ Default local server address: `http://127.0.0.1:8080`. The configured port and a
 | Anthropic Messages | `http://127.0.0.1:8080` | `POST /v1/messages` |
 
 Use the actual configured API key when authentication is enabled. See [API details](DETAILS.md#using-it).
-The [connection registry](../strata_cli/launch/harness.py) supplies these adapters:
+The [connection registry](../slender_cli/launch/harness.py) supplies these adapters:
 
-| Tool | `strata connect` identifier |
+| Tool | `slender connect` identifier |
 | --- | --- |
 | Claude Code | `claude-code` |
 | Codex CLI | `codex` |
@@ -121,12 +121,12 @@ The [connection registry](../strata_cli/launch/harness.py) supplies these adapte
 | pi.dev | `pi` |
 | Hermes Agent | `hermes` |
 | OpenClaw | `openclaw` |
-| DeepSeek Harness, built into the Strata app | `deepseek-harness` |
+| DeepSeek Harness, built into the Slender app | `deepseek-harness` |
 
-`strata connect` lists adapters. `strata connect <identifier>` prints settings;
-`strata connect <identifier> --check --output json` sends a prompt and a tool call and reports their outcomes.
+`slender connect` lists adapters. `slender connect <identifier>` prints settings;
+`slender connect <identifier> --check --output json` sends a prompt and a tool call and reports their outcomes.
 Do not mistake printed configuration or an older tested version for a successful check of the current setup.
-See [connection instructions and limits](TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+See [connection instructions and limits](TERMINAL_LAUNCH.md#connect-your-apps-slender-connect).
 
 ## Evidence and publishing
 

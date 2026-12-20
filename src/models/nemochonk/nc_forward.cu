@@ -1,0 +1,1267 @@
+// src/models/nemochonk/nc_forward.cu - NemoChonk Day-0 loader, device state, exact single-token text trunk.
+//
+// Design: parity first.  Every plain trunk weight outside the routed MXFP4 bank is resident in VRAM as BF16 bits
+// (uint16_t, 2 B/param) and widened to FP32 in-register; for a linear that carries a `qscale_weight` and when
+// SLENDER_NC_BF16_TRUNK is not set, it is stored as F8_E4M3 + E8M0 block scales with dynamic per-32-block FP8
+// activation quantisation.  SLENDER_NC_HOST_EMBED=1 (or --host-embed) keeps `tok_embeddings.weight` in host RAM as
+// BF16 and uploads one token row per forward; when neither --host-embed/--no-host-embed nor SLENDER_NC_HOST_EMBED is
+// given, free VRAM < 10.5 GiB auto-enables it before load_weights.  Routed experts stream through NcExpertPager
+// (optionally split across two banks/drives by expert_id & 1).  The pinned RAM cache budget is --ram-cache-gib/--ram,
+// else SLENDER_NC_RAM_CACHE_GIB, else auto-sized as clamp(available host RAM - 10 GiB, 0, 8 GiB) so the default never
+// pins the last 10 GiB of host memory; 0 means pure SSD streaming.  Activations are FP32 end to end; only the
+// specified precision points are emulated (MXFP8 weights/activations, the per-32 E8M0 expert scales, and the BF16
+// rounding of the MoE clamped_relu2 clamp value).  None of the CLI flags or auto defaults change that math: explicit
+// flags and env values always win, and the auto rules only choose placement/routing.
+#include "nc_forward.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "nc_config.hpp"
+#include "nc_dump.hpp"
+#include "nc_expert_bank.hpp"
+#include "nc_kernels.hpp"
+#include "nc_pager.hpp"
+#include "nc_weights.hpp"
+
+namespace slender::nemochonk {
+namespace {
+
+bool cuda_ok(const char* what, std::string& err) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("NEMOCHONK CUDA ") + what + ": " + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+float host_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+std::vector<int> select_topk(const float* values, int n, int k) {
+    std::vector<char> used((size_t) n, 0);
+    std::vector<int> out;
+    out.reserve((size_t) k);
+    for (int j = 0; j < k; ++j) {
+        int best = -1;
+        float bestv = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            if (used[(size_t) i]) continue;
+            if (best < 0 || values[i] > bestv) {
+                best = i;
+                bestv = values[i];
+            }
+        }
+        if (best < 0) break;
+        used[(size_t) best] = 1;
+        out.push_back(best);
+    }
+    return out;
+}
+
+bool parse_env_double(const char* name, double fallback, double& out, std::string& err) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        out = fallback;
+        return true;
+    }
+    char* end = nullptr;
+    const double parsed = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) {
+        err = std::string("NEMOCHONK: invalid ") + name + " value";
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+// ---- OOM-safe auto defaults (host embedding placement + RAM cache budget) --------------------------------------
+
+/// Free-VRAM threshold below which the ~1.5 GiB BF16 `tok_embeddings` table stays in host RAM (`host_embed`) instead
+/// of being uploaded to VRAM.  Chosen so a card that cannot also hold the embedding next to the trunk does not OOM
+/// while loading `tok_embeddings`.  An explicit --host-embed/--no-host-embed or SLENDER_NC_HOST_EMBED always wins.
+constexpr double kHostEmbedFreeVramThresholdGib = 10.5;
+/// Host-RAM headroom the automatic RAM-cache sizing keeps free (GiB): the checkpoint's shard loading peak plus the
+/// desktop.  The cache never eats the last 10 GiB of available RAM.
+constexpr double kRamCacheHeadroomGib = 10.0;
+/// Largest automatic RAM-cache budget (GiB): matches the documented ~10 GiB RAM-tier target for this model while
+/// leaving the rest of the machine alone on larger-RAM systems.
+constexpr double kRamCacheAutoCapGib = 8.0;
+/// Safe fallback when available host RAM cannot be read: small enough for a 16 GiB machine, still a useful cache.
+constexpr double kRamCacheFallbackGib = 4.0;
+
+/// Available host physical RAM in bytes: `GlobalMemoryStatusEx().ullAvailPhys` on Windows, `/proc/meminfo`
+/// `MemAvailable` on Linux.  Returns false when the value cannot be read (the caller then uses a safe fallback and
+/// says so); never returns an uninitialised value.
+bool available_host_ram_bytes(uint64_t& out) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return false;
+    out = (uint64_t) status.ullAvailPhys;
+    return true;
+#else
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f == nullptr) return false;
+    char line[256];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+            out = (uint64_t) kb * 1024ull;
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
+#endif
+}
+
+/// Resolves where the `tok_embeddings` BF16 table lives, in precedence order: explicit CLI flag, explicit
+/// SLENDER_NC_HOST_EMBED, then the free-VRAM auto rule (`free VRAM < 10.5 GiB` -> host RAM).  Logs one line stating
+/// the decision, the measured free VRAM (or the explicit source) and how to override it.  Host-embed is numerically
+/// identical to the VRAM path (the same BF16 row is copied to a small device staging row), so the auto rule cannot
+/// change forward results.  Called before load_weights so the auto query sees free VRAM before the trunk uploads.
+void resolve_host_embed(int flag_value, bool& out) {
+    if (flag_value >= 0) {
+        out = flag_value != 0;
+        std::fprintf(stderr, "nemochonk: host_embed: %s (explicit flag %s)\n", out ? "ON" : "OFF",
+                     out ? "--host-embed" : "--no-host-embed");
+        return;
+    }
+    const char* env = std::getenv("SLENDER_NC_HOST_EMBED");
+    if (env != nullptr && env[0] != '\0') {
+        out = (env[0] == '1');
+        std::fprintf(stderr, "nemochonk: host_embed: %s (explicit env SLENDER_NC_HOST_EMBED=%s)\n", out ? "ON" : "OFF",
+                     env);
+        return;
+    }
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    const cudaError_t queried = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (queried != cudaSuccess) {
+        (void) cudaGetLastError();
+        out = true;
+        std::fprintf(stderr,
+                     "nemochonk: host_embed: auto ON (could not read free VRAM: cudaMemGetInfo: %s; keeping the ~1.5 "
+                     "GiB BF16 embedding in host RAM to stay safe; override with --no-host-embed or "
+                     "SLENDER_NC_HOST_EMBED=0)\n",
+                     cudaGetErrorString(queried));
+        return;
+    }
+    const double free_gib = (double) free_bytes / (1024.0 * 1024.0 * 1024.0);
+    if (free_gib < kHostEmbedFreeVramThresholdGib) {
+        out = true;
+        std::fprintf(stderr,
+                     "nemochonk: host_embed: auto ON (free VRAM %.2f GiB < %.2f GiB threshold; keeps the ~1.5 GiB BF16 "
+                     "embedding in host RAM; override with --no-host-embed or SLENDER_NC_HOST_EMBED=0)\n",
+                     free_gib, kHostEmbedFreeVramThresholdGib);
+    } else {
+        out = false;
+        std::fprintf(stderr,
+                     "nemochonk: host_embed: auto OFF (free VRAM %.2f GiB >= %.2f GiB threshold; the embedding stays in "
+                     "VRAM; override with --host-embed or SLENDER_NC_HOST_EMBED=1)\n",
+                     free_gib, kHostEmbedFreeVramThresholdGib);
+    }
+}
+
+/// Resolves the pinned RAM-cache budget in GiB: explicit CLI flag, explicit SLENDER_NC_RAM_CACHE_GIB, then the
+/// OOM-safe auto rule `clamp(available host RAM - 10 GiB, 0, 8 GiB)`.  Logs one line with the chosen budget, its
+/// source and (for auto) the measured available RAM, headroom and cap.  Never overrides an explicit value.
+bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
+    if (flag_value >= 0.0) {
+        if (!std::isfinite(flag_value)) {
+            err = "NEMOCHONK: invalid ram_cache_gib option (expected a finite non-negative number of GiB)";
+            return false;
+        }
+        out = flag_value;
+        std::fprintf(stderr, "nemochonk: RAM cache: %.2f GiB (explicit flag --ram-cache-gib/--ram%s)\n", out,
+                     out == 0.0 ? "; 0 = pure SSD streaming" : "");
+        return true;
+    }
+    const char* env = std::getenv("SLENDER_NC_RAM_CACHE_GIB");
+    if (env != nullptr && env[0] != '\0') {
+        if (!parse_env_double("SLENDER_NC_RAM_CACHE_GIB", 0.0, out, err)) return false;
+        std::fprintf(stderr, "nemochonk: RAM cache: %.2f GiB (explicit env SLENDER_NC_RAM_CACHE_GIB=%s%s)\n", out, env,
+                     out == 0.0 ? "; 0 = pure SSD streaming" : "");
+        return true;
+    }
+    uint64_t avail_bytes = 0;
+    if (available_host_ram_bytes(avail_bytes)) {
+        const double avail_gib = (double) avail_bytes / (1024.0 * 1024.0 * 1024.0);
+        const double raw_gib = avail_gib - kRamCacheHeadroomGib;
+        out = std::clamp(raw_gib, 0.0, kRamCacheAutoCapGib);
+        if (raw_gib <= 0.0) {
+            std::fprintf(stderr,
+                         "nemochonk: RAM cache: auto 0.00 GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
+                         "GiB, clamped to 0 = pure SSD streaming, %.2f GiB cap; override with --ram-cache-gib <N> or "
+                         "SLENDER_NC_RAM_CACHE_GIB)\n",
+                         avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+        } else if (raw_gib > kRamCacheAutoCapGib) {
+            std::fprintf(stderr,
+                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
+                         "GiB, capped at %.2f GiB; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
+                         out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+        } else {
+            std::fprintf(stderr,
+                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
+                         "GiB, %.2f GiB cap; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
+                         out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+        }
+        return true;
+    }
+    out = kRamCacheFallbackGib;
+    std::fprintf(stderr,
+                 "nemochonk: RAM cache: auto fallback %.2f GiB (could not read available host RAM; safe default %.2f "
+                 "GiB; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
+                 out, kRamCacheFallbackGib);
+    return true;
+}
+
+// ---- loaded weight descriptions --------------------------------------------------------------------------------
+
+struct LinearW {
+    bool mxfp8 = false;
+    int in = 0;
+    int out = 0;
+    uint16_t* w = nullptr;     // plain BF16 bits [out, in]
+    uint8_t* wq = nullptr;     // F8_E4M3 [out, in]
+    uint8_t* ws = nullptr;     // E8M0 [out, in/32]
+};
+
+struct GdpW {
+    int q_dim = 0, k_dim = 0, v_dim = 0, out_dim = 0, conv_dim = 0;
+    uint16_t* wq = nullptr;
+    uint16_t* wk = nullptr;
+    uint16_t* wv = nullptr;
+    uint16_t* wo_gate = nullptr;
+    uint16_t* wo = nullptr;
+    uint16_t* w_decay = nullptr;
+    uint16_t* w_beta = nullptr;
+    uint16_t* conv = nullptr;
+    uint16_t* A_log = nullptr;
+    uint16_t* dt_bias = nullptr;
+    uint16_t* o_norm = nullptr;
+};
+
+struct SparseW {
+    LinearW wq, wk, wv, wo;
+    bool has_indexer = false;
+    LinearW idx_wq_b, idx_wk, idx_weights;
+    uint16_t* qnorm_w = nullptr;
+    uint16_t* qnorm_b = nullptr;
+    uint16_t* knorm_w = nullptr;
+    uint16_t* knorm_b = nullptr;
+};
+
+struct DenseW {
+    LinearW w1, w2;
+};
+
+struct MoeW {
+    int ordinal = -1;
+    uint16_t* gate = nullptr;
+    std::vector<float> biases_host;
+    uint16_t* down = nullptr;
+    uint16_t* up = nullptr;
+    uint16_t* routed_norm = nullptr;
+    uint16_t* shortcut_norm = nullptr;
+    float shortcut_read_f[3] = {0.0f, 0.0f, 0.0f};
+    LinearW shared_w1, shared_w2;
+};
+
+struct BlockW {
+    MixerKind mixer = MixerKind::Gdp;
+    FfnKind ffn = FfnKind::None;
+    bool has_indexer = false;
+    float read_f[3] = {0.0f, 0.0f, 0.0f};
+    float write_f[3] = {0.0f, 0.0f, 0.0f};
+    float ret_f[3] = {0.0f, 0.0f, 0.0f};
+    float ffn_read_f[3] = {0.0f, 0.0f, 0.0f};
+    float ffn_write_f[3] = {0.0f, 0.0f, 0.0f};
+    float ffn_ret_f[3] = {0.0f, 0.0f, 0.0f};
+    uint16_t* attn_norm = nullptr;
+    uint16_t* ffn_norm = nullptr;
+    GdpW gdp;
+    SparseW sparse;
+    DenseW dense;
+    MoeW moe;
+};
+
+}  // namespace
+
+struct NcEngine::Impl {
+    NemochonkConfig cfg;
+    bool bf16_trunk = false;
+    bool host_embed = false;
+    std::vector<void*> allocs;   // every device allocation (weights + state + scratch)
+
+    // globals
+    uint16_t* embed = nullptr;       // full [vocab, hidden] BF16 table (host_embed == false)
+    uint16_t* embed_row = nullptr;   // one [hidden] BF16 row staging buffer (host_embed == true)
+    std::vector<uint16_t> embed_host;   // host RAM BF16 copy (host_embed == true)
+    uint16_t* output_w = nullptr;
+    uint16_t* final_norm = nullptr;
+    float readout_f[3] = {0.0f, 0.0f, 0.0f};
+    std::vector<BlockW> blocks;
+
+    // pager
+    NcExpertPager pager;
+    NcExpertLayout expert_layout;
+
+    // session state
+    int64_t capacity_val = 0;
+    int64_t position_val = 0;
+    int32_t prev_argmax = 0;
+    std::vector<float> logits_host;
+    std::vector<float*> conv_state;      // per block (GDP)
+    std::vector<float*> gdp_state;       // per block (GDP)
+    std::vector<uint8_t*> k_cache;       // per block (sparse)
+    std::vector<uint8_t*> v_cache;
+    std::vector<float*> k_scales;
+    std::vector<float*> v_scales;
+    std::vector<uint8_t*> idx_k_cache;
+    std::vector<float*> idx_k_scales;
+
+    // scratch
+    float* streams = nullptr;    // [3 * hidden], S0/S1/S2 contiguous
+    float* streams0 = nullptr;
+    float* streams1 = nullptr;
+    float* streams2 = nullptr;
+    float* h0 = nullptr;
+    float* h_mix = nullptr;
+    float* h_sc = nullptr;
+    float* h_ffn = nullptr;
+    float* mixer_out = nullptr;
+    float* update = nullptr;
+    float* read_tmp = nullptr;
+    float* ffn_mid = nullptr;
+    float* act_buf = nullptr;
+    float* gq = nullptr;
+    float* gk = nullptr;
+    float* gv = nullptr;
+    float* ggate = nullptr;
+    float* gdecay = nullptr;
+    float* gbeta = nullptr;
+    float* gmixed = nullptr;
+    float* gconv = nullptr;
+    float* gqn = nullptr;
+    float* gkn = nullptr;
+    float* gg = nullptr;
+    float* gbeta_s = nullptr;
+    float* gdpo = nullptr;
+    float* gdpnorm = nullptr;
+    float* sq = nullptr;
+    float* sk = nullptr;
+    float* sv = nullptr;
+    float* s_attn = nullptr;
+    float* idx_qin = nullptr;
+    float* idx_qraw = nullptr;
+    float* idx_weights = nullptr;
+    float* idx_kraw = nullptr;
+    float* idx_wprime = nullptr;
+    float* scores = nullptr;
+    int32_t* selected = nullptr;
+    uint8_t* idx_qbytes = nullptr;
+    float* router_logits = nullptr;
+    float* latent = nullptr;
+    float* expert_mid = nullptr;
+    float* expert_act = nullptr;
+    float* expert_out = nullptr;
+    float* routed_sum = nullptr;
+    float* routed_normed = nullptr;
+    float* routed_out = nullptr;
+    float* shared_mid = nullptr;
+    float* shared_out = nullptr;
+    uint8_t* quant_qbytes = nullptr;
+    uint8_t* quant_scales = nullptr;
+    float* logits_dev = nullptr;
+
+    NcTensorDump dump;
+
+    ~Impl() {
+        for (void* p : allocs) cudaFree(p);
+        allocs.clear();
+    }
+
+    bool alloc_f32(size_t n, float** out, std::string& err) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (float buffer)";
+            return false;
+        }
+        allocs.push_back(p);
+        *out = static_cast<float*>(p);
+        return true;
+    }
+
+    bool alloc_u8(size_t n, uint8_t** out, std::string& err) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, n) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (byte buffer)";
+            return false;
+        }
+        allocs.push_back(p);
+        *out = static_cast<uint8_t*>(p);
+        return true;
+    }
+
+    bool upload_f32(const std::vector<float>& host, float** out, std::string& err) {
+        if (!alloc_f32(host.size(), out, err)) return false;
+        if (!host.empty()) {
+            const cudaError_t e = cudaMemcpy(*out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) {
+                err = std::string("NEMOCHONK: weight upload failed: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool upload_u8(const std::vector<uint8_t>& host, uint8_t** out, std::string& err) {
+        if (!alloc_u8(host.size(), out, err)) return false;
+        if (!host.empty()) {
+            const cudaError_t e = cudaMemcpy(*out, host.data(), host.size(), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) {
+                err = std::string("NEMOCHONK: weight upload failed: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool alloc_u16(size_t n, uint16_t** out, std::string& err) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, n * sizeof(uint16_t)) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (bf16 buffer)";
+            return false;
+        }
+        allocs.push_back(p);
+        *out = static_cast<uint16_t*>(p);
+        return true;
+    }
+
+    bool upload_u16(const std::vector<uint16_t>& host, uint16_t** out, std::string& err) {
+        if (!alloc_u16(host.size(), out, err)) return false;
+        if (!host.empty()) {
+            const cudaError_t e = cudaMemcpy(*out, host.data(), host.size() * sizeof(uint16_t),
+                                             cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) {
+                err = std::string("NEMOCHONK: weight upload failed: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool read_host_f32(const NemochonkCheckpoint& ck, const std::string& name,
+                              std::initializer_list<int64_t> shape, std::vector<float>& out, std::string& err) {
+        const StTensor* t = nullptr;
+        const uint8_t* data = ck.tensor_bytes(name, &t, err);
+        if (data == nullptr) return false;
+        const std::vector<int64_t> want(shape);
+        if (t->shape != want) {
+            err = "NEMOCHONK weights: shape mismatch for " + name;
+            return false;
+        }
+        if (t->dtype != StDtype::BF16 && t->dtype != StDtype::F32) {
+            err = "NEMOCHONK weights: unexpected dtype for " + name;
+            return false;
+        }
+        const int64_t n = t->elements();
+        out.resize((size_t) n);
+        if (t->dtype == StDtype::F32) {
+            std::memcpy(out.data(), data, (size_t) n * sizeof(float));
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                uint16_t b = 0;
+                std::memcpy(&b, data + (size_t) i * 2, 2);
+                out[(size_t) i] = bf16_to_float(b);
+            }
+        }
+        return true;
+    }
+
+    static bool read_host_bf16_bits(const NemochonkCheckpoint& ck, const std::string& name,
+                                    std::initializer_list<int64_t> shape, std::vector<uint16_t>& out,
+                                    std::string& err) {
+        const StTensor* t = nullptr;
+        const uint8_t* data = ck.tensor_bytes(name, &t, err);
+        if (data == nullptr) return false;
+        if (t->shape != std::vector<int64_t>(shape)) {
+            err = "NEMOCHONK weights: shape mismatch for " + name;
+            return false;
+        }
+        if (t->dtype != StDtype::BF16) {
+            err = "NEMOCHONK weights: expected BF16 for " + name;
+            return false;
+        }
+        const int64_t n = t->elements();
+        out.resize((size_t) n);
+        std::memcpy(out.data(), data, (size_t) n * 2);
+        return true;
+    }
+
+    bool read_upload_bf16(const NemochonkCheckpoint& ck, const std::string& name,
+                          std::initializer_list<int64_t> shape, uint16_t** out, std::string& err) {
+        std::vector<uint16_t> bits;
+        if (!read_host_bf16_bits(ck, name, shape, bits, err)) return false;
+        return upload_u16(bits, out, err);
+    }
+
+    bool load_linear(const NemochonkCheckpoint& ck, const std::string& base, int out_dim, int in_dim,
+                     bool force_plain, LinearW& L, std::string& err) {
+        L = LinearW{};
+        L.in = in_dim;
+        L.out = out_dim;
+        const std::string wname = base + ".weight";
+        const std::string qname = base + ".qscale_weight";
+        const bool has_qscale = ck.weight_map().count(qname) != 0;
+        if (!force_plain && has_qscale) {
+            std::vector<uint16_t> bits;
+            if (!read_host_bf16_bits(ck, wname, {out_dim, in_dim}, bits, err)) return false;
+            std::vector<float> qscale;
+            if (!read_host_f32(ck, qname, {out_dim, in_dim / 32}, qscale, err)) return false;
+            std::vector<uint8_t> fp8((size_t) out_dim * (size_t) in_dim);
+            std::vector<uint8_t> e8((size_t) out_dim * (size_t) (in_dim / 32));
+            if (!convert_bf16_qscale_to_mxfp8(bits.data(), qscale.data(), out_dim, in_dim, fp8.data(), e8.data(), err))
+                return false;
+            if (!upload_u8(fp8, &L.wq, err)) return false;
+            if (!upload_u8(e8, &L.ws, err)) return false;
+            L.mxfp8 = true;
+            return true;
+        }
+        if (!read_upload_bf16(ck, wname, {out_dim, in_dim}, &L.w, err)) return false;
+        L.mxfp8 = false;
+        return true;
+    }
+
+    bool load_weights(const std::string& model_dir, std::string& err) {
+        // The 4 mmapped safetensors shards live only inside this function: every helper below copies its tensor bytes
+        // (into VRAM or a host vector), so the checkpoint is destroyed on return, unmapping the shard views before
+        // the pager allocates the pinned RAM cache.  Keeping the mappings alive past load made ~9.8 GiB of
+        // file-backed shard pages overlap the 8 GiB cache allocation in the process working set.
+        NemochonkCheckpoint ck;
+        if (!ck.open_dir(model_dir, err)) return false;
+        const int H = cfg.hidden_size;
+        std::vector<float> tmp;
+        if (host_embed) {
+            if (!read_host_bf16_bits(ck, "tok_embeddings.weight", {cfg.vocab_size, H}, embed_host, err)) return false;
+            if (!alloc_u16((size_t) H, &embed_row, err)) return false;
+        } else {
+            if (!read_upload_bf16(ck, "tok_embeddings.weight", {cfg.vocab_size, H}, &embed, err)) return false;
+        }
+        if (!read_upload_bf16(ck, "output.weight", {cfg.vocab_size, H}, &output_w, err)) return false;
+        if (!read_upload_bf16(ck, "norm.weight", {H}, &final_norm, err)) return false;
+        if (!read_host_f32(ck, "wide_residual_readout.read_logit", {3}, tmp, err)) return false;
+        for (int s = 0; s < 3; ++s) readout_f[s] = host_sigmoid(tmp[(size_t) s]);
+
+        blocks.resize(cfg.blocks.size());
+        int moe_ordinal = 0;
+        for (const BlockDesc& bd : cfg.blocks) {
+            BlockW& bw = blocks[(size_t) bd.index];
+            bw.mixer = bd.mixer;
+            bw.ffn = bd.ffn;
+            bw.has_indexer = bd.has_indexer;
+            const std::string mpre = "layers." + std::to_string(bd.mixer_sublayer) + ".";
+            if (!read_host_f32(ck, mpre + "attention_connection.reader.read_logit", {3}, tmp, err)) return false;
+            for (int s = 0; s < 3; ++s) bw.read_f[s] = host_sigmoid(tmp[(size_t) s]);
+            if (!read_host_f32(ck, mpre + "attention_connection.writer.write_logit", {3}, tmp, err)) return false;
+            for (int s = 0; s < 3; ++s) bw.write_f[s] = 2.0f * host_sigmoid(tmp[(size_t) s]);
+            if (!read_host_f32(ck, mpre + "attention_connection.writer.discount.retention_logit", {3}, tmp, err))
+                return false;
+            for (int s = 0; s < 3; ++s)
+                bw.ret_f[s] = 1.0f - cfg.max_forget * host_sigmoid(-tmp[(size_t) s]);
+            if (!read_upload_bf16(ck, mpre + "attention_norm.weight", {H}, &bw.attn_norm, err)) return false;
+
+            if (bd.mixer == MixerKind::Gdp) {
+                GdpW& g = bw.gdp;
+                const int heads = cfg.gdp_heads;
+                const int qk = cfg.gdp_qk_head_dim;
+                const int vd = cfg.gdp_v_head_dim;
+                const int Hh = cfg.gdp_householder;
+                g.q_dim = heads * qk;
+                g.k_dim = heads * Hh * qk;
+                g.v_dim = heads * Hh * vd;
+                g.out_dim = heads * vd;
+                g.conv_dim = g.q_dim + g.k_dim + g.v_dim;
+                // GDP projections are plain BF16 (no qscale_weight): keep them as BF16 bits in VRAM.
+                if (!read_upload_bf16(ck, mpre + "attention.wq.weight", {g.q_dim, H}, &g.wq, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.wk.weight", {g.k_dim, H}, &g.wk, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.wv.weight", {g.v_dim, H}, &g.wv, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.wo_gate.weight", {g.out_dim, H}, &g.wo_gate, err))
+                    return false;
+                if (!read_upload_bf16(ck, mpre + "attention.wo.weight", {H, g.out_dim}, &g.wo, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.w_decay.weight", {heads, H}, &g.w_decay, err))
+                    return false;
+                if (!read_upload_bf16(ck, mpre + "attention.w_beta.weight", {heads * Hh, H}, &g.w_beta, err))
+                    return false;
+                // depthwise conv weights [q|k|v, K] combined into one [conv_dim, K] BF16 tensor
+                const int K = cfg.gdp_conv_kernel;
+                std::vector<uint16_t> conv((size_t) g.conv_dim * (size_t) K);
+                std::vector<uint16_t> part;
+                if (!read_host_bf16_bits(ck, mpre + "attention.q_conv1d.weight", {g.q_dim, K}, part, err))
+                    return false;
+                std::memcpy(conv.data(), part.data(), part.size() * sizeof(uint16_t));
+                if (!read_host_bf16_bits(ck, mpre + "attention.k_conv1d.weight", {g.k_dim, K}, part, err))
+                    return false;
+                std::memcpy(conv.data() + (size_t) g.q_dim * K, part.data(), part.size() * sizeof(uint16_t));
+                if (!read_host_bf16_bits(ck, mpre + "attention.v_conv1d.weight", {g.v_dim, K}, part, err))
+                    return false;
+                std::memcpy(conv.data() + (size_t) (g.q_dim + g.k_dim) * K, part.data(),
+                            part.size() * sizeof(uint16_t));
+                if (!upload_u16(conv, &g.conv, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.decay.A_log", {heads}, &g.A_log, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.decay.dt_bias", {heads}, &g.dt_bias, err)) return false;
+                if (!read_upload_bf16(ck, mpre + "attention.o_norm.weight", {g.out_dim}, &g.o_norm, err))
+                    return false;
+            } else {
+                SparseW& sp = bw.sparse;
+                const int n_q = cfg.num_q_heads * cfg.head_dim;
+                if (!load_linear(ck, mpre + "attention.wq", n_q, H, bf16_trunk, sp.wq, err)) return false;
+                if (!load_linear(ck, mpre + "attention.wk", cfg.head_dim, H, bf16_trunk, sp.wk, err)) return false;
+                if (!load_linear(ck, mpre + "attention.wv", cfg.head_dim, H, bf16_trunk, sp.wv, err)) return false;
+                if (!load_linear(ck, mpre + "attention.wo", H, n_q, bf16_trunk, sp.wo, err)) return false;
+                sp.has_indexer = bd.has_indexer;
+                if (sp.has_indexer) {
+                    const std::string idx = mpre + "attention.indexer.";
+                    if (!load_linear(ck, idx + "wq_b", cfg.dsa_indexer_heads * cfg.dsa_head_dim, H, bf16_trunk,
+                                     sp.idx_wq_b, err))
+                        return false;
+                    if (!load_linear(ck, idx + "wk", cfg.dsa_head_dim, H, true, sp.idx_wk, err)) return false;
+                    if (!load_linear(ck, idx + "weights_proj", cfg.dsa_indexer_heads, H, true, sp.idx_weights, err))
+                        return false;
+                    if (!read_upload_bf16(ck, idx + "q_input_norm.weight", {H}, &sp.qnorm_w, err)) return false;
+                    if (!read_upload_bf16(ck, idx + "q_input_norm.bias", {H}, &sp.qnorm_b, err)) return false;
+                    if (!read_upload_bf16(ck, idx + "k_norm.weight", {cfg.dsa_head_dim}, &sp.knorm_w, err))
+                        return false;
+                    if (!read_upload_bf16(ck, idx + "k_norm.bias", {cfg.dsa_head_dim}, &sp.knorm_b, err))
+                        return false;
+                }
+            }
+
+            if (bd.ffn != FfnKind::None) {
+                // Real checkpoint naming: a MoE block's FFN tensors (gate, routed/shared experts, norms, connections)
+                // live at the mixer sublayer and the trailing 'E' sublayer has zero tensors; a dense FFN lives at its
+                // own '-' sublayer.
+                const int ffn_sub = (bd.ffn == FfnKind::Moe) ? bd.mixer_sublayer : bd.ffn_sublayer;
+                const std::string fpre = "layers." + std::to_string(ffn_sub) + ".";
+                if (!read_host_f32(ck, fpre + "ffn_connection.reader.read_logit", {3}, tmp, err)) return false;
+                for (int s = 0; s < 3; ++s) bw.ffn_read_f[s] = host_sigmoid(tmp[(size_t) s]);
+                if (!read_host_f32(ck, fpre + "ffn_connection.writer.write_logit", {3}, tmp, err)) return false;
+                for (int s = 0; s < 3; ++s) bw.ffn_write_f[s] = 2.0f * host_sigmoid(tmp[(size_t) s]);
+                if (!read_host_f32(ck, fpre + "ffn_connection.writer.discount.retention_logit", {3}, tmp, err))
+                    return false;
+                for (int s = 0; s < 3; ++s)
+                    bw.ffn_ret_f[s] = 1.0f - cfg.max_forget * host_sigmoid(-tmp[(size_t) s]);
+                if (!read_upload_bf16(ck, fpre + "ffn_norm.weight", {H}, &bw.ffn_norm, err)) return false;
+                if (bd.ffn == FfnKind::Dense) {
+                    if (!load_linear(ck, fpre + "ffn.ffn.w1", cfg.dense_ffn_dim, H, bf16_trunk, bw.dense.w1, err))
+                        return false;
+                    if (!load_linear(ck, fpre + "ffn.ffn.w2", H, cfg.dense_ffn_dim, bf16_trunk, bw.dense.w2, err))
+                        return false;
+                } else {
+                    MoeW& m = bw.moe;
+                    m.ordinal = moe_ordinal++;
+                    if (!read_upload_bf16(ck, fpre + "gate.weight", {cfg.num_experts, H}, &m.gate, err))
+                        return false;
+                    if (!read_host_f32(ck, fpre + "router_biases", {cfg.num_experts}, m.biases_host, err)) return false;
+                    if (!read_upload_bf16(ck, fpre + "routed_expert_down_proj.weight",
+                                          {cfg.expert_latent_dim, H}, &m.down, err))
+                        return false;
+                    if (!read_upload_bf16(ck, fpre + "routed_expert_up_proj.weight", {H, cfg.expert_latent_dim},
+                                          &m.up, err))
+                        return false;
+                    if (!read_upload_bf16(ck, fpre + "routed_expert_norm.weight", {cfg.expert_latent_dim},
+                                          &m.routed_norm, err))
+                        return false;
+                    if (!read_upload_bf16(ck, fpre + "shortcut_moe_pre_norm.weight", {H}, &m.shortcut_norm, err))
+                        return false;
+                    if (!read_host_f32(ck, fpre + "shortcut_moe_reader.read_logit", {3}, tmp, err)) return false;
+                    for (int s = 0; s < 3; ++s) m.shortcut_read_f[s] = host_sigmoid(tmp[(size_t) s]);
+                    if (!load_linear(ck, fpre + "shared_experts.w1", cfg.expert_hidden_dim, H, bf16_trunk,
+                                     m.shared_w1, err))
+                        return false;
+                    if (!load_linear(ck, fpre + "shared_experts.w2", H, cfg.expert_hidden_dim, bf16_trunk,
+                                     m.shared_w2, err))
+                        return false;
+                }
+            }
+        }
+        (void) moe_ordinal;
+        return true;
+    }
+
+    bool linear_apply(const LinearW& L, const float* x, float* y, std::string& err) const {
+        if (L.mxfp8) {
+            if (!nc_mxfp8_quant_act(x, L.in, quant_qbytes, quant_scales, err)) return false;
+            return nc_linear_mxfp8(quant_qbytes, quant_scales, L.wq, L.ws, L.in, L.out, y, err);
+        }
+        return nc_linear(x, L.w, L.in, L.out, y, err);
+    }
+
+    bool alloc_state(int max_context_opt, std::string& err) {
+        int64_t cap = max_context_opt > 0 ? (int64_t) max_context_opt
+                                          : (int64_t) std::min(cfg.max_position_embeddings, 8192);
+        if (cap > cfg.max_position_embeddings) cap = cfg.max_position_embeddings;
+        if (cap <= 1) {
+            err = "NEMOCHONK: invalid context capacity";
+            return false;
+        }
+        capacity_val = cap;
+        const size_t nb = blocks.size();
+        conv_state.assign(nb, nullptr);
+        gdp_state.assign(nb, nullptr);
+        k_cache.assign(nb, nullptr);
+        v_cache.assign(nb, nullptr);
+        k_scales.assign(nb, nullptr);
+        v_scales.assign(nb, nullptr);
+        idx_k_cache.assign(nb, nullptr);
+        idx_k_scales.assign(nb, nullptr);
+        const int H = cfg.hidden_size;
+        for (size_t b = 0; b < nb; ++b) {
+            const BlockW& bw = blocks[b];
+            if (bw.mixer == MixerKind::Gdp) {
+                const GdpW& g = bw.gdp;
+                if (!alloc_f32((size_t) g.conv_dim * (size_t) (cfg.gdp_conv_kernel - 1), &conv_state[b], err))
+                    return false;
+                if (!alloc_f32((size_t) cfg.gdp_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim, &gdp_state[b], err))
+                    return false;
+            } else {
+                const size_t hd = (size_t) cfg.head_dim;
+                if (!alloc_u8((size_t) cap * hd, &k_cache[b], err)) return false;
+                if (!alloc_u8((size_t) cap * hd, &v_cache[b], err)) return false;
+                if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &k_scales[b], err)) return false;
+                if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &v_scales[b], err)) return false;
+                if (bw.has_indexer) {
+                    if (!alloc_u8((size_t) cap * (size_t) cfg.dsa_head_dim, &idx_k_cache[b], err)) return false;
+                    if (!alloc_f32((size_t) cap, &idx_k_scales[b], err)) return false;
+                }
+            }
+        }
+        int max_inter = std::max(cfg.dense_ffn_dim, cfg.expert_hidden_dim);
+        int max_quant_k = std::max(H, cfg.num_q_heads * cfg.head_dim);
+        for (const BlockW& bw : blocks) {
+            if (bw.mixer == MixerKind::SparseMqa) {
+                max_quant_k = std::max(max_quant_k, bw.sparse.wq.in);
+                max_quant_k = std::max(max_quant_k, bw.sparse.wk.in);
+                max_quant_k = std::max(max_quant_k, bw.sparse.wv.in);
+                max_quant_k = std::max(max_quant_k, bw.sparse.wo.in);
+                if (bw.has_indexer) {
+                    max_quant_k = std::max(max_quant_k, bw.sparse.idx_wq_b.in);
+                    max_quant_k = std::max(max_quant_k, bw.sparse.idx_wk.in);
+                    max_quant_k = std::max(max_quant_k, bw.sparse.idx_weights.in);
+                }
+            }
+            if (bw.ffn == FfnKind::Dense) {
+                max_quant_k = std::max(max_quant_k, bw.dense.w1.in);
+                max_quant_k = std::max(max_quant_k, bw.dense.w2.in);
+            }
+            if (bw.ffn == FfnKind::Moe) {
+                max_quant_k = std::max(max_quant_k, bw.moe.shared_w1.in);
+                max_quant_k = std::max(max_quant_k, bw.moe.shared_w2.in);
+            }
+        }
+        const int gdp_q = cfg.gdp_heads * cfg.gdp_qk_head_dim;
+        const int gdp_k = cfg.gdp_heads * cfg.gdp_householder * cfg.gdp_qk_head_dim;
+        const int gdp_v = cfg.gdp_heads * cfg.gdp_householder * cfg.gdp_v_head_dim;
+        const int gdp_out = cfg.gdp_heads * cfg.gdp_v_head_dim;
+        const int n_q = cfg.num_q_heads * cfg.head_dim;
+        const size_t idx_qraw_n = (size_t) cfg.dsa_indexer_heads * cfg.dsa_head_dim;
+        // Small per-token buffers.
+        if (!alloc_f32((size_t) 3 * H, &streams, err)) return false;
+        streams0 = streams;
+        streams1 = streams + H;
+        streams2 = streams + 2 * H;
+        if (!alloc_f32(H, &h0, err) || !alloc_f32(H, &h_mix, err) || !alloc_f32(H, &h_sc, err) ||
+            !alloc_f32(H, &h_ffn, err) || !alloc_f32(H, &mixer_out, err) || !alloc_f32(H, &update, err) ||
+            !alloc_f32(H, &read_tmp, err) || !alloc_f32(max_inter, &ffn_mid, err) ||
+            !alloc_f32(max_inter, &act_buf, err))
+            return false;
+        if (!alloc_f32(gdp_q, &gq, err) || !alloc_f32(gdp_k, &gk, err) || !alloc_f32(gdp_v, &gv, err) ||
+            !alloc_f32(gdp_out, &ggate, err) || !alloc_f32(cfg.gdp_heads, &gdecay, err) ||
+            !alloc_f32(cfg.gdp_heads * cfg.gdp_householder, &gbeta, err) ||
+            !alloc_f32(gdp_q + gdp_k + gdp_v, &gmixed, err) || !alloc_f32(gdp_q + gdp_k + gdp_v, &gconv, err) ||
+            !alloc_f32(gdp_q, &gqn, err) || !alloc_f32(gdp_k, &gkn, err) || !alloc_f32(cfg.gdp_heads, &gg, err) ||
+            !alloc_f32(cfg.gdp_heads * cfg.gdp_householder, &gbeta_s, err) || !alloc_f32(gdp_out, &gdpo, err) ||
+            !alloc_f32(gdp_out, &gdpnorm, err))
+            return false;
+        if (!alloc_f32(n_q, &sq, err) || !alloc_f32(cfg.head_dim, &sk, err) || !alloc_f32(cfg.head_dim, &sv, err) ||
+            !alloc_f32(n_q, &s_attn, err) || !alloc_f32(H, &idx_qin, err) ||
+            !alloc_f32(idx_qraw_n, &idx_qraw, err) || !alloc_f32(cfg.dsa_indexer_heads, &idx_weights, err) ||
+            !alloc_f32(cfg.dsa_head_dim, &idx_kraw, err) || !alloc_f32(cfg.dsa_indexer_heads, &idx_wprime, err) ||
+            !alloc_f32((size_t) cap, &scores, err))
+            return false;
+        {
+            void* p = nullptr;
+            if (cudaMalloc(&p, (size_t) cap * sizeof(int32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMalloc failed (selected ids)";
+                return false;
+            }
+            allocs.push_back(p);
+            selected = static_cast<int32_t*>(p);
+        }
+        if (!alloc_u8(idx_qraw_n, &idx_qbytes, err)) return false;
+        if (!alloc_f32(cfg.num_experts, &router_logits, err) || !alloc_f32(cfg.expert_latent_dim, &latent, err) ||
+            !alloc_f32(cfg.expert_hidden_dim, &expert_mid, err) ||
+            !alloc_f32(cfg.expert_hidden_dim, &expert_act, err) ||
+            !alloc_f32(cfg.expert_latent_dim, &expert_out, err) ||
+            !alloc_f32(cfg.expert_latent_dim, &routed_sum, err) ||
+            !alloc_f32(cfg.expert_latent_dim, &routed_normed, err) || !alloc_f32(H, &routed_out, err) ||
+            !alloc_f32(cfg.expert_hidden_dim, &shared_mid, err) || !alloc_f32(H, &shared_out, err))
+            return false;
+        if (!alloc_u8((size_t) max_quant_k, &quant_qbytes, err)) return false;
+        if (!alloc_u8((size_t) max_quant_k / 32, &quant_scales, err)) return false;
+        if (!alloc_f32((size_t) cfg.vocab_size, &logits_dev, err)) return false;
+        logits_host.assign((size_t) cfg.vocab_size, 0.0f);
+        prev_argmax = 0;
+        position_val = 0;
+        return zero_state(err);
+    }
+
+    bool zero_state(std::string& err) {
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            const BlockW& bw = blocks[b];
+            if (bw.mixer == MixerKind::Gdp) {
+                const size_t conv_n = (size_t) bw.gdp.conv_dim * (size_t) (cfg.gdp_conv_kernel - 1);
+                const size_t st_n = (size_t) cfg.gdp_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
+                if (cudaMemset(conv_state[b], 0, conv_n * sizeof(float)) != cudaSuccess ||
+                    cudaMemset(gdp_state[b], 0, st_n * sizeof(float)) != cudaSuccess) {
+                    err = "NEMOCHONK: state memset failed";
+                    return false;
+                }
+            } else {
+                if (cudaMemset(k_cache[b], 0, (size_t) capacity_val * cfg.head_dim) != cudaSuccess ||
+                    cudaMemset(v_cache[b], 0, (size_t) capacity_val * cfg.head_dim) != cudaSuccess ||
+                    cudaMemset(k_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float)) !=
+                        cudaSuccess ||
+                    cudaMemset(v_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float)) !=
+                        cudaSuccess) {
+                    err = "NEMOCHONK: KV cache memset failed";
+                    return false;
+                }
+                if (bw.has_indexer) {
+                    if (cudaMemset(idx_k_cache[b], 0, (size_t) capacity_val * cfg.dsa_head_dim) != cudaSuccess ||
+                        cudaMemset(idx_k_scales[b], 0, (size_t) capacity_val * sizeof(float)) != cudaSuccess) {
+                        err = "NEMOCHONK: indexer cache memset failed";
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool forward(int32_t tok, std::string& err);
+};
+
+// ----------------------------------------------------------------------------------------------------------------
+// forward
+// ----------------------------------------------------------------------------------------------------------------
+
+bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
+    if (position_val >= capacity_val) {
+        err = "NEMOCHONK: context capacity exceeded";
+        return false;
+    }
+    if (tok < 0 || tok >= cfg.vocab_size) {
+        err = "NEMOCHONK: token id out of vocabulary";
+        return false;
+    }
+    const int POS = (int) position_val;
+    const int H = cfg.hidden_size;
+    const int heads = cfg.gdp_heads;
+    const int qk = cfg.gdp_qk_head_dim;
+    const int vd = cfg.gdp_v_head_dim;
+    const int Hh = cfg.gdp_householder;
+    const float eps = cfg.norm_eps;
+    const float dsa_eps = cfg.dsa_norm_eps;
+
+    auto dname = [POS](int b, const char* suffix) {
+        char buf[160];
+        if (b < 0)
+            std::snprintf(buf, sizeof(buf), "t%04d_%s", POS, suffix);
+        else
+            std::snprintf(buf, sizeof(buf), "t%04d_blk%02d_%s", POS, b, suffix);
+        return std::string(buf);
+    };
+    const bool dumping = dump.enabled();
+
+    float* S0 = streams0;
+    float* S1 = streams1;
+    float* S2 = streams2;
+
+#define TRY_K(expr)          \
+    do {                     \
+        if (!(expr)) return false; \
+    } while (0)
+
+    if (host_embed) {
+        const uint16_t* row = embed_host.data() + (size_t) tok * (size_t) H;
+        const cudaError_t ce = cudaMemcpy(embed_row, row, (size_t) H * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            err = std::string("NEMOCHONK: embedding row upload failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        TRY_K(nc_embed(embed_row, H, 0, h0, err));
+    } else {
+        TRY_K(nc_embed(embed, H, tok, h0, err));
+    }
+    TRY_K(nc_copy(h0, H, S0, err));
+    TRY_K(nc_copy(h0, H, S1, err));
+    TRY_K(nc_copy(h0, H, S2, err));
+    if (dumping) dump.add_device(dname(-1, "embed"), h0, (size_t) H);
+
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const int b = (int) bi;
+        const BlockW& bw = blocks[bi];
+        // Pre-attention shortcut read for MoE blocks.
+        if (bw.ffn == FfnKind::Moe) {
+            const MoeW& m = bw.moe;
+            TRY_K(nc_wide_read(S0, S1, S2, H, m.shortcut_read_f[0], m.shortcut_read_f[1],
+                               m.shortcut_read_f[2], read_tmp, err));
+            TRY_K(nc_rmsnorm(read_tmp, m.shortcut_norm, H, eps, h_sc, err));
+            if (dumping) dump.add_device(dname(b, "h_sc"), h_sc, (size_t) H);
+        }
+        // Mixer input: wide read + RMSNorm.
+        TRY_K(nc_wide_read(S0, S1, S2, H, bw.read_f[0], bw.read_f[1], bw.read_f[2], read_tmp, err));
+        TRY_K(nc_rmsnorm(read_tmp, bw.attn_norm, H, eps, h_mix, err));
+        if (dumping) dump.add_device(dname(b, "h_mix"), h_mix, (size_t) H);
+
+        if (bw.mixer == MixerKind::Gdp) {
+            const GdpW& g = bw.gdp;
+            TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err));
+            TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err));
+            TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err));
+            TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err));
+            TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err));
+            TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err));
+            TRY_K(nc_causal_conv_silu(gmixed, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv,
+                                      err));
+            const float* qc = gconv;
+            const float* kc = gconv + g.q_dim;
+            const float* vc = gconv + g.q_dim + g.k_dim;
+            const float qscale = 1.0f / std::sqrt((float) qk);
+            TRY_K(nc_l2norm_rows(qc, heads, qk, 1e-6f, qscale, gqn, err));
+            TRY_K(nc_l2norm_rows(kc, heads * Hh, qk, 1e-6f, 1.0f, gkn, err));
+            TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err));
+            TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err));
+            TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err));
+            TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err));
+        } else {
+            const SparseW& sp = bw.sparse;
+            TRY_K(linear_apply(sp.wq, h_mix, sq, err));
+            TRY_K(linear_apply(sp.wk, h_mix, sk, err));
+            TRY_K(linear_apply(sp.wv, h_mix, sv, err));
+            int sel_count = 0;
+            if (sp.has_indexer) {
+                TRY_K(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err));
+                TRY_K(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
+                TRY_K(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                TRY_K(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
+                const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                     (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+                TRY_K(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                         idx_qbytes, idx_wprime, err));
+                TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                         idx_k_cache[bi], idx_k_scales[bi], err));
+                TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                        idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err));
+                std::vector<float> host_scores((size_t) (POS + 1));
+                const cudaError_t ce = cudaMemcpy(host_scores.data(), scores, host_scores.size() * sizeof(float),
+                                                  cudaMemcpyDeviceToHost);
+                if (ce != cudaSuccess) {
+                    err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                const int kk = std::min(cfg.dsa_topk, POS + 1);
+                std::vector<int> rank = select_topk(host_scores.data(), POS + 1, kk);
+                std::vector<int32_t> sel(rank.begin(), rank.end());
+                std::sort(sel.begin(), sel.end());
+                if (dumping) {
+                    std::vector<float> ids_f((size_t) cfg.dsa_topk, -1.0f);
+                    for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
+                    dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
+                }
+                const cudaError_t ce2 = cudaMemcpy(selected, sel.data(), sel.size() * sizeof(int32_t),
+                                                   cudaMemcpyHostToDevice);
+                if (ce2 != cudaSuccess) {
+                    err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce2);
+                    return false;
+                }
+                sel_count = kk;
+            } else {
+                std::vector<int32_t> sel((size_t) (POS + 1));
+                for (int i = 0; i <= POS; ++i) sel[(size_t) i] = i;
+                const cudaError_t ce = cudaMemcpy(selected, sel.data(), sel.size() * sizeof(int32_t),
+                                                  cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                sel_count = POS + 1;
+            }
+            const int kv_block = cfg.kv_block_size();
+            TRY_K(nc_kv_quant_store(sk, sv, cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
+                                    v_scales[bi], err));
+            const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+            TRY_K(nc_sparse_attn(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected, sel_count,
+                                 cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err));
+            TRY_K(linear_apply(sp.wo, s_attn, mixer_out, err));
+        }
+        TRY_K(nc_wide_write(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
+                            bw.write_f[1], bw.write_f[2], err));
+        if (dumping) {
+            dump.add_device(dname(b, "mixer_out"), mixer_out, (size_t) H);
+            dump.add_device(dname(b, "streams_post_mixer"), S0, (size_t) 3 * H);
+        }
+
+        if (bw.ffn != FfnKind::None) {
+            TRY_K(nc_wide_read(S0, S1, S2, H, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2], read_tmp, err));
+            TRY_K(nc_rmsnorm(read_tmp, bw.ffn_norm, H, eps, h_ffn, err));
+            if (dumping) dump.add_device(dname(b, "h_ffn"), h_ffn, (size_t) H);
+            if (bw.ffn == FfnKind::Dense) {
+                const DenseW& d = bw.dense;
+                TRY_K(linear_apply(d.w1, h_ffn, ffn_mid, err));
+                TRY_K(nc_clamped_relu2(ffn_mid, cfg.dense_ffn_dim, false, act_buf, err));
+                TRY_K(linear_apply(d.w2, act_buf, update, err));
+            } else {
+                const MoeW& m = bw.moe;
+                TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err));
+                std::vector<float> logits((size_t) cfg.num_experts);
+                const cudaError_t ce = cudaMemcpy(logits.data(), router_logits, logits.size() * sizeof(float),
+                                                  cudaMemcpyDeviceToHost);
+                if (ce != cudaSuccess) {
+                    err = std::string("NEMOCHONK: router copy failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                std::vector<float> scores_h((size_t) cfg.num_experts);
+                std::vector<float> keys_h((size_t) cfg.num_experts);
+                for (int i = 0; i < cfg.num_experts; ++i) {
+                    scores_h[(size_t) i] = host_sigmoid(logits[(size_t) i]);
+                    keys_h[(size_t) i] = scores_h[(size_t) i] + m.biases_host[(size_t) i];
+                }
+                std::vector<int> ids = select_topk(keys_h.data(), cfg.num_experts, cfg.top_k);
+                std::vector<float> weights(ids.size());
+                float wsum = 0.0f;
+                for (int id : ids) wsum += scores_h[(size_t) id];
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    weights[k] = (scores_h[(size_t) ids[k]] / wsum) * cfg.routed_scale;
+                }
+                if (dumping) {
+                    std::vector<float> ids_f(ids.size());
+                    for (size_t k = 0; k < ids.size(); ++k) ids_f[k] = (float) ids[k];
+                    dump.add_host(dname(b, "router_ids"), ids_f.data(), ids_f.size());
+                    dump.add_host(dname(b, "router_weights"), weights.data(), weights.size());
+                }
+                TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
+                                    err));
+                TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err));
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const uint8_t* rec = nullptr;
+                    if (!pager.fetch(m.ordinal, ids[k], &rec, err)) return false;
+                    const uint8_t* w1c = rec;
+                    const uint8_t* w1s = rec + expert_layout.w1_codes_bytes;
+                    const uint8_t* w2c = rec + expert_layout.w1_codes_bytes + expert_layout.w1_scales_bytes;
+                    const uint8_t* w2s = w2c + expert_layout.w2_codes_bytes;
+                    TRY_K(nc_mxfp4_linear(latent, w1c, w1s, cfg.expert_latent_dim, cfg.expert_hidden_dim, 1.0f,
+                                          expert_mid, err));
+                    TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err));
+                    TRY_K(nc_mxfp4_linear(expert_act, w2c, w2s, cfg.expert_hidden_dim, cfg.expert_latent_dim,
+                                          weights[k], expert_out, err));
+                    TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err));
+                }
+                TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err));
+                TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
+                                    routed_out, err));
+                TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
+                TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err));
+                TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
+                TRY_K(nc_copy(routed_out, H, update, err));
+                TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err));
+            }
+            if (dumping) dump.add_device(dname(b, "ffn_out"), update, (size_t) H);
+            TRY_K(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err));
+            if (dumping) dump.add_device(dname(b, "streams_post_ffn"), S0, (size_t) 3 * H);
+        }
+    }
+    TRY_K(nc_wide_read(S0, S1, S2, H, readout_f[0], readout_f[1], readout_f[2], read_tmp, err));
+    TRY_K(nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err));
+    if (dumping) dump.add_device(dname(-1, "final_norm"), h0, (size_t) H);
+    TRY_K(nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err));
+    {
+        const cudaError_t ce = cudaMemcpy(logits_host.data(), logits_dev,
+                                          (size_t) cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) {
+            err = std::string("NEMOCHONK: logits copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    int32_t arg = 0;
+    float best = logits_host[0];
+    for (int i = 1; i < cfg.vocab_size; ++i) {
+        if (logits_host[(size_t) i] > best) {
+            best = logits_host[(size_t) i];
+            arg = i;
+        }
+    }
+    prev_argmax = arg;
+    if (dumping) dump.add_host(dname(-1, "logits"), logits_host.data(), logits_host.size());
+    TRY_K(cuda_ok("forward", err));
+    if (dump.fail_if(err)) return false;
+    ++position_val;
+    return true;
+#undef TRY_K
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// engine API
+// ----------------------------------------------------------------------------------------------------------------
+
+NcEngine::NcEngine() = default;
+NcEngine::~NcEngine() = default;
+
+std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string& err) {
+    if (opts.model_dir.empty()) {
+        err = "NEMOCHONK: no model directory";
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    if (!load_nemochonk_params(opts.model_dir + "/params.json", impl->cfg, err)) return nullptr;
+    const char* bf = std::getenv("SLENDER_NC_BF16_TRUNK");
+    impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
+    // OOM-safe auto default resolved BEFORE load_weights (before `tok_embeddings` is uploaded): explicit
+    // --host-embed/--no-host-embed, else explicit SLENDER_NC_HOST_EMBED, else free VRAM < 10.5 GiB -> host RAM.
+    // It only changes where the BF16 embedding table lives; the forward math and outputs are identical either way.
+    resolve_host_embed(opts.host_embed, impl->host_embed);
+    // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
+    // upload + host-embed copy finish — before the pager allocates the RAM cache and before inference begins.
+    if (!impl->load_weights(opts.model_dir, err)) return nullptr;
+
+    if (impl->cfg.n_moe_blocks > 0) {
+        impl->expert_layout = make_expert_layout(impl->cfg);
+        // Bank paths: explicit --ssd/--bank (and --ssd2/--bank2), else SLENDER_NC_BANK (and SLENDER_NC_BANK2), else
+        // <model_dir>/nc_experts.bank (single drive).  An empty bank2 means one drive; it is never guessed.
+        std::string bank = opts.bank_path;
+        if (bank.empty()) {
+            const char* env_bank = std::getenv("SLENDER_NC_BANK");
+            if (env_bank != nullptr && env_bank[0] != '\0') bank = env_bank;
+        }
+        if (bank.empty()) bank = opts.model_dir + "/nc_experts.bank";
+        std::string bank2 = opts.bank_path2;
+        if (bank2.empty()) {
+            const char* env_bank2 = std::getenv("SLENDER_NC_BANK2");
+            if (env_bank2 != nullptr && env_bank2[0] != '\0') bank2 = env_bank2;
+        }
+        // RAM cache budget: explicit --ram-cache-gib/--ram, else SLENDER_NC_RAM_CACHE_GIB, else auto-sized from
+        // available host RAM (see resolve_ram_cache_gib).  Never overrides an explicit flag or env value.
+        double gib = 0.0;
+        if (!resolve_ram_cache_gib(opts.ram_cache_gib, gib, err)) return nullptr;
+        const double bytes = gib * 1024.0 * 1024.0 * 1024.0;
+        const size_t ram_bytes = bytes >= (double) std::numeric_limits<size_t>::max()
+                                     ? std::numeric_limits<size_t>::max()
+                                     : (size_t) bytes;
+        // VRAM staging slots: explicit --vram-slots, else SLENDER_NC_VRAM_SLOTS (clamped to 1..1024), else 32.
+        int vram_slots = 32;
+        if (opts.vram_slots > 0) {
+            vram_slots = std::min(1024, std::max(1, opts.vram_slots));
+        } else {
+            double slots_d = 32.0;
+            if (!parse_env_double("SLENDER_NC_VRAM_SLOTS", 32.0, slots_d, err)) return nullptr;
+            vram_slots = std::max(1, (int) std::min(1024.0, slots_d));
+        }
+        if (!impl->pager.open(bank, bank2, impl->expert_layout, impl->cfg.n_moe_blocks, ram_bytes, vram_slots, err)) {
+            // Missing or wrong-size primary bank: append the copy-pasteable packer command and both ways to point at
+            // an existing bank, while keeping the pager/DirectFile path + reason in the error.  Those are exactly the
+            // pager's "primary bank open failed: ..." (DirectFile reason kept) and the original "bank size mismatch
+            // for <path> ..." errors.  Second-bank errors start with "cannot open second bank" / "second bank size
+            // mismatch" and already name --ssd2 / SLENDER_NC_BANK2, the exact path2 and expected bytes, so they get no
+            // packer hint.
+            if (err.rfind("NEMOCHONK pager: primary bank open failed", 0) == 0 ||
+                err.rfind("NEMOCHONK pager: bank size mismatch", 0) == 0) {
+                const std::string out_bank = opts.model_dir + "/nc_experts.bank";
+                err += "\n  hint: build the primary expert bank with: nc_pack_bank <model_dir> <out_bank>\n"
+                       "        e.g. nc_pack_bank \"" +
+                       opts.model_dir + "\" \"" + out_bank +
+                       "\"\n"
+                       "        or point the engine at an existing bank with --ssd <path> (alias --bank) or "
+                       "SLENDER_NC_BANK=<path>; for two drives pass --ssd2 <path> (alias --bank2) or "
+                       "SLENDER_NC_BANK2=<path> with a full copy of the bank";
+            }
+            return nullptr;
+        }
+        if (bank2.empty()) {
+            std::fprintf(stderr, "nemochonk: expert bank: %s (single drive)\n", bank.c_str());
+        } else {
+            std::fprintf(stderr,
+                         "nemochonk: expert banks: drive 0 %s (even expert ids), drive 1 %s (odd expert ids); reads "
+                         "split by expert_id & 1\n",
+                         bank.c_str(), bank2.c_str());
+        }
+    }
+    if (!impl->alloc_state(opts.max_context, err)) return nullptr;
+    impl->dump.open_from_env();
+    if (impl->dump.fail_if(err)) return nullptr;
+
+    auto engine = std::unique_ptr<NcEngine>(new NcEngine());
+    engine->impl_ = std::move(impl);
+    return engine;
+}
+
+int NcEngine::vocab() const { return impl_ ? impl_->cfg.vocab_size : 0; }
+int NcEngine::eos_id() const { return impl_ ? impl_->cfg.eos_id : 2; }
+int64_t NcEngine::capacity() const { return impl_ ? impl_->capacity_val : 0; }
+int64_t NcEngine::position() const { return impl_ ? impl_->position_val : 0; }
+bool NcEngine::bf16_trunk() const { return impl_ && impl_->bf16_trunk; }
+int32_t NcEngine::last_argmax() const { return impl_ ? impl_->prev_argmax : 0; }
+const float* NcEngine::last_logits() const {
+    return impl_ ? impl_->logits_host.data() : nullptr;
+}
+bool NcEngine::forward_token(int32_t tok, std::string& err) {
+    if (!impl_) {
+        err = "NEMOCHONK: engine not open";
+        return false;
+    }
+    return impl_->forward(tok, err);
+}
+bool NcEngine::reset(std::string& err) {
+    if (!impl_) {
+        err = "NEMOCHONK: engine not open";
+        return false;
+    }
+    if (!impl_->zero_state(err)) return false;
+    impl_->position_val = 0;
+    impl_->prev_argmax = 0;
+    std::fill(impl_->logits_host.begin(), impl_->logits_host.end(), 0.0f);
+    return true;
+}
+uint64_t NcEngine::nvme_reads() const { return impl_ ? impl_->pager.nvme_reads() : 0; }
+uint64_t NcEngine::ram_hits() const { return impl_ ? impl_->pager.ram_hits() : 0; }
+uint64_t NcEngine::records_fetched() const { return impl_ ? impl_->pager.records_fetched() : 0; }
+size_t NcEngine::ram_slots() const { return impl_ ? impl_->pager.ram_slots() : 0; }
+int NcEngine::vram_slots() const { return impl_ ? impl_->pager.vram_slots() : 0; }
+
+}  // namespace slender::nemochonk

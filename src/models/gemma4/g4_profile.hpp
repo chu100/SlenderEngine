@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 /// One routed expert of one layer, as the file places it: `index` is `l * n_expert + e` in the flat table.
 struct G4ExpertRef {
@@ -131,4 +131,4 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
                         int want_slots = -1, double recency_frac = 0.0,
                         double host_total_gib = -1.0, double host_avail_gib = -1.0);
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

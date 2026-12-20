@@ -3,9 +3,9 @@
 #include <cuda_runtime.h>
 #endif
 #include "iq_kernels_common.cuh"
-#include "strata/kernels/exl3_kernels.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       long long n) {
@@ -60,13 +60,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                                                                 const int32_t* ent_dst_,
                                                                 const block_q8_1* hq_, NativeExpertLayout L,
                                                                 float* out_) {
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
-    const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
-    const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
-    float* STRATA_PDL_RESTRICT out = out_;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_dst = ent_dst_;
+    const block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
+    float* SLENDER_PDL_RESTRICT out = out_;
+    SLENDER_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
     __shared__ uint32_t s_hq_buf[GRP_NC * 24 * 9];
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
@@ -338,11 +338,11 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* g
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-    const float* STRATA_PDL_RESTRICT gate = gate_;
-    const float* STRATA_PDL_RESTRICT up = up_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
-    block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    const float* SLENDER_PDL_RESTRICT gate = gate_;
+    const float* SLENDER_PDL_RESTRICT up = up_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
+    block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
     pdl_wait();
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
@@ -390,17 +390,17 @@ __global__ void __launch_bounds__(256) geglu_q8_1_entries_kernel(const float* __
 }
 
 
-// ---------------------------------------------------------------- S26 STRATA_EXPERT_V2=1 (opt-in): IQ3_S gate/up + IQ4_NL down
+// ---------------------------------------------------------------- S26 SLENDER_EXPERT_V2=1 (opt-in): IQ3_S gate/up + IQ4_NL down
 // Bitwise equal to native_gu_multi_kernel / native_down_multi_kernel (S26 harness, real UD-IQ4_XS expert blobs, T 1-3,
 // memcmp of every output): each row's lane sums and warp_sum are the same; a warp interleaves RPW rows (more loads in
 // flight) and reads the chunk's activation rows from LDS and, for IQ3_S, the grid table from LDS (the same values).
 #if defined(__HIPCC__)
-#define STRATA_NT_LOAD(p) __builtin_nontemporal_load(p)
+#define SLENDER_NT_LOAD(p) __builtin_nontemporal_load(p)
 #else   // (opt-in S26 kernels, AMD-tuned: a CUDA build compiles them with plain loads)
-#define STRATA_NT_LOAD(p) (*(p))
+#define SLENDER_NT_LOAD(p) (*(p))
 #endif
 template<bool NT> __device__ __forceinline__ int ld16i(const uint16_t* p) {
-    if constexpr (NT) return (int) STRATA_NT_LOAD(p); else return (int) *p;
+    if constexpr (NT) return (int) SLENDER_NT_LOAD(p); else return (int) *p;
 }
 template<bool NT> __device__ __forceinline__ int ldb2(const void* x, int i32) {
     const uint16_t* x16 = (const uint16_t*) x;
@@ -409,7 +409,7 @@ template<bool NT> __device__ __forceinline__ int ldb2(const void* x, int i32) {
     return x32;
 }
 template<bool NT> __device__ __forceinline__ int ld8i(const uint8_t* p) {
-    if constexpr (NT) return (int) STRATA_NT_LOAD(p); else return (int) *p;
+    if constexpr (NT) return (int) SLENDER_NT_LOAD(p); else return (int) *p;
 }
 template<bool NT> __device__ __forceinline__ float ldhalf(const half* p) {
     return __half2float(__ushort_as_half((unsigned short) ld16i<NT>(reinterpret_cast<const uint16_t*>(p))));
@@ -742,8 +742,8 @@ void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
     s26_down_l_kernel<LX, RD, SL, TS, BD><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 // ---------------------------------------------------------------- stream B: UD-Q4_K_XL grouped decode experts
-// STRATA_EXPERT_V2K=1: s26_gu_l_kernel / s26_down_l_kernel's structure (4 interleaved rows per warp, the chunk's q8_1
-// activation rows in LDS, SwiGLU + q8_1 fused, optionally STRATA_TSUM's transposed butterfly) for Q4_K / Q5_K gate/up
+// SLENDER_EXPERT_V2K=1: s26_gu_l_kernel / s26_down_l_kernel's structure (4 interleaved rows per warp, the chunk's q8_1
+// activation rows in LDS, SwiGLU + q8_1 fused, optionally SLENDER_TSUM's transposed butterfly) for Q4_K / Q5_K gate/up
 // and Q5_1 / Q8_0 down, which otherwise run native_gu_kernel / native_down_kernel (one entry at a time, the weight
 // words re-read per column).  Each Fmt<TY>::dot is split into S27<TY>::load (everything that depends on the weight) and
 // apply (the activation words and the same integer / float expression), the same impl functions, so a row's lane-strided
@@ -968,7 +968,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (g_no_sub16_gu) launch_pdl(native_down_multi_kernel<TD, false, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_pdl(native_down_multi_kernel<TD, true, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
-// ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
+// ---------------------------------------------------------------- SLENDER_DOWN_WS: the decode down projection, staged
 // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
 // weight as 2-byte loads, an item at a time, straight from global memory, and a block (32 / 16 rows) waits on that.
 // Here a block copies its rows (IQ4_NL 32, Q2_0 64: 11,520 bytes) into shared memory with 16-byte loads - one round
@@ -981,14 +981,14 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 // 0x7777 masks).  An item's int32 sum is the sum of the same int8 x int8 products, so every output is bit for bit
 // native_down_multi_kernel's (memcmp equal on all 48 layers of the Swift 1.5 IQ3_S pack, all 512 experts, 1-6
 // entries a group and T = 1..4 plans; native_expert_bench checks it against mode 0 and mode 8 by output hash).
-#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL)
-#define STRATA_DOWN_WS_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only
+#if defined(SLENDER_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && \
+    !defined(SLENDER_GPU_METAL)
+#define SLENDER_DOWN_WS_BUILT 1   // the CUDA build with SLENDER_EXPERIMENTAL_SM60 only
 #else
-#define STRATA_DOWN_WS_BUILT 0
+#define SLENDER_DOWN_WS_BUILT 0
 #endif
-#if STRATA_DOWN_WS_BUILT
-#define STRATA_DWS_VMAD(r, a, sa, b, sb) asm("vmad.s32.s32.s32 %0, %1.b" #sa ", %2.b" #sb ", %0;" : "+r"(r) : "r"(a), "r"(b))
+#if SLENDER_DOWN_WS_BUILT
+#define SLENDER_DWS_VMAD(r, a, sa, b, sb) asm("vmad.s32.s32.s32 %0, %1.b" #sa ", %2.b" #sb ", %0;" : "+r"(r) : "r"(a), "r"(b))
 
 __device__ __forceinline__ uint32_t dws_prmt(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
@@ -1026,14 +1026,14 @@ __device__ __forceinline__ float dws_iq4_apply(const DwsIq4W& r, const block_q8_
 #pragma unroll
     for (int l = 0; l < 2; ++l) {
         const int A = q8[l + 0], B = q8[l + 4];
-        STRATA_DWS_VMAD(sumi, r.t0[l], 0, A, 0);
-        STRATA_DWS_VMAD(sumi, r.t0[l], 2, A, 1);
-        STRATA_DWS_VMAD(sumi, r.t1[l], 0, A, 2);
-        STRATA_DWS_VMAD(sumi, r.t1[l], 2, A, 3);
-        STRATA_DWS_VMAD(sumi, r.t0[l], 1, B, 0);
-        STRATA_DWS_VMAD(sumi, r.t0[l], 3, B, 1);
-        STRATA_DWS_VMAD(sumi, r.t1[l], 1, B, 2);
-        STRATA_DWS_VMAD(sumi, r.t1[l], 3, B, 3);
+        SLENDER_DWS_VMAD(sumi, r.t0[l], 0, A, 0);
+        SLENDER_DWS_VMAD(sumi, r.t0[l], 2, A, 1);
+        SLENDER_DWS_VMAD(sumi, r.t1[l], 0, A, 2);
+        SLENDER_DWS_VMAD(sumi, r.t1[l], 2, A, 3);
+        SLENDER_DWS_VMAD(sumi, r.t0[l], 1, B, 0);
+        SLENDER_DWS_VMAD(sumi, r.t0[l], 3, B, 1);
+        SLENDER_DWS_VMAD(sumi, r.t1[l], 1, B, 2);
+        SLENDER_DWS_VMAD(sumi, r.t1[l], 3, B, 3);
     }
     const float d = r.dw * __low2float(bq8_1->ds);
     return d * sumi;
@@ -1100,14 +1100,14 @@ __device__ __forceinline__ float dws_q2_apply(const DwsQ2W& r, const block_q8_1*
         const int u = get_int_b4(bq8_1_chunk->qs, j * 2 + 0);
         const int v = get_int_b4(bq8_1_chunk->qs, j * 2 + 1);
         int& x = a[j & 1];
-        STRATA_DWS_VMAD(x, u, 0, r.qe[j], 0);
-        STRATA_DWS_VMAD(x, u, 1, r.qo[j], 0);
-        STRATA_DWS_VMAD(x, u, 2, r.qe[j], 1);
-        STRATA_DWS_VMAD(x, u, 3, r.qo[j], 1);
-        STRATA_DWS_VMAD(x, v, 0, r.qe[j], 2);
-        STRATA_DWS_VMAD(x, v, 1, r.qo[j], 2);
-        STRATA_DWS_VMAD(x, v, 2, r.qe[j], 3);
-        STRATA_DWS_VMAD(x, v, 3, r.qo[j], 3);
+        SLENDER_DWS_VMAD(x, u, 0, r.qe[j], 0);
+        SLENDER_DWS_VMAD(x, u, 1, r.qo[j], 0);
+        SLENDER_DWS_VMAD(x, u, 2, r.qe[j], 1);
+        SLENDER_DWS_VMAD(x, u, 3, r.qo[j], 1);
+        SLENDER_DWS_VMAD(x, v, 0, r.qe[j], 2);
+        SLENDER_DWS_VMAD(x, v, 1, r.qo[j], 2);
+        SLENDER_DWS_VMAD(x, v, 2, r.qe[j], 3);
+        SLENDER_DWS_VMAD(x, v, 3, r.qo[j], 3);
     }
     const int sumi = a[0] + a[1];
     const float d8 = __low2float(bq8_1_chunk->ds);
@@ -1164,8 +1164,8 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
     constexpr int LPR = TD == 20 ? 8 : 16, RPP = 256 / LPR, P = TD == 20 ? 1 : 4, RB = RPP * P;
     constexpr int DROW = TD == 20 ? 360 : 180, WB = RB * DROW, NV = (WB / 16 + 255) / 256;
     static_assert(WB % 16 == 0, "16-byte copies");
-    STRATA_SHARED_ALIGN16_U32(s_w, WB / 4);
-    STRATA_SHARED_ALIGN16_U32(s_hq_buf, NCMAX * 20 * 9);
+    SLENDER_SHARED_ALIGN16_U32(s_w, WB / 4);
+    SLENDER_SHARED_ALIGN16_U32(s_hq_buf, NCMAX * 20 * 9);
     const int tid = threadIdx.x, t = tid % LPR, sub = tid / LPR;
     const int r0 = blockIdx.x * RB;
     const int nrow = min(RB, (int) L.n_embd - r0);
@@ -1242,12 +1242,12 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
         }
     }
 }
-#undef STRATA_DWS_VMAD
+#undef SLENDER_DWS_VMAD
 
-// STRATA_DOWN_WS=1 on a compute capability 6.0 device: the IQ4_NL / Q2_0 down rows at n_ff 640 take
+// SLENDER_DOWN_WS=1 on a compute capability 6.0 device: the IQ4_NL / Q2_0 down rows at n_ff 640 take
 // native_down_ws_kernel (whatever the expert mode: it is bitwise mode 0's, and mode 8's matches mode 0)
 bool down_ws_on(const NativeExpertLayout& L) {
-    static const bool env = env_on("STRATA_DOWN_WS");
+    static const bool env = env_on("SLENDER_DOWN_WS");
     if (!env || g_old_kernels || g_no_sub16_gu || L.n_ff != 640 || (L.d_type != 20 && L.d_type != 42)) return false;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -1256,7 +1256,7 @@ bool down_ws_on(const NativeExpertLayout& L) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::cc_major_of(major) == 6 && strata::cc_minor_of(minor) == 0 ? 2 : 1;
+        per_dev[dev] = slender::cc_major_of(major) == 6 && slender::cc_minor_of(minor) == 0 ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -1274,7 +1274,7 @@ void launch_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups,
         else native_down_ws_kernel<42, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
 }
-#endif  // STRATA_DOWN_WS_BUILT
+#endif  // SLENDER_DOWN_WS_BUILT
 
 
 }  // namespace
@@ -1361,7 +1361,7 @@ NativeExpertLayout native_expert_layout(int gate_type, int up_type, int d_type, 
 }
 
 NativeExpertLayout native_expert_layout_nib(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
-    namespace nb = strata::core::nibble;
+    namespace nb = slender::core::nibble;
     NativeExpertLayout L = native_expert_layout(gu_type, d_type, n_embd, n_ff);
     L.gu_nib = true;
     L.gu_row = (size_t) (nb::kItems * nb::kItemBytes);   // a row's codes (the scales and d follow all the codes)
@@ -1383,14 +1383,14 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 
-// The AMD layouts below (STRATA_EXP_MODE) also build for CUDA: Volta takes mode 8 by default (exp_mode), every
+// The AMD layouts below (SLENDER_EXP_MODE) also build for CUDA: Volta takes mode 8 by default (exp_mode), every
 // other CUDA card keeps mode 0, the CUDA layout above.
-#if 1  // dflash2-kern: the layouts build for every HIP arch too (default mode stays 0 off gfx906; STRATA_EXP_MODE picks one)
-#define STRATA_EXP_LAYOUTS 1
+#if 1  // dflash2-kern: the layouts build for every HIP arch too (default mode stays 0 off gfx906; SLENDER_EXP_MODE picks one)
+#define SLENDER_EXP_LAYOUTS 1
 #else
-#define STRATA_EXP_LAYOUTS 0
+#define SLENDER_EXP_LAYOUTS 0
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
 constexpr int kExpModeDefault = 7;
 constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
 constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
@@ -1399,8 +1399,8 @@ constexpr int kExpModeDefault = 0;
 constexpr int kExpFallback = 0;   // ... the CUDA layout (V100, IQ2_XXS gate/up: R2 183 us vs 113)
 constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
 #endif
-#if STRATA_EXP_LAYOUTS
-// ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = the CUDA one above).
+#if SLENDER_EXP_LAYOUTS
+// ---- AMD layouts for the grouped native experts (SLENDER_EXP_MODE; 0 = the CUDA one above).
 // 1 (W64): a row per 64-lane wavefront - 4x the wavefronts, ~1-2 calls per lane, a 64-lane butterfly.
 // 2 (R2):  a 32-lane logical warp computes TWO rows in one loop - two independent load chains in flight.
 // Either way a (row, entry) sum does not depend on the window size.
@@ -1577,7 +1577,7 @@ template<> struct GridOf<21> { using T = uint32_t; static constexpr int N = 512;
 template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // IQ4_XS: no grid
 template<> struct GridOf<40> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // NVFP4: no grid
 
-// SG = 1 (mode 6): the signs without byte-SIMD ops, which gfx906 lacks (strata_vcmpne4 / strata_vsub4 unpack to
+// SG = 1 (mode 6): the signs without byte-SIMD ops, which gfx906 lacks (slender_vcmpne4 / slender_vsub4 unpack to
 // ~12 word ops each).  m = the sign nibble as 0x00/0xff bytes; (g ^ m) is g or -g-1 per byte, so
 // dp4a(g ^ m, u) - dp4a(m, u) = sum(s g u) exactly - the same integers, the same floats.
 __device__ __forceinline__ int nib_mask(uint32_t n) {
@@ -1856,15 +1856,15 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 }
 
 #if defined(__HIPCC__)
-#define STRATA_LDS_LNT_BOUNDS(NT_, LNT_) __launch_bounds__(NT_)
+#define SLENDER_LDS_LNT_BOUNDS(NT_, LNT_) __launch_bounds__(NT_)
 #else
-#define STRATA_LDS_LNT_BOUNDS(NT_, LNT_) __launch_bounds__(NT_, ((LNT_) == 1 && (NT_) == 256) ? 4 : 1)
+#define SLENDER_LDS_LNT_BOUNDS(NT_, LNT_) __launch_bounds__(NT_, ((LNT_) == 1 && (NT_) == 256) ? 4 : 1)
 #endif
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
-__global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
+template<int TD, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (SLENDER_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+__global__ void SLENDER_LDS_LNT_BOUNDS(NT, LNT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
                                                               const int32_t* ent_dst_,
@@ -1875,12 +1875,12 @@ __global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_down_lds_kernel(const unsi
     static_assert(LNT == 1 || (LNT >= 4 && LNT <= 8), "native_down_lds_kernel: LNT must be 1 or in 4..8");
     pdl_trigger();
     pdl_wait();
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
-    const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
-    const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
-    float* STRATA_PDL_RESTRICT out = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_dst = ent_dst_;
+    const block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
+    float* SLENDER_PDL_RESTRICT out = out_;
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
     constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
@@ -2145,10 +2145,10 @@ __global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_down_lds_kernel(const unsi
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-// STRATA_GU_NT512: native_gu_fused_kernel and native_down_lds_kernel with 16 warps a block (512 threads) for the K-quant / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs):
+// SLENDER_GU_NT512: native_gu_fused_kernel and native_down_lds_kernel with 16 warps a block (512 threads) for the K-quant / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs):
 // the same per-row arithmetic, so the logits are bit-identical; 1 = on, 0 = off, unset = on for compute capability 12.0 and 8.9, off elsewhere.  Decided per card (the card the calling thread is on).
 bool gu_nt512() {
-    static const int env = [] { const char* v = std::getenv("STRATA_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
+    static const int env = [] { const char* v = std::getenv("SLENDER_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
     if (env >= 0) return env == 1;
     static int per_dev[64];   // 0 unknown, 1 off, 2 on
     int dev = 0;
@@ -2157,14 +2157,14 @@ bool gu_nt512() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        const int emaj = strata::cc_major_of(major);
+        const int emaj = slender::cc_major_of(major);
         per_dev[dev] = (emaj >= 8) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
 
-template<int TG, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
-__global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
+template<int TG, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (SLENDER_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+__global__ void SLENDER_LDS_LNT_BOUNDS(NT, LNT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
                                                               const int32_t* ent_tok_,
@@ -2176,12 +2176,12 @@ __global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_gu_fused_kernel(const unsi
     static_assert(LNT == 1 || (LNT >= 4 && LNT <= NT / 32), "native_gu_fused_kernel: LNT must be 1 or in 4..NT/32");
     pdl_trigger();
     pdl_wait();
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
-    const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
-    const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
-    block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_tok = ent_tok_;
+    const block_q8_1* SLENDER_PDL_RESTRICT xq = xq_;
+    block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // TG == 18 (IQ3_XXS): 256 grid + 256 sign masks = 512 u32s; TG == 21 (IQ3_S): 512 grid + 512 sign masks = 1024 u32s!
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? 1024 : (TG == 17 || TG == 18) ? 512 : 256) : 1;
@@ -2391,7 +2391,7 @@ __global__ void STRATA_LDS_LNT_BOUNDS(NT, LNT) native_gu_fused_kernel(const unsi
     }
 }
 
-#undef STRATA_LDS_LNT_BOUNDS
+#undef SLENDER_LDS_LNT_BOUNDS
 
 template<int LNT>
 static void launch_gu_fused_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh, bool nt512, cudaStream_t s,
@@ -2406,7 +2406,7 @@ static void launch_gu_fused_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
                 case 11: launch_pdl(native_gu_fused_kernel<11, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 12: launch_pdl(native_gu_fused_kernel<12, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 13: launch_pdl(native_gu_fused_kernel<13, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                 case 14: launch_pdl(native_gu_fused_kernel<14, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
                 case 23: launch_pdl(native_gu_fused_kernel<23, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -2425,7 +2425,7 @@ static void launch_gu_fused_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
         case 11: launch_pdl(native_gu_fused_kernel<11, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         case 12: launch_pdl(native_gu_fused_kernel<12, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         case 13: launch_pdl(native_gu_fused_kernel<13, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
         case 14: launch_pdl(native_gu_fused_kernel<14, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
         case 16: launch_pdl(native_gu_fused_kernel<16, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -2453,7 +2453,7 @@ static void launch_down_lds_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
                 case 8:  launch_pdl(native_down_lds_kernel<8, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 12: launch_pdl(native_down_lds_kernel<12, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 13: launch_pdl(native_down_lds_kernel<13, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                 case 14: launch_pdl(native_down_lds_kernel<14, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
                 case 23: launch_pdl(native_down_lds_kernel<23, 512, LNT>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -2472,7 +2472,7 @@ static void launch_down_lds_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
         case 11: launch_pdl(native_down_lds_kernel<11, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 12: launch_pdl(native_down_lds_kernel<12, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 13: launch_pdl(native_down_lds_kernel<13, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
         case 14: launch_pdl(native_down_lds_kernel<14, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
         case 16: launch_pdl(native_down_lds_kernel<16, 256, LNT>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -2490,16 +2490,16 @@ static void launch_down_lds_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
 
 // dflash2-kern: Strix Halo (gfx1151) takes mode 8 (gate/up + SwiGLU + q8_1 in one launch, the group's activations in LDS) for the
 // IQ packs' gate/up: native_expert_bench on the IQ3_S pack's real rows, 45 groups of one entry (a 8-token verify window's call),
-// gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.  STRATA_GFX1151_EXP8=0 keeps the old layout.
+// gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.  SLENDER_GFX1151_EXP8=0 keeps the old layout.
 bool gfx1151_exp8(int dev) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
-        const char* v = std::getenv("STRATA_GFX1151_EXP8");
+        const char* v = std::getenv("SLENDER_GFX1151_EXP8");
         cudaDeviceProp p;
         per_dev[dev] = !(v != nullptr && v[0] == '0') && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                               strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) ? 2 : 1;
+                               slender::kernels::gfx_arch_is_gfx1151(p.gcnArchName) ? 2 : 1;
         (void) cudaGetLastError();
     }
     return per_dev[dev] == 2;
@@ -2508,12 +2508,12 @@ bool gfx1151_exp8(int dev) {
     return false;
 #endif
 }
-int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
+int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = SLENDER_EXP_MODE, else the card's default
 int exp_mode() {
-    static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
+    static const int m = [] { const char* v = std::getenv("SLENDER_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return kExpModeDefault;
 #else
     // Mode 8 keeps the grid and the group's activations in shared memory with SwiGLU + q8_1 fused.  Volta can opt in;
@@ -2527,24 +2527,24 @@ int exp_mode() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        const int emaj = strata::cc_major_of(major), emin = strata::cc_minor_of(minor);
-        const char* sm70 = std::getenv("STRATA_SM70_TABLE");   // PR 1401: Volta's mode 8 is opt-in until confirmed on a V100
+        const int emaj = slender::cc_major_of(major), emin = slender::cc_minor_of(minor);
+        const char* sm70 = std::getenv("SLENDER_SM70_TABLE");   // PR 1401: Volta's mode 8 is opt-in until confirmed on a V100
         // Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise equal on the model's layers, the down
-        // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); STRATA_SM60_TABLE=0 keeps the CUDA layout
-        const char* sm60 = std::getenv("STRATA_SM60_TABLE");
+        // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); SLENDER_SM60_TABLE=0 keeps the CUDA layout
+        const char* sm60 = std::getenv("SLENDER_SM60_TABLE");
         const bool p100 = emaj == 6 && emin == 0 && (sm60 == nullptr || std::atoi(sm60) != 0);
         // Pascal with dp4a (sm_61): mode 8 as well, on by default (Tesla P40, native_expert_bench on the IQ3_S pack's
         // layers, an 18-group call at 2 tokens: IQ3_S 390 -> 255 us, IQ3_XXS 345 -> 252 us, IQ2_S 290 -> 238 us,
-        // IQ4_XS 328 -> 261 us, bitwise equal); STRATA_SM61_TABLE=0 keeps the CUDA layout
-        const char* sm61 = std::getenv("STRATA_SM61_TABLE");
+        // IQ4_XS 328 -> 261 us, bitwise equal); SLENDER_SM61_TABLE=0 keeps the CUDA layout
+        const char* sm61 = std::getenv("SLENDER_SM61_TABLE");
         const bool p40 = emaj == 6 && emin == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
-        const char* sm121 = std::getenv("STRATA_SM121_PERF");
-        const bool gb10 = emaj == 12 && emin == 1 && !strata::qwen_defaults_026() &&
+        const char* sm121 = std::getenv("SLENDER_SM121_PERF");
+        const bool gb10 = emaj == 12 && emin == 1 && !slender::qwen_defaults_026() &&
                           (sm121 == nullptr || std::atoi(sm121) != 0);
         // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
         // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
-        // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
-        const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
+        // layout in windows of 4+ tokens (sm75_down_em below).  SLENDER_SM75_EXP=0 keeps the CUDA layout.
+        const bool turing = slender::sm75_switch("SLENDER_SM75_EXP", major, minor);
         per_dev[dev] = 1 + ((emaj == 7 && emin == 0 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? 4 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
@@ -2552,23 +2552,23 @@ int exp_mode() {
 }
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__)
 // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
 int sm75_down_em(int em0, int64_t cap_groups) {
-    if (em0 != 4 || g_exp_mode >= 0 || std::getenv("STRATA_EXP_MODE") != nullptr || cap_groups <= 30) return em0;
+    if (em0 != 4 || g_exp_mode >= 0 || std::getenv("SLENDER_EXP_MODE") != nullptr || cap_groups <= 30) return em0;
     int dev = 0, major = 0, minor = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return em0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return strata::is_sm75(major, minor) ? 0 : em0;
+    return slender::is_sm75(major, minor) ? 0 : em0;
 }
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
 
 void native_expert_set_mode(int mode, int phase) {
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     g_exp_mode = mode;
 #else
     (void) mode;
@@ -2577,20 +2577,20 @@ void native_expert_set_mode(int mode, int phase) {
 }
 
 namespace {
-bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
+bool g_grouped_v1 = env_on("SLENDER_GROUPED_V1");
 }  // namespace
 
 #include "moe_sh9_q4.cuh"
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__) && (SLENDER_VERIFY_MAX_T > 8)
 #include "moe_tc_kq_w64.cuh"
 #endif
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 
 bool native_expert_sh9_enabled() {
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_MOE_SH9");
-    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_IQ3_SH9");
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__)
+    const char* v = std::getenv("SLENDER_MOE_SH9");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_IQ3_SH9");
     if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_MOE_SH9");
     if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
     static std::atomic<int> per_dev[64];   // 0 unknown, 1 off, 2 on
@@ -2602,7 +2602,7 @@ bool native_expert_sh9_enabled() {
         cudaFuncAttributes fa{};
         const bool got_cc = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        const int cmaj = strata::cc_major_of(maj);
+        const int cmaj = slender::cc_major_of(maj);
         const bool ok = got_cc &&
                         (cmaj >= 8) &&
                         cudaFuncGetAttributes(&fa, native_gu_fused_sh9_kernel<12>) == cudaSuccess &&
@@ -2618,7 +2618,7 @@ bool native_expert_sh9_enabled() {
 }
 
 bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__)
     return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
            !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
 #else
@@ -2632,7 +2632,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream) {
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__)
     if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.mixed_gu() || L.act != 0 ||
         L.had_block != 0 || L.tail_off != 0 || nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 ||
         sh_ntok < 1 || sh_ntok > 8 || !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
@@ -2658,18 +2658,18 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     const size_t sh_gu = (size_t) (t1 ? 1 : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     if (t1) {
         switch (L.gu_type) {
-#define STRATA_SH9_GU1(T) \
+#define SLENDER_SH9_GU1(T) \
             case T: launch_pdl(native_gu_fused_sh9_kernel<T, 256, 1>, gl_gu, dim3(256), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
-            STRATA_SH9_FMTS(STRATA_SH9_GU1)
-#undef STRATA_SH9_GU1
+            SLENDER_SH9_FMTS(SLENDER_SH9_GU1)
+#undef SLENDER_SH9_GU1
             default: return false;
         }
     } else {
         switch (L.gu_type) {
-#define STRATA_SH9_GUM(T) \
+#define SLENDER_SH9_GUM(T) \
             case T: launch_pdl(native_gu_fused_sh9_kernel<T, 512, LDS_NT>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
-            STRATA_SH9_FMTS(STRATA_SH9_GUM)
-#undef STRATA_SH9_GUM
+            SLENDER_SH9_FMTS(SLENDER_SH9_GUM)
+#undef SLENDER_SH9_GUM
             default: return false;
         }
     }
@@ -2679,22 +2679,22 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     const size_t sh_dn = (size_t) (t1 ? 1 : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
     if (t1) {
         switch (L.d_type) {
-#define STRATA_SH9_DN1(T) \
+#define SLENDER_SH9_DN1(T) \
             case T: launch_pdl(native_down_lds_sh9_kernel<T, 256, 1>, gl_dn, dim3(256), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
-            STRATA_SH9_FMTS(STRATA_SH9_DN1)
-#undef STRATA_SH9_DN1
+            SLENDER_SH9_FMTS(SLENDER_SH9_DN1)
+#undef SLENDER_SH9_DN1
             default: return false;
         }
     } else {
         switch (L.d_type) {
-#define STRATA_SH9_DNM(T) \
+#define SLENDER_SH9_DNM(T) \
             case T: launch_pdl(native_down_lds_sh9_kernel<T, 512, LDS_NT>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
-            STRATA_SH9_FMTS(STRATA_SH9_DNM)
-#undef STRATA_SH9_DNM
+            SLENDER_SH9_FMTS(SLENDER_SH9_DNM)
+#undef SLENDER_SH9_DNM
             default: return false;
         }
     }
-    strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+    slender::dispatch::kernel(slender::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
     check("native_expert_grouped_sh9");
     return true;
 #else
@@ -2710,13 +2710,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups, const float* x_f32
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
                            , const int32_t* ent_ids,
-                           const strata::core::MoeExpertLora* moe_lora
+                           const slender::core::MoeExpertLora* moe_lora
 #endif
 ) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     const bool has_lora_gu = moe_lora != nullptr && (moe_lora->gate != nullptr || moe_lora->up != nullptr);
     const bool has_lora_down = moe_lora != nullptr && moe_lora->down != nullptr;
     const bool has_lora = has_lora_gu || has_lora_down;
@@ -2729,10 +2729,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool has_lora = false;
 #endif
     if (is_exl3_type(L.gu_type)) {
-        strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        slender::dispatch::kernel(slender::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                             cap_groups, cap_entries, x_f32, scratch, out, stream, grid_groups);
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
         if (has_lora_down) {
             lora_moe_grouped_add(static_cast<const float*>(scratch), /*x_by_tok=*/false, ent_tok, ent_dst,
                                  grp_start, n_groups, ent_ids, (int) cap_groups, *moe_lora->down, out,
@@ -2741,10 +2741,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         return;
     }
-#if !defined(STRATA_HAVE_LORA)
+#if !defined(SLENDER_HAVE_LORA)
     (void) x_f32;
 #endif
-    strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
+    slender::dispatch::kernel(slender::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
@@ -2753,19 +2753,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
-#if !STRATA_EXPERT_NIBBLE_BUILT
-    if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
+#if !SLENDER_EXPERT_NIBBLE_BUILT
+    if (L.gu_nib) {   // SLENDER_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
         std::exit(1);
     }
 #endif
     const bool mixed_gu = L.mixed_gu();
-    // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
+    // SLENDER_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
-    static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
+    static const bool v2 = [] { const char* v = std::getenv("SLENDER_EXPERT_V2"); return v && v[0] == '1'; }();
     if (!mixed_gu && !has_lora && v2 && L.act == 0 && !nib_layout(L) && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
-        // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
-        static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+        // S26 SLENDER_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
+        static const bool ts = [] { const char* v = std::getenv("SLENDER_TSUM"); return v && v[0] == '1'; }();
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
         // the same for gate / up was 0.6-0.8x)
         if (ts) s26_launch_l<true, true, 4, 4, true, true, true, 1>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h,
@@ -2777,16 +2777,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
-    // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5); STRATA_EXPERT_V2K=0 turns it off, =1 turns it on
+    // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5); SLENDER_EXPERT_V2K=0 turns it off, =1 turns it on
     // elsewhere (not measured on other cards)
     static const bool v2k = [] {
-        const char* v = std::getenv("STRATA_EXPERT_V2K");
+        const char* v = std::getenv("SLENDER_EXPERT_V2K");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         int dev = 0;
         cudaDeviceProp p;
         const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+                         slender::kernels::gfx_arch_is_gfx12(p.gcnArchName);
         (void) cudaGetLastError();
         return g12;
 #else
@@ -2797,9 +2797,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (!mixed_gu && !has_lora && v2k && L.act == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
-        static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+        static const bool ts = [] { const char* v = std::getenv("SLENDER_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
-#define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
+#define SLENDER_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (q36geo) {
             // the gate/up of the V2K path (4 rows per warp, the chunk's activations in LDS) + SwiGLU/q8_1, and the old down kernel:
             // for n_ff 512 the new down kernel measured slower (15.1 vs 13.4 us per layer on gfx1201, R9700)
@@ -2811,11 +2811,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const dim3 gd((unsigned) ((L.n_embd + d13_rows - 1) / d13_rows), (unsigned) cap_groups);
             launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         }
-        else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
-        else if (L.gu_type == 12) STRATA_V2K(12, 8);
-        else if (L.d_type == 7) STRATA_V2K(13, 7);
-        else STRATA_V2K(13, 8);
-#undef STRATA_V2K
+        else if (L.gu_type == 12 && L.d_type == 7) SLENDER_V2K(12, 7);
+        else if (L.gu_type == 12) SLENDER_V2K(12, 8);
+        else if (L.d_type == 7) SLENDER_V2K(13, 7);
+        else SLENDER_V2K(13, 8);
+#undef SLENDER_V2K
         check("native_expert_grouped (v2k)");
         return;
     }
@@ -2826,8 +2826,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && gu_split(L.gu_type) &&
                          (gu_sub16_2560 || gu_sub16_2048)) ? 16 : GU_ROWS;   // qk 128 (APR trellis), 160/320-dot types at 2560: no sub-16 rows, see launch_gu
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
-#if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if SLENDER_EXP_LAYOUTS
+#if defined(SLENDER_HIP_GFX906)
     const int em0 = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
@@ -2836,26 +2836,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
     bool hip_gu_done = false;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     if (!mixed_gu && hip_native_moe_enabled() && !has_lora && !v1 && g_exp_phase != 2 && g_exp_phase != 3) {
         hip_gu_done = hip_moe_gu_swiglu_kq(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries,
                                            gy, X, hq, s);
         if (hip_gu_done) check("native_expert_grouped/hip_gu_swiglu");
     }
 #endif
-#if STRATA_EXP_LAYOUTS
-    // Opt-in Wide-64 Swap-AB INT8 TC K-quant grouped MoE + Hot/Cold cnt>8 disjoint split (STRATA_MOE_W64_TC=1..7, T>=32).
+#if SLENDER_EXP_LAYOUTS
+    // Opt-in Wide-64 Swap-AB INT8 TC K-quant grouped MoE + Hot/Cold cnt>8 disjoint split (SLENDER_MOE_W64_TC=1..7, T>=32).
     bool w64_tc_gu_done = false;
     bool w64_tc_hot_gu = false;
     bool w64_tc_hot_dn = false;
-#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if !defined(__HIPCC__) && (SLENDER_VERIFY_MAX_T > 8)
     if (!mixed_gu && !has_lora && !hip_gu_done && !nib_layout(L) && L.act == 0 && !v1 && g_exp_phase == 0 && em0 == 8 &&
         cap_entries >= 256) {
         const bool hot_cold_ok = gu_nt512() && L.n_embd == 2048 && (L.n_ff % 32) == 0;
         const int w64_rc = launch_moe_w64_tc_kq(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                                 X, scratch, out, hot_cold_ok, s);
         if (w64_rc == 1) {
-            strata::dispatch::kernel(strata::dispatch::kExpert, 3, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+            slender::dispatch::kernel(slender::dispatch::kExpert, 3, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
             check("native_expert_grouped/w64_tc_kq");
             return;
         }
@@ -2869,7 +2869,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 2 || L.gu_type == 3 || L.gu_type == 6 || L.gu_type == 7 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                            L.gu_type == 14 ||
 #endif
                            L.gu_type == 39 || L.gu_type == 40) &&
@@ -2883,16 +2883,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const bool lnt8 = !lnt1 && !w64_tc_hot_gu && (L.n_embd <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
         const size_t sh = (size_t) (lnt1 ? 1 : (lnt8 ? LDS_NT_WIDE : LDS_NT)) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         const bool nt512 = !lnt1 && gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
-                                                                || L.gu_type == 23);   // K-quant / Q8_0 / IQ4_XS gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
-#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+                                                                || L.gu_type == 23);   // K-quant / Q8_0 / IQ4_XS gate-up of Qwen4's width: 16 warps a block (SLENDER_GU_NT512=1)
+#if !defined(__HIPCC__) && (SLENDER_VERIFY_MAX_T > 8)
         if (w64_tc_hot_gu) {
             switch (L.gu_type) {
                 case 12: launch_pdl(native_gu_fused_kernel<12, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 13: launch_pdl(native_gu_fused_kernel<13, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                 case 14: launch_pdl(native_gu_fused_kernel<14, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
                 default: break;
@@ -2905,9 +2905,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped/gu fused");
     }
 #endif
-    // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
+    // 147-verify SLENDER_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
     bool gs_done = hip_gu_done;
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
 #else
     const bool gs_layout = true;
@@ -2917,14 +2917,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (gs_done) check("native_expert_grouped/gu+swiglu");
     }
     {   // BW-MEASURE: which gate/up form ran: 1 = fused gate/up/SwiGLU/q8_1 (em 8), 2 = GU_SWIGLU one launch, 3 = separate gate/up + SwiGLU launches
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
         const int gu_form = fused_gu ? 1 : (gs_done ? 2 : 3);
 #else
         const int gu_form = gs_done ? 2 : 3;
 #endif
-        strata::dispatch::kernel(strata::dispatch::kExpert, gu_form, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        slender::dispatch::kernel(slender::dispatch::kExpert, gu_form, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
     }
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     if (g_exp_phase != 2 && !fused_gu && !gs_done) {
 #else
     if (g_exp_phase != 2 && !gs_done) {
@@ -2936,7 +2936,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         iq_detail::dispatch_single_gu(L.eff_up_type(), gs_grid, s, grp_ptr, grp_start, n_groups, ent_tok, X,
                          L.n_embd, L.n_ff, L.up_off, L.eff_up_row(), L.tail_off, 1, up);
     } else {
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
@@ -2951,7 +2951,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     } else {
     const int em = em0 >= 5 ? kExpFallback : em0;
     const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
-#define STRATA_GU_AMD(T) \
+#define SLENDER_GU_AMD(T) \
     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             else if (em == 4) native_gu_amd_kernel<T, 4><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             else native_gu_amd_kernel<T, 2><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
@@ -2960,26 +2960,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                         L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42;
     if ((em == 1 || em == 2 || em == 4) && amd_gu && !nib_layout(L)) {
         switch (L.gu_type) {
-            STRATA_GU_AMD(16) STRATA_GU_AMD(17) STRATA_GU_AMD(18) STRATA_GU_AMD(21) STRATA_GU_AMD(22) STRATA_GU_AMD(23)
-            STRATA_GU_AMD(29) STRATA_GU_AMD(42)
+            SLENDER_GU_AMD(16) SLENDER_GU_AMD(17) SLENDER_GU_AMD(18) SLENDER_GU_AMD(21) SLENDER_GU_AMD(22) SLENDER_GU_AMD(23)
+            SLENDER_GU_AMD(29) SLENDER_GU_AMD(42)
         }
     } else
-#undef STRATA_GU_AMD
+#undef SLENDER_GU_AMD
 #endif
-#if STRATA_EXPERT_NIBBLE_BUILT
-    if (nib_layout(L))   // STRATA_EXPERT_NIBBLE: a converted layer's VRAM slots, native_gu_multi_kernel's grid and bits
-        iq_detail::dispatch_gu_nib(L, dim3((unsigned) (strata::core::nibble::kRows / 16), (unsigned) gy), s, grp_ptr, grp_start,
+#if SLENDER_EXPERT_NIBBLE_BUILT
+    if (nib_layout(L))   // SLENDER_EXPERT_NIBBLE: a converted layer's VRAM slots, native_gu_multi_kernel's grid and bits
+        iq_detail::dispatch_gu_nib(L, dim3((unsigned) (slender::core::nibble::kRows / 16), (unsigned) gy), s, grp_ptr, grp_start,
                       n_groups, ent_tok, X, gate, up);
     else
 #endif
-    if (!iq_detail::dispatch_expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
+    if (!iq_detail::dispatch_expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // SLENDER_EXPDEC=1
     iq_detail::dispatch_gu(L.gu_type, ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     }
 #endif
     }
     check("native_expert_grouped/gu");
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
     if (has_lora_gu) {
         if (moe_lora->gate != nullptr)
             lora_moe_grouped_add(x_f32, /*x_by_tok=*/true, ent_tok, ent_dst, grp_start, n_groups, ent_ids,
@@ -2991,10 +2991,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (g_exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
-    // kernel (bitwise the same) with STRATA_HIP_SWIGLU_FUSED=1
-    static const bool sw_fused = env_on("STRATA_HIP_SWIGLU_FUSED");
+    // kernel (bitwise the same) with SLENDER_HIP_SWIGLU_FUSED=1
+    static const bool sw_fused = env_on("SLENDER_HIP_SWIGLU_FUSED");
     const bool sw_v1 = v1 || !sw_fused || has_lora;
 #else
     const bool sw_v1 = v1 || has_lora;
@@ -3033,14 +3033,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
     auto finish_down_lora = [&]() {
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
         if (has_lora_down) {
             lora_moe_grouped_add(h, /*x_by_tok=*/false, ent_tok, ent_dst, grp_start, n_groups, ent_ids,
                                  (int) cap_groups, *moe_lora->down, out, (int) L.n_embd, stream);
         }
 #endif
     };
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     if (hip_native_moe_enabled() && !v1) {
         if (hip_moe_down_kq(L, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, cap_entries, gy, hq, out, s)) {
             check("native_expert_grouped/hip_down");
@@ -3049,15 +3049,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
     }
 #endif
-#if STRATA_DOWN_WS_BUILT
-    if (down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
+#if SLENDER_DOWN_WS_BUILT
+    if (down_ws_on(L)) {   // SLENDER_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
         launch_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down ws");
         finish_down_lora();
         return;
     }
 #endif
-#if STRATA_EXP_LAYOUTS
+#if SLENDER_EXP_LAYOUTS
     const int em0d = sm75_down_em(em0, cap_groups);
     int dev_d = 0;
     cudaGetDevice(&dev_d);
@@ -3065,7 +3065,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool lds_down_ok = L.n_ff <= 4096 &&
                              (L.d_type == 2 || L.d_type == 3 || L.d_type == 6 || L.d_type == 7 ||
                               L.d_type == 8 || L.d_type == 10 || L.d_type == 11 || L.d_type == 12 || L.d_type == 13 ||
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
@@ -3077,16 +3077,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const bool lnt8 = !lnt1 && !w64_tc_hot_dn && (L.n_ff <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
         const size_t sh = (size_t) (lnt1 ? 1 : (lnt8 ? LDS_NT_WIDE : LDS_NT)) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         const bool nt512 = !lnt1 && gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 23
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                                                               || L.d_type == 14
 #endif
-                                                              );   // K-quant / Q8_0 / IQ4_XS down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
-#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+                                                              );   // K-quant / Q8_0 / IQ4_XS down of Qwen4's width: 16 warps a block (SLENDER_GU_NT512=1)
+#if !defined(__HIPCC__) && (SLENDER_VERIFY_MAX_T > 8)
         if (w64_tc_hot_dn) {
             switch (L.d_type) {
                 case 12: launch_pdl(native_down_lds_kernel<12, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 13: launch_pdl(native_down_lds_kernel<13, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
                 case 14: launch_pdl(native_down_lds_kernel<14, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
                 default: break;
@@ -3102,7 +3102,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const int em = em0d >= 5 ? kExpFallback : em0d;
     const dim3 gd_amd((unsigned) ((L.n_embd + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
-#define STRATA_D_AMD(T) \
+#define SLENDER_D_AMD(T) \
     case T: if (em == 1) native_down_amd_kernel<T, 1><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
             else if (em == 4) native_down_amd_kernel<T, 4><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
             else native_down_amd_kernel<T, 2><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -3110,16 +3110,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // CUDA layout below
     if ((em == 1 || em == 2 || em == 4) && (L.d_type == 20 || L.d_type == 23 || L.d_type == 42)) {
         switch (L.d_type) {
-            STRATA_D_AMD(20) STRATA_D_AMD(23) STRATA_D_AMD(42)
+            SLENDER_D_AMD(20) SLENDER_D_AMD(23) SLENDER_D_AMD(42)
         }
     } else
-#undef STRATA_D_AMD
+#undef SLENDER_D_AMD
 #endif
-    if (!iq_detail::dispatch_expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
+    if (!iq_detail::dispatch_expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // SLENDER_EXPDEC=1
     switch (L.d_type) {
-#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        STRATA_D_FMTS(STRATA_DOWN)
-#undef STRATA_DOWN
+#define SLENDER_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        SLENDER_D_FMTS(SLENDER_DOWN)
+#undef SLENDER_DOWN
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
@@ -3211,8 +3211,8 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
                                  int64_t cap_groups, int64_t cap_entries,
                                  const void* x_q8_1, void* scratch, void* bucket_scratch, float* out, void* stream,
                                  int64_t grid_groups, const float* x_f32
-#if defined(STRATA_HAVE_LORA)
-                                 , const strata::core::MoeExpertLora* moe_lora
+#if defined(SLENDER_HAVE_LORA)
+                                 , const slender::core::MoeExpertLora* moe_lora
 #endif
 ) {
     if (tiers == nullptr || n_tiers <= 0 || cap_groups <= 0 || cap_entries <= 0) return;
@@ -3243,14 +3243,14 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
         }
     }
     if (all_exl3) {
-        strata::dispatch::kernel(strata::dispatch::kExpert, 0, tiers[0].gu_type, (int) tiers[0].n_embd,
+        slender::dispatch::kernel(slender::dispatch::kExpert, 0, tiers[0].gu_type, (int) tiers[0].n_embd,
                                  (int) tiers[0].n_ff, tiers[0].d_type);
         exl3_expert_grouped_mixed(
             tiers[0].n_embd, tiers[0].n_ff, tiers[0].act,
             bpw_g_u, bpw_u_u, bpw_d_u,
             grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
             cap_groups, cap_entries, x_f32, scratch, out, stream, grid_groups);
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
         if (moe_lora != nullptr && moe_lora->down != nullptr && ent_ids != nullptr) {
             lora_moe_grouped_add(static_cast<const float*>(scratch), /*x_by_tok=*/false, ent_tok, ent_dst,
                                  grp_start, n_groups, ent_ids, (int) cap_groups, *moe_lora->down, out,
@@ -3262,7 +3262,7 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
     if (n_tiers <= 1 || expert_tier == nullptr || ent_ids == nullptr || bucket_scratch == nullptr) {
         native_expert_grouped(tiers[0], grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                               x_q8_1, scratch, out, stream, grid_groups, x_f32
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
                               , ent_ids, moe_lora
 #endif
         );
@@ -3292,11 +3292,11 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
             b_dst + (size_t) t * (size_t) cap_entries,
             b_tok + (size_t) t * (size_t) cap_entries,
             cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups, x_f32
-#if defined(STRATA_HAVE_LORA)
+#if defined(SLENDER_HAVE_LORA)
             , ent_ids, moe_lora
 #endif
         );
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -5,9 +5,9 @@
 // `qsa_decode_attn_batch` (the FP32 fallback, in batches of 32 as prefill.cpp calls it) against
 // `qsa_prompt_attn_batch` with CUDA events, and reports the output difference.  Run it on one card:
 //   flock /tmp/opencode/gpu.lock -c 'CUDA_VISIBLE_DEVICES=0 ./qsa_prompt_attn_sm70_bench [ctx=32768] [nq=2048] [reps=10]'
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_prompt_attn.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,7 +21,7 @@
 #include <random>
 #include <vector>
 
-namespace k = strata::kernels;
+namespace k = slender::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {

@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::ink2gpu::fp4pf {
+namespace slender::ink2gpu::fp4pf {
 
 /// Returns true if the compiled Blackwell `sm_120a` mxf4nvf4 FP4 Tensor Core kernel is active on this device.
 bool fp4_tc_available();
@@ -45,4 +45,4 @@ void moe_2term_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const*
 void quantize_2term_f32(const float* x, const int32_t* gather_tok, int n_rows, int K,
                         void* q0_out, float* gs0_out, void* q1_out, float* gs1_out, void* stream);
 
-}  // namespace strata::ink2gpu::fp4pf
+}  // namespace slender::ink2gpu::fp4pf

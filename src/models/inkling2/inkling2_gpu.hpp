@@ -3,7 +3,7 @@
 // The host forward in inkling2.cu is the oracle: a whole-sequence forward, correct and slow, that MR-6 made
 // incremental on the host.  This is the same forward on the GPU, with the same 48 logical applications and the same
 // arithmetic, so a session can be driven from either and the logits compared - which is what `--inkling-cpu` (and
-// `STRATA_INK2_CPU=1`) exist for, and what gate 4 measures.
+// `SLENDER_INK2_CPU=1`) exist for, and what gate 4 measures.
 //
 // The interface is deliberately as small as the contract needs: open (load the dense weights, place the experts), a
 // chunked prefill, a one-token step, the last logit row, reset.  Everything about placement, streams and kernels stays
@@ -16,14 +16,14 @@
 #include <string>
 #include <vector>
 
-namespace strata {
+namespace slender {
 class GgufModel;
 namespace inkling2native {
 class NativeSource;
 }
 }
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 /// MR-7b.2 P1a: the full-attention layers' log-scaled positions, as the GGUF gives them
 /// (`inkling2.attention.log_scale_floor` / `log_scale_alpha`).  The defaults are the reference implementation's and
@@ -39,13 +39,13 @@ class GpuModel {
 public:
     /// MR-7c P5: where the eight full-attention slots' KV lives, and how far back they look.
     ///   * `sparse_kv` false (the default): the existing VRAM cache per full-attention slot, `--max-context` cells deep.
-    ///   * `sparse_kv` true: `strata::memory::PagedSparseKv` - the pinned host page pool holds the whole cache, VRAM
+    ///   * `sparse_kv` true: `slender::memory::PagedSparseKv` - the pinned host page pool holds the whole cache, VRAM
     ///     keeps the sink, the local tail and a hot LRU, so the VRAM context reservation stays bounded at any
     ///     `--max-context` (up to 1M).
     ///   * `sparse_topk` is the page union the decode attends to (`0` = every page: the exact-parity gate); `hot_mib`
     ///     the hot LRU's budget; `prefill_threshold` the token count above which a prefill goes block-sparse.
     ///   * `kv_kv` is the store's own (K, V) format pair, independent of the SWA slots' `--inkling-kv` mode.
-    ///   * `flash` is the Split-K FlashDecoding kernel (default on; `STRATA_INK2_NO_FLASH_ATTN=1` is the legacy oracle).
+    ///   * `flash` is the Split-K FlashDecoding kernel (default on; `SLENDER_INK2_NO_FLASH_ATTN=1` is the legacy oracle).
     struct SparseCfg {
         bool sparse_kv = false;
         bool flash = true;
@@ -66,14 +66,14 @@ public:
     /// `--max-context`: the most cells the full-attention slots may grow to (the sliding ones are a fixed window);
     /// <= 0 takes the default.  `tau` is the file's log-scale pair (the host forward takes the same two numbers).
     /// `err` gets a sentence on failure.
-    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+    static std::unique_ptr<GpuModel> open(const slender::GgufModel& gm, int64_t context, const TauParams& tau,
                                           std::string& err);
     /// MR-7c P5: the same, with the full-attention KV placement and the flash/paged switches named explicitly.
-    static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+    static std::unique_ptr<GpuModel> open(const slender::GgufModel& gm, int64_t context, const TauParams& tau,
                                           const SparseCfg& sparse, std::string& err);
     /// Streaming native checkpoint open: converts dense tensors and repacks/requantizes experts directly into VRAM or
     /// the pinned host arena without materializing a ~15 GiB intermediate heap copy.
-    static std::unique_ptr<GpuModel> open_native(const strata::inkling2native::NativeSource& ns, int64_t context,
+    static std::unique_ptr<GpuModel> open_native(const slender::inkling2native::NativeSource& ns, int64_t context,
                                                  const TauParams& tau, const SparseCfg& sparse, std::string& err);
 
     ~GpuModel();
@@ -115,14 +115,14 @@ public:
     /// Bytes of expert weights in the pinned host arena.
     size_t pinned_experts() const;
 
-    /// M2: print the decode step ledger when STRATA_INK2_PROFILE=1 was set at open (a no-op otherwise).  The caller
+    /// M2: print the decode step ledger when SLENDER_INK2_PROFILE=1 was set at open (a no-op otherwise).  The caller
     /// prints it once the run's steps are done; the ledger is process-wide and one engine owns the stream.
     void print_profile() const;
 
 private:
     struct Impl;
-    static std::unique_ptr<GpuModel> open_impl(const strata::GgufModel* gm,
-                                               const strata::inkling2native::NativeSource* ns,
+    static std::unique_ptr<GpuModel> open_impl(const slender::GgufModel* gm,
+                                               const slender::inkling2native::NativeSource* ns,
                                                int64_t context, const TauParams& tau,
                                                const SparseCfg& sparse, std::string& err);
     explicit GpuModel(std::unique_ptr<Impl> impl);
@@ -131,4 +131,4 @@ private:
     friend struct GpuRunner;
 };
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

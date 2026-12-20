@@ -1,9 +1,9 @@
-// src/vision/encoder_region.cpp - see include/strata/vision/encoder_region.hpp.
-#include "strata/vision/encoder_region.hpp"
+// src/vision/encoder_region.cpp - see include/slender/vision/encoder_region.hpp.
+#include "slender/vision/encoder_region.hpp"
 
 #include <cuda_runtime.h>
 
-namespace strata::vision {
+namespace slender::vision {
 
 bool EncoderRegion::open_borrowed(CudaEncoder& enc, void* borrowed_ptr, size_t borrowed_bytes, int tokens,
                                   int batch_images, std::string& err, ExecMode requested) {
@@ -115,4 +115,4 @@ void EncoderRegion::release(bool force_drop) {
     if (lender_.give_back) lender_.give_back();
 }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

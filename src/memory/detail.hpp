@@ -20,9 +20,9 @@
         }                                                                                                              \
     } while (0)
 
-namespace strata::memory {
+namespace slender::memory {
 
 using Clock = std::chrono::steady_clock;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-}  // namespace strata::memory
+}  // namespace slender::memory

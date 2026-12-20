@@ -17,7 +17,7 @@ import server.engine as engine_mod
 from server.app import ServerConfig, create_app
 from server.chat import ChatFormatter, pin_billing_stamp
 from server.engine import AsyncEngineSupervisor
-from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+from tools.slender_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
 
@@ -256,7 +256,7 @@ async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path, mon
 
         real_build_argv = engine_mod.build_engine_argv
 
-        def _cross_platform_mock_argv(cfg: dict, bin_dir: str | Path | None = None):
+        def _cross_platform_mock_argv(cfg: dict, bin_dir: str | Path | None = None, **_kwargs):
             argv, backend = real_build_argv(cfg, bin_dir)
             assert Path(argv[0]) == fake_exe
             return [

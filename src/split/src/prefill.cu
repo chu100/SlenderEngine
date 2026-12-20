@@ -18,7 +18,7 @@
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 #include "ple_p2p.cuh"
 #endif
-#include "strata/kernels/lora.hpp"
+#include "slender/kernels/lora.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -3080,7 +3080,7 @@ void Engine::prefill_alloc() {
         p->jobs_dn = palloc<BigJob>(pf_jobs_);
         if (!pf_compact) p->ple_emb = palloc<float>((size_t) pf_c_ * N);
         p->ctl = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
-        p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // strata-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
+        p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // slender-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
         p->ring = b.ring;
         if (p->ring_sm) {   // ~140 MB a card at 1,024 rows a chunk
             p->ring.f32 = false;   // HOSTRING: the prompt path's sums are fp16 on every count; FNX_RING_F32 is the decode ring's
@@ -4182,7 +4182,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             const bool has_wo_lora = lora_ && lora_->card(c).layer(l) && lora_->card(c).layer(l)->attn_output;
             pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st, has_wo_lora);
             if (has_wo_lora) {
-                strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).layer(l)->attn_output, p.boak[j], rows, p.lora_h, w.nq * HD, N, p.blas, b.st);
+                slender::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).layer(l)->attn_output, p.boak[j], rows, p.lora_h, w.nq * HD, N, p.blas, b.st);
             }
         });
         if (l < NL - 1 || mtp_)
@@ -4422,19 +4422,19 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_imma::launch_quant_2pass<0, false>(p.ple_emb, ple_act, C, w.ple_key.n_in, s);
                         pf_dense_imma_act(w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, ple_act, C, p.ple_key, w.ple_key.n_out, s);
                         if (lora_ && lora_->card(c).ple_key)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
                         pf_dense_imma_act(w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, ple_act, C, p.ple_val, w.ple_value.n_out, s);
                         if (lora_ && lora_->card(c).ple_value)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
                     } else
 #endif
                     {
                         pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s, ple_lora);
                         if (lora_ && lora_->card(c).ple_key)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
                         pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s, ple_lora);
                         if (lora_ && lora_->card(c).ple_value)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
                     }
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
                     if (ple_p2p::post_batch_on(cb_, pf_peer_)) {
@@ -4458,7 +4458,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (lo < C) df2_prompt_tap(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed, nullptr, nullptr);
                 }
 #endif
-                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+                const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
                 if (use_ple_p2p && !sa && l == PLE_LAYER) {
                     // Downstream P2P reads of p.ple_emb must finish before rec_set/attn_set overwrites region (under pf_compact)!
@@ -4474,19 +4474,19 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #endif
                         pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
                     if (ll && ll->attn_qkv)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_qkv, p.qkvz, C, p.lora_h, N, rs_qkvz, p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_qkv, p.qkvz, C, p.lora_h, N, rs_qkvz, p.blas, s);
                     if (ll && ll->attn_gate)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_gate, p.qkvz + ch, C, p.lora_h, N, rs_qkvz, p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_gate, p.qkvz + ch, C, p.lora_h, N, rs_qkvz, p.blas, s);
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                     if (ll && ll->ssm_alpha)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_alpha, p.ab, C, p.lora_h, N, 2 * nv, p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_alpha, p.ab, C, p.lora_h, N, 2 * nv, p.blas, s);
                     if (ll && ll->ssm_beta)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_beta, p.ab + nv, C, p.lora_h, N, 2 * nv, p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_beta, p.ab + nv, C, p.lora_h, N, 2 * nv, p.blas, s);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s, ll && ll->ssm_out);
                     if (ll && ll->ssm_out)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_out, p.bo_a, C, p.lora_h, nv * HS, N, p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_out, p.bo_a, C, p.lora_h, nv * HS, N, p.blas, s);
                 }
             });
             if (is_attn(l)) {
@@ -4494,7 +4494,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
-                    const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+                    const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     const int nq_run = b.pg.hshard == 1 ? w.nq : (b.pg.hshard == 2 ? (NQH / NKVH) : NQH);
                     const int nkv_run = (qsa_kv_hshard() || qsa_pix2d()) ? w.nkv : NKVH;
@@ -4507,25 +4507,25 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_imma::launch_quant_2pass<0, false>(p.mixed, mix_act, C, N, s);
                         pf_dense_imma_act(L.wq.s, nq_run * 2 * HD, N, mix_act, C, p.qg, nq_run * 2 * HD, s);
                         if (ll && ll->attn_q)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
                         pf_dense_imma_act(L.wk.s, nkv_run * HD, N, mix_act, C, p.k, nkv_run * HD, s);
                         if (ll && ll->attn_k)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                         pf_dense_imma_act(L.wv.s, nkv_run * HD, N, mix_act, C, p.v, nkv_run * HD, s);
                         if (ll && ll->attn_v)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                     } else
 #endif
                     {
                         pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s, att_lora);
                         if (ll && ll->attn_q)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
                         pf_dense_xh(p, L.wk.s, nkv_run * HD, N, C, p.k, nkv_run * HD, s);
                         if (ll && ll->attn_k)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                         pf_dense_xh(p, L.wv.s, nkv_run * HD, N, C, p.v, nkv_run * HD, s);
                         if (ll && ll->attn_v)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                     }
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, nkv_run, p.ctl, C, eps, rope_of(b.mrope), s);
                     if (qsa_kv_hshard()) kv_append_1kv(p.k, p.v, b.kc[l], b.vc[l], b.pg, C, p.ctl, s);
@@ -4547,9 +4547,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
                     }
                     if (ll && ll->idx_q)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->idx_q, p.yidx, C, p.lora_h, N, qsa_rows(), p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->idx_q, p.yidx, C, p.lora_h, N, qsa_rows(), p.blas, s);
                     if (ll && ll->idx_k)
-                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->idx_k, p.yidx + 512, C, p.lora_h, N, qsa_rows(), p.blas, s);
+                        slender::kernels::lora_prefill_add_f16(p.xh, *ll->idx_k, p.yidx + 512, C, p.lora_h, N, qsa_rows(), p.blas, s);
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
                     // QSA block selection: Pillar 09 0-ULP 1-pass + sequence-sharded C/NCARD + 1 KB/tok uint16_t P2P AllGather!
                     bool did_1pass = false;
@@ -4625,7 +4625,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         }
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s, ll && ll->attn_output);
                         if (ll && ll->attn_output)
-                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.bo_a, C, p.lora_h, w.nq * HD, N, p.blas, s);
+                            slender::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.bo_a, C, p.lora_h, w.nq * HD, N, p.blas, s);
                     }
                 });
             }
@@ -4706,7 +4706,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
-                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
+                const slender::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                 cudaStream_t s = b.st;
                 const int P = C * TOPK, ffs = w.ff1 - w.ff0;
                 if (sharded_rtr) {
@@ -4732,9 +4732,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
                 if (ll && ll->router)
-                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->router, p.logits, C, p.lora_h, N, NEXP + 1, p.blas, s);
+                    slender::kernels::lora_prefill_add_f16(p.xh, *ll->router, p.logits, C, p.lora_h, N, NEXP + 1, p.blas, s);
                 if (ll && ll->shexp_gate_inp)
-                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp_gate_inp, p.logits + NEXP, C, p.lora_h, N, NEXP + 1, p.blas, s);
+                    slender::kernels::lora_prefill_add_f16(p.xh, *ll->shexp_gate_inp, p.logits + NEXP, C, p.lora_h, N, NEXP + 1, p.blas, s);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 if (m_.exl3_pack) {
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
@@ -4834,9 +4834,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 // the shared expert: rows P + t of part
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                 if (ll && ll->shexp.gate)
-                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.gate, p.shg, C, p.lora_h, N, 2 * ffs, p.blas, s);
+                    slender::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.gate, p.shg, C, p.lora_h, N, 2 * ffs, p.blas, s);
                 if (ll && ll->shexp.up)
-                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.up, p.shg + ffs, C, p.lora_h, N, 2 * ffs, p.blas, s);
+                    slender::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.up, p.shg + ffs, C, p.lora_h, N, 2 * ffs, p.blas, s);
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
 #if !FNX_HIP
                 if (pf_imma_can_run(p, L.sh_down.s, ffs)) {
@@ -4848,7 +4848,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
                 }
                 if (ll && ll->shexp.down)
-                    strata::kernels::lora_prefill_add_f16(p.shh, *ll->shexp.down, p.part + (size_t) P * N, C, p.lora_h, ffs, N, p.blas, s);
+                    slender::kernels::lora_prefill_add_f16(p.shh, *ll->shexp.down, p.part + (size_t) P * N, C, p.lora_h, ffs, N, p.blas, s);
                 ckc(cudaGetLastError(), "ffn");
             });
             bool all_fused_moe = true;

@@ -1,11 +1,11 @@
-#include "strata/core/bw_dense_defaults.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/window_limits.hpp"
+#include "slender/core/bw_dense_defaults.hpp"
+#include "slender/kernels/bf16_gemv.hpp"
+#include "slender/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/pdl.hpp"
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#include "strata/kernels/hip_dense_gemv.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/pdl.hpp"
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/hip_dense_gemv.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 // The FP32-activation MMVF implementation below is adapted from llama.cpp
@@ -49,7 +49,7 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
-// STRATA_MMVF_CHECK=1 (diagnostic): the constant-trip fast path also runs the plain loop with volatile loads (so the loads happen again, later) and
+// SLENDER_MMVF_CHECK=1 (diagnostic): the constant-trip fast path also runs the plain loop with volatile loads (so the loads happen again, later) and
 // compares each thread's accumulator bit for bit: g_mmvf_chk[0] checks, [1] differing accumulators, [2..4] block / thread / n_in of the first one.
 // A difference means the activations or weights changed between the early and the late loads (no arithmetic differs between the two loops).
 __device__ unsigned long long g_mmvf_chk[8];
@@ -72,7 +72,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     __shared__ float partials[NW];
     float acc = 0.0f;
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
-        // STRATA_SMALL_UNR bit 0: 2048-wide router read (256 threads: four passes of one weight pair each, all in range),
+        // SLENDER_SMALL_UNR bit 0: 2048-wide router read (256 threads: four passes of one weight pair each, all in range),
         // constant trip count so weight and activation loads of the four passes are in flight together.  The same FMAs in the same order.
         uint32_t wv[4];
         float2 xv[4];
@@ -95,7 +95,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
             mmvf_chk_note(acc, acc2, (int) blockIdx.x, t, n_in);
         }
     } else if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
-        // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
+        // SLENDER_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
         // trip count so the weight and activation loads of the five passes are in flight together.  The same FMAs in the same order.
         uint32_t wv[5];
         float2 xv[5];
@@ -142,8 +142,8 @@ template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
-    const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    float* STRATA_PDL_RESTRICT y = y_;
+    const float* SLENDER_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
+    float* SLENDER_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -161,7 +161,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
     }
     pdl_wait();
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 0): 2048-wide router read (256 threads: four passes of one weight pair each, all
+        // BW-DENSE (SLENDER_SMALL_UNR bit 0): 2048-wide router read (256 threads: four passes of one weight pair each, all
         // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
         // latency a pass.  The same FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
         float2 xin[NT][4];
@@ -201,7 +201,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
             }
         }
     } else if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
+        // BW-DENSE (SLENDER_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
         // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
         // latency a pass.  The same FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
         float2 xin[NT][5];
@@ -275,18 +275,18 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
             if (EXACT_T || k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
 }
 
-// W5-D1 (ported from Strata/engine/src/kernels/cuda/native_bf16.cu and extended for n_in=2048/2560, n_tok=2..8, PDL):
+// W5-D1 (ported from Slender/engine/src/kernels/cuda/native_bf16.cu and extended for n_in=2048/2560, n_tok=2..8, PDL):
 // 1-row-per-CTA multi-token BF16 GEMV + 1 extra aux CTA (block n_out computes row 0 of w_aux into y_aux).
-// Bit-identical to bf16_f32_mmvf_multi_kernel; enables STRATA_LFUSE even when STRATA_MMVF_ROWS=0.
+// Bit-identical to bf16_f32_mmvf_multi_kernel; enables SLENDER_LFUSE even when SLENDER_MMVF_ROWS=0.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                                    float* y_, int64_t ldy, const uint16_t* __restrict__ w_aux,
                                                    float* y_aux_, int64_t ldy_aux, int n_in, int n_out, int n_tok,
                                                    int fast) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
-    const float* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT y = y_;
-    float* STRATA_PDL_RESTRICT y_aux = y_aux_;
+    const float* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT y = y_;
+    float* SLENDER_PDL_RESTRICT y_aux = y_aux_;
     const int t = threadIdx.x;
     const bool is_aux = (int) blockIdx.x >= n_out;
     const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
@@ -385,19 +385,19 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* x_, int64_t ldx,
     }
 }
 
-// S25 (STRATA_MMVF_ROWS=1; W5-D1 default ON on sm_89/sm_120): RPB output rows per block. Each block reads the
+// S25 (SLENDER_MMVF_ROWS=1; W5-D1 default ON on sm_89/sm_120): RPB output rows per block. Each block reads the
 // activations once for RPB rows (cutting L2 activation traffic 2-4x) with constant-trip n_in=2048/2560 unrolling
 // and zero init __syncthreads(). Per output, thread t still walks pairs t, t + BLOCK_SIZE, ... with the same two
 // ordered FMAs and the same warp and block reductions: bit-identical to bf16_f32_mmvf_multi_kernel.
-// S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
+// S26 SLENDER_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
 // code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate).
 template <int BLOCK_SIZE, int NT, int RPB, bool EXACT_T = false, bool TS = false, bool AUX = false>
 __global__ void bf16_f32_mmvf_rows_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_out, int n_tok, int fast,
                                           const uint16_t* __restrict__ w_aux, float* y_aux_, int64_t ldy_aux) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
-    const float* STRATA_PDL_RESTRICT x = x_;
-    float* STRATA_PDL_RESTRICT y = y_;
+    const float* SLENDER_PDL_RESTRICT x = x_;
+    float* SLENDER_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
     int o0 = blockIdx.x * RPB;
     if constexpr (AUX) {
@@ -533,7 +533,7 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* x_, int64_t ldx, const ui
             }
         }
     }
-    if constexpr (TS) {   // S26 STRATA_TSUM=1: the RPB x NT warp sums (both stages) as transposed butterflies, bitwise the same
+    if constexpr (TS) {   // S26 SLENDER_TSUM=1: the RPB x NT warp sums (both stages) as transposed butterflies, bitwise the same
         constexpr int V = RPB * NT, P = s26ts::pow2_ceil(V);
         const int lane = t & 31, j = s26ts::tsum_token<P>(lane);
         const bool own = lane == s26ts::tsum_lane<P>(j) && j < V;
@@ -585,12 +585,12 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* x_, int64_t ldx, const ui
 void mmvf_chk_report() {
     unsigned long long h[8] = {};
     if (cudaMemcpyFromSymbol(h, g_mmvf_chk, sizeof(h)) != cudaSuccess) return;
-    std::fprintf(stderr, "strata mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+    std::fprintf(stderr, "slender mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
 }
-// BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for 12.0 and 8.9 cards, else off; the variable wins)
+// BW-DENSE SLENDER_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for 12.0 and 8.9 cards, else off; the variable wins)
 int mmvf_fast_bit() {
     static int per_dev[64];   // 0 unknown, else bit + 1
-    const char* e = std::getenv("STRATA_SMALL_UNR");
+    const char* e = std::getenv("SLENDER_SMALL_UNR");
     if (e != nullptr) return std::atoi(e) & 1;
 #if defined(__HIPCC__)
     return 0;
@@ -602,17 +602,17 @@ int mmvf_fast_bit() {
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? (strata::small_unr_default(ma, mi) & 1) : 0);
+        per_dev[dev] = 1 + (ok ? (slender::small_unr_default(ma, mi) & 1) : 0);
     }
     return per_dev[dev] - 1;
 #endif
 }
-// AMD-Q STRATA_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
+// AMD-Q SLENDER_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
 int mmvf_fast() {
     const int b = mmvf_fast_bit();
     if (b == 0) return 0;
     static const bool chk = [] {
-        const char* c = std::getenv("STRATA_MMVF_CHECK");
+        const char* c = std::getenv("SLENDER_MMVF_CHECK");
         const bool on = c != nullptr && c[0] == '1';
         if (on) std::atexit(mmvf_chk_report);
         return on;
@@ -620,10 +620,10 @@ int mmvf_fast() {
     return chk ? 2 : b;
 }
 // W5-D1: multi-row-per-CTA BF16 GEMV (bf16_f32_mmvf_rows_kernel), cutting L2 activation reads 2-4x.
-// Enabled by default on sm_89 and sm_120 (matching small_unr_default); STRATA_MMVF_ROWS=0/1 overrides cleanly for A/B.
+// Enabled by default on sm_89 and sm_120 (matching small_unr_default); SLENDER_MMVF_ROWS=0/1 overrides cleanly for A/B.
 bool mmvf_rows_enabled() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_MMVF_ROWS");
+        const char* v = std::getenv("SLENDER_MMVF_ROWS");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -639,7 +639,7 @@ bool mmvf_rows_enabled() {
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = (ok && (strata::small_unr_default(ma, mi) & 1) != 0) ? 2 : 1;
+        per_dev[dev] = (ok && (slender::small_unr_default(ma, mi) & 1) != 0) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
@@ -665,8 +665,8 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
     const unsigned nb4 = (unsigned) ((n_out + RPB4 - 1) / RPB4);
     const unsigned nb8 = (unsigned) ((n_out + RPB8 - 1) / RPB8);
     const int fast = mmvf_fast();
-    static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
-    if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
+    static const bool ts = [] { const char* v = std::getenv("SLENDER_TSUM"); return v && v[0] == '1'; }();
+    if (w_aux != nullptr) {   // S26 SLENDER_LFUSE: + one aux row block
         if (ts) {
             if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_rows_kernel<B, 4, RPB4, false, true, true>, dim3(nb4 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux);
             else launch_pdl(bf16_f32_mmvf_rows_kernel<B, 8, RPB8, false, true, true>, dim3(nb8 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux);
@@ -731,7 +731,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     if (n_out < 64 || n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (hip_dense_gemv_bf16(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, stream, w_aux, y_aux, ldy_aux))
         return true;
 #endif
@@ -769,10 +769,10 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
+    if (n_tok < 1 || n_tok > SLENDER_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (n_tok >= 1 && n_tok <= 8 &&
         hip_dense_gemv_bf16(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, stream)) {
         return;
@@ -798,22 +798,22 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     }
     // 9..16 rows (wide builds only): one exact instantiation per row count, each row's dot independent of the others.  7 and 8
     // rows stay with the default case below, the instantiation they always had.
-#if STRATA_VERIFY_MAX_T > 8
-#define STRATA_MMVF_W(N, T) case T: launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break;
-#if STRATA_VERIFY_MAX_T > 12
-#define STRATA_MMVF_W13(N) STRATA_MMVF_W(N, 13) STRATA_MMVF_W(N, 14) STRATA_MMVF_W(N, 15) STRATA_MMVF_W(N, 16)
+#if SLENDER_VERIFY_MAX_T > 8
+#define SLENDER_MMVF_W(N, T) case T: launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break;
+#if SLENDER_VERIFY_MAX_T > 12
+#define SLENDER_MMVF_W13(N) SLENDER_MMVF_W(N, 13) SLENDER_MMVF_W(N, 14) SLENDER_MMVF_W(N, 15) SLENDER_MMVF_W(N, 16)
 #else
-#define STRATA_MMVF_W13(N)
+#define SLENDER_MMVF_W13(N)
 #endif
-#define STRATA_MMVF_WIDE(N) \
-        STRATA_MMVF_W(N, 9) STRATA_MMVF_W(N, 10) STRATA_MMVF_W(N, 11) STRATA_MMVF_W(N, 12) \
-        STRATA_MMVF_W13(N)
+#define SLENDER_MMVF_WIDE(N) \
+        SLENDER_MMVF_W(N, 9) SLENDER_MMVF_W(N, 10) SLENDER_MMVF_W(N, 11) SLENDER_MMVF_W(N, 12) \
+        SLENDER_MMVF_W13(N)
 #else
-#define STRATA_MMVF_WIDE(N)
+#define SLENDER_MMVF_WIDE(N)
 #endif
-#define STRATA_MMVF_M(N) case N: \
+#define SLENDER_MMVF_M(N) case N: \
     switch (n_tok) { \
-        STRATA_MMVF_WIDE(N) \
+        SLENDER_MMVF_WIDE(N) \
         case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
@@ -823,13 +823,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
     } break
     switch (mmvf_block_size(n_in)) {
-        STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
-        STRATA_MMVF_M(160); STRATA_MMVF_M(192); STRATA_MMVF_M(224); STRATA_MMVF_M(256);
+        SLENDER_MMVF_M(32); SLENDER_MMVF_M(64); SLENDER_MMVF_M(96); SLENDER_MMVF_M(128);
+        SLENDER_MMVF_M(160); SLENDER_MMVF_M(192); SLENDER_MMVF_M(224); SLENDER_MMVF_M(256);
     }
-#undef STRATA_MMVF_M
-#undef STRATA_MMVF_WIDE
-#ifdef STRATA_MMVF_W
-#undef STRATA_MMVF_W
+#undef SLENDER_MMVF_M
+#undef SLENDER_MMVF_WIDE
+#ifdef SLENDER_MMVF_W
+#undef SLENDER_MMVF_W
 #endif
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
@@ -846,25 +846,25 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (hip_dense_gemv_bf16(x, n_in, w, y, n_out, (int) n_in, (int) n_out, 1, stream)) {
         return;
     }
 #endif
     const cudaStream_t st = (cudaStream_t) stream;
-#define STRATA_MMVF_CASE(N) case N: \
+#define SLENDER_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
-        STRATA_MMVF_CASE(32);
-        STRATA_MMVF_CASE(64);
-        STRATA_MMVF_CASE(96);
-        STRATA_MMVF_CASE(128);
-        STRATA_MMVF_CASE(160);
-        STRATA_MMVF_CASE(192);
-        STRATA_MMVF_CASE(224);
-        STRATA_MMVF_CASE(256);
+        SLENDER_MMVF_CASE(32);
+        SLENDER_MMVF_CASE(64);
+        SLENDER_MMVF_CASE(96);
+        SLENDER_MMVF_CASE(128);
+        SLENDER_MMVF_CASE(160);
+        SLENDER_MMVF_CASE(192);
+        SLENDER_MMVF_CASE(224);
+        SLENDER_MMVF_CASE(256);
     }
-#undef STRATA_MMVF_CASE
+#undef SLENDER_MMVF_CASE
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
@@ -884,4 +884,4 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

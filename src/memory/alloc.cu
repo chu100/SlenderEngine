@@ -4,7 +4,7 @@
 
 #include "memory/kv.hpp"
 
-namespace strata::memory {
+namespace slender::memory {
 
 float* dalloc(size_t n) {
     float* p = nullptr;
@@ -20,4 +20,4 @@ float* kv_alloc(size_t n) {
     return p;
 }
 
-}  // namespace strata::memory
+}  // namespace slender::memory

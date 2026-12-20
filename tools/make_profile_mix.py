@@ -8,7 +8,7 @@ weight 1/N each to make the group count once.
 
     python tools/make_profile_mix.py TRACE[:WEIGHT] [TRACE[:WEIGHT] ...] [--out PATH] [--n-expert 512]
 
-A trace is a `--dump-routing` file, or a `STRATA_USAGE_DUMP` file of the SYCL engine (same record format).  The output
+A trace is a `--dump-routing` file, or a `SLENDER_USAGE_DUMP` file of the SYCL engine (same record format).  The output
 is a profile for `--expert-profile`; the pairs no trace uses are appended in make_profile.py's fill order.
 
 Measured on an Arc Pro B70 (IQ3_S, 11.5k cached experts, decode of 250-300 tokens): the shipped profile holds 60% of the

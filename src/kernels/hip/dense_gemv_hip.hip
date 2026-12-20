@@ -8,8 +8,8 @@
 // Zero extra VRAM, zero LDS barriers, zero bank conflicts, zero register spills.
 // Opt-out: SLENDER_HIP_NATIVE_GEMV=0.
 
-#include "strata/kernels/hip_dense_gemv.hpp"
-#include "strata/kernels/gfx_arch.hpp"
+#include "slender/kernels/hip_dense_gemv.hpp"
+#include "slender/kernels/gfx_arch.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -22,7 +22,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kWave = 32;
@@ -64,27 +64,27 @@ static_assert(sizeof(Q6KBlk) == 210 && alignof(Q6KBlk) == 2);
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_DGEMV_DPP 1
+#define SLENDER_HIP_DGEMV_DPP 1
 #else
-#define STRATA_HIP_DGEMV_DPP 0
+#define SLENDER_HIP_DGEMV_DPP 0
 #endif
 
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-#define STRATA_HIP_DGEMV_W11 1
+#define SLENDER_HIP_DGEMV_W11 1
 #else
-#define STRATA_HIP_DGEMV_W11 0
+#define SLENDER_HIP_DGEMV_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12)
-#define STRATA_HIP_DGEMV_W12 1
+#define SLENDER_HIP_DGEMV_W12 1
 #else
-#define STRATA_HIP_DGEMV_W12 0
+#define SLENDER_HIP_DGEMV_W12 0
 #endif
 
-#define STRATA_HIP_DGEMV_WMMA (STRATA_HIP_DGEMV_W11 || STRATA_HIP_DGEMV_W12)
+#define SLENDER_HIP_DGEMV_WMMA (SLENDER_HIP_DGEMV_W11 || SLENDER_HIP_DGEMV_W12)
 
 __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -129,7 +129,7 @@ __device__ __forceinline__ float hip_fdot2_u32(uint32_t a_bits, uint32_t b_bits,
 
 template <int O>
 __device__ __forceinline__ int dpp_xor_i32(int bits) {
-#if STRATA_HIP_DGEMV_DPP
+#if SLENDER_HIP_DGEMV_DPP
     int out = bits;
     if constexpr (O == 1) {
         out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
@@ -149,7 +149,7 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
 }
 
 __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
-#if STRATA_HIP_DGEMV_DPP
+#if SLENDER_HIP_DGEMV_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
 #else
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -158,7 +158,7 @@ __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
 }
 
 __device__ __forceinline__ uint32_t dpp_row_shl1_u32(uint32_t bits) {
-#if STRATA_HIP_DGEMV_DPP
+#if SLENDER_HIP_DGEMV_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
 #else
     return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
@@ -829,8 +829,8 @@ hip_q8s_gemv_segs_wide_kernel(HipQ8Segs g, const Q81Blk* __restrict__ x, int bpr
 // Kernel 1C (Pillar A04): RDNA3 (gfx110x) / RDNA4 (gfx120x) Native INT8 WMMA SoA Q8S Kernel (T >= 4)
 // Compile-guarded cleanly by __gfx11__ / __gfx12__ so gfx1030/1032 emits zero WMMA code and 0 B spill.
 // =================================================================================================
-#if STRATA_HIP_DGEMV_WMMA
-#if STRATA_HIP_DGEMV_W11
+#if SLENDER_HIP_DGEMV_WMMA
+#if SLENDER_HIP_DGEMV_W11
 constexpr int kWmmaKL = 16;
 #define DGEMV_W_ROW(i, half) (2 * (i) + (half))
 #else
@@ -842,7 +842,7 @@ typedef int dgemv_wi4_t __attribute__((ext_vector_type(kWmmaKL / 4)));
 typedef int dgemv_wi8_t __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ dgemv_wi8_t dgemv_wmma_iu8(dgemv_wi4_t a, dgemv_wi4_t b, dgemv_wi8_t c) {
-#if STRATA_HIP_DGEMV_W11
+#if SLENDER_HIP_DGEMV_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 #else
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
@@ -899,7 +899,7 @@ hip_q8s_wmma_segs_kernel(HipQ8Segs g, const Q81Blk* __restrict__ x, int bpr, int
 
         for (int kb = 0; kb < nb; ++kb) {
             dgemv_wi4_t a_lo, a_hi, b_lo, b_hi;
-#if STRATA_HIP_DGEMV_W11
+#if SLENDER_HIP_DGEMV_W11
             a_lo[0] = s_xq[kb][col][0];
             a_lo[1] = s_xq[kb][col][1];
             a_lo[2] = s_xq[kb][col][2];
@@ -975,7 +975,7 @@ hip_q8s_wmma_segs_kernel(HipQ8Segs g, const Q81Blk* __restrict__ x, int bpr, int
 #else
 template <bool MULTI_SEG>
 __global__ void hip_q8s_wmma_segs_kernel(HipQ8Segs, const Q81Blk*, int, int, int) {}
-#endif  // STRATA_HIP_DGEMV_WMMA
+#endif  // SLENDER_HIP_DGEMV_WMMA
 
 // =================================================================================================
 // Kernel 2: Native RDNA wave32 BF16 x FP32 decode GEMV (T = 1..8, 128-bit uint4/float4, DPP)
@@ -1899,7 +1899,7 @@ void launch_q8s_segs_dispatch(const HipQ8Segs& g, const Q81Blk* x, int bpr, int 
 }  // namespace
 
 bool hip_dense_gemv_enabled() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     const char* e = std::getenv("SLENDER_HIP_NATIVE_GEMV");
@@ -1914,17 +1914,17 @@ bool hip_dense_gemv_enabled() {
 }
 
 bool hip_dense_gemv_q8s_enabled() {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;
 #else
     if (!hip_dense_gemv_enabled()) return false;
-    const char* v = std::getenv("STRATA_Q8S_INPLACE");
+    const char* v = std::getenv("SLENDER_Q8S_INPLACE");
     if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
-    const char* leg = std::getenv("STRATA_Q8_SOA_INPLACE");
+    const char* leg = std::getenv("SLENDER_Q8_SOA_INPLACE");
     if (leg != nullptr && leg[0] != '\0') return std::atoi(leg) != 0;
     if (native_q8_0_packed_enabled()) return false;
-    // STRATA_DENSE_MMQ reads raw AoS Q8_0 blocks directly in prefill; keep AoS when explicitly requested.
-    const char* mmq = std::getenv("STRATA_DENSE_MMQ");
+    // SLENDER_DENSE_MMQ reads raw AoS Q8_0 blocks directly in prefill; keep AoS when explicitly requested.
+    const char* mmq = std::getenv("SLENDER_DENSE_MMQ");
     if (mmq != nullptr && mmq[0] == '1') return false;
     return true;
 #endif
@@ -1932,7 +1932,7 @@ bool hip_dense_gemv_q8s_enabled() {
 
 bool hip_dense_gemv_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8_1,
                              int n_in, int ncols, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) segs; (void) n_segs; (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
     return false;
 #else
@@ -1991,7 +1991,7 @@ bool hip_dense_gemv_q8s_segs(const Q8SegDesc* segs, int n_segs, const void* x_q8
 bool hip_dense_gemv_q8_0_dual(const void* w1_q8_0, const void* w2_q8_0, const void* x_q8_1,
                               float* y1, float* y2, int n_in, int n_out1, int n_out2,
                               int ncols, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) w1_q8_0; (void) w2_q8_0; (void) x_q8_1; (void) y1; (void) y2;
     (void) n_in; (void) n_out1; (void) n_out2; (void) ncols; (void) stream;
     return false;
@@ -2014,7 +2014,7 @@ bool hip_dense_gemv_q8_0_dual(const void* w1_q8_0, const void* w2_q8_0, const vo
     }
 
     if (ncols > 8) return false;
-    // AoS Q8_0 fallback (for STRATA_Q8S_INPLACE=0 or non-repacked matrices like _shexp).
+    // AoS Q8_0 fallback (for SLENDER_Q8S_INPLACE=0 or non-repacked matrices like _shexp).
     Q8SoaView chk{};
     if (native_q8_0_soa_lookup(w1_q8_0, chk)) return false;
     if (w2_q8_0 != nullptr && native_q8_0_soa_lookup(w2_q8_0, chk)) return false;
@@ -2057,7 +2057,7 @@ bool hip_dense_gemv_q8_0(const void* w_q8_0, const void* x_q8_1, float* y,
 bool hip_dense_gemv_q4k_dual(const void* w1_q4k, const void* w2_q4k, const void* x_q8_1,
                              float* y1, float* y2, int n_in, int n_out1, int n_out2,
                              int ncols, int64_t ldy1, int64_t ldy2, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) w1_q4k; (void) w2_q4k; (void) x_q8_1; (void) y1; (void) y2;
     (void) n_in; (void) n_out1; (void) n_out2; (void) ncols; (void) ldy1; (void) ldy2; (void) stream;
     return false;
@@ -2105,7 +2105,7 @@ bool hip_dense_gemv_q4k(const void* w_q4k, const void* x_q8_1, float* y,
 bool hip_dense_gemv_q5k_dual(const void* w1_q5k, const void* w2_q5k, const void* x_q8_1,
                              float* y1, float* y2, int n_in, int n_out1, int n_out2,
                              int ncols, int64_t ldy1, int64_t ldy2, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) w1_q5k; (void) w2_q5k; (void) x_q8_1; (void) y1; (void) y2;
     (void) n_in; (void) n_out1; (void) n_out2; (void) ncols; (void) ldy1; (void) ldy2; (void) stream;
     return false;
@@ -2153,7 +2153,7 @@ bool hip_dense_gemv_q5k(const void* w_q5k, const void* x_q8_1, float* y,
 bool hip_dense_gemv_q6k_dual(const void* w1_q6k, const void* w2_q6k, const void* x_q8_1,
                              float* y1, float* y2, int n_in, int n_out1, int n_out2,
                              int ncols, int64_t ldy1, int64_t ldy2, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) w1_q6k; (void) w2_q6k; (void) x_q8_1; (void) y1; (void) y2;
     (void) n_in; (void) n_out1; (void) n_out2; (void) ncols; (void) ldy1; (void) ldy2; (void) stream;
     return false;
@@ -2201,7 +2201,7 @@ bool hip_dense_gemv_q6k(const void* w_q6k, const void* x_q8_1, float* y,
 bool hip_dense_gemv_bf16(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                          int n_in, int n_out, int ncols, void* stream,
                          const uint16_t* w_aux, float* y_aux, int64_t ldy_aux) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) x; (void) ldx; (void) w; (void) y; (void) ldy;
     (void) n_in; (void) n_out; (void) ncols; (void) stream;
     (void) w_aux; (void) y_aux; (void) ldy_aux;
@@ -2250,7 +2250,7 @@ bool hip_dense_gemv_bf16(const float* x, int64_t ldx, const uint16_t* w, float* 
 
 bool hip_dense_gemv_f16(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                         int n_in, int n_out, int ncols, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) x; (void) ldx; (void) w; (void) y; (void) ldy;
     (void) n_in; (void) n_out; (void) ncols; (void) stream;
     return false;
@@ -2280,4 +2280,4 @@ bool hip_dense_gemv_f16(const float* x, int64_t ldx, const uint16_t* w, float* y
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

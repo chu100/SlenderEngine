@@ -1,6 +1,6 @@
 // src/core/pcie_share_rule_test.cpp - the decode miss share's rule, its ceiling, PcieModel shared-bus physics, and the 0.2.10.1 defaults (no GPU needed).
-#include "strata/core/pcie_share_rule.hpp"
-#include "strata/core/expert_source.hpp"
+#include "slender/core/pcie_share_rule.hpp"
+#include "slender/core/expert_source.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -10,7 +10,7 @@ static int fails = 0;
 static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 int main() {
-    using namespace strata;
+    using namespace slender;
     // k: the shipped 1.85 from 30 GB/s up and whenever the rule is off; 0.8 at 12 and below; linear between
     CHECK(near(pcie_pool_k(30.0, true), 1.85));
     CHECK(near(pcie_pool_k(65.0, true), 1.85));
@@ -78,7 +78,7 @@ int main() {
     // Pillar A02: PcieModel shared-DDR4 contention (d >= c) on PCIe 3.0x8 (6.5 GB/s, PCIE_OVERLAP=0)
     // vs PCIe 4.0x16 (24 GB/s, PCIE_OVERLAP=1).
     {
-        strata::core::PcieModel pm;
+        slender::core::PcieModel pm;
         pm.on = true;
         pm.link_gbps = 6.5;
         pm.pcie_overlap = false;
@@ -106,7 +106,7 @@ int main() {
     {
         // Fast PCIe 4.0x16 (24 GB/s, PCIE_OVERLAP=1) with compute-bound CPU: d cap keeps anti-oscillation,
         // and PcieModel shifts misses onto the fast overlapped PCIe lane.
-        strata::core::PcieModel pm;
+        slender::core::PcieModel pm;
         pm.on = true;
         pm.link_gbps = 24.0;
         pm.pcie_overlap = true;
@@ -126,7 +126,7 @@ int main() {
     {
         // Serial PCIe 4.0x8 (14.3 GB/s, PCIE_OVERLAP=0) with a compute-bound weak CPU (d == 0, c == 0.08 ms):
         // real speedup > 20% cleanly passes the serial hysteresis margin and offloads >= 2 misses to PCIe.
-        strata::core::PcieModel pm;
+        slender::core::PcieModel pm;
         pm.on = true;
         pm.link_gbps = 14.3;
         pm.pcie_overlap = false;

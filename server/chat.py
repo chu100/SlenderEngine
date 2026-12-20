@@ -16,7 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.strata_tokenizer import PromptEncoder, Tokenizer  # noqa: E402
+from tools.slender_tokenizer import TEKKEN_FILENAME, PromptEncoder, TekkenTokenizer, Tokenizer  # noqa: E402
 from .presets import _normalize_config_arch, peek_gguf  # noqa: E402
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -62,6 +62,132 @@ _EFFORT_ALIASES: dict[str, tuple[str, ...]] = {
     "xhigh": ("xhigh", "high"),
     "max": ("xhigh", "high"),
 }
+
+# --- Mistral v15 / NemoChonk chat format --------------------------------------------------------------
+# Verified against the NemoChonk-Nano-95B-A7B-Preview snapshot.  With a system prompt the rendered prompt is
+#   <s>[SYSTEM_PROMPT]{system}[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]{user}[/INST]
+# and without one the [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] block is omitted:
+#   <s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]{user}[/INST]
+# `[MODEL_SETTINGS]` carries the model's own enum (tekken.json model_settings_builder: low | high | max,
+# default high; there is no off switch).  Multi-turn history uses the standard Mistral layout: the header
+# (system + settings) once, then `[INST]user[/INST]assistant</s>` per completed turn; the generation prompt
+# ends at `[/INST]`, so the model writes `[THINK]...[/THINK]` and the answer itself.
+MISTRAL_V15_EFFORTS = ("low", "high", "max")
+MISTRAL_V15_DEFAULT_EFFORT = "high"
+_MISTRAL_V15_EFFORT_ALIASES = {
+    "minimal": "low",
+    "medium": "high",
+    "xhigh": "max",
+    # No off switch exists; a disable request gets the lowest effort instead of silently thinking at high.
+    "none": "low", "off": "low", "disabled": "low",
+}
+
+
+def normalize_mistral_v15_effort(reasoning_effort: str | None) -> str:
+    """Map a request's effort to the Mistral v15 `reasoning_effort` enum: low | high | max (default high)."""
+    if reasoning_effort is None:
+        return MISTRAL_V15_DEFAULT_EFFORT
+    low = str(reasoning_effort).strip().lower()
+    if not low:
+        return MISTRAL_V15_DEFAULT_EFFORT
+    if low in MISTRAL_V15_EFFORTS:
+        return low
+    mapped = _MISTRAL_V15_EFFORT_ALIASES.get(low)
+    if mapped is not None:
+        return mapped
+    raise ValueError(
+        "NemoChonk/Mistral v15 reasoning_effort must be one of low|high|max "
+        f"(aliases: minimal, medium, xhigh, none, off); got {reasoning_effort!r}"
+    )
+
+
+def _mistral_content_text(content: Any) -> str:
+    """Flatten OpenAI/Anthropic-style message content to text (text parts joined; images are not rendered)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(p.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def _render_mistral_v15_chat(
+    messages: list[dict[str, Any]], *, reasoning_effort: str | None = None, add_generation_prompt: bool = True,
+) -> tuple[str, list[tuple[int, int]]]:
+    """Render Mistral v15 messages plus the `plain` spans of the message text (for literal protection).
+
+    Returns ``(prompt, plain_spans)`` where every message content's ``(start, end)`` span is reported, so a
+    tag quoted inside user/system/assistant text is encoded as ordinary text while the structural tags this
+    template emits (``<s>``, ``[INST]``, ``[MODEL_SETTINGS]``, ...) are the special tokens the model expects.
+    """
+    if not messages:
+        raise ValueError("messages must be a non-empty list")
+    effort = normalize_mistral_v15_effort(reasoning_effort)
+    out: list[str] = []
+    spans: list[tuple[int, int]] = []
+    length = 0
+
+    def emit(text: str) -> None:
+        nonlocal length
+        out.append(text)
+        length += len(text)
+
+    def emit_content(text: str) -> None:
+        nonlocal length
+        start = length
+        emit(text)
+        if text:
+            spans.append((start, length))
+
+    system_parts: list[str] = []
+    turns: list[tuple[str, str]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user")
+        content = _mistral_content_text(m.get("content"))
+        if role == "system":
+            if content:
+                system_parts.append(content)
+        else:
+            turns.append((role, content))
+    system_text = "\n\n".join(system_parts)
+
+    emit("<s>")
+    if system_text:
+        emit("[SYSTEM_PROMPT]")
+        emit_content(system_text)
+        emit("[/SYSTEM_PROMPT]")
+    emit("[MODEL_SETTINGS]")
+    emit(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
+    emit("[/MODEL_SETTINGS]")
+    for i, (role, content) in enumerate(turns):
+        last = i == len(turns) - 1
+        if role == "assistant":
+            emit_content(content)
+            # A trailing assistant message under add_generation_prompt is an open prefix the model continues;
+            # every completed assistant turn ends with </s>.
+            if not (last and add_generation_prompt):
+                emit("</s>")
+        else:
+            # user (and, for lack of a verified tool layout in this format, any other role) is a user turn.
+            emit("[INST]")
+            emit_content(content)
+            emit("[/INST]")
+    return "".join(out), spans
+
+
+def render_mistral_v15_prompt(
+    messages: list[dict[str, Any]], *, reasoning_effort: str | None = None, add_generation_prompt: bool = True,
+) -> str:
+    """Render a Mistral v15 / NemoChonk chat prompt from messages (system + user/assistant history)."""
+    return _render_mistral_v15_chat(
+        messages, reasoning_effort=reasoning_effort, add_generation_prompt=add_generation_prompt)[0]
 
 
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
@@ -342,8 +468,17 @@ def _load_hf_vocab_dir(d: Path, *, arch: str = "") -> Tokenizer | None:
     )
 
 
-def _extract_eos_and_turn(tok: Tokenizer, family: str) -> tuple[list[int], int | None]:
-    eos: list[int] = []
+def _extract_eos_and_turn(tok: Tokenizer | TekkenTokenizer, family: str) -> tuple[list[int], int | None]:
+    if family == "mistral":
+        # Mistral v15 ends an assistant turn with </s>; [INST] opens the next user turn, so stop before it if
+        # the model starts dictating one.  These are the tokens generation must not emit.
+        eos: list[int] = []
+        for lit in ("</s>", "[INST]"):
+            tid = tok.special_to_id.get(lit)
+            if isinstance(tid, int) and tid not in eos:
+                eos.append(tid)
+        return eos, tok.special_to_id.get("</s>")
+    eos = []
     add = lambda tid: eos.append(tid) if isinstance(tid, int) and 0 <= tid < len(tok.tokens) and tid not in eos else None
     for key in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "eos", "eot"):
         add(tok.special_ids.get(key))
@@ -372,38 +507,58 @@ def _extract_eos_and_turn(tok: Tokenizer, family: str) -> tuple[list[int], int |
 class ChatFormatter:
     """Immutable-per-model chat prompt renderer and tokenizer (zero global mutable state)."""
 
-    def __init__(self, tokenizer: Tokenizer, *, template_source: str | None = None, arch: str = ""):
+    def __init__(self, tokenizer: Tokenizer | TekkenTokenizer, *, template_source: str | None = None, arch: str = ""):
         self.tokenizer = tokenizer
         self.encoder = PromptEncoder(tokenizer)
         self.arch = (arch or "").lower()
+        # A Tekken v15 tokenizer means a Mistral/NemoChonk checkpoint: it has a fixed chat format, not a Jinja
+        # template, so it renders through `_render_mistral_v15_chat` and never goes through the sandbox.
+        is_mistral = isinstance(tokenizer, TekkenTokenizer) or bool(getattr(tokenizer, "is_tekken", False))
         is_inkling = (
-            self.arch.startswith("inkling")
-            or "<|message_model|>" in tokenizer.ids
-            or "<|content_thinking|>" in tokenizer.ids
-            or (template_source is not None and ("<|message_model|>" in template_source or "<|content_thinking|>" in template_source))
+            not is_mistral
+            and (
+                self.arch.startswith("inkling")
+                or "<|message_model|>" in tokenizer.ids
+                or "<|content_thinking|>" in tokenizer.ids
+                or (template_source is not None and ("<|message_model|>" in template_source or "<|content_thinking|>" in template_source))
+            )
         )
         is_gemma4 = (
-            not is_inkling
+            not is_mistral
+            and not is_inkling
             and (self.arch.startswith("gemma4") or tokenizer.model == "gemma4" or "<turn|>" in tokenizer.ids)
         )
-        self.family = "inkling2" if is_inkling else ("gemma4" if is_gemma4 else "qwen")
-        if is_inkling and not self.arch:
-            self.arch = "inkling2"
-        default_tpl = (
-            _DEFAULT_INKLING2_TPL if self.family == "inkling2"
-            else (_DEFAULT_GEMMA4_TPL if self.family == "gemma4" else _DEFAULT_QWEN_TPL)
-        )
-        self.template_source = template_source or default_tpl
-        self.template = _sandbox_env().from_string(self.template_source)
-        if self.family == "inkling2":
-            self.think_style, self.tool_format = "inkling2", "inkling2"
+        if is_mistral:
+            self.family = "mistral"
+            if not self.arch:
+                self.arch = "nemochonk"
+            self.template_source = template_source or ""
+            self.template = None
+            self.think_style, self.tool_format = "mistral", "mistral"
+            self.image_placeholder = ""
+            self.eos_ids, self.turn_id = _extract_eos_and_turn(tokenizer, self.family)
+            self.tools_wrapped = False
+            self.reasoning_efforts, self.default_reasoning_effort = list(MISTRAL_V15_EFFORTS), MISTRAL_V15_DEFAULT_EFFORT
+            self._accepted_efforts: set[str] | None = set(MISTRAL_V15_EFFORTS)
         else:
-            self.think_style = "gemma4" if ("<|channel>thought" in self.template_source or self.family == "gemma4") else "think"
-            self.tool_format = "gemma4" if ("<|tool_call>" in self.template_source or self.family == "gemma4") else "qwen"
-        self.image_placeholder = GEMMA4_IMG_PLACEHOLDER if self.family == "gemma4" else QWEN_IMG_PLACEHOLDER
-        self.eos_ids, self.turn_id = _extract_eos_and_turn(tokenizer, self.family)
-        self.tools_wrapped = self._detect_tools_wrapped()
-        self.reasoning_efforts, self.default_reasoning_effort, self._accepted_efforts = self._detect_reasoning_efforts()
+            self.family = "inkling2" if is_inkling else ("gemma4" if is_gemma4 else "qwen")
+            if is_inkling and not self.arch:
+                self.arch = "inkling2"
+            default_tpl = (
+                _DEFAULT_INKLING2_TPL if self.family == "inkling2"
+                else (_DEFAULT_GEMMA4_TPL if self.family == "gemma4" else _DEFAULT_QWEN_TPL)
+            )
+            self.template_source = template_source or default_tpl
+            self.template = _sandbox_env().from_string(self.template_source)
+            if self.family == "inkling2":
+                self.think_style, self.tool_format = "inkling2", "inkling2"
+            else:
+                self.think_style = "gemma4" if ("<|channel>thought" in self.template_source or self.family == "gemma4") else "think"
+                self.tool_format = "gemma4" if ("<|tool_call>" in self.template_source or self.family == "gemma4") else "qwen"
+            self.image_placeholder = GEMMA4_IMG_PLACEHOLDER if self.family == "gemma4" else QWEN_IMG_PLACEHOLDER
+            self.eos_ids, self.turn_id = _extract_eos_and_turn(tokenizer, self.family)
+            self.tools_wrapped = self._detect_tools_wrapped()
+            self.reasoning_efforts, self.default_reasoning_effort, self._accepted_efforts = self._detect_reasoning_efforts()
 
         all_tags = sorted(list(_BASE_LITERAL_TAGS) + [c for c in getattr(tokenizer, "control_tokens", ()) if c and c not in _BASE_LITERAL_TAGS],
                           key=len, reverse=True)
@@ -445,6 +600,11 @@ class ChatFormatter:
                 tok = _load_hf_tokenizer_json(d / "tokenizer.json", cfg_dir=d, arch=arch)
             elif (d / "vocab.json").is_file():
                 tok = _load_hf_vocab_dir(d, arch=arch)
+            elif (d / TEKKEN_FILENAME).is_file() and (mpath.is_dir() or mpath.suffix.lower() == ".safetensors"):
+                # Native Mistral/NemoChonk snapshot: tekken.json is the whole tokenizer (no GGUF/HF vocab files).
+                # A .gguf model path keeps its old behaviour (the tokenizer inside the GGUF), even if the folder
+                # it happens to sit in also has a tekken.json.
+                tok = TekkenTokenizer(d / TEKKEN_FILENAME)
             if tok is not None:
                 if (d / "chat_template.jinja").is_file():
                     tpl = (d / "chat_template.jinja").read_text(encoding="utf-8")
@@ -468,8 +628,8 @@ class ChatFormatter:
             if mpath.is_dir() or mpath.suffix.lower() == ".safetensors":
                 searched = ", ".join(str(d) for d in cands)
                 raise FileNotFoundError(
-                    f"No tokenizer files (tokenizer.json, vocab.json, token_type.json, tokenizer_config.json) "
-                    f"found for checkpoint '{mpath}'. Searched: [{searched}]. "
+                    f"No tokenizer files (tokenizer.json, vocab.json, token_type.json, tokenizer_config.json, "
+                    f"tekken.json) found for checkpoint '{mpath}'. Searched: [{searched}]. "
                     f"Pass --pack <dir> containing a tokenizer/ directory."
                 )
             tok = Tokenizer.from_gguf(mpath)
@@ -557,11 +717,39 @@ class ChatFormatter:
         out.append(prompt[pos:])
         return "".join(out), spans
 
+    def _format_mistral_prompt(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
+                               add_generation_prompt: bool = True, enable_thinking: bool | None = None,
+                               reasoning_effort: str | None = None, store: bool = True) -> tuple[list[int], list[str], dict[str, Any]]:
+        """Mistral v15 / NemoChonk path: fixed template (`_render_mistral_v15_chat`), no Jinja sandbox.
+
+        `reasoning_effort` defaults to ``high`` and accepts ``low``/``high``/``max`` (aliases in
+        `normalize_mistral_v15_effort`).  ``enable_thinking=False`` with no explicit effort maps to ``low``:
+        the format has no off switch.  The parser is always told thinking is on, because the model emits
+        ``[THINK]...[/THINK]`` and that reasoning must stay out of the visible answer.  Tools are not rendered
+        in this format (no verified tool layout was in scope); the meta keeps the normalized tool list shape
+        for the API layers.
+        """
+        effort = normalize_mistral_v15_effort(reasoning_effort)
+        if reasoning_effort is None and enable_thinking is False:
+            effort = "low"
+        prompt, plain_spans = _render_mistral_v15_chat(
+            messages, reasoning_effort=effort, add_generation_prompt=add_generation_prompt)
+        ids = self.encoder.encode(prompt, plain=plain_spans, store=store)
+        ordered = self._stable_tools(tools)
+        return ids, [], {
+            "prompt_text": prompt, "think_style": self.think_style, "tool_format": self.tool_format,
+            "think_prefilled": False, "thinking": True, "tools": ordered or [],
+        }
+
     def format_prompt(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
                       add_generation_prompt: bool = True, enable_thinking: bool | None = None,
                       reasoning_effort: str | None = None, store: bool = True) -> tuple[list[int], list[str], dict[str, Any]]:
         if not messages:
             raise ValueError("messages must be a non-empty list")
+        if self.family == "mistral":
+            return self._format_mistral_prompt(
+                messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking, reasoning_effort=reasoning_effort, store=store)
         images, rendered_msgs, sentinel = [], [], "\U000F0EFF"
         for m in messages:
             mc = dict(m)

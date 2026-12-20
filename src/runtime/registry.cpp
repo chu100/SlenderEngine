@@ -1,10 +1,10 @@
 // src/runtime/registry.cpp - the architecture -> backend table.  See the header for why registration is a call.
-#include "strata/runtime/registry.hpp"
+#include "slender/runtime/registry.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-namespace strata::runtime {
+namespace slender::runtime {
 namespace {
 
 std::vector<BackendEntry>& table() {
@@ -36,4 +36,4 @@ std::vector<BackendEntry> backends() { return table(); }
 
 void clear_backends() { table().clear(); }
 
-}  // namespace strata::runtime
+}  // namespace slender::runtime

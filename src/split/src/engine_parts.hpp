@@ -22,7 +22,7 @@
 #include "engine_impl.hpp"
 #endif
 #include "owned.hpp"
-#include "strata/platform/gpu_numa.hpp"
+#include "slender/platform/gpu_numa.hpp"
 
 #include "fnx_ns.hpp"
 namespace FNX_NS {
@@ -76,13 +76,13 @@ template <typename T> T* halloc(size_t n, int numa_node = -1) {
     void* p = nullptr;
     const size_t bytes = n * sizeof(T);
     if (numa_node >= 0) {
-        const cudaError_t e = strata::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable);
+        const cudaError_t e = slender::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable);
         if (e != cudaSuccess) {
             cudaGetLastError();
             throw std::runtime_error("numa_alloc_pinned of " + std::to_string(bytes >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
                                      std::to_string(host_available_mib()) + " MiB available)");
         }
-        own([p, bytes] { strata::platform::numa_free_pinned(p, bytes); });
+        own([p, bytes] { slender::platform::numa_free_pinned(p, bytes); });
         return (T*) p;
     }
     const cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
@@ -102,14 +102,14 @@ template <typename T> T* hxalloc(size_t n, int numa_node = -1) {
     const size_t bytes = n * sizeof(T);
     if (numa_node >= 0) {
         const cudaError_t e =
-            strata::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable | cudaHostRegisterMapped);
+            slender::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable | cudaHostRegisterMapped);
         if (e != cudaSuccess) {
             cudaGetLastError();
             throw std::runtime_error("numa_alloc_pinned (exchange buffer) of " + std::to_string(bytes >> 20) + " MiB: " +
                                      cudaGetErrorString(e) + " (" + std::to_string(host_available_mib()) + " MiB available)");
         }
         std::memset(p, 0, bytes);
-        own([p, bytes] { strata::platform::numa_free_pinned(p, bytes); });
+        own([p, bytes] { slender::platform::numa_free_pinned(p, bytes); });
         return (T*) p;
     }
     const cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped);

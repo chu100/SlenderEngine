@@ -19,8 +19,8 @@
 //  - LDS-staged IQ codebook tables for IQ1_S/IQ1_M/IQ2_*/IQ3_* + 6-op v_perm_b32 LUTs for IQ4_XS/IQ4_NL/MXFP4/NVFP4.
 //  - Native mixed gate/up (`gate_type != up_type`) support without N^2 template explosion.
 
-#include "strata/kernels/hip_moe_decode.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
+#include "slender/kernels/hip_moe_decode.hpp"
+#include "slender/kernels/q8_1_finite.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -35,7 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kMaxChunk = 8;
@@ -48,9 +48,9 @@ constexpr int kWarps = kThreads / 32;  // 8 wave32 warps per block
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_MOE_DPP 1
+#define SLENDER_HIP_MOE_DPP 1
 #else
-#define STRATA_HIP_MOE_DPP 0
+#define SLENDER_HIP_MOE_DPP 0
 #endif
 
 // Native AMD signed 4x8-bit dot product: v_dot4_i32_i8 on RDNA2, v_dot4_i32_iu8 on RDNA3/4.
@@ -72,7 +72,7 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 // 1-cycle native AMD DPP / permlanex16 xor-shuffle for float (wave32, RDNA2/3/4).
 template <int O>
 __device__ __forceinline__ float dpp_xor_f32(float v) {
-#if STRATA_HIP_MOE_DPP
+#if SLENDER_HIP_MOE_DPP
     const int bits = __float_as_int(v);
     int out = 0;
     if constexpr (O == 1) {
@@ -93,7 +93,7 @@ __device__ __forceinline__ float dpp_xor_f32(float v) {
 }
 
 __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
-#if STRATA_HIP_MOE_DPP
+#if SLENDER_HIP_MOE_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x000, 0xf, 0xf, true));
 #else
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -102,7 +102,7 @@ __device__ __forceinline__ uint32_t dpp_quad0_u32(uint32_t bits) {
 }
 
 __device__ __forceinline__ uint32_t dpp_row_shl1_u32(uint32_t bits) {
-#if STRATA_HIP_MOE_DPP
+#if SLENDER_HIP_MOE_DPP
     return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bits), 0x101, 0xf, 0xf, true));
 #else
     return static_cast<uint32_t>(__shfl_down(static_cast<int>(bits), 1, 32));
@@ -2099,7 +2099,7 @@ bool kq_width_ok(int ty, int64_t width) noexcept {
     return (width % qk) == 0;
 }
 
-#define STRATA_HIP_ALL_UD_TYPES(X) \
+#define SLENDER_HIP_ALL_UD_TYPES(X) \
     X(2) X(3) X(6) X(7) X(8)       \
     X(10) X(11) X(12) X(13) X(14)  \
     X(16) X(17) X(18) X(19) X(20)  \
@@ -2163,7 +2163,7 @@ bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long*
                                    dim3(kThreads), dyn_smem, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, \
                                    HQ, sx_words_cap);                                                        \
                 return true;
-            STRATA_HIP_ALL_UD_TYPES(LAUNCH_GU_T1)
+            SLENDER_HIP_ALL_UD_TYPES(LAUNCH_GU_T1)
 #undef LAUNCH_GU_T1
             default:
                 return false;
@@ -2177,7 +2177,7 @@ bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long*
                                dim3(kThreads), dyn_smem, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ,   \
                                sx_words_cap);                                                                  \
             return true;
-        STRATA_HIP_ALL_UD_TYPES(LAUNCH_GU_TN)
+        SLENDER_HIP_ALL_UD_TYPES(LAUNCH_GU_TN)
 #undef LAUNCH_GU_TN
         default:
             return false;
@@ -2211,7 +2211,7 @@ bool hip_moe_down_kq(const NativeExpertLayout& L, const unsigned long long* grp_
                                    dyn_smem, s, grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out,          \
                                    sh_words_cap);                                                           \
                 return true;
-            STRATA_HIP_ALL_UD_TYPES(LAUNCH_DN_T1)
+            SLENDER_HIP_ALL_UD_TYPES(LAUNCH_DN_T1)
 #undef LAUNCH_DN_T1
             default:
                 return false;
@@ -2225,11 +2225,11 @@ bool hip_moe_down_kq(const NativeExpertLayout& L, const unsigned long long* grp_
                                dyn_smem, s, grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out,               \
                                sh_words_cap);                                                                \
             return true;
-        STRATA_HIP_ALL_UD_TYPES(LAUNCH_DN_TN)
+        SLENDER_HIP_ALL_UD_TYPES(LAUNCH_DN_TN)
 #undef LAUNCH_DN_TN
         default:
             return false;
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

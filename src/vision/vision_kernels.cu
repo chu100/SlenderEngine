@@ -1,13 +1,13 @@
 // src/vision/vision_kernels.cu - see src/vision/vision_kernels.cuh.
 #include "vision_kernels.cuh"
 
-#include "strata/core/emulate.hpp"
-#include "strata/core/tc_sm75.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/core/tc_sm75.hpp"
 
 #include <cmath>
 #include <cstdint>
 
-namespace strata::vision {
+namespace slender::vision {
 
 namespace {
 
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(128) attention_simt_k(const __half* __restrict
 }
 
 bool vision_device_has_tc() {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
 #endif
     static int cached[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -293,11 +293,11 @@ bool vision_device_has_tc() {
     }
     if (cached[dev] == 0) {
         bool ok = false;
-        if (!strata::core::tc_disabled_by_env()) {
+        if (!slender::core::tc_disabled_by_env()) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-                const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
-                ok = (cc >= 80) || (cc == 75 && !strata::core::is_turing_non_tc_name(prop.name));
+                const int cc = slender::cc_major_of(prop.major) * 10 + slender::cc_minor_of(prop.minor);
+                ok = (cc >= 80) || (cc == 75 && !slender::core::is_turing_non_tc_name(prop.name));
             } else {
                 (void) cudaGetLastError();
             }
@@ -987,4 +987,4 @@ void launch_pool_finish(const float* x, const float* bias, const float* scale, _
     if (m > 0) pool_finish_k<<<grid_blocks((size_t) m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
 }
 
-}  // namespace strata::vision
+}  // namespace slender::vision

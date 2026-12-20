@@ -1,10 +1,10 @@
-// src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
-#include "strata/spec/draft_policy.hpp"
+// src/spec/draft_policy.cpp - see include/slender/spec/draft_policy.hpp.
+#include "slender/spec/draft_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
 
-namespace strata::spec {
+namespace slender::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only for sizes not measured yet (the
@@ -228,7 +228,7 @@ namespace {
 // Fine upper-tail probability bins for DraftPolicy's 8 buckets (kPBuckets = 8):
 //   [0, 0.5), [0.5, 0.7), [0.7, 0.8), [0.8, 0.9), [0.9, 0.95), [0.95, 0.98), [0.98, 0.995), [0.995, 1.0].
 // Matches basalt's upper-tail resolution {0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995} (merging <0.3 and [0.3, 0.5)
-// into bin 0 to fit kPBuckets = 8) so STRATA_SPEC_COST=1 accurately gates T=4..6 near p -> 1.
+// into bin 0 to fit kPBuckets = 8) so SLENDER_SPEC_COST=1 accurately gates T=4..6 near p -> 1.
 int p_bucket(double p) {
     static constexpr double kEdges[7] = {0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995};
     int b = 0;
@@ -335,4 +335,4 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
 }
 
-}  // namespace strata::spec
+}  // namespace slender::spec

@@ -131,14 +131,14 @@ Every new or modified CUDA decode/prefill kernel must have **`STACK 0` and `LOCA
 ```bash
 # Automated spill check across compiled kernel libraries (no GPU required)
 python3 tools/check_cuda_spills.py \
-  build/<preset>/libstrata_kernels.a \
-  build/<preset>/libstrata_core.a
+  build/<preset>/libslender_kernels.a \
+  build/<preset>/libslender_core.a
 
 # Or via CTest
 ctest --test-dir build/<preset> -R '^(cuda_spill_guard|check_cuda_spills_unit)$' --output-on-failure
 
 # Direct per-kernel resource inspection (registers, stack frame, local, shared memory)
-cuobjdump --dump-resource-usage build/<preset>/libstrata_kernels.a \
+cuobjdump --dump-resource-usage build/<preset>/libslender_kernels.a \
   | grep -E 'Function |REG:|STACK:|LOCAL:|SHARED:'
 ```
 
@@ -231,7 +231,7 @@ For real-text depth runs (strongly preferred for acceptance-rate reporting), rep
 
 ### 3.4 Quality Gate (Q-STD)
 
-Run the **Q-STD** quality gate whenever a PR touches **quantization, mixed-quant packing, KV quantization, attention/GDN math, or any non-0-ULP kernel**. Full methodology and thresholds are documented in [docs/fork/QUALITY.md](fork/QUALITY.md) and [`tools/qstd/README.md`](../tools/qstd/README.md).
+Run the **Q-STD** quality gate whenever a PR touches **quantization, mixed-quant packing, KV quantization, attention/GDN math, or any non-0-ULP kernel**. Full methodology and thresholds are documented in [docs/models/QUALITY.md](models/QUALITY.md) and [`tools/qstd/README.md`](../tools/qstd/README.md).
 
 **Metrics required against the `Q8_0` oracle** (and BF16 reference logits via `tools/qstd/fetch_bf16.py` where available):
 
@@ -262,7 +262,7 @@ Verdicts: **`PASS-EXACT`** (byte-identical logits) · **`PASS-NUMERICAL`** (with
 
 ## 4. Reference Baselines
 
-All numbers below are **real hardware measurements** matching the verified figures in [README.md](../README.md), [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md), [QWEN36-12GB.md](fork/QWEN36-12GB.md), [PERFORMANCE.md](fork/PERFORMANCE.md), and [LAPTOP-RTX4060.md](fork/LAPTOP-RTX4060.md).
+All numbers below are **real hardware measurements** matching the verified figures in [README.md](../README.md), [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md), [QWEN36-12GB.md](archive/QWEN36-12GB.md), [PERFORMANCE.md](models/PERFORMANCE.md), and [LAPTOP-RTX4060.md](models/LAPTOP-RTX4060.md).
 
 ### 4.1 Qwen4-35B-A3B Across Hardware Tiers (`--kv int8`)
 
@@ -294,7 +294,7 @@ All numbers below are **real hardware measurements** matching the verified figur
 
 ## <img src="media/models/qwen.svg" width="18" height="18" align="absmiddle" alt=""> Qwen4-35B-A3B (1M Context · Vision · 1–4 GPUs)
 
-Runs with `int8` conversation memory, fast direct-from-SSD lookup streaming (`5.3 s` load vs `185 s`), built-in draft speedup, and GPU image reading. Full kernel and wave history in [Performance History](fork/PERFORMANCE.md).
+Runs with `int8` conversation memory, fast direct-from-SSD lookup streaming (`5.3 s` load vs `185 s`), built-in draft speedup, and GPU image reading. Full kernel and wave history in [Performance History](models/PERFORMANCE.md).
 
 ### Single-GPU Results (1× RTX 5060 Ti 16 GB, Linux)
 
@@ -335,9 +335,9 @@ Runs `UD-Q4_K_M` with `q8_0` conversation memory, fast batched prompt reading, a
 
 | Hardware | Mode | Writing Speed (`1K–2K` / `64K`) | Prompt Read (`2K` / `8K` / `16K`) | Answer Quality |
 |---|---|---:|---:|---|
-| **RTX 5060 Ti 16 GB (Linux)** | Default (normal) | **96.7 / 94.0 tok/s** | **3,021 / 2,822 / 2,593 tok/s** | Rounding-level loss ([more info](fork/QUALITY.md)) |
+| **RTX 5060 Ti 16 GB (Linux)** | Default (normal) | **96.7 / 94.0 tok/s** | **3,021 / 2,822 / 2,593 tok/s** | Rounding-level loss ([more info](models/QUALITY.md)) |
 | **RTX 5060 Ti 16 GB (Linux)** | Default + `Q8_0` draft (`--mtp`) | **127.5 / 113.9 tok/s** | **3,021 tok/s** | Bit-exact vs default |
-| **RTX 4070 Ti 12 GB (Windows 11)** | Default (`serve`, `64K`) | **97.8 tok/s** | — | Rounding-level loss ([more info](fork/QUALITY.md)) |
+| **RTX 4070 Ti 12 GB (Windows 11)** | Default (`serve`, `64K`) | **97.8 tok/s** | — | Rounding-level loss ([more info](models/QUALITY.md)) |
 | **RTX 4070 Ti 12 GB (Windows 11)** | Default + `Q8_0` draft (`serve`, `64K`) | **107.5 tok/s** | — | Bit-exact vs default |
 | **RTX 4070 Ti 12 GB (Windows 11)** | llama.cpp (reference, same PC) | 43.8–46.1 tok/s | 2,898 tok/s (`8K`) | Reference |
 
@@ -347,7 +347,7 @@ Runs `UD-Q4_K_M` with `q8_0` conversation memory, fast batched prompt reading, a
 
 ## <img src="media/models/qwen.svg" width="18" height="18" align="absmiddle" alt=""> Qwen3.6-35B-A3B (262K Context)
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinking on and 262K context (`q8_0` RAM-resident memory). Full details in [Qwen3.6 12 GB Tuning](fork/QWEN36-12GB.md):
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinking on and 262K context (`q8_0` RAM-resident memory). Full details in [Qwen3.6 12 GB Tuning](archive/QWEN36-12GB.md):
 
 | Task | SlenderEngine (Draft On) | SlenderEngine (Normal) | llama.cpp (131K, same PC) |
 |---|---:|---:|---:|
@@ -401,7 +401,7 @@ Measured on **RTX 5060 Ti 16 GB (Linux)** using full `Q8_0` weights (no extra co
 
 ## <img src="media/models/qwen.svg" width="18" height="18" align="absmiddle" alt=""> Qwen3.8-Flash-Next (262K Context, SSD-Streamed)
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`, 10 GiB RAM cache, thinking on (more in [Performance History](fork/PERFORMANCE.md)):
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`, 10 GiB RAM cache, thinking on (more in [Performance History](models/PERFORMANCE.md)):
 
 | Task | Measured Speed |
 |---|---:|
@@ -417,5 +417,5 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`
 
 - [Hardware Guides](HARDWARE_GUIDES.md) — build presets & tier-specific recipes (`4 GB` → `4× GPU`, RTX 20, V100, AMD HIP)
 - [DFlash2, MTP, DSpark & Mixed Quant](DFLASH2_AND_SPECULATIVE.md) — drafter flags and `iq_pack.py` v6 mixed packing
-- [Quality Standard (Q-STD)](fork/QUALITY.md) — full numerical verification methodology
+- [Quality Standard (Q-STD)](models/QUALITY.md) — full numerical verification methodology
 - [Models & CLI Quick Reference](MODELS_QUICKREF.md) — verified flags across all 5 model families

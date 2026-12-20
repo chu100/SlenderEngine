@@ -21,8 +21,8 @@
 #include <cstdlib>
 #include <vector>
 
-#include "strata/core/ctx_bound.hpp"
-#include "strata/runtime/cli.hpp"
+#include "slender/core/ctx_bound.hpp"
+#include "slender/runtime/cli.hpp"
 
 namespace {
 
@@ -69,22 +69,22 @@ struct BoundarySession {
     explicit BoundarySession(int64_t context) : ctx(context) {}
 
     int64_t held() const { return (int64_t) written.size(); }
-    int64_t room() const { return strata::core::ctx_room(ctx, held()); }
+    int64_t room() const { return slender::core::ctx_room(ctx, held()); }
 
     /// the forward's order: `ensure_cap(need = the cell about to be written)` then `kv_store(pos = that cell)`
     void write_cell() {
-        cap = strata::core::ctx_grow_cap((int) cap, kFloor, (int) held(), ctx);
+        cap = slender::core::ctx_grow_cap((int) cap, kFloor, (int) held(), ctx);
         written.push_back(held());
         check(written.back() < cap, "a written cell is inside the slot's cap");
         check(store_of(written.back(), cap, row_bytes).in_allocation, "a written row is inside the allocation");
     }
     bool prefill(int64_t n) {
-        if (!strata::core::ctx_fits(ctx, held(), n)) return false;   // refused before anything is written
+        if (!slender::core::ctx_fits(ctx, held(), n)) return false;   // refused before anything is written
         for (int64_t i = 0; i < n; ++i) write_cell();
         return true;
     }
     bool step(int64_t n) {
-        if (!strata::core::ctx_fits(ctx, held(), n)) return false;
+        if (!slender::core::ctx_fits(ctx, held(), n)) return false;
         for (int64_t i = 0; i < n; ++i) write_cell();
         return true;
     }
@@ -159,25 +159,25 @@ int main() {
     for (int64_t ctx : {256, 4096, 4097, 5000, 32768, 32769, 65536, 131072}) {
         const int64_t ceiling = std::max<int64_t>(kFloor, ctx);
         for (int64_t need = 0; need <= ctx + 8; ++need) {
-            const int cap = strata::core::ctx_grow_cap(0, kFloor, (int) need, ctx);
+            const int cap = slender::core::ctx_grow_cap(0, kFloor, (int) need, ctx);
             check((int64_t) cap <= ceiling, "a grown cap never passes the floor or the context");
             // in the contract (need < ctx) the cap covers the cell; at or past the context no growth is required,
             // because that cell is refused before it is ever written
             if (need < ctx) check(cap > need, "a grown cap covers the cell it was asked for");
             else check(cap == ceiling || cap > need, "a cell at or past the context never grows beyond what it holds");
-            const int again = strata::core::ctx_grow_cap(cap, kFloor, (int) need, ctx);
+            const int again = slender::core::ctx_grow_cap(cap, kFloor, (int) need, ctx);
             check(again == cap, "growing a cap that already covers the cell changes nothing");
             // the clamp never shrinks a live slot, whatever the context
             for (int64_t live : {0, 1, kFloor / 2, kFloor, 8192}) {
                 const int64_t ask = live > 0 ? live - 1 : 0;
-                const int kept = strata::core::ctx_grow_cap((int) live, kFloor, (int) ask, ctx);
+                const int kept = slender::core::ctx_grow_cap((int) live, kFloor, (int) ask, ctx);
                 check((int64_t) kept >= live, "a clamp never hands back cells the sequence stands on");
             }
         }
         // the doubling sequence, from a cap clamped to the same ceiling the engine starts under
         int cap = (int) std::min<int64_t>(kFloor, ceiling);
         for (int i = 0; i < 40 && (int64_t) cap < ceiling; ++i) {
-            const int next = strata::core::ctx_grow_cap(cap, kFloor, (int) cap, ctx);
+            const int next = slender::core::ctx_grow_cap(cap, kFloor, (int) cap, ctx);
             check((int64_t) next <= ceiling, "each growth step stays inside the ceiling");
             check(next == cap * 2 || (int64_t) next == ceiling, "the growth is a doubling, or the clamp");
             check(next > cap, "each growth step is a real increase");
@@ -187,28 +187,28 @@ int main() {
     }
 
     // ---- the room/fits arithmetic, including the edges ---------------------------------------------------------
-    check(strata::core::ctx_room(10, 0) == 10, "an empty sequence has the whole context");
-    check(strata::core::ctx_room(10, 9) == 1, "one cell left at ctx-1");
-    check(strata::core::ctx_room(10, 10) == 0, "no cells left at ctx");
-    check(strata::core::ctx_room(10, 11) == 0, "a sequence past the context reports no room, never a negative");
-    check(strata::core::ctx_fits(10, 9, 1), "the last cell fits");
-    check(!strata::core::ctx_fits(10, 9, 2), "two cells do not fit at ctx-1");
-    check(!strata::core::ctx_fits(10, 10, 1), "one past the context does not fit");
-    check(strata::core::ctx_fits(10, 0, 10), "a read of the whole context fits an empty sequence");
-    check(!strata::core::ctx_fits(10, 0, 11), "a read of the context plus one does not fit");
-    check(strata::core::ctx_fits(10, 0, 0), "a read of nothing fits anywhere");
-    check(!strata::core::ctx_fits(10, 0, -1), "a negative read is not a fit");
+    check(slender::core::ctx_room(10, 0) == 10, "an empty sequence has the whole context");
+    check(slender::core::ctx_room(10, 9) == 1, "one cell left at ctx-1");
+    check(slender::core::ctx_room(10, 10) == 0, "no cells left at ctx");
+    check(slender::core::ctx_room(10, 11) == 0, "a sequence past the context reports no room, never a negative");
+    check(slender::core::ctx_fits(10, 9, 1), "the last cell fits");
+    check(!slender::core::ctx_fits(10, 9, 2), "two cells do not fit at ctx-1");
+    check(!slender::core::ctx_fits(10, 10, 1), "one past the context does not fit");
+    check(slender::core::ctx_fits(10, 0, 10), "a read of the whole context fits an empty sequence");
+    check(!slender::core::ctx_fits(10, 0, 11), "a read of the context plus one does not fit");
+    check(slender::core::ctx_fits(10, 0, 0), "a read of nothing fits anywhere");
+    check(!slender::core::ctx_fits(10, 0, -1), "a negative read is not a fit");
 
     // ---- the flag: what the run serves is what the command line says ---------------------------------------------
     {
-        using strata::runtime::context_from_args;
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
+        using slender::runtime::context_from_args;
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf", a3[] = "--max-context", a4[] = "32768";
         char* argv[] = {a0, a1, a2, a3, a4};
         check(context_from_args(5, argv, 4096) == 32768, "--max-context is what the session serves");
     }
     {
-        using strata::runtime::context_from_args;
-        char a0[] = "strata-q36", a1[] = "--model", a2[] = "m.gguf";
+        using slender::runtime::context_from_args;
+        char a0[] = "slenderengine", a1[] = "--model", a2[] = "m.gguf";
         char* argv[] = {a0, a1, a2};
         check(context_from_args(3, argv, 32768) == 32768, "no flag: the engine's own 32768, never the model's ceiling");
     }

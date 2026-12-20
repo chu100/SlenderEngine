@@ -8,8 +8,8 @@
 //   3. Strict descending sort order, lower-index tie breaking, unique row IDs, and exact idx_map remapping.
 //
 // Exit 0 on pass, 1 on failure, 77 when no CUDA device is available.
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/q80_screen.hpp"
+#include "slender/kernels/native_mmvq.hpp"
+#include "slender/kernels/q80_screen.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,7 +24,7 @@
 
 namespace {
 
-using namespace strata::kernels;
+using namespace slender::kernels;
 
 uint16_t f32_to_f16_bits(float f) {
     uint32_t x;

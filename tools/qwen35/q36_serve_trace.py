@@ -11,7 +11,7 @@ Three request shapes, each chosen because it exercises a different part of the l
   batch     --batch N + BGEN into each slot: the admission path, the windows over several sessions
 
 usage:
-  python tools/qwen35/q36_serve_trace.py --exe build-refactor/strata-q36.exe --args "--model M --serve" --out a.json
+  python tools/qwen35/q36_serve_trace.py --exe build-refactor/slender-q36.exe --args "--model M --serve" --out a.json
   python tools/qwen35/q36_serve_trace.py --a a.json --b b.json        (compare; exit 0 = identical program)
 """
 from pathlib import Path

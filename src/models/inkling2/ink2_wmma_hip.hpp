@@ -1,14 +1,14 @@
 // src/models/inkling2/ink2_wmma_hip.hpp - Inkling 2's prompt kernels for gfx11 matrix cores (HIP builds only).
 //
-// Off switch: STRATA_INK2_NO_WMMA=1 keeps the portable paths.
+// Off switch: SLENDER_INK2_NO_WMMA=1 keeps the portable paths.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::ink2wmma {
+namespace slender::ink2wmma {
 
-/// True on a gfx11 device with these kernels built, unless STRATA_INK2_NO_WMMA=1.
+/// True on a gfx11 device with these kernels built, unless SLENDER_INK2_NO_WMMA=1.
 bool available();
 
 /// One layer's routed experts over a prompt chunk, NVFP4 weights decoded inside the multiply.
@@ -39,4 +39,4 @@ void attention(const float* q, const float* r, const float* sink, const float* r
                const void* v_cache, int cache_cap, const void* k_chunk, const void* v_chunk, int pos0, int rows,
                int window, float* out, void* stream);
 
-}  // namespace strata::ink2wmma
+}  // namespace slender::ink2wmma

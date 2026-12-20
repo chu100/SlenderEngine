@@ -46,6 +46,16 @@ const ENGINE_KEYS = [
   "conversation_cache_slots",
   "conversation_cache_min_free_mib",
   "prompt_cache",
+  "ram_cache_gib",
+  "vram_budget",
+  "host_cap",
+  "reserve_mib",
+  "drafter",
+  "ssd",
+  "ssd2",
+  "ssd_stripe",
+  "host_embed",
+  "vram_slots",
   "extra_args",
 ];
 
@@ -84,6 +94,19 @@ function parseLoraPayload(v) {
 function normDraftFallback(v) {
   if (typeof v === "boolean") return v ? "mtp" : "none";
   return normStr(v);
+}
+// Numeric budget or the literal "auto" (empty string = unset).
+function normBudget(v) {
+  if (v === "" || v == null || typeof v === "boolean") return "";
+  const s = String(v).trim();
+  if (s.toLowerCase() === "auto") return "auto";
+  const n = Number(s);
+  return Number.isFinite(n) ? n : "";
+}
+// Tri-state host-embedding switch: true (--host-embed), false (--no-host-embed), null (auto/unset).
+function normHostEmbed(v) {
+  if (v === true || v === false) return v;
+  return null;
 }
 
 function normalizeEngineConfig(raw = {}) {
@@ -128,6 +151,16 @@ function normalizeEngineConfig(raw = {}) {
     conversation_cache_slots: normNum(raw.conversation_cache_slots, ""),
     conversation_cache_min_free_mib: normNum(raw.conversation_cache_min_free_mib, ""),
     prompt_cache: normNum(raw.prompt_cache, ""),
+    ram_cache_gib: normNum(raw.ram_cache_gib, ""),
+    vram_budget: normBudget(raw.vram_budget),
+    host_cap: normBudget(raw.host_cap),
+    reserve_mib: normNum(raw.reserve_mib, ""),
+    drafter: normStr(raw.drafter),
+    ssd: normStr(raw.ssd),
+    ssd2: normStr(raw.ssd2),
+    ssd_stripe: normStr(raw.ssd_stripe),
+    host_embed: normHostEmbed(raw.host_embed),
+    vram_slots: normNum(raw.vram_slots, ""),
     extra_args: Array.isArray(raw.extra_args) ? raw.extra_args.join(" ") : normStr(raw.extra_args),
   };
 }
@@ -387,6 +420,18 @@ export function createSettingsDrawer({
       conversation_cache_slots: $("e-conv-cache-slots").value,
       conversation_cache_min_free_mib: $("e-conv-cache-min-free-mib").value,
       prompt_cache: $("e-prompt-cache").value,
+      // No dedicated form fields yet: carry the happy-path values through so a preset keeps them when another
+      // setting is applied from the UI (they are settable via CLI / setup presets).
+      ram_cache_gib: engineDraft.ram_cache_gib,
+      vram_budget: engineDraft.vram_budget,
+      host_cap: engineDraft.host_cap,
+      reserve_mib: engineDraft.reserve_mib,
+      drafter: engineDraft.drafter,
+      ssd: engineDraft.ssd,
+      ssd2: engineDraft.ssd2,
+      ssd_stripe: engineDraft.ssd_stripe,
+      host_embed: engineDraft.host_embed,
+      vram_slots: engineDraft.vram_slots,
       extra_args: $("e-extra").value,
     });
     computeDirty();
@@ -458,6 +503,16 @@ export function createSettingsDrawer({
       conversation_cache_slots: engineDraft.conversation_cache_slots === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_slots))),
       conversation_cache_min_free_mib: engineDraft.conversation_cache_min_free_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_min_free_mib))),
       prompt_cache: engineDraft.prompt_cache === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prompt_cache))),
+      ram_cache_gib: engineDraft.ram_cache_gib === "" ? null : Math.max(0, Number(engineDraft.ram_cache_gib)),
+      vram_budget: engineDraft.vram_budget === "" ? null : engineDraft.vram_budget,
+      host_cap: engineDraft.host_cap === "" ? null : engineDraft.host_cap,
+      reserve_mib: engineDraft.reserve_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.reserve_mib))),
+      drafter: engineDraft.drafter || null,
+      ssd: engineDraft.ssd || null,
+      ssd2: engineDraft.ssd2 || null,
+      ssd_stripe: engineDraft.ssd_stripe || null,
+      host_embed: engineDraft.host_embed === null ? null : !!engineDraft.host_embed,
+      vram_slots: engineDraft.vram_slots === "" ? null : Math.max(1, Math.trunc(Number(engineDraft.vram_slots))),
       extra_args: engineDraft.extra_args || "",
     };
     toast("Loading model…", "Applying engine settings & restarting engine…");

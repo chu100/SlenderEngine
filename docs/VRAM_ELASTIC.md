@@ -9,7 +9,7 @@ The expert cache is normally one big `cudaMalloc`. With `"vram_elastic": true` i
 `--vram-elastic`, segment size `"vram_segment_mib"`, default 512, at least 64) it is allocated in segments instead.
 `POST /v1/vram` then keeps a number of MiB of VRAM free for another program by unmapping the last segments, or maps
 them again when more is free. Nothing resizes on its own. Only the expert cache moves: the dense weights, the K/V, the
-MTP head, the CUDA context and the prompt buffers stay, so Strata never gives back "everything".
+MTP head, the CUDA context and the prompt buffers stay, so Slender never gives back "everything".
 
 The engine switches the feature off at start, with one line in its log (`--vram-elastic is off: ...`), when it is not
 a `--serve` engine, with a layer split, with helper caches on other GPUs, with a segment below 64 MiB, and on HIP
@@ -28,7 +28,7 @@ Content-Type: application/json          (anything else: 415)
 - The server's API key applies as for the other `/v1` routes. A request that carries a foreign `Origin` is refused
   (403) unless the origin is in `trusted_origins`.
 - `reserve_mib` is the free VRAM you want left on the card after the call (it counts what any program holds, not only
-  Strata). Below 0, a string, a boolean or a fraction: 400.
+  Slender). Below 0, a string, a boolean or a fraction: 400.
 - `null` and `0` are the grow-back requests: `null` keeps the `--vram-reserve-mib` the engine started with, `0` keeps
   nothing free on purpose.
 
@@ -40,7 +40,7 @@ Content-Type: application/json          (anything else: 415)
 | The model is unloaded | 200 | `{"status": "not loaded", "reserve_mib": N, "note": "applied when the model loads"}` |
 | Bad `reserve_mib` | 400 | `invalid_request_error` |
 | The engine refuses the command | 400 | `invalid_request_error`, the engine's reason in `message`. The engine stays up. |
-| Not from Strata's own page, or wrong content type | 403 / 415 | |
+| Not from Slender's own page, or wrong content type | 403 / 415 | |
 | A request is still running or queued (waited up to 300 s) | 409 | `model_busy` |
 | The engine ended, or did not answer in 120 s | 503 | `server_error` |
 
@@ -107,7 +107,7 @@ expert outside the cache), but I have not run a fault-injection test of these tw
 ## The image encoder on demand (legacy external subprocess note)
 
 > [!NOTE]
-> For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** — weights stream layer-by-layer from pinned host RAM without reserving 2 GiB VRAM or needing `--vram-elastic`! See [VISION.md](VISION.md). The notes below apply only to legacy external `strata-vision` subprocess setups.
+> For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses **in-process vision (`libslender_vision`, 0 MiB VRAM at rest)** — weights stream layer-by-layer from pinned host RAM without reserving 2 GiB VRAM or needing `--vram-elastic`! See [VISION.md](VISION.md). The notes below apply only to legacy external `slender-vision` subprocess setups.
 
 On an NVIDIA card with one GPU the legacy external GPU picture reader is on demand **by default** (since 0.2.9): it is not started with the server or with a
 load, the first picture starts it (1.2-1.4 s on an RTX A6000, 1,342 MiB of VRAM), and `"elastic_idle_s"` (default 120) without a picture stops
@@ -136,7 +136,7 @@ With `"vram_elastic": true` as well (opt-in) the expert cache gives the room ins
 - **`POST /v1/vram` while the encoder runs** keeps the asked reserve on top of the encoder's share; the encoder's stop
   then goes back to the asked reserve.
 - An unload of the model stops the encoder too. A picture that was encoded before (a conversation sends its pictures with every turn)
-  starts no reader. The log lines start with `[strata] images:` **(code; the unit tests in `serve/test_vision_elastic.py` pin each case)**.
+  starts no reader. The log lines start with `[slender] images:` **(code; the unit tests in `serve/test_vision_elastic.py` pin each case)**.
 
 `--vram-elastic` turns `--kv-grow` off (the engine says so at start): with both asked, the whole K/V is in VRAM.
 

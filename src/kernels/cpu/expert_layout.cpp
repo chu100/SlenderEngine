@@ -1,6 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/hadamard.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -16,7 +16,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
 }
@@ -24,16 +24,16 @@ ExpertLayout g_layout;
 const ExpertLayout& expert_layout() { return g_layout; }
 
 int cpu_isa_cap() {
-    // STRATA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
+    // SLENDER_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
     // stopped at that level.  ggml-cpu is not affected: it runs what the build compiled it for.
     static const int cap = [] {
-        const char* f = std::getenv("STRATA_FORCE_ISA");
+        const char* f = std::getenv("SLENDER_FORCE_ISA");
         if (f == nullptr || f[0] == '\0') return 3;
         const std::string v(f);
         if (v == "avx2") return 2;
         if (v == "avx") return 1;
         if (v == "sse" || v == "sse4.2" || v == "none") return 0;
-        std::fprintf(stderr, "slenderengine: STRATA_FORCE_ISA=%s is not avx2, avx or sse; ignored\n", f);
+        std::fprintf(stderr, "slenderengine: SLENDER_FORCE_ISA=%s is not avx2, avx or sse; ignored\n", f);
         return 3;
     }();
     return cap;
@@ -73,7 +73,7 @@ std::string cpu_name() {
 #else
 bool cpu_avx512_ok() {
     static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (const char* f = std::getenv("SLENDER_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
         if (cpu_isa_cap() < 3) return false;
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
@@ -108,7 +108,7 @@ bool cpu_avx512_ok() {
 
 bool cpu_avx512bw_ok() {
     static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (const char* f = std::getenv("SLENDER_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)
@@ -177,7 +177,7 @@ bool cpu_avx2_ok() {
 
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the Strata_Dirigo fork (rwkeyes).
+    // From the Slender_Dirigo fork (rwkeyes).
     static const bool ok = [] {
         if (cpu_isa_cap() < 1) return false;
         unsigned r[4] = {0, 0, 0, 0};
@@ -221,9 +221,9 @@ bool cpu_sse42_ok() {
 #endif  // x86 cpu probes
 
 const char* isa_floor_build() {
-#if defined(STRATA_ISA_FLOOR_AVX)
+#if defined(SLENDER_ISA_FLOOR_AVX)
     return "avx";
-#elif defined(STRATA_ISA_FLOOR_NONE)
+#elif defined(SLENDER_ISA_FLOOR_NONE)
     return "sse4.2";
 #else
     return "";
@@ -246,7 +246,7 @@ void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 
 int iq256_gather_setting() {
     static const int s = [] {
-        const char* v = std::getenv("STRATA_IQ256_GATHER");
+        const char* v = std::getenv("SLENDER_IQ256_GATHER");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -256,7 +256,7 @@ int iq256_gather_setting() {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 bool cpu_gather_fast() {
     static const bool ok = [] {
-        if (cpu_isa_cap() < 3) return false;   // STRATA_FORCE_ISA: as on a CPU that stops at AVX2
+        if (cpu_isa_cap() < 3) return false;   // SLENDER_FORCE_ISA: as on a CPU that stops at AVX2
         unsigned r[4];
         cpuid_regs(0, 0, r);
         const unsigned max_leaf = r[0];
@@ -297,7 +297,7 @@ bool cpu_gather_fast_here() {
 
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
-        if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
+        if (const char* v = std::getenv("SLENDER_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
         if (isa_floor_build()[0] != '\0' || cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
         unsigned r[4];
         cpuid_regs(0, 0, r);
@@ -419,7 +419,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
     else act_quant_q8_1_avx1(x, n, a);   // issue #1699
 }
 
-#if !defined(STRATA_NATIVE_EXPERTS)
+#if !defined(SLENDER_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
@@ -453,7 +453,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 
     auto parse_type_id = [](const std::string& s, int& out) -> bool {
         if (s.empty()) return false;
-        const int exl3 = strata::kernels::exl3_parse_type_name(s);
+        const int exl3 = slender::kernels::exl3_parse_type_name(s);
         if (exl3 >= 0) {
             out = exl3;
             return true;
@@ -478,25 +478,25 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         return parse_type_id(tok.substr(0, comma), gate_t) && parse_type_id(tok.substr(comma + 1), up_t);
     };
     auto fill_expert_fmt = [&](int gt, int ut, int dt, NativeFmt& f) -> bool {
-        const bool eg = strata::kernels::is_exl3_type(gt);
-        const bool eu = strata::kernels::is_exl3_type(ut);
-        const bool ed = strata::kernels::is_exl3_type(dt);
+        const bool eg = slender::kernels::is_exl3_type(gt);
+        const bool eu = slender::kernels::is_exl3_type(ut);
+        const bool ed = slender::kernels::is_exl3_type(dt);
         if (eg || eu || ed) {
             if (!(eg && eu && ed)) {
                 err = "native_experts.txt: EXL3 expert cannot mix EXL3 and non-EXL3 projections";
                 return false;
             }
-            const int bg = strata::kernels::exl3_bpw_x2(gt);
-            const int bu = strata::kernels::exl3_bpw_x2(ut);
-            const int bd = strata::kernels::exl3_bpw_x2(dt);
-            const size_t total = strata::kernels::exl3_expert_blob_bytes(n_embd, n_ff, bg, bu, bd);
+            const int bg = slender::kernels::exl3_bpw_x2(gt);
+            const int bu = slender::kernels::exl3_bpw_x2(ut);
+            const int bd = slender::kernels::exl3_bpw_x2(dt);
+            const size_t total = slender::kernels::exl3_expert_blob_bytes(n_embd, n_ff, bg, bu, bd);
             if (total == 0) {
                 err = "native_experts.txt: invalid EXL3 expert geometry (" + std::to_string(n_embd) + "x" +
                       std::to_string(n_ff) + ")";
                 return false;
             }
-            const strata::kernels::Exl3BlobOffsets lay =
-                strata::kernels::exl3_expert_blob_offsets(n_embd, n_ff, bg, bu, bd);
+            const slender::kernels::Exl3BlobOffsets lay =
+                slender::kernels::exl3_expert_blob_offsets(n_embd, n_ff, bg, bu, bd);
             f = NativeFmt{};
             f.gu_type = gt;
             f.up_type = ut;
@@ -509,8 +509,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.has_exl3 = true;
             return true;
         }
-#if !defined(STRATA_NATIVE_EXPERTS)
-        err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
+#if !defined(SLENDER_NATIVE_EXPERTS)
+        err = "this pack has native (IQ) experts but the engine was built without SLENDER_NATIVE_EXPERTS";
         return false;
 #else
         return native_fmt(gt, ut, dt, n_embd, n_ff, f, err);
@@ -522,11 +522,13 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
-                // "# strata native experts vN: ...".  A version this engine does not know may mean columns it
-                // would misread, so it is refused rather than parsed as far as the known columns go.
-                static const char tag[] = "# strata native experts v";
-                if (line.compare(0, sizeof tag - 1, tag) == 0) {
-                    L.version = std::atoi(line.c_str() + sizeof tag - 1);
+                // "native experts vN: ..." (a legacy brand prefix before it is accepted too).  A version
+                // this engine does not know may mean columns it would misread, so it is refused rather
+                // than parsed as far as the known columns go.
+                static const char tag[] = "native experts v";
+                const size_t at_tag = line.find(tag);
+                if (at_tag != std::string::npos) {
+                    L.version = std::atoi(line.c_str() + at_tag + sizeof tag - 1);
                     if (L.version > kExpertLayoutVersion) {
                         err = "native_experts.txt is v" + std::to_string(L.version) + "; this engine reads up to v" +
                               std::to_string(kExpertLayoutVersion) + " (the pack was written by a newer tools/"
@@ -844,7 +846,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                       std::to_string(l) + "'s expert widths";
                 return false;
             }
-            // the Q2_0 rows quantize their activations with Strata's own act_quant_any, which does not rotate
+            // the Q2_0 rows quantize their activations with Slender's own act_quant_any, which does not rotate
             if ((f.had_gu && (f.gu_type == 42 || f.eff_up_type() == 42)) || (f.had_d && f.d_type == 42)) {
                 err = "hadamard.txt: layer " + std::to_string(l) + " folds a Q2_0 expert, which this engine cannot rotate";
                 return false;
@@ -862,4 +864,4 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     return true;
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

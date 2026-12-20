@@ -2,7 +2,7 @@
 #include "qsa_prompt_attn_common.cuh"
 
 #if !defined(__HIPCC__)
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 // ---- v2 (int8 KV): warp w owns dims [64w, 64w+64) for both q.k and p.v, which is also int8 scale group w. So a
 // warp needs only its own 64-byte slice of each K and V row: it gathers it itself with cp.async into its own
@@ -38,7 +38,7 @@ __device__ __forceinline__ int swz(int cell, int byte) {   // byte offset of (ce
     return cell * 64 + ((((byte >> 4) ^ (cell >> 1)) & 3) << 4) + (byte & 15);
 }
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     (void) smem; (void) gmem; (void) valid;
     __trap();   // not reached on Turing (the register-staged pipeline replaces it there)
 #else
@@ -47,12 +47,12 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool va
 #endif
 }
 __device__ __forceinline__ void cp_async_commit() {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 __device__ __forceinline__ void cp_async_wait1() {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     asm volatile("cp.async.wait_group 1;\n" ::);
 #endif
 }
@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                                                                  uint16_t* __restrict__ o16 = nullptr,
                                                                  int64_t ld16 = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
     Smem2& S = *reinterpret_cast<Smem2*>(smem_raw);
 #define PA2_PART(w, r, c) S.part[w][r][c]
 #else
@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     // Turing (no cp.async): the warp's next pieces wait in registers and are stored into their stage after this
     // chunk's p.v (store_stage) - the same bytes in the same places as the cp.async pipeline
     uint4 rk[4], rv[4];
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             const long long rr = __shfl_sync(0xffffffffu, r, cell);
             const bool ok = rr >= 0;
             const size_t off = ok ? (size_t) rr * HD + dim0 + pc * 16 : 0;
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
             cp_async16(&S.kv[st][warp][0][0][0] + swz(cell, pc * 16), p.k_q + off, ok);
             cp_async16(&S.kv[st][warp][1][0][0] + swz(cell, pc * 16), p.v_q + off, ok);
 #else
@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     float ksn, vsn;
     issue(row_of(cell_of(lane)), 0, ksn, vsn);
     cp_async_commit();
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     store_stage(0);
 #endif
     S.sc[0][warp][0][lane] = ksn;
@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 
 #pragma unroll 1
     for (int ci = 0; ci < n_chunks; ++ci) {
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
         const int st = ci & 1, nst = st ^ 1, c0 = ci * CH2;
 #else
         const int st = 0, nst = 0, c0 = ci * CH2;
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             }
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[st][warp][0][c], s1 = S.sc[st][warp][0][c + 1];
-#if STRATA_PA_SM80
+#if SLENDER_PA_SM80
             S.part[warp][gid][c] = tg[0] * s0;
             S.part[warp][gid][c + 1] = tg[1] * s1;
             S.part[warp][gid + 8][c] = tg[2] * s0;
@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         if (more) {
             S.sc[nst][warp][0][lane] = ksn;
             S.sc[nst][warp][1][lane] = vsn;
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
             store_stage(nst);
 #endif
         }
@@ -602,7 +602,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     if (!t75[dev]) {
         int major = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        t75[dev] = strata::cc_major_of(major) < 8 ? 1 : 2;   // STRATA_EMULATE_CC counts
+        t75[dev] = slender::cc_major_of(major) < 8 ? 1 : 2;   // SLENDER_EMULATE_CC counts
     }
     const int bytes = (int) (t75[dev] == 1 ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
@@ -630,7 +630,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     return true;
 }
 
-// ---- v3 (int8 KV, opt-in STRATA_PROMPT_ATTN_IMMA=1): v2's block, pipeline and online softmax, with both products on
+// ---- v3 (int8 KV, opt-in SLENDER_PROMPT_ATTN_IMMA=1): v2's block, pipeline and online softmax, with both products on
 // INT8 tensor cores (mma m16n8k32 s8, int32 accumulation).  K and V enter as the int8 codes they are - no int8 -> fp16
 // conversion - and the other operand as THREE 8-bit parts: q per (head, 64-dim group) and p * v_scale per (head, chunk)
 // scaled to 127, then X = rint(x * 65536) split exactly into h (signed), l (signed) and m (unsigned) bytes - 24 bits,
@@ -639,7 +639,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
 // MMAs cost about one FP16 MMA where v2 spends two.  p.v takes each thread's 8 consecutive dims across the 8 n-tiles
 // (n-tile j, column n = dim n * 8 + j), so a thread reads 8 bytes of a V row per cell and byte-transposes 4 cells.
 __device__ __forceinline__ void imma16832(int* c, const uint32_t* a, const uint32_t* b) {
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     __trap();
 #else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -650,7 +650,7 @@ __device__ __forceinline__ void imma16832(int* c, const uint32_t* a, const uint3
 }
 // the low part's MMA: unsigned A (m in 0..255), signed B
 __device__ __forceinline__ void imma16832_us(int* c, const uint32_t* a, const uint32_t* b) {
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     __trap();
 #else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -661,7 +661,7 @@ __device__ __forceinline__ void imma16832_us(int* c, const uint32_t* a, const ui
 }
 // signed A (K or V codes), unsigned B (low part m in 0..255 of Q or P)
 __device__ __forceinline__ void imma16832_su(int* c, const uint32_t* a, const uint32_t* b) {
-#if !STRATA_PA_SM80
+#if !SLENDER_PA_SM80
     __trap();
 #else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -713,7 +713,7 @@ static_assert(sizeof(Smem3<8>) <= 21504 && sizeof(Smem3<12>) <= 24576,
 
 bool pattn_dense_fast_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_DENSE_FAST");
+        const char* v = std::getenv("SLENDER_QSA_DENSE_FAST");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1059,7 +1059,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 
 #if !defined(__HIPCC__)
 // Queue 6.15: Grouped Sparse QSA Prefill (`prompt_attn_i8v3_2q_kernel`, G = 8, 2 queries/CTA on sm_80+ CUDA,
-// STRATA_QSA_PATTN_2Q=0 opt-out) with block-union KV page grouping.
+// SLENDER_QSA_PATTN_2Q=0 opt-out) with block-union KV page grouping.
 // Pairs adjacent queries (q0, q1) into the 16 rows of m16n8k32 (rows 0..7 = q0's 8 heads, rows 8..15 = q1's 8 heads),
 // merges their sorted sparse KV selections on the fly into 32-cell union chunks with per-query 32-bit membership masks,
 // loads each shared int8 KV cell ONCE into SMEM via cp.async, and evaluates both queries in the same IMMA instructions.
@@ -1268,7 +1268,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8v3_2q_kernel(const f
         __syncthreads();
     };
 
-    // Dense causal prefix fast path (STRATA_QSA_DENSE_FAST=0 disables): since ids0 / ids1 are strictly ascending
+    // Dense causal prefix fast path (SLENDER_QSA_DENSE_FAST=0 disables): since ids0 / ids1 are strictly ascending
     // non-negative cell ids, `ids[0] == 0 && ids[n - 1] == n - 1` guarantees `ids[k] == k` for all k < n.
     const bool dense_pair = dense_fast &&
                             (n0 == 0 || (__ldg(ids0) == 0 && __ldg(ids0 + n0 - 1) == n0 - 1)) &&
@@ -1573,14 +1573,14 @@ bool launch_i8v3_2q(const float* q, const QsaAttnPools& pools, const int32_t* id
 
 bool pattn_2q_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_PATTN_2Q");
+        const char* v = std::getenv("SLENDER_QSA_PATTN_2Q");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 }
 
 // ---- 8Q Block-Union INT8 QSA Prompt Attention (`prompt_attn_i8v3_8q_kernel`, G = 8, 8 queries/CTA on sm_80+ CUDA,
-// STRATA_QSA_UNION_8Q=0 opt-out):
+// SLENDER_QSA_UNION_8Q=0 opt-out):
 // Groups 8 adjacent queries per CTA per KV head (8 warps = 256 threads, 1 warp per query) over the deterministic
 // ascending union of their selected 4-cell blocks built on the fly in SMEM (zero extra persistent VRAM).
 // Stages K/V tiles (32 cells x 256 dims, double-buffered via cp.async) ONCE for all 8 queries, runs exact 3-part
@@ -2133,7 +2133,7 @@ bool launch_i8v3_8q(const float* q, const QsaAttnPools& pools, const int32_t* id
 
 bool pattn_8q_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_UNION_8Q");
+        const char* v = std::getenv("SLENDER_QSA_UNION_8Q");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -2205,5 +2205,5 @@ bool decode_attn_split_dispatch(int g, const float* q, const QsaAttnPools& pools
                    : decode_attn_split_g<8>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, dev, sms, st);
 }
 }  // namespace qsa_pa_detail
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 #endif  // !__HIPCC__

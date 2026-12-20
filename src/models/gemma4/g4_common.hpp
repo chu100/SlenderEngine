@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 inline constexpr float kRmsEps = 1e-6f;   // gemma4.attention.layer_norm_rms_epsilon (this file)
 inline constexpr int kMaxHead = 512;      // the widest head (global layers)
@@ -124,4 +124,4 @@ struct G4Rope {
     }
 };
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

@@ -1,6 +1,6 @@
-// src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
-#include "strata/ngram/ple_reader.hpp"
-#include "strata/platform/aux_cpus.hpp"
+// src/ngram/ple_reader.cpp - see include/slender/ngram/ple_reader.hpp.
+#include "slender/ngram/ple_reader.hpp"
+#include "slender/platform/aux_cpus.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,7 +26,7 @@
 #include <windows.h>
 #endif
 
-namespace strata::ngram {
+namespace slender::ngram {
 
 using platform::Completion;
 using platform::DirectFile;
@@ -51,9 +51,9 @@ constexpr int kHarvestBatch = 128;                         // completions harves
 
 #if defined(_WIN32)
 // Pin the PleReader IOCP worker to a non-host SMT sibling on Windows (staying off CPU 0 and off the last
-// physical core where --host-core last places the doorbell thread) unless STRATA_AUX_CPUS=off.
+// physical core where --host-core last places the doorbell thread) unless SLENDER_AUX_CPUS=off.
 void pin_ple_io_worker_win() {
-    if (const char* ac = std::getenv("STRATA_AUX_CPUS")) {
+    if (const char* ac = std::getenv("SLENDER_AUX_CPUS")) {
         if (std::strcmp(ac, "off") == 0 || std::strcmp(ac, "0") == 0) return;
     }
     DWORD len = 0;
@@ -221,12 +221,12 @@ struct TinyLfuSketch {
 };
 
 /// Set-associative 8-way row cache with W-TinyLFU admission (way 0 = recency window, ways 1..7 = 4-bit CMS
-/// TinyLFU frequency-filtered main cache; STRATA_PLE_TINYLFU=0 falls back to legacy round-robin for A/B).
+/// TinyLFU frequency-filtered main cache; SLENDER_PLE_TINYLFU=0 falls back to legacy round-robin for A/B).
 /// Bounded by construction; 100% bit-exact row lookup.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
-    bool use_tinylfu = true;        // STRATA_PLE_TINYLFU (default 1)
+    bool use_tinylfu = true;        // SLENDER_PLE_TINYLFU (default 1)
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
     std::vector<uint8_t> next;      // per-set clock/RR pointer
@@ -668,7 +668,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     bool use_tinylfu = true;
-    if (const char* tf = std::getenv("STRATA_PLE_TINYLFU")) {
+    if (const char* tf = std::getenv("SLENDER_PLE_TINYLFU")) {
         if (tf[0] != '\0') use_tinylfu = (std::atoi(tf) != 0);
     }
     impl_->cache.init(cache_rows, row_bytes, use_tinylfu);
@@ -683,8 +683,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (io_thread) {
         try {
             impl_->worker = std::thread([this] {
-                strata::platform::name_this_thread("slender-ple-io");
-                strata::aux_cpus::pin_current_thread();
+                slender::platform::name_this_thread("slender-ple-io");
+                slender::aux_cpus::pin_current_thread();
 #if defined(_WIN32)
                 pin_ple_io_worker_win();
 #endif
@@ -924,4 +924,4 @@ void PleReader::reset_stats() {
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
 
-}  // namespace strata::ngram
+}  // namespace slender::ngram

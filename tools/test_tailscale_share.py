@@ -75,8 +75,8 @@ class Serve(unittest.TestCase):
 
     def test_dry_run_changes_nothing_and_on_writes_once(self):
         with tempfile.TemporaryDirectory() as d:
-            cfg = Path(d) / "strata-x.json"
-            cfg.write_text(json.dumps({"exe": "strata.exe", "port": 8080}, indent=2))
+            cfg = Path(d) / "slender-x.json"
+            cfg.write_text(json.dumps({"exe": "slender.exe", "port": 8080}, indent=2))
             before = cfg.read_text()
             code, calls = self.run_cmd(["on", "--config", str(cfg), "--dry-run"], {})
             self.assertEqual((code, cfg.read_text(), calls), (0, before, []))
@@ -85,7 +85,7 @@ class Serve(unittest.TestCase):
             saved = json.loads(cfg.read_text())
             self.assertIn(NAME, saved["allowed_hosts"])
             self.assertTrue(saved["api_key"].startswith("sk-slender-"))
-            self.assertTrue((Path(d) / "strata-x.before-tailscale.json").is_file())
+            self.assertTrue((Path(d) / "slender-x.before-tailscale.json").is_file())
             self.assertIn(["tailscale", "serve", "--bg", "--yes", "--https=8443", "http://127.0.0.1:8080"], calls)
 
     def test_off_leaves_other_mappings(self):

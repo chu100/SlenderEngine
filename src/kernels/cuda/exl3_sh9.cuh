@@ -1,7 +1,7 @@
 // src/kernels/cuda/exl3_sh9.cuh - Clean-room MIT inline 2-kernel PDL-chained Q8_0 shared expert on cs_ (N=2048, FF=512, T<=8).
 //
 // MIT License
-// Copyright (c) 2026 Strata contributors
+// Copyright (c) 2026 Slender contributors
 //
 // Standalone Q8_0 shared expert (ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp) running inline on cs_ with ZERO sh_cs_
 // stream forks/joins and full sm_90+ Programmatic Dependent Launch (PDL) chaining:
@@ -18,17 +18,17 @@
 //   - 0-ULP bit-exact to `shared_expert_multi` (exact 4-warp / 2-warp reduction trees + div.full.f32 Q8_1 + __fdividef SwiGLU).
 #pragma once
 
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/q8_1_finite.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <type_traits>
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace detail_sh_inline {
 
 struct ShQ80Block {
@@ -178,9 +178,9 @@ __global__ void __launch_bounds__(512, 2) shared_expert_q8_0_gu_swiglu_q8_1_kern
 
     pdl_wait();
     pdl_trigger();   // launch Launch 2 (down) onto idle SMs immediately to prefetch w_down
-    const float* STRATA_PDL_RESTRICT x_f32 = x_f32_;
-    const ShQ81Block* STRATA_PDL_RESTRICT x_q8_1 = x_q8_1_;
-    ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
+    const float* SLENDER_PDL_RESTRICT x_f32 = x_f32_;
+    const ShQ81Block* SLENDER_PDL_RESTRICT x_q8_1 = x_q8_1_;
+    ShQ81Block* SLENDER_PDL_RESTRICT sh_hq = sh_hq_;
 
     __shared__ float res[LNT][64];
     extern __shared__ int sx_raw[];
@@ -336,8 +336,8 @@ __global__ void __launch_bounds__(256, 4) shared_expert_q8_0_down_kernel(
 
     pdl_wait();
     pdl_trigger();   // allow following routed MoE (e.g. EXL3) to start prefetching weights
-    const ShQ81Block* STRATA_PDL_RESTRICT sh_hq = sh_hq_;
-    float* STRATA_PDL_RESTRICT sh_out = sh_out_;
+    const ShQ81Block* SLENDER_PDL_RESTRICT sh_hq = sh_hq_;
+    float* SLENDER_PDL_RESTRICT sh_out = sh_out_;
 
     extern __shared__ int sh_raw[];
     const ShQ81Block* s_hq = reinterpret_cast<const ShQ81Block*>(sh_raw);
@@ -444,6 +444,6 @@ inline bool launch_shared_expert_q8_0_inline(int n_tok, const float* x_f32, cons
 }
 
 }  // namespace detail_sh_inline
-}  // namespace strata::kernels
+}  // namespace slender::kernels
 
-#endif  // !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#endif  // !defined(__HIPCC__) && !defined(SLENDER_USE_HIP)

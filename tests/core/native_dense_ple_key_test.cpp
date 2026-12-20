@@ -10,8 +10,8 @@
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "gguf_fixture.hpp"
 
-#include "strata/core/native_dense.hpp"
-#include "strata/core/weights.hpp"
+#include "slender/core/native_dense.hpp"
+#include "slender/core/weights.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-#include "strata/platform/test_temp.hpp"
+#include "slender/platform/test_temp.hpp"
 
 namespace fs = std::filesystem;
-using strata::core::NativeDense;
-using strata::core::WeightTable;
+using slender::core::NativeDense;
+using slender::core::WeightTable;
 
 namespace {
 int g_fail = 0;
@@ -39,7 +39,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = strata::test_util::unique_temp_path("strata-ple-key-test");
+        path = slender::test_util::unique_temp_path("slender-ple-key-test");
         fs::create_directories(path);
     }
     ~TempDir() {

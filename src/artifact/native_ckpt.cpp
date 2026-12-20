@@ -16,7 +16,7 @@
 // windowed blocks' `[C, 1, K]` tap table, and has no `attn_norm`; a core block (6..17) carries the loop controllers.
 // Those differences are the checkpoint's, not this file's: the table maps what each block has, and a name a block does
 // not carry is simply absent (the loader's own `want()` check reports it).
-#include "strata/artifact/native_ckpt.hpp"
+#include "slender/artifact/native_ckpt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,12 +28,12 @@
 #include <stdexcept>
 #include <system_error>
 
-#include "strata/artifact/json.hpp"
-#include "strata/kernels/fp8_block_gemm.hpp"
+#include "slender/artifact/json.hpp"
+#include "slender/kernels/fp8_block_gemm.hpp"
 
 namespace fs = std::filesystem;
 
-namespace strata {
+namespace slender {
 namespace {
 
 std::string read_text(const std::string& path) {
@@ -225,10 +225,10 @@ std::string map_ckpt_name(const std::string& ckname, Tx* tx) {
     return {};
 }
 
-const strata::json::Value* find_quant_config(const strata::json::Value& root, const strata::json::Value& tc) {
-    if (const strata::json::Value* q = root.get("quantization_config"); q && q->is_obj()) return q;
+const slender::json::Value* find_quant_config(const slender::json::Value& root, const slender::json::Value& tc) {
+    if (const slender::json::Value* q = root.get("quantization_config"); q && q->is_obj()) return q;
     if (&tc != &root) {
-        if (const strata::json::Value* q = tc.get("quantization_config"); q && q->is_obj()) return q;
+        if (const slender::json::Value* q = tc.get("quantization_config"); q && q->is_obj()) return q;
     }
     return nullptr;
 }
@@ -311,15 +311,15 @@ void NativeCheckpoint::load_shards(const std::string& path) {
 void NativeCheckpoint::load_config() {
     const std::string cfg = dir_ + "/config.json";
     const std::string text = read_text(cfg);
-    config_ = strata::json::parse(text.data(), text.size(), "config.json");
+    config_ = slender::json::parse(text.data(), text.size(), "config.json");
     if (!config_.is_obj()) throw std::runtime_error("config.json: not a JSON object");
-    const strata::json::Value& tc = text_config();
-    if (const strata::json::Value* q = find_quant_config(config_, tc)) {
-        if (const strata::json::Value* algo = q->get("quant_algo"))
+    const slender::json::Value& tc = text_config();
+    if (const slender::json::Value* q = find_quant_config(config_, tc)) {
+        if (const slender::json::Value* algo = q->get("quant_algo"))
             if (algo->is_str()) quant_algo_ = algo->string;
         if (quant_algo_.empty()) {
-            if (const strata::json::Value* method = q->get("quant_method"); method && method->is_str() && iequals_fp8(method->string)) {
-                const strata::json::Value* wbs = q->get("weight_block_size");
+            if (const slender::json::Value* method = q->get("quant_method"); method && method->is_str() && iequals_fp8(method->string)) {
+                const slender::json::Value* wbs = q->get("weight_block_size");
                 if (wbs && wbs->is_arr() && wbs->array.size() == 2) quant_algo_ = "FP8_BLOCK";
                 else quant_algo_ = "FP8";
             }
@@ -329,22 +329,22 @@ void NativeCheckpoint::load_config() {
     const std::string hq = dir_ + "/hf_quant_config.json";
     if (fs::is_regular_file(hq, ec)) {
         const std::string t = read_text(hq);
-        hf_quant_ = strata::json::parse(t.data(), t.size(), "hf_quant_config.json");
+        hf_quant_ = slender::json::parse(t.data(), t.size(), "hf_quant_config.json");
         has_hf_quant_ = true;
     }
     int64_t cfg_layers = kInkNPhys;
-    if (const strata::json::Value* nl = tc.get("num_hidden_layers"); nl && nl->integer(cfg_layers)) {
+    if (const slender::json::Value* nl = tc.get("num_hidden_layers"); nl && nl->integer(cfg_layers)) {
         if (cfg_layers < kInkNPhys) cfg_layers = kInkNPhys;
         if (cfg_layers > kMaxHfLayers) cfg_layers = kMaxHfLayers;
     }
     expert_kind_.assign((size_t) cfg_layers, "none");
     if (has_hf_quant_) {
-        const strata::json::Value* model = hf_quant_.get("model");
-        const strata::json::Value* groups = model ? model->get("parameter_groups") : nullptr;
+        const slender::json::Value* model = hf_quant_.get("model");
+        const slender::json::Value* groups = model ? model->get("parameter_groups") : nullptr;
         if (groups && groups->is_arr()) {
             for (const auto& g : groups->array) {
-                const strata::json::Value* scheme = g.get("compute_dtype");
-                const strata::json::Value* tens = g.get("tensors");
+                const slender::json::Value* scheme = g.get("compute_dtype");
+                const slender::json::Value* tens = g.get("tensors");
                 if (!scheme || !scheme->is_str() || !tens || !tens->is_arr()) continue;
                 std::string k = scheme->string;
                 if (k == "float32" || k == "bfloat16" || k == "float16") k = "dense";
@@ -379,8 +379,8 @@ void NativeCheckpoint::load_config() {
     }
 }
 
-const strata::json::Value& NativeCheckpoint::text_config() const {
-    if (const strata::json::Value* t = config_.get("text_config"))
+const slender::json::Value& NativeCheckpoint::text_config() const {
+    if (const slender::json::Value* t = config_.get("text_config"))
         if (t->is_obj()) return *t;
     return config_;
 }
@@ -406,9 +406,9 @@ std::string NativeCheckpoint::ckpt_name(const std::string& engine) const {
 }
 
 void NativeCheckpoint::check_geometry(std::string& err) const {
-    const strata::json::Value& tc = text_config();
+    const slender::json::Value& tc = text_config();
     auto num = [&](const char* k, int64_t& out) {
-        const strata::json::Value* v = tc.get(k);
+        const slender::json::Value* v = tc.get(k);
         return v && v->integer(out);
     };
     auto num_any = [&](const char* k1, const char* k2, int64_t& out) { return num(k1, out) || num(k2, out); };
@@ -534,15 +534,15 @@ std::string NativeCheckpoint::tokenizer_config_path() const { return dir_ + "/to
 // --------------------------------------------------------------------------------------- Block-FP8 helpers
 NativeFp8BlockConfig native_ckpt_fp8_block_config(const NativeCheckpoint& ck) {
     NativeFp8BlockConfig cfg;
-    const strata::json::Value* q = find_quant_config(ck.config(), ck.text_config());
+    const slender::json::Value* q = find_quant_config(ck.config(), ck.text_config());
     if (q != nullptr) {
-        const strata::json::Value* method = q->get("quant_method");
-        const strata::json::Value* algo = q->get("quant_algo");
+        const slender::json::Value* method = q->get("quant_method");
+        const slender::json::Value* algo = q->get("quant_algo");
         if ((method && method->is_str() && iequals_fp8(method->string)) ||
             (algo && algo->is_str() && iequals_fp8(algo->string))) {
             cfg.enabled = true;
         }
-        if (const strata::json::Value* wbs = q->get("weight_block_size"); wbs && wbs->is_arr() && wbs->array.size() == 2) {
+        if (const slender::json::Value* wbs = q->get("weight_block_size"); wbs && wbs->is_arr() && wbs->array.size() == 2) {
             int64_t bn = 0, bk = 0;
             if (wbs->array[0].integer(bn) && wbs->array[1].integer(bk) && bn > 0 && bk > 0) {
                 cfg.block_n = (int) bn;
@@ -551,7 +551,7 @@ NativeFp8BlockConfig native_ckpt_fp8_block_config(const NativeCheckpoint& ck) {
             }
         }
         for (const char* key : {"modules_to_not_convert", "ignore"}) {
-            if (const strata::json::Value* arr = q->get(key); arr && arr->is_arr()) {
+            if (const slender::json::Value* arr = q->get(key); arr && arr->is_arr()) {
                 for (const auto& item : arr->array)
                     if (item.is_str()) cfg.ignored_modules.push_back(item.string);
             }
@@ -641,4 +641,4 @@ bool native_ckpt_find_fp8_block(const NativeCheckpoint& ck, const std::string& n
     return true;
 }
 
-}  // namespace strata
+}  // namespace slender

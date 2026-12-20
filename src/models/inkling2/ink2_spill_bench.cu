@@ -13,7 +13,7 @@
 //
 // It also times `mix_states`, whose depth loop used to run entirely on one thread.
 //
-// Build: part of strata_inkling2's tests; run `ink2_spill_bench` (no arguments).  It allocates its own arena and does
+// Build: part of slender_inkling2's tests; run `ink2_spill_bench` (no arguments).  It allocates its own arena and does
 // not read a model file, so the numbers are the memory system's, not the file's.
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +26,7 @@
 
 namespace {
 
-using namespace strata::ink2gpu;
+using namespace slender::ink2gpu;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {

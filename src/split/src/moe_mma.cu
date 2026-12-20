@@ -26,9 +26,9 @@
 #undef __shfl_sync
 #undef __shfl_up_sync
 #undef __shfl_xor_sync
-#define __shfl_xor_sync(...) (::strata::hip_compat::shfl_xor_sync(__VA_ARGS__))
-#define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
-#define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
+#define __shfl_xor_sync(...) (::slender::hip_compat::shfl_xor_sync(__VA_ARGS__))
+#define __shfl_up_sync(...) (::slender::hip_compat::shfl_up_sync(__VA_ARGS__))
+#define __shfl_sync(...) (::slender::hip_compat::shfl_sync(__VA_ARGS__))
 #undef cudaFuncSetAttribute
 #endif
 

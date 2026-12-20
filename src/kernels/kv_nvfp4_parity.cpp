@@ -8,16 +8,16 @@
 //   6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated (fused sigmoid gate -> FP16)
 //   7. conversation_snapshot save / restore / copy (resident & streamed NVFP4, idx_fp16 off & on)
 
-#include "strata/core/conversation_snapshot.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/qsa.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_prompt_attn.hpp"
-#include "strata/kernels/qsa_prompt_attn_nvfp4.hpp"
-#include "strata/kernels/verify_kernels.hpp"
+#include "slender/core/conversation_snapshot.hpp"
+#include "slender/core/layer.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/kv_stream.hpp"
+#include "slender/kernels/qsa.hpp"
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/kernels/qsa_prompt_attn.hpp"
+#include "slender/kernels/qsa_prompt_attn_nvfp4.hpp"
+#include "slender/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,8 +30,8 @@
 #include <string>
 #include <vector>
 
-namespace k = strata::kernels;
-namespace c = strata::core;
+namespace k = slender::kernels;
+namespace c = slender::core;
 
 namespace {
 
@@ -287,7 +287,7 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
             ++g_fail;
         }
     } else {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(SLENDER_USE_HIP) && !defined(SLENDER_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         std::fprintf(stderr, "FAIL [%s]: qsa_decode_attn_batch_shared returned false on CUDA\n", label);
         ++g_fail;
 #endif
@@ -295,7 +295,7 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
 
     // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across Phase 2 fast paths (CUDA sm_80+; HIP uses universal FP32 NVFP4 kernels)
     float d_pa = 0.0f, d_pag = 0.0f;
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     {
         const bool pa_ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, nq, nullptr);
         const bool pag_ok = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16,

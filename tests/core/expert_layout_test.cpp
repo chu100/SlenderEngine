@@ -13,10 +13,10 @@
 //      truncated file, a role named in the wrong file, a type or a shape the pack does not say, a missing file.
 #include "gguf_fixture.hpp"
 
-#include "strata/core/expert_source.hpp"
-#include "strata/core/pinned.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/native_expert.hpp"
+#include "slender/core/expert_source.hpp"
+#include "slender/core/pinned.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,10 +29,10 @@
 #include <string>
 #include <vector>
 
-#include "strata/platform/test_temp.hpp"
+#include "slender/platform/test_temp.hpp"
 
 namespace fs = std::filesystem;
-using strata::kernels::cpu::ExpertLayout;
+using slender::kernels::cpu::ExpertLayout;
 
 namespace {
 int g_fail = 0;
@@ -44,7 +44,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = strata::test_util::unique_temp_path("strata-expert-layout-test");
+        path = slender::test_util::unique_temp_path("slender-expert-layout-test");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -57,7 +57,7 @@ void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std:
 
 bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& err) {
     err.clear();
-    return strata::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err);
+    return slender::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err);
 }
 
 // ---- 1. the real packs' files
@@ -69,7 +69,7 @@ void real_packs(const fs::path& data) {
         const bool ok = load(d.path, 48, 512, err);
         check(ok, std::string(pack) + ": loads" + (ok ? "" : ": " + err));
         if (!ok) continue;
-        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+        const ExpertLayout& L = slender::kernels::cpu::expert_layout();
         // the pre-v4 reader's rules, applied to the same text
         std::ifstream in(d.path / "native_experts.txt");
         std::string line;
@@ -109,7 +109,7 @@ void real_packs(const fs::path& data) {
 
 // ---- 2. the v4 column and the refusals
 std::string manifest(int version, const std::string& col1, int64_t blob, int n_expert = 2) {
-    std::string s = "# strata native experts v" + std::to_string(version) +
+    std::string s = "# slender native experts v" + std::to_string(version) +
                     ": layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard | gate,up,down] "
                     "(n_expert " + std::to_string(n_expert) + ", total " + std::to_string(2 * blob * n_expert) + ")\n";
     s += "0 12 7 0 " + std::to_string(blob) + " 100 200 300\n";
@@ -119,9 +119,9 @@ std::string manifest(int version, const std::string& col1, int64_t blob, int n_e
 }
 
 void columns() {
-    strata::kernels::cpu::NativeFmt f;
+    slender::kernels::cpu::NativeFmt f;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
+    if (!slender::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
         check(false, "Q4_K/Q5_1 native format: " + err);
         return;
     }
@@ -129,7 +129,7 @@ void columns() {
     TempDir d;
     write_text(d.path / "native_experts.txt", manifest(4, "B.gguf,B.gguf,", blob));
     bool ok = load(d.path, 2, 512, err);
-    const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+    const ExpertLayout& L = slender::kernels::cpu::expert_layout();
     check(ok && L.version == 4 && L.gguf_file.size() == 6 && L.gguf_file[0].empty() && L.gguf_file[2].empty() &&
               L.gguf_file[3] == "B.gguf" && L.gguf_file[4] == "B.gguf" && L.gguf_file[5].empty() &&
               L.gguf_off[5] == 600,
@@ -154,10 +154,10 @@ void arena() {
     using fixture::Tensor;
     constexpr int64_t H = 2560, FF = 640, NE = 2;
     const uint32_t Q4_K = 12, Q5_1 = 7, Q5_K = 13, Q8_0 = 8, Q3_K = 11, IQ3_S = 21;
-    strata::kernels::cpu::NativeFmt f0, f1;
+    slender::kernels::cpu::NativeFmt f0, f1;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(Q4_K, Q5_1, H, FF, f0, err) ||
-        !strata::kernels::cpu::native_fmt(Q5_K, Q8_0, H, FF, f1, err)) {
+    if (!slender::kernels::cpu::native_fmt(Q4_K, Q5_1, H, FF, f0, err) ||
+        !slender::kernels::cpu::native_fmt(Q5_K, Q8_0, H, FF, f1, err)) {
         check(false, "Q4_K/Q5_1 and Q5_K/Q8_0 native formats: " + err);
         return;
     }
@@ -175,7 +175,7 @@ void arena() {
     auto at = [](const fixture::Written& w, size_t i) { return std::to_string(w.data_start + w.offsets[i]); };
     const uint64_t total = (f0.bytes + f1.bytes) * NE;
     auto text = [&](const std::string& down1, const std::string& col1) {
-        return "# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+        return "# slender native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
                "[shard | gate,up,down] (n_expert 2, total " + std::to_string(total) + ")\n" +
                "0 12 7 0 " + std::to_string(f0.bytes) + " " + at(wa, 0) + " " + at(wa, 1) + " " + at(wa, 2) + "\n" +
                "1 13 8 " + std::to_string(f0.bytes * NE) + " " + std::to_string(f1.bytes) + " " + at(wb, 0) + " " +
@@ -187,11 +187,11 @@ void arena() {
     bool ok = load(pack, 2, 512, err);
     check(ok, "the v4 manifest of the split layer loads" + (ok ? "" : ": " + err));
     if (!ok) return;
-    const ExpertLayout& L = strata::kernels::cpu::expert_layout();
-    ok = strata::core::check_experts_gguf(A.string(), L, err);
+    const ExpertLayout& L = slender::kernels::cpu::expert_layout();
+    ok = slender::core::check_experts_gguf(A.string(), L, err);
     check(ok, "check_experts_gguf: every span is its tensor" + (ok ? "" : ": " + err));
     std::vector<uint8_t> dst((size_t) L.total, 0xEE);
-    const strata::core::LoadStats st = strata::core::load_experts_gguf(A.string(), dst.data(), L, 3);
+    const slender::core::LoadStats st = slender::core::load_experts_gguf(A.string(), dst.data(), L, 3);
     check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads the whole arena (" +
                                                                  std::to_string(L.total) + " B)");
     // every byte: expert e's slice of role r comes from byte e * per[r] of that role's tensor
@@ -211,7 +211,7 @@ void arena() {
     check(exact, "every blob is [gate | up | down] of its expert, layer 1 from both files");
 
     {   // CS-T: the same blobs from FileExpertSource reading the shards in place (no experts.bin in the pack)
-        strata::core::FileExpertSource fs;
+        slender::core::FileExpertSource fs;
         fs.set_gguf(A.string());
         std::string e1;
         const bool opened = fs.open(pack.string(), 2, NE, e1);
@@ -229,7 +229,7 @@ void arena() {
                              std::memcmp(buf.data(), dst.data() + L.blob_offset(l, e), n) == 0;
                     const uint64_t released = fs.release(l, e);
 #if defined(_WIN32)
-                    const char* setting = std::getenv("STRATA_FILE_RELEASE");
+                    const char* setting = std::getenv("SLENDER_FILE_RELEASE");
                     const bool enabled = setting != nullptr && std::strcmp(setting, "1") == 0;
                     check(enabled ? released > 0 : released == 0, "GGUF mapped release honors its opt-in switch");
 #else
@@ -277,7 +277,7 @@ void arena() {
             std::ofstream eb(pack / "experts.bin", std::ios::binary);
             eb.write((const char*) dst.data(), (std::streamsize) dst.size());
         }
-        strata::core::FileExpertSource fb;
+        slender::core::FileExpertSource fb;
         fb.set_gguf(A.string());
         std::string e2;
         const bool ob = fb.open(pack.string(), 2, NE, e2);
@@ -291,8 +291,8 @@ void arena() {
 
     auto refused = [&](const std::string& what, const std::string& needle) {
         std::string e2;
-        const bool bad = load(pack, 2, 512, e2) && !strata::core::check_experts_gguf(A.string(),
-                                                                                    strata::kernels::cpu::expert_layout(), e2);
+        const bool bad = load(pack, 2, 512, e2) && !slender::core::check_experts_gguf(A.string(),
+                                                                                    slender::kernels::cpu::expert_layout(), e2);
         check(bad && e2.find(needle) != std::string::npos, what + " (\"..." + needle + "...\")");
     };
     const std::string both = B.filename().string() + "," + B.filename().string() + ",";
@@ -315,25 +315,25 @@ void arena() {
     const auto wc = fixture::write(C, {}, {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, IQ3_S, 31},
                                            {"blk.0.ffn_up_exps.weight", {H, FF, NE}, Q3_K, 32},
                                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
-    strata::kernels::cpu::NativeFmt f2;
-    if (!strata::kernels::cpu::native_fmt(Q3_K, Q5_1, H, FF, f2, err)) {
+    slender::kernels::cpu::NativeFmt f2;
+    if (!slender::kernels::cpu::native_fmt(Q3_K, Q5_1, H, FF, f2, err)) {
         check(false, "Q3_K/Q5_1 native format: " + err);
         return;
     }
     fs::create_directories(d2.path / "pack");
     write_text(d2.path / "pack" / "native_experts.txt",
-               "# strata native experts v3: (n_expert 2, total " + std::to_string(f2.bytes * NE) + ")\n0 11 7 0 " +
+               "# slender native experts v3: (n_expert 2, total " + std::to_string(f2.bytes * NE) + ")\n0 11 7 0 " +
                    std::to_string(f2.bytes) + " " + std::to_string(wc.data_start + wc.offsets[0]) + " " +
                    std::to_string(wc.data_start + wc.offsets[1]) + " " + std::to_string(wc.data_start + wc.offsets[2]) + "\n");
-    ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
-                                                                                  strata::kernels::cpu::expert_layout(), err);
+    ok = load(d2.path / "pack", 1, 512, err) && !slender::core::check_experts_gguf(C.string(),
+                                                                                  slender::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is IQ3_S") != std::string::npos, "a gate of another type than the pack's is refused");
     // the same bytes with the pack's types, but a down tensor of three experts where the pack says two
     fixture::write(C, {}, {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, Q3_K, 31},
                            {"blk.0.ffn_up_exps.weight", {H, FF, NE}, Q3_K, 32},
                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
-    ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
-                                                                                  strata::kernels::cpu::expert_layout(), err);
+    ok = load(d2.path / "pack", 1, 512, err) && !slender::core::check_experts_gguf(C.string(),
+                                                                                  slender::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
 }
 
@@ -342,18 +342,18 @@ void mixed_gate_up() {
     using fixture::Tensor;
     constexpr int64_t H = 2048, FF = 512, NE = 2;
     const uint32_t Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ3_S = 21;
-    strata::kernels::cpu::NativeFmt f0, f1, f2, f3;
+    slender::kernels::cpu::NativeFmt f0, f1, f2, f3;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(Q4_K, Q6_K, Q4_K, H, FF, f0, err) ||
-        !strata::kernels::cpu::native_fmt(Q5_K, Q8_0, Q5_K, H, FF, f1, err) ||
-        !strata::kernels::cpu::native_fmt(Q6_K, Q8_0, Q8_0, H, FF, f2, err) ||
-        !strata::kernels::cpu::native_fmt(IQ3_S, Q5_K, Q4_K, H, FF, f3, err)) {
+    if (!slender::kernels::cpu::native_fmt(Q4_K, Q6_K, Q4_K, H, FF, f0, err) ||
+        !slender::kernels::cpu::native_fmt(Q5_K, Q8_0, Q5_K, H, FF, f1, err) ||
+        !slender::kernels::cpu::native_fmt(Q6_K, Q8_0, Q8_0, H, FF, f2, err) ||
+        !slender::kernels::cpu::native_fmt(IQ3_S, Q5_K, Q4_K, H, FF, f3, err)) {
         check(false, "mixed gate/up native_fmt failed: " + err);
         return;
     }
     check(f0.mixed_gu() && f0.up_act_off == 0 && f0.down_off == f0.up_off + f0.up_row * (size_t) FF,
           "mixed Q4_K/Q6_K: shares Q8_K activation buffer and exact down_off");
-    check(f1.mixed_gu() && f1.up_act_off > 0 && f1.up_act_off + f1.up_act_bytes <= strata::kernels::cpu::kNativeActBytes,
+    check(f1.mixed_gu() && f1.up_act_off > 0 && f1.up_act_off + f1.up_act_bytes <= slender::kernels::cpu::kNativeActBytes,
           "mixed Q5_K/Q8_0: dual activation buffer (Q8_K + Q8_0) fits in kNativeActBytes");
     check(f2.mixed_gu() && f2.up_act_off > 0 && f3.mixed_gu() && f3.up_act_off == 0,
           "mixed Q6_K/Q8_0 (dual act) and IQ3_S/Q5_K (shared Q8_K act) geometry");
@@ -382,7 +382,7 @@ void mixed_gate_up() {
     const uint64_t o3 = o2 + f2.bytes * NE;
     const uint64_t total = o3 + f3.bytes * NE;
     const std::string manifest_text =
-        "# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
+        "# slender native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
         "(n_expert 2, total " + std::to_string(total) + ")\n"
         "0 12,14 12 " + std::to_string(o0) + " " + std::to_string(f0.bytes) + " " + at(0) + " " + at(1) + " " + at(2) + "\n"
         "1 13,8 13 "  + std::to_string(o1) + " " + std::to_string(f1.bytes) + " " + at(3) + " " + at(4) + " " + at(5) + "\n"
@@ -392,18 +392,18 @@ void mixed_gate_up() {
     fs::create_directories(pack);
     write_text(pack / "native_experts.txt", manifest_text);
 
-    bool ok = strata::kernels::cpu::expert_layout_load(pack.string(), 4, 512, err, H, FF);
+    bool ok = slender::kernels::cpu::expert_layout_load(pack.string(), 4, 512, err, H, FF);
     check(ok, "mixed gate,up native_experts.txt loads" + (ok ? "" : ": " + err));
     if (!ok) return;
-    const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+    const ExpertLayout& L = slender::kernels::cpu::expert_layout();
     check(L.fmt[0].gu_type == 12 && L.fmt[0].up_type == 14 && L.fmt[1].gu_type == 13 && L.fmt[1].up_type == 8 &&
               L.fmt[2].gu_type == 14 && L.fmt[2].up_type == 8 && L.fmt[3].gu_type == 21 && L.fmt[3].up_type == 13,
           "parsed mixed gate/up types match manifest");
-    ok = strata::core::check_experts_gguf(G.string(), L, err);
+    ok = slender::core::check_experts_gguf(G.string(), L, err);
     check(ok, "check_experts_gguf accepts mixed gate/up GGUF" + (ok ? "" : ": " + err));
 
     std::vector<uint8_t> dst((size_t) L.total, 0xCC);
-    const strata::core::LoadStats st = strata::core::load_experts_gguf(G.string(), dst.data(), L, 2);
+    const slender::core::LoadStats st = slender::core::load_experts_gguf(G.string(), dst.data(), L, 2);
     check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads mixed gate/up arena");
 
     bool exact = true;
@@ -421,7 +421,7 @@ void mixed_gate_up() {
     }
     check(exact, "every mixed blob byte is [gate | up | down] verbatim from GGUF");
 
-    strata::core::FileExpertSource fsrc;
+    slender::core::FileExpertSource fsrc;
     fsrc.set_gguf(G.string());
     std::string ferr;
     const bool opened = fsrc.open(pack.string(), 4, NE, ferr);
@@ -446,17 +446,17 @@ void mixed_gate_up() {
     for (const char* bad_tok : {"12,14,8", "12,", ",14", "12,abc"}) {
         TempDir dbad;
         write_text(dbad.path / "native_experts.txt",
-                   "# strata native experts v3: (n_expert 2, total " + std::to_string(f0.bytes * NE) + ")\n0 " +
+                   "# slender native experts v3: (n_expert 2, total " + std::to_string(f0.bytes * NE) + ")\n0 " +
                    std::string(bad_tok) + " 12 0 " + std::to_string(f0.bytes) + " 0 0 0\n");
         std::string berr;
-        check(!strata::kernels::cpu::expert_layout_load(dbad.path.string(), 1, 512, berr, H, FF),
+        check(!slender::kernels::cpu::expert_layout_load(dbad.path.string(), 1, 512, berr, H, FF),
               std::string("malformed gu_type token '") + bad_tok + "' is refused");
     }
 }
 
 void mixed_per_expert_v6_v7() {
-    using strata::kernels::cpu::NativeFmt;
-    using strata::kernels::cpu::native_fmt;
+    using slender::kernels::cpu::NativeFmt;
+    using slender::kernels::cpu::native_fmt;
     constexpr int64_t N_E = 2048, N_FF = 512, NL = 2, NE_T = 6;
     std::string err;
     NativeFmt f_hot, f_warm, f_cold;
@@ -472,7 +472,7 @@ void mixed_per_expert_v6_v7() {
         const uint64_t l0_bytes = 3 * f_hot.bytes + 3 * f_cold.bytes;
         const uint64_t l1_bytes = 3 * f_hot.bytes + 3 * f_cold.bytes;
         std::ostringstream txt;
-        txt << "# strata native experts v6: layer gu_type d_type offset blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
+        txt << "# slender native experts v6: layer gu_type d_type offset blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
             << "(n_expert " << NE_T << ", total " << (l0_bytes + l1_bytes) << ")\n";
         txt << "0 13 13 0 " << f_hot.bytes << " 21 21 " << f_cold.bytes << "\n";
         txt << "1 13 13 " << l0_bytes << " " << f_hot.bytes << " 21 21 " << f_cold.bytes << "\n";
@@ -481,9 +481,9 @@ void mixed_per_expert_v6_v7() {
             std::ofstream qf(d6.path / "expert_quants.bin", std::ios::binary);
             qf.write(reinterpret_cast<const char*>(cls6.data()), (std::streamsize) cls6.size());
         }
-        check(strata::kernels::cpu::expert_layout_load(d6.path.string(), NL, NE_T, err, N_E, N_FF),
+        check(slender::kernels::cpu::expert_layout_load(d6.path.string(), NL, NE_T, err, N_E, N_FF),
               "v6 2-tier manifest loads: " + err);
-        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+        const ExpertLayout& L = slender::kernels::cpu::expert_layout();
         check(L.version == 6 && L.mixed_experts && L.has_cold(0) && L.num_tiers(0) == 2 && L.num_tiers(1) == 2,
               "v6 layout reports mixed_experts=true, num_tiers=2");
         check(L.blob_bytes(0) == f_hot.bytes && L.max_blob == f_hot.bytes,
@@ -502,7 +502,7 @@ void mixed_per_expert_v6_v7() {
         const uint64_t l0_bytes = 2 * f_hot.bytes + 2 * f_warm.bytes + 2 * f_cold.bytes;
         const uint64_t l1_bytes = 2 * f_hot.bytes + 2 * f_warm.bytes + 2 * f_cold.bytes;
         std::ostringstream txt;
-        txt << "# strata native experts v7: layer gu_type d_type offset blob_bytes "
+        txt << "# slender native experts v7: layer gu_type d_type offset blob_bytes "
             << "warm_gu_type warm_d_type warm_blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
             << "(n_expert " << NE_T << ", total " << (l0_bytes + l1_bytes) << ")\n";
         txt << "0 13 13 0 " << f_hot.bytes << " 23 23 " << f_warm.bytes << " 21 21 " << f_cold.bytes << "\n";
@@ -512,9 +512,9 @@ void mixed_per_expert_v6_v7() {
             std::ofstream qf(d7.path / "expert_quants.bin", std::ios::binary);
             qf.write(reinterpret_cast<const char*>(cls7.data()), (std::streamsize) cls7.size());
         }
-        check(strata::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, err, N_E, N_FF),
+        check(slender::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, err, N_E, N_FF),
               "v7 3-tier manifest loads: " + err);
-        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+        const ExpertLayout& L = slender::kernels::cpu::expert_layout();
         check(L.version == 7 && L.mixed_experts && L.has_cold(0) && L.num_tiers(0) == 3 && L.num_tiers(1) == 3,
               "v7 layout reports mixed_experts=true, num_tiers=3");
         check(L.blob_bytes(0) == f_hot.bytes && L.max_blob == f_hot.bytes,
@@ -537,20 +537,20 @@ void mixed_per_expert_v6_v7() {
             qf.write(reinterpret_cast<const char*>(bad_cls.data()), (std::streamsize) bad_cls.size());
         }
         std::string berr;
-        check(!strata::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, berr, N_E, N_FF),
+        check(!slender::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, berr, N_E, N_FF),
               "v7 invalid class 3 is refused");
     }
 
     // v8 EXL3 manifest loads cleanly
     {
         TempDir d8;
-        const size_t exl3_4_blob = strata::kernels::exl3_expert_blob_bytes(N_E, N_FF, 8, 8, 8);
+        const size_t exl3_4_blob = slender::kernels::exl3_expert_blob_bytes(N_E, N_FF, 8, 8, 8);
         write_text(d8.path / "native_experts.txt",
-                   "# strata native experts v8: EXL3 4.0 bpw\n0 244 244 0 " + std::to_string(exl3_4_blob) + "\n");
+                   "# slender native experts v8: EXL3 4.0 bpw\n0 244 244 0 " + std::to_string(exl3_4_blob) + "\n");
         std::string err8;
-        check(strata::kernels::cpu::expert_layout_load(d8.path.string(), 1, NE_T, err8, N_E, N_FF),
+        check(slender::kernels::cpu::expert_layout_load(d8.path.string(), 1, NE_T, err8, N_E, N_FF),
               "v8 EXL3 manifest loads cleanly");
-        check(strata::kernels::cpu::expert_layout().is_exl3_layer(0),
+        check(slender::kernels::cpu::expert_layout().is_exl3_layer(0),
               "v8 EXL3 layer 0 is flagged as EXL3");
     }
 
@@ -558,9 +558,9 @@ void mixed_per_expert_v6_v7() {
     {
         TempDir d9;
         write_text(d9.path / "native_experts.txt",
-                   "# strata native experts v9: future format\n0 13 13 0 " + std::to_string(f_hot.bytes) + "\n");
+                   "# slender native experts v9: future format\n0 13 13 0 " + std::to_string(f_hot.bytes) + "\n");
         std::string berr;
-        check(!strata::kernels::cpu::expert_layout_load(d9.path.string(), 1, NE_T, berr, N_E, N_FF),
+        check(!slender::kernels::cpu::expert_layout_load(d9.path.string(), 1, NE_T, berr, N_E, N_FF),
               "future manifest v9 is refused");
     }
 }
@@ -573,8 +573,8 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--real") {
         std::string err;
         if (!load(argv[2], 48, 512, err)) { std::printf("layout refused: %s\n", err.c_str()); return 1; }
-        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
-        const bool ok = strata::core::check_experts_gguf(argv[3], L, err);
+        const ExpertLayout& L = slender::kernels::cpu::expert_layout();
+        const bool ok = slender::core::check_experts_gguf(argv[3], L, err);
         size_t split = 0;
         for (int64_t l = 0; l < L.n_layers && !L.gguf_file.empty(); ++l)
             split += L.gguf_file[(size_t) (3 * l)] != L.gguf_file[(size_t) (3 * l + 2)];

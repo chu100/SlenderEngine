@@ -6,15 +6,15 @@
 //         2x M-reuse, double-buffered ldmatrix.x4, zero-extra-SMEM in-place cp.async for shared & distinct suh)
 //       * Kernel 2  (exl3_prefill_down_kernel):           BM=64, 256t, 3 CTAs/SM, pure cp.async (both fused & LoRA)
 //
-// Included by src/kernels/cuda/exl3_kernels.cu inside `namespace strata::kernels { namespace { ... } }`
-// under `#if !defined(STRATA_HIP_GFX906)`.
+// Included by src/kernels/cuda/exl3_kernels.cu inside `namespace slender::kernels { namespace { ... } }`
+// under `#if !defined(SLENDER_HIP_GFX906)`.
 //
 // Mathematical equivalence (0-ULP exact FP16-operand / FP32-accumulate TC math):
 //   W = diag(suh) @ H_128 @ W_hat @ H_128 @ diag(svh)
 //   Y = X @ W = H_128( (H_128(X * suh)) @ W_hat ) * svh
 #pragma once
 
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
 
 constexpr int kExl3PfEpStride = 132;  // 128 + 4 float padding -> bank-conflict-free float4 loads
 constexpr int kExl3PfMaxCountBlocks = 32;  // SM-only zero-CE grouping partials [<=32][E]
@@ -2376,19 +2376,19 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-#define STRATA_EXL3_HIP_PF_W11 1
+#define SLENDER_EXL3_HIP_PF_W11 1
 #else
-#define STRATA_EXL3_HIP_PF_W11 0
+#define SLENDER_EXL3_HIP_PF_W11 0
 #endif
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
-#define STRATA_EXL3_HIP_PF_W12 1
+#define SLENDER_EXL3_HIP_PF_W12 1
 #else
-#define STRATA_EXL3_HIP_PF_W12 0
+#define SLENDER_EXL3_HIP_PF_W12 0
 #endif
 
-#define STRATA_EXL3_HIP_PF_WMMA (STRATA_EXL3_HIP_PF_W11 || STRATA_EXL3_HIP_PF_W12)
+#define SLENDER_EXL3_HIP_PF_WMMA (SLENDER_EXL3_HIP_PF_W11 || SLENDER_EXL3_HIP_PF_W12)
 
 constexpr int kExl3HipPfV2SxStride = 68;   // 64 + 4 uint32 -> 16B aligned, 0 conflict on ds_read_b128
 constexpr int kExl3HipPfV2SwStride = 136;  // 128 + 8 uint32 -> 16B aligned, 0 conflict on writes AND ds_read_b128
@@ -2916,8 +2916,8 @@ exl3_prefill_down_hip_v2_kernel(Exl3PrefillBatch b,
 // ========================================================================================================
 // RDNA 3 / 3.5 / 4 (gfx11xx / gfx120x) Native FP16 WMMA Fused EXL3 Prefill Kernels
 // ========================================================================================================
-#if STRATA_EXL3_HIP_PF_WMMA
-#if STRATA_EXL3_HIP_PF_W11
+#if SLENDER_EXL3_HIP_PF_WMMA
+#if SLENDER_EXL3_HIP_PF_W11
 constexpr int kExl3WmmaKL = 16;
 #define EXL3_W_KOFF(hi) 0
 #define EXL3_W_ROW(i, hi) (2 * (i) + (hi))
@@ -2934,7 +2934,7 @@ __device__ __forceinline__ exl3_wf8_t exl3_hip_wmma_f16(const uint16_t* a_ptr, c
     exl3_wh_t af, bf;
     __builtin_memcpy(&af, a_ptr, sizeof(af));
     __builtin_memcpy(&bf, b_ptr, sizeof(bf));
-#if STRATA_EXL3_HIP_PF_W11
+#if SLENDER_EXL3_HIP_PF_W11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
@@ -3358,7 +3358,7 @@ exl3_prefill_down_hip_wmma_kernel(Exl3PrefillBatch b,
         __syncthreads();
     }
 }
-#endif  // STRATA_EXL3_HIP_PF_WMMA
+#endif  // SLENDER_EXL3_HIP_PF_WMMA
 
 inline bool exl3_hip_pf_arch_default_on() noexcept {
     static int cached[64] = {};  // 0 unknown, 1 off, 2 on (gfx103x / gfx11xx / gfx12xx)
@@ -3381,7 +3381,7 @@ inline bool exl3_hip_pf_arch_default_on() noexcept {
 }
 
 inline bool exl3_hip_pf_wmma_ok() noexcept {
-#if STRATA_EXL3_HIP_PF_WMMA
+#if SLENDER_EXL3_HIP_PF_WMMA
     static int cached[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -3419,7 +3419,7 @@ inline void exl3_prefill_experts_hip_v2(const Exl3PrefillBatch& b,
                                         cudaStream_t s) {
     const bool use_wmma = exl3_hip_pf_wmma_ok();
     if (bench_phase != 2) {
-#if STRATA_EXL3_HIP_PF_WMMA
+#if SLENDER_EXL3_HIP_PF_WMMA
         if (use_wmma) {
             if (fuse_hrot) {
                 exl3_prefill_gu_hip_wmma_kernel<true><<<gu_blocks, 256, 0, s>>>(
@@ -3441,7 +3441,7 @@ inline void exl3_prefill_experts_hip_v2(const Exl3PrefillBatch& b,
         }
     }
     if (bench_phase != 1) {
-#if STRATA_EXL3_HIP_PF_WMMA
+#if SLENDER_EXL3_HIP_PF_WMMA
         if (use_wmma) {
             if (fuse_hrot) {
                 exl3_prefill_down_hip_wmma_kernel<true><<<dn_blocks, 128, 0, s>>>(
@@ -3467,4 +3467,4 @@ inline void exl3_prefill_experts_hip_v2(const Exl3PrefillBatch& b,
 
 #endif  // !defined(__HIPCC__)
 
-#endif  // !defined(STRATA_HIP_GFX906)
+#endif  // !defined(SLENDER_HIP_GFX906)

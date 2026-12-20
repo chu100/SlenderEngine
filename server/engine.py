@@ -465,7 +465,20 @@ class AsyncEngineSupervisor:
             build_cfg = dict(cfg)
             if "park" not in build_cfg and self.parker is not None and self.parker.mode != "ram":
                 build_cfg["park"] = self.parker.mode
-            argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(build_cfg, self.bin_dir)
+            if argv_override is not None:
+                argv, backend = list(argv_override), backend_override or "slenderengine"
+            else:
+                try:
+                    argv, backend = build_engine_argv(
+                        build_cfg, self.bin_dir,
+                        warn=lambda msg: self.console.print_engine_event("warn", msg),
+                    )
+                except Exception as exc:
+                    # e.g. no built engine binary, unsupported --tp family, or --ssd/--ssd2 not directories: fail with the
+                    # actionable message before attempting to spawn a process.
+                    self.state, self.error = "error", str(exc)
+                    self.console.print_engine_event("error", f"engine failed to start: {exc}")
+                    raise
             self.backend = backend
             effective_pack = cfg.get("pack") or _extract_argv_flag(argv, "--pack")
             pack_meta = peek_pack_meta(effective_pack)
@@ -561,7 +574,29 @@ class AsyncEngineSupervisor:
                 self.model_meta["arch"] = self.formatter.arch
 
             self.max_context = ctx
-            self.batch_slots = max(1, int(self.engine_info.get("batch_slots") or cfg.get("batch") or 1))
+            # Batch-slot truth: an `INFO batch_slots=<N>` from the engine is authoritative and is NEVER overridden by
+            # a requested `--batch N`.  Single-slot backends now always emit `INFO batch_slots=1`; when the user asked
+            # for more slots, clamp to 1, say so clearly, and use the solo GEN path (no BGEN that the engine would reject).
+            info_slots = self.engine_info.get("batch_slots")
+            requested_batch = cfg.get("batch")
+            try:
+                req_batch = int(requested_batch or 1)
+            except (TypeError, ValueError):
+                req_batch = 1
+            if info_slots is not None:
+                try:
+                    self.batch_slots = max(1, int(info_slots))
+                except (TypeError, ValueError):
+                    self.batch_slots = 1
+                if self.batch_slots == 1 and req_batch > 1:
+                    self.console.print_engine_event(
+                        "warn",
+                        f"batch={req_batch} requested, but the engine reports batch_slots=1 for this model; clamped "
+                        "to 1 (single-slot backend, batched BGEN requests disabled).",
+                    )
+            else:
+                # Older engines that do not print INFO batch_slots: keep the historical cfg fallback.
+                self.batch_slots = max(1, req_batch)
             if self.engine_info.get("engine") == "sfnx":
                 self.backend = "sfnx"
             self._slot_busy = [False] * self.batch_slots
@@ -703,8 +738,11 @@ class AsyncEngineSupervisor:
             self._win_job = None
 
     async def _stderr_loop(self) -> None:
-        assert self._proc and self._proc.stderr
-        while raw := await self._proc.stderr.readline():
+        # Capture the process locally: `_terminate_proc()` clears `self._proc` while a final stderr line (e.g. the
+        # engine's exit report) is still in flight, and re-reading `self._proc.stderr` would raise AttributeError.
+        proc = self._proc
+        assert proc and proc.stderr
+        while raw := await proc.stderr.readline():
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             self.stderr_lines.append(line)
             if self.state == "loading" and (m := _PROGRESS_RE.search(line)):
@@ -720,13 +758,14 @@ class AsyncEngineSupervisor:
                 self.console.forward_engine_line(line)
 
     async def _stdout_loop(self) -> None:
-        assert self._proc and self._proc.stdout
+        proc = self._proc
+        assert proc and proc.stdout
         try:
-            while raw := await self._proc.stdout.readline():
+            while raw := await proc.stdout.readline():
                 if line := raw.decode("utf-8", "replace").strip():
                     self._dispatch(line)
         finally:
-            rc = self._proc.returncode if self._proc else -1
+            rc = proc.returncode if proc is not None and proc.returncode is not None else -1
             tail = " | ".join(list(self.stderr_lines)[-3:])
             msg = f"Engine exited unexpectedly (code={rc})" + (f": {tail}" if tail else "")
             if self._ready_fut and not self._ready_fut.done():
@@ -1166,7 +1205,7 @@ class AsyncEngineSupervisor:
             return 0
         raw = os.environ.get("SLENDER_COALESCE_PREFILL")
         if raw is None or raw == "":
-            raw = os.environ.get("STRATA_COALESCE_PREFILL")
+            raw = os.environ.get("SLENDER_COALESCE_PREFILL")
         if raw is None or raw == "":
             limit = 4
         else:

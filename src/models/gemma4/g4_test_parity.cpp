@@ -41,7 +41,7 @@
 #include <string>
 #include <vector>
 
-#include "strata/artifact/gguf_reader.hpp"
+#include "slender/artifact/gguf_reader.hpp"
 #include "g4_api.hpp"
 #include "g4_common.hpp"
 #include "g4_fast.hpp"
@@ -49,7 +49,7 @@
 
 namespace {
 
-using strata::models::gemma4::G4Rope;
+using slender::models::gemma4::G4Rope;
 
 int g_fail = 0;
 int g_checks = 0;
@@ -221,8 +221,8 @@ double bench_cuda_ms(int warmup, int iters, Fn&& fn) {
 }
 
 bool mmvq_supports_type(int type) {
-    return type == strata::models::gemma4::gpu::T_Q5_1 || type == strata::models::gemma4::gpu::T_Q8_0 ||
-           type == strata::models::gemma4::gpu::T_Q4_K || type == strata::models::gemma4::gpu::T_Q6_K;
+    return type == slender::models::gemma4::gpu::T_Q5_1 || type == slender::models::gemma4::gpu::T_Q8_0 ||
+           type == slender::models::gemma4::gpu::T_Q4_K || type == slender::models::gemma4::gpu::T_Q6_K;
 }
 
 const char* ggml_type_label(int type) {
@@ -238,8 +238,8 @@ const char* ggml_type_label(int type) {
     }
 }
 
-void run_bench_gemv(const strata::GgufModel& gm) {
-    namespace gpu = strata::models::gemma4::gpu;
+void run_bench_gemv(const slender::GgufModel& gm) {
+    namespace gpu = slender::models::gemma4::gpu;
     std::printf("\ng4_test_parity: --bench-gemv (unit parity max|fp32_gemv - k_gemv| + CUDA event micro-benchmark)\n");
     std::printf("  %-22s %-5s %14s %7s  %10s  %17s  %17s  %17s  %6s\n",
                 "tensor", "type", "shape", "MiB", "max|d|", "k_gemv ms(GB/s)", "iq_mmvq ms(GB/s)",
@@ -339,14 +339,14 @@ void run_bench_gemv(const strata::GgufModel& gm) {
     bool seen_type[32] = {};
     for (const Target& tgt : targets) {
         size_t sh = 0;
-        const strata::TensorInfo* ti = gm.find(tgt.name, &sh);
+        const slender::TensorInfo* ti = gm.find(tgt.name, &sh);
         if (!ti && tgt.fallback) ti = gm.find(tgt.fallback, &sh);
         if (!ti || ti->shape.size() < 2) continue;
         const int type = (int) ti->type;
         const int n_in = (int) ti->shape[0];
         const int n_out = (int) ti->shape[1];
         int be = 0, bb = 0;
-        if (!strata::block_geometry((uint32_t) type, be, bb)) continue;
+        if (!slender::block_geometry((uint32_t) type, be, bb)) continue;
         const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
         const uint8_t* ptr = gm.shard(sh).tensor_data(*ti);
         bench_tensor(tgt.label, ptr, type, n_in, n_out, row_bytes, tgt.iters);
@@ -356,14 +356,14 @@ void run_bench_gemv(const strata::GgufModel& gm) {
     // Fused pair check + benchmark on blk.0.ffn_gate + blk.0.ffn_up
     {
         size_t sh0 = 0, sh1 = 0;
-        const strata::TensorInfo* t0 = gm.find("blk.0.ffn_gate.weight", &sh0);
-        const strata::TensorInfo* t1 = gm.find("blk.0.ffn_up.weight", &sh1);
+        const slender::TensorInfo* t0 = gm.find("blk.0.ffn_gate.weight", &sh0);
+        const slender::TensorInfo* t1 = gm.find("blk.0.ffn_up.weight", &sh1);
         if (t0 && t1 && t0->type == t1->type && t0->shape == t1->shape && t0->shape.size() >= 2) {
             const int type = (int) t0->type;
             const int n_in = (int) t0->shape[0];
             const int n_out = (int) t0->shape[1];
             int be = 0, bb = 0;
-            if (strata::block_geometry((uint32_t) type, be, bb)) {
+            if (slender::block_geometry((uint32_t) type, be, bb)) {
                 const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
                 const size_t nbytes = row_bytes * (size_t) n_out;
                 uint8_t *d_w0 = nullptr, *d_w1 = nullptr;
@@ -429,7 +429,7 @@ void run_bench_gemv(const strata::GgufModel& gm) {
     for (int type : all_types) {
         if (seen_type[type]) continue;
         int be = 0, bb = 0;
-        if (!strata::block_geometry((uint32_t) type, be, bb)) continue;
+        if (!slender::block_geometry((uint32_t) type, be, bb)) continue;
         const int n_in = 512, n_out = 131;   // non-multiple-of-4 n_out tests warp boundary guard
         const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
         std::vector<uint8_t> h_w(row_bytes * (size_t) n_out);
@@ -553,16 +553,16 @@ int main(int argc, char** argv) {
     const bool e2 = !tokens.empty();
 
     // ---- the checkpoint's numbers -------------------------------------------------------------------------------
-    const strata::GgufModel gm = strata::GgufModel::open(model);
-    const strata::GgufFile& meta = gm.meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufModel gm = slender::GgufModel::open(model);
+    const slender::GgufFile& meta = gm.meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "gemma4") {
         std::printf("g4_test_parity: %s is not a gemma4 file\n", model.c_str());
         return 2;
     }
     const std::string p = "gemma4.";
     auto num = [&](const char* k, double dflt) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         return v && v->is_num() ? v->num() : dflt;
     };
     const int hd_full = (int) num("attention.key_length", 512);
@@ -574,15 +574,15 @@ int main(int argc, char** argv) {
     const int n_layers = (int) num("block_count", 30);
     std::vector<int> nkv((size_t) n_layers, 0), pat((size_t) n_layers, 0);
     for (const char* key : {"attention.head_count_kv", "attention.sliding_window_pattern"}) {
-        const strata::MetaValue* v = meta.get(p + key);
+        const slender::MetaValue* v = meta.get(p + key);
         std::vector<int>& out = std::string(key) == "attention.head_count_kv" ? nkv : pat;
-        if (v && v->type == strata::MetaType::ARRAY)
+        if (v && v->type == slender::MetaType::ARRAY)
             for (int i = 0; i < n_layers && i < (int) v->items.size(); ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
         else if (v)
             for (int i = 0; i < n_layers; ++i) out[(size_t) i] = (int) v->u;
     }
 
-    const strata::TensorInfo* tf = nullptr;
+    const slender::TensorInfo* tf = nullptr;
     size_t tf_shard = 0;
     tf = gm.find("rope_freqs.weight", &tf_shard);
     if (!tf) {
@@ -842,7 +842,7 @@ int main(int argc, char** argv) {
 
     // ---- E2 / E2b / E3: the forward, against a dump ---------------------------------------------------------------
     if (e2) {
-        namespace g4 = strata::models::gemma4;
+        namespace g4 = slender::models::gemma4;
         g4::G4Opts o;
         o.ctx = ctx;
         o.kv = g4::kv_from_name(kv);

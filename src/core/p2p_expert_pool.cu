@@ -1,16 +1,16 @@
 // src/core/p2p_expert_pool.cu - Multi-GPU Pillar MG15:
 // Unified GPU-Direct PLX P2P Expert-Parallel Pool (zero host bounce, strict 0-ULP FP32 parity).
-#include "strata/core/p2p_expert_pool.hpp"
+#include "slender/core/p2p_expert_pool.hpp"
 
-#include "strata/core/peer_experts.hpp"
-#include "strata/core/remote_experts.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/window_limits.hpp"
+#include "slender/core/peer_experts.hpp"
+#include "slender/core/remote_experts.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/hadamard.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_expert_grouped.hpp"
+#include "slender/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +22,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace strata::core {
+namespace slender::core {
 
 namespace {
 
@@ -70,7 +70,7 @@ __device__ __forceinline__ void st_sys_u32(uint32_t* p, uint32_t v) {
 
 // ---------------------------------------------------------------------------
 // Self-contained PLX / NVLink bidirectional P2P direct-store + ping-pong probe
-// (Zero dependency on src/split/, works under STRATA_BUILD_SPLIT=ON and OFF.)
+// (Zero dependency on src/split/, works under SLENDER_BUILD_SPLIT=ON and OFF.)
 // ---------------------------------------------------------------------------
 __global__ void k_p2p_probe_fill(uint32_t* p, size_t n, uint32_t seed) {
     for (size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
@@ -123,9 +123,9 @@ long long one_second_cycles(int dev) {
 }
 
 bool p2p_enable_and_probe(int primary_dev, const std::vector<int>& peer_devs, std::string& summary, std::string& why) {
-    if (env_eq("STRATA_NO_P2P", "1")) { why = "disabled by STRATA_NO_P2P=1"; return false; }
-    if (env_eq("STRATA_PEER_NO_P2P", "1")) { why = "disabled by STRATA_PEER_NO_P2P=1"; return false; }
-    if (env_eq("STRATA_P2P_EXPERT_POOL", "0")) { why = "disabled by STRATA_P2P_EXPERT_POOL=0"; return false; }
+    if (env_eq("SLENDER_NO_P2P", "1")) { why = "disabled by SLENDER_NO_P2P=1"; return false; }
+    if (env_eq("SLENDER_PEER_NO_P2P", "1")) { why = "disabled by SLENDER_PEER_NO_P2P=1"; return false; }
+    if (env_eq("SLENDER_P2P_EXPERT_POOL", "0")) { why = "disabled by SLENDER_P2P_EXPERT_POOL=0"; return false; }
     if (env_eq("FNX_PEER", "0")) { why = "disabled by FNX_PEER=0"; return false; }
     if (env_eq("FNX_PEER_PROBE_FAIL", "1")) { why = "forced failure (FNX_PEER_PROBE_FAIL=1)"; return false; }
     if (peer_devs.empty()) { why = "no peer devices"; return false; }
@@ -851,7 +851,7 @@ bool P2pExpertPool::open(int primary_dev, const std::vector<P2pPeerDesc>& peers,
     k_ = k;
     peer_descs_ = peers;
 
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     int64_t max_ff = n_ff;
     if (lay.native) {
         for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
@@ -890,10 +890,10 @@ bool P2pExpertPool::open(int primary_dev, const std::vector<P2pPeerDesc>& peers,
 
     // Allocate per-peer VRAM staging, control flags, scratch, and optional mixed-tier tables.
     const size_t scratch_bytes = std::max<size_t>(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(kMaxCap, n_embd, max_ff),
-        strata::kernels::native_expert_scratch_bytes(kMaxCap, max_ff));
+        (size_t) slender::kernels::moe_hit_grouped_scratch_bytes(kMaxCap, n_embd, max_ff),
+        slender::kernels::native_expert_scratch_bytes(kMaxCap, max_ff));
     const size_t mixed_bucket_bytes = lay.mixed_experts
-                                          ? strata::kernels::native_expert_mixed_bucket_bytes(kMaxCap, kMaxCap)
+                                          ? slender::kernels::native_expert_mixed_bucket_bytes(kMaxCap, kMaxCap)
                                           : 0;
 
     for (int p = 0; p < n_peers_; ++p) {
@@ -929,9 +929,9 @@ bool P2pExpertPool::open(int primary_dev, const std::vector<P2pPeerDesc>& peers,
             close();
             return false;
         }
-        if (strata::kernels::cpu::hadamard_spec().any()) {
-            ps.d_sx = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) n_embd), (int) n_embd);
-            ps.d_sh = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) max_ff), (int) max_ff);
+        if (slender::kernels::cpu::hadamard_spec().any()) {
+            ps.d_sx = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) n_embd), (int) n_embd);
+            ps.d_sh = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) max_ff), (int) max_ff);
         }
     }
 
@@ -1053,7 +1053,7 @@ bool P2pExpertPool::capture_peer_graphs(int T, int G, const int tb[2], const int
     }
     if (all_cached) return true;
 
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     for (int p = 0; p < n_peers_; ++p) {
         PeerState& ps = peers_[p];
         if (ps.execs.find(key) != ps.execs.end()) continue;
@@ -1083,15 +1083,15 @@ bool P2pExpertPool::capture_peer_graphs(int T, int G, const int tb[2], const int
                         int bpw_g_u = 0, bpw_u_u = 0, bpw_d_u = 0;
                         for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
                             const auto& tf = lay.tier_format(l, ti);
-                            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
-                                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
-                                !strata::kernels::is_exl3_type(tf.d_type)) {
+                            if (!slender::kernels::is_exl3_type(tf.gu_type) ||
+                                !slender::kernels::is_exl3_type(tf.eff_up_type()) ||
+                                !slender::kernels::is_exl3_type(tf.d_type)) {
                                 all_exl3_l = false;
                                 break;
                             }
-                            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
-                            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
-                            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+                            const int bg = slender::kernels::exl3_bpw_x2(tf.gu_type);
+                            const int bu = slender::kernels::exl3_bpw_x2(tf.eff_up_type());
+                            const int bd = slender::kernels::exl3_bpw_x2(tf.d_type);
                             if (ti == 0) {
                                 bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
                             } else {
@@ -1102,37 +1102,37 @@ bool P2pExpertPool::capture_peer_graphs(int T, int G, const int tb[2], const int
                         }
                         if (all_exl3_l) {
                             const auto& f0 = lay.tier_format(l, 0);
-                            strata::kernels::exl3_expert_grouped_mixed(
+                            slender::kernels::exl3_expert_grouped_mixed(
                                 f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
                                 dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                                 cap, cap, dx, ps.d_scratch, ps.d_out, bs);
                         } else if (lay.has_cold(l) && ps.d_expert_tier != nullptr && ps.d_mixed_bucket != nullptr) {
                             const auto& f0 = lay.fmt[(size_t) l];
-                            if (f0.had_gu) strata::kernels::hadamard_rows(dx, dx, n, n_embd, f0.had_block, ps.d_sx, bs);
-                            strata::kernels::quantize_q8_1_rows(dx, n, n_embd, ps.d_q8, bs);
-                            strata::kernels::NativeExpertLayout tiers[strata::kernels::cpu::kMaxExpertTiers];
+                            if (f0.had_gu) slender::kernels::hadamard_rows(dx, dx, n, n_embd, f0.had_block, ps.d_sx, bs);
+                            slender::kernels::quantize_q8_1_rows(dx, n, n_embd, ps.d_q8, bs);
+                            slender::kernels::NativeExpertLayout tiers[slender::kernels::cpu::kMaxExpertTiers];
                             for (int ti = 0; ti < nt; ++ti) {
                                 const auto& tf = lay.tier_format(l, ti);
-                                tiers[ti] = strata::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                                tiers[ti] = slender::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
                                 if (tf.had_d) { tiers[ti].had_block = tf.had_block; tiers[ti].d_signs = ps.d_sh; }
                             }
-                            strata::kernels::native_expert_grouped_mixed(
+                            slender::kernels::native_expert_grouped_mixed(
                                 tiers, nt, ps.d_expert_tier + (size_t) l * (size_t) n_expert, dm->ids,
                                 dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                                 cap, cap, ps.d_q8, ps.d_scratch, ps.d_mixed_bucket, ps.d_out, bs, 0, dx);
                         } else {
                             const auto& f = lay.fmt[(size_t) l];
-                            if (f.had_gu) strata::kernels::hadamard_rows(dx, dx, n, n_embd, f.had_block, ps.d_sx, bs);
-                            strata::kernels::quantize_q8_1_rows(dx, n, n_embd, ps.d_q8, bs);
-                            auto L = strata::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
+                            if (f.had_gu) slender::kernels::hadamard_rows(dx, dx, n, n_embd, f.had_block, ps.d_sx, bs);
+                            slender::kernels::quantize_q8_1_rows(dx, n, n_embd, ps.d_q8, bs);
+                            auto L = slender::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
                             if (f.had_d) { L.had_block = f.had_block; L.d_signs = ps.d_sh; }
-                            strata::kernels::native_expert_grouped(
+                            slender::kernels::native_expert_grouped(
                                 L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                                 cap, cap, ps.d_q8, ps.d_scratch, ps.d_out, bs, 0, dx);
                         }
                     } else {
-                        strata::kernels::quantize_q8_0_scaled(dx, ps.d_q8, ps.d_scales, (int64_t) n * n_embd, bs);
-                        strata::kernels::moe_grouped_s2_window(
+                        slender::kernels::quantize_q8_0_scaled(dx, ps.d_q8, ps.d_scales, (int64_t) n * n_embd, bs);
+                        slender::kernels::moe_grouped_s2_window(
                             dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                             cap, cap, ps.d_q8, ps.d_scales, ps.d_scratch, ps.d_out, bs, n);
                     }
@@ -1230,4 +1230,4 @@ void P2pExpertPool::release_waits() {
     }
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

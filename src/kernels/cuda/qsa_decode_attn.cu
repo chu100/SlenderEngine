@@ -1,18 +1,18 @@
-// src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/geometry.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/pdl.hpp"
+// src/kernels/cuda/qsa_decode_attn.cu - see include/slender/kernels/qsa_decode_attn.hpp.
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/core/sm75_series.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/core/geometry.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/kv_q4.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/pdl.hpp"
 #if !defined(__HIPCC__)
-#define STRATA_Q81_FASTMATH_DIV 1
-#include "strata/kernels/q8_1_finite.hpp"
+#define SLENDER_Q81_FASTMATH_DIV 1
+#include "slender/kernels/q8_1_finite.hpp"
 #endif
-#if defined(STRATA_HIP_GFX906)
-#include "strata/kernels/gfx_arch.hpp"
+#if defined(SLENDER_HIP_GFX906)
+#include "slender/kernels/gfx_arch.hpp"
 #endif
 
 #include <cuda_fp16.h>
@@ -24,15 +24,15 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              HD == strata::core::kQwen435BGeometry.head_dim,
+static_assert(HD == slender::core::kCompiledGeometry.head_dim &&
+              HD == slender::core::kQwen435BGeometry.head_dim,
               "qsa_decode_attn is compiled for head_dim == 256");
-static_assert(strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv == 12 &&
-              strata::core::kQwen435BGeometry.n_head / strata::core::kQwen435BGeometry.n_head_kv == 8,
+static_assert(slender::core::kCompiledGeometry.n_head / slender::core::kCompiledGeometry.n_head_kv == 12 &&
+              slender::core::kQwen435BGeometry.n_head / slender::core::kQwen435BGeometry.n_head_kv == 8,
               "qsa_decode_attn instantiates G = 12 (Flash-Next) and G = 8 (Qwen4-35B-A3B)");
 
 inline int qsa_group_size(const QsaShapes& s) {
@@ -124,7 +124,7 @@ __device__ __forceinline__ __half2 e2m1x2_to_f16x2_fast(uint32_t u8) {
     h |= ((u8 & 0x08u) << 12) | ((u8 & 0x80u) << 24);
     return *reinterpret_cast<const __half2*>(&h);
 }
-#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#elif defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 typedef _Float16 hip_f16x2_t __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ float hip_fdot2_decode(hip_f16x2_t a, hip_f16x2_t b, float c) {
@@ -209,7 +209,7 @@ __device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, l
         out[2 * j] = f.x;
         out[2 * j + 1] = f.y;
     }
-#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#elif defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     const _Float16 sc = ue4m3_to_f16_hip(d_byte);
     const hip_f16x2_t sc2 = hip_f16x2_t{sc, sc};
 #pragma unroll
@@ -327,7 +327,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     }
     __syncthreads();
     if constexpr (LANE_CELL) {
-        // S25 (STRATA_ATTN_LANECELL=1): thread t scores cell t % 64 for heads 3 (t / 64) .. +2 by itself - the same
+        // S25 (SLENDER_ATTN_LANECELL=1): thread t scores cell t % 64 for heads 3 (t / 64) .. +2 by itself - the same
         // 8-dimension partial per former lane (the identical expression), then the former warp_sum's butterfly as
         // lane 0 ran it (a[l] += a[l + o] for o = 16 .. 1), so every score is bit-identical without 12 shuffle
         // reductions per cell
@@ -433,7 +433,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
             const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
             v = __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
-#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#elif defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
             v = static_cast<float>(e2m1_to_f16_hip(nib) * ue4m3_to_f16_hip(d_byte));
 #else
             v = (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
@@ -508,7 +508,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
 //     12 warp_sums (60 shuffles);
 //   - the probabilities are stored cell-major, so the value loop reads a cell's 12 as three 16-byte broadcasts.
 // RTX 2080 Ti, 2051 selected cells: 1 / 2 / 3 / 4 queries 51.6 / 78.5 / 110 / 146 -> 34.5 / 41.0 / 73.0 / 84.9 us
-// (with the merge); 600 cells 45.9 / 74.6 / 105 / 137 -> 28.6 / 32.8 / 33.5 / 33.3 us.  STRATA_ATTN_V3=0 keeps the
+// (with the merge); 600 cells 45.9 / 74.6 / 105 / 137 -> 28.6 / 32.8 / 33.5 / 33.3 us.  SLENDER_ATTN_V3=0 keeps the
 // default kernel; =1 takes this one on any CUDA card.
 template <int G>
 __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* __restrict__ q, QsaAttnPools p,
@@ -620,7 +620,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
 }
 bool attn_v3_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    static const int env = [] { const char* v = std::getenv("SLENDER_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -629,7 +629,7 @@ bool attn_v3_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        on[dev] = ok && slender::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with SLENDER_SM75_PERF=1
     }
     return on[dev] > 0;
 }
@@ -638,18 +638,18 @@ bool attn_v3_on() {
 // PR #540 (sskver): the same attention with fewer shuffles and less shared-memory traffic, bit for bit the kernel
 // above (same operands, same order); +7% prompt speed on a V100, where this kernel reads every prompt chunk.  It
 // uses more registers (80 vs 38 on sm_70), so on CUDA it runs on cards below sm_75 only, and exists only in the
-// experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON).  HIP: built for wave32 cards (not the gfx906 wave64 backend) and
+// experimental build (-DSLENDER_EXPERIMENTAL_SM60=ON).  HIP: built for wave32 cards (not the gfx906 wave64 backend) and
 // run on gfx103x (RDNA2), with 8 cells per step and the butterfly's lane exchanges in registers (DPP / permlanex16)
 // instead of ds_bpermute: there the score loop is bound by the LDS pipe (the q reads and ds_bpermute share it), not by
 // occupancy - 8 cells per step at 7 waves/SIMD beat 1 cell at 9.  Every other card keeps exactly the kernel above.
-// Fork (lab/upsync): built on every CUDA build too, for STRATA_ATTN_DAILY=1 (see daily_attn below).  With NC 2 and
+// Fork (lab/upsync): built on every CUDA build too, for SLENDER_ATTN_DAILY=1 (see daily_attn below).  With NC 2 and
 // no DPP it is the Daily's (be4cf1c) attn_chunk_kernel line for line - the same reduce12 scores, the same cell-major
 // probabilities and the same four-cell value fold - except that `spt` shares `sq`'s storage here (no arithmetic
 // change).  Without the variable nothing selects it on a card at or above sm_75.
-#if defined(STRATA_EXPERIMENTAL_SM60) || !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
-#define STRATA_ATTN_PRE75_BUILT 1
+#if defined(SLENDER_EXPERIMENTAL_SM60) || !defined(__HIPCC__) || !defined(SLENDER_HIP_GFX906)
+#define SLENDER_ATTN_PRE75_BUILT 1
 #endif
-#if defined(STRATA_ATTN_PRE75_BUILT)
+#if defined(SLENDER_ATTN_PRE75_BUILT)
 // A butterfly step's lane exchange, `M` = 1, 2, 4, 8 or 16.  DPP (HIP, wave32): in registers - DPP row_xmask within a
 // 16-lane row, v_permlanex16 across the two rows - instead of ds_bpermute; the same value moves, so every sum is
 // unchanged bit for bit.
@@ -719,7 +719,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
         const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
         return __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
-#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#elif defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         return static_cast<float>(e2m1_to_f16_hip(nib) * ue4m3_to_f16_hip(d_byte));
 #else
         return (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
@@ -761,7 +761,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     // floats) and the block's shared memory stays what it was before the cell-major layout.
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     hip_f16x2_t (*const spt_h2)[G] = reinterpret_cast<hip_f16x2_t (*)[G]>(&sq[0][0] + CHUNK * G);
     static_assert((CHUNK + CHUNK / 2) * G <= G * HD, "spt + spt_h2 must fit in sq");
 #endif
@@ -808,7 +808,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
         }
         if (all_ok) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
             if constexpr (KV_MODE == 4) {
                 hip_f16x2_t kh[NC][4];
                 float ksc[NC];
@@ -879,7 +879,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                     if (lane < G) sp[lane][c] = -FLT_MAX;
                     continue;
                 }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
                 if constexpr (KV_MODE == 4) {
                     const Nvfp4KvRow* kr = reinterpret_cast<const Nvfp4KvRow*>(
                         p.k_nvfp4 + srow[c] * (long long) sizeof(Nvfp4KvRow));
@@ -934,7 +934,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         if constexpr (KV_MODE == 4) {
             const float ea_peer = shfl_x<DPP_, 1>(ea);
             const float eb_peer = shfl_x<DPP_, 1>(eb);
@@ -969,7 +969,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if constexpr (KV_MODE == 4) {
         const uint32_t nib_shift = static_cast<uint32_t>(t & 1) << 2;
         const int qs_byte_idx = t >> 1;
@@ -1025,7 +1025,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 // Pillar A07: 4-head butterfly reduce-scatter using 1-cycle RDNA2/3/4 DPP + permlanex16 (zero ds_bpermute,
 // 0-ULP identical pairing order xor 16, 8, 4, 2, 1 to warp_sum). Lanes 0, 8, 16, 24 hold heads 0, 1, 2, 3.
 __device__ __forceinline__ float reduce4_hip(const float (&part)[4], int lane) {
@@ -1918,13 +1918,13 @@ __global__ void __launch_bounds__(THREADS, 1) attn_chunk_shared_hip_kernel(
             part_acc[(size_t) qi * (size_t) scratch_stride + ((size_t) slot * G + h) * HD + t] = acc[qi][h];
     }
 }
-#endif  // __HIPCC__ && !STRATA_HIP_GFX906
+#endif  // __HIPCC__ && !SLENDER_HIP_GFX906
 
 #if !defined(__HIPCC__)
 // Queue 6.15: SM80+/SM89/SM120 decode attention chunk kernel.
-//   - CH_SZ = 32 (8 warps / 256 threads) on sm_120 when base_programs = n_q * n_head_kv <= 24 (STRATA_QSA_SM120_8W=0
+//   - CH_SZ = 32 (8 warps / 256 threads) on sm_120 when base_programs = n_q * n_head_kv <= 24 (SLENDER_QSA_SM120_8W=0
 //     opts out), boosting SM occupancy on small-batch / long-context (32K-256K) decode.
-//   - FP16_PV = true for --kv int8 (KV_MODE == 1) on sm_80+ (STRATA_QSA_FP16_PV=0 opts out): packs dequantized int8 V
+//   - FP16_PV = true for --kv int8 (KV_MODE == 1) on sm_80+ (SLENDER_QSA_FP16_PV=0 opts out): packs dequantized int8 V
 //     pairs into half2 and accumulates P * V via __hfma2 with 4-pair (8-cell) FP32-accumulated tile reduction.
 //   - Optional pre-translated physical base-row slots `phys_slots` (from qsa_translate_slots) avoid redundant per-head
 //     and per-split page-table indirections.
@@ -1943,13 +1943,13 @@ __global__ void __launch_bounds__(THREADS, 2) attn_chunk_sm80_kernel(const float
     static_assert(CH_SZ * G <= G * HD, "spt must fit in sq");
     static_assert((CH_SZ / 2) * G * sizeof(__half2) <= G * HD * sizeof(float), "spt_h2 must fit in sq");
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT q = q_ + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    const int32_t* STRATA_PDL_RESTRICT ids = ids_ + (size_t) blockIdx.z * (size_t) cap;
-    const int32_t* STRATA_PDL_RESTRICT phys_slots = phys_slots_ != nullptr ? (phys_slots_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
-    const int32_t* STRATA_PDL_RESTRICT step = step_ + (size_t) blockIdx.z * kStepCount;
-    float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) blockIdx.z * (size_t) scratch_stride;
-    float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) blockIdx.z * (size_t) scratch_stride;
-    float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    const float* SLENDER_PDL_RESTRICT q = q_ + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    const int32_t* SLENDER_PDL_RESTRICT ids = ids_ + (size_t) blockIdx.z * (size_t) cap;
+    const int32_t* SLENDER_PDL_RESTRICT phys_slots = phys_slots_ != nullptr ? (phys_slots_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
+    const int32_t* SLENDER_PDL_RESTRICT step = step_ + (size_t) blockIdx.z * kStepCount;
+    float* SLENDER_PDL_RESTRICT part_acc = part_acc_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* SLENDER_PDL_RESTRICT part_m = part_m_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* SLENDER_PDL_RESTRICT part_l = part_l_ + (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];
     __shared__ float sp[G][CH_SZ];
     __shared__ long long srow[CH_SZ];
@@ -2218,7 +2218,7 @@ __device__ __forceinline__ void reduce_store_score(const float* part, int lane, 
 }
 
 // Wave 2A/2C: Shared-KV Multi-Query QSA Decode Attention chunk kernel (NQ = 2..8; NQ = 7, 8 for CH_SZ == 32 && G <= 8).
-// Under STRATA_QSA_MTP_SHARE=1 (selections built by qsa_share_selection_tail), rows 0..NQ-1 share
+// Under SLENDER_QSA_MTP_SHARE=1 (selections built by qsa_share_selection_tail), rows 0..NQ-1 share
 // row 0's selected KV cells [0..w0-1] (minus the tiny dropped band [sink_q, sink_q + drop_q) of <= NQ-1
 // cells for long-context queries q >= 1) plus the <= NQ-1 newly appended causal tail cells pos0+1..pos0+NQ-1.
 // One CTA per (chunk, kv_head) loads every K and V cell from HBM EXACTLY ONCE across all NQ queries,
@@ -2687,7 +2687,7 @@ __global__ void __launch_bounds__(THREADS, 1) attn_chunk_shared_kernel(
     }
 }
 #endif  // !__HIPCC__
-#endif  // STRATA_ATTN_PRE75_BUILT
+#endif  // SLENDER_ATTN_PRE75_BUILT
 
 template <int G>
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
@@ -2732,7 +2732,7 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
 constexpr int kMergeU = 16;
 
 template <int G, int U, bool TAIL>
-__device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT pm, int c0, int n_act, float& M) {
+__device__ __forceinline__ void merge_max_block(const float* SLENDER_PDL_RESTRICT pm, int c0, int n_act, float& M) {
     float mm[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? pm[(size_t) (c0 + u) * G] : -FLT_MAX;
@@ -2742,8 +2742,8 @@ __device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT
 }
 
 template <int G, int U, bool TAIL>
-__device__ __forceinline__ void merge_sum_block(const float* STRATA_PDL_RESTRICT pm, const float* STRATA_PDL_RESTRICT pl,
-                                                const float* STRATA_PDL_RESTRICT pa, int c0, int n_act, float M, float& L,
+__device__ __forceinline__ void merge_sum_block(const float* SLENDER_PDL_RESTRICT pm, const float* SLENDER_PDL_RESTRICT pl,
+                                                const float* SLENDER_PDL_RESTRICT pa, int c0, int n_act, float M, float& L,
                                                 float& acc) {
     float mm[U], ll[U], aa[U];
 #pragma unroll
@@ -2774,11 +2774,11 @@ __global__ void __launch_bounds__(D_TILE) attn_merge_v2_kernel(const float* part
     const unsigned q_idx = (D_TILE == HD) ? blockIdx.y : blockIdx.z;
     const int d = (D_TILE == HD) ? (int) threadIdx.x : ((int) blockIdx.y * D_TILE + (int) threadIdx.x);
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) q_idx * (size_t) scratch_stride;
-    const float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) q_idx * (size_t) scratch_stride;
-    const float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) q_idx * (size_t) scratch_stride;
-    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
-    float* STRATA_PDL_RESTRICT attn = attn_ + (size_t) q_idx * (size_t) gridDim.x * HD;
+    const float* SLENDER_PDL_RESTRICT part_acc = part_acc_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* SLENDER_PDL_RESTRICT part_m = part_m_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* SLENDER_PDL_RESTRICT part_l = part_l_ + (size_t) q_idx * (size_t) scratch_stride;
+    const int32_t* SLENDER_PDL_RESTRICT steps = steps_;
+    float* SLENDER_PDL_RESTRICT attn = attn_ + (size_t) q_idx * (size_t) gridDim.x * HD;
     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
     const int width = __ldg(steps + (size_t) q_idx * kStepCount + kStepWidth);
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CH + 1) : 0;
@@ -2997,14 +2997,14 @@ __global__ void __launch_bounds__(THREADS, (G == 8) ? 2 : 1) attn_sm_matched_spl
     constexpr bool kThreadDimV = (KV_MODE == 4 || KV_MODE == 1);
 
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT q = q_ + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    const int32_t* STRATA_PDL_RESTRICT ids = ids_ != nullptr ? (ids_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
-    const int32_t* STRATA_PDL_RESTRICT phys_slots =
+    const float* SLENDER_PDL_RESTRICT q = q_ + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    const int32_t* SLENDER_PDL_RESTRICT ids = ids_ != nullptr ? (ids_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
+    const int32_t* SLENDER_PDL_RESTRICT phys_slots =
         phys_slots_ != nullptr ? (phys_slots_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
-    const int32_t* STRATA_PDL_RESTRICT step = step_ + (size_t) blockIdx.z * kStepCount;
-    float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) blockIdx.z * (size_t) scratch_stride;
-    float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) blockIdx.z * (size_t) scratch_stride;
-    float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    const int32_t* SLENDER_PDL_RESTRICT step = step_ + (size_t) blockIdx.z * kStepCount;
+    float* SLENDER_PDL_RESTRICT part_acc = part_acc_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* SLENDER_PDL_RESTRICT part_m = part_m_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* SLENDER_PDL_RESTRICT part_l = part_l_ + (size_t) blockIdx.z * (size_t) scratch_stride;
 
     const int raw_width = __ldg(step + kStepWidth);
     const int eff_width = (cap > 0 && raw_width > cap) ? cap : raw_width;
@@ -3442,11 +3442,11 @@ __global__ void __launch_bounds__(THREADS, 2) attn_1pass_kernel(
     const int lane = t & 31;
     const int warp = t >> 5;
 
-    const float* STRATA_PDL_RESTRICT q = q_ + ((size_t) q_idx * n_head + h) * HD;
-    const int32_t* STRATA_PDL_RESTRICT ids = ids_ != nullptr ? (ids_ + (size_t) q_idx * (size_t) cap) : nullptr;
-    const int32_t* STRATA_PDL_RESTRICT phys_slots =
+    const float* SLENDER_PDL_RESTRICT q = q_ + ((size_t) q_idx * n_head + h) * HD;
+    const int32_t* SLENDER_PDL_RESTRICT ids = ids_ != nullptr ? (ids_ + (size_t) q_idx * (size_t) cap) : nullptr;
+    const int32_t* SLENDER_PDL_RESTRICT phys_slots =
         phys_slots_ != nullptr ? (phys_slots_ + (size_t) q_idx * (size_t) cap) : nullptr;
-    const int32_t* STRATA_PDL_RESTRICT step = step_ + (size_t) q_idx * kStepCount;
+    const int32_t* SLENDER_PDL_RESTRICT step = step_ + (size_t) q_idx * kStepCount;
 
     const int raw_width = __ldg(step + kStepWidth);
     const int eff_width = (cap > 0 && raw_width > cap) ? cap : raw_width;
@@ -3605,10 +3605,10 @@ __global__ void __launch_bounds__(D_TILE) attn_merge_l05_kernel(
     const unsigned q_idx = (D_TILE == HD) ? blockIdx.y : blockIdx.z;
     const int d = (D_TILE == HD) ? (int) threadIdx.x : ((int) blockIdx.y * D_TILE + (int) threadIdx.x);
     pdl_wait();
-    const float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) q_idx * (size_t) scratch_stride;
-    const float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) q_idx * (size_t) scratch_stride;
-    const float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) q_idx * (size_t) scratch_stride;
-    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    const float* SLENDER_PDL_RESTRICT part_acc = part_acc_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* SLENDER_PDL_RESTRICT part_m = part_m_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* SLENDER_PDL_RESTRICT part_l = part_l_ + (size_t) q_idx * (size_t) scratch_stride;
+    const int32_t* SLENDER_PDL_RESTRICT steps = steps_;
 
     const int raw_width = __ldg(steps + (size_t) q_idx * kStepCount + kStepWidth);
     int n_act = 0;
@@ -3649,7 +3649,7 @@ __global__ void __launch_bounds__(D_TILE) attn_merge_l05_kernel(
 }
 #endif  // !__HIPCC__
 
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
 // The compat backend can target other architectures. Check the calling thread's current device,
 // caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
 bool query_swizzle_gfx906_device() {
@@ -3677,18 +3677,18 @@ bool query_swizzle_gfx906_device() {
 }
 #endif
 
-// Fork (lab/upsync): STRATA_ATTN_DAILY=1 runs the Daily's (be4cf1c) decode attention on every CUDA card: the chunk
+// Fork (lab/upsync): SLENDER_ATTN_DAILY=1 runs the Daily's (be4cf1c) decode attention on every CUDA card: the chunk
 // pass on PR #540's kernel (attn_chunk_kernel_pre75<M, 2, false>, the Daily's attn_chunk_kernel), bit for bit the
 // default kernel's partials.  CUDA only; unset or anything but "1" keeps upstream 0.1.42's kernels.
-// STRATA_ATTN_PRE75=0 still turns the chunk kernel off (A/B).
+// SLENDER_ATTN_PRE75=0 still turns the chunk kernel off (A/B).
 // 147-verify: unset, it is on for a compute capability 12.0 card (sm120_series.hpp; RTX PRO 5000, a 4-token verify round
-// -2.6%, bitwise); STRATA_ATTN_DAILY=0 (anything but "1") keeps upstream's kernels there too.
+// -2.6%, bitwise); SLENDER_ATTN_DAILY=0 (anything but "1") keeps upstream's kernels there too.
 [[maybe_unused]] bool daily_attn() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_ATTN_DAILY");
+        const char* v = std::getenv("SLENDER_ATTN_DAILY");
         if (v == nullptr) return -1;
         return v[0] == '1' && v[1] == '\0' ? 1 : 0;
     }();
@@ -3701,24 +3701,24 @@ bool query_swizzle_gfx906_device() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm120_default(maj, mnr) ? 2 : 1;
+        per_dev[dev] = ok && slender::sm120_default(maj, mnr) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
 }
 
-#if defined(STRATA_ATTN_PRE75_BUILT)
-// CUDA: the current device is below sm_75 (experimental build) or STRATA_ATTN_DAILY=1 (any card); HIP: it is gfx103x
+#if defined(SLENDER_ATTN_PRE75_BUILT)
+// CUDA: the current device is below sm_75 (experimental build) or SLENDER_ATTN_DAILY=1 (any card); HIP: it is gfx103x
 // (per device: a layer split can mix cards).
-// STRATA_ATTN_PRE75=0 turns PR #540's kernel off (A/B); on HIP =1 also runs it on another wave32 card.
+// SLENDER_ATTN_PRE75=0 turns PR #540's kernel off (A/B); on HIP =1 also runs it on another wave32 card.
 bool pre75_attn() {
     static const int env = [] {
-        const char* e = std::getenv("STRATA_ATTN_PRE75");
+        const char* e = std::getenv("SLENDER_ATTN_PRE75");
         return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
     }();
     if (env == 0) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
-    return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless STRATA_ATTN_DAILY=1
+#if !defined(__HIPCC__) && !defined(SLENDER_EXPERIMENTAL_SM60)
+    return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless SLENDER_ATTN_DAILY=1
 #else
 #if !defined(__HIPCC__)
     if (daily_attn()) return true;
@@ -3747,32 +3747,32 @@ bool pre75_attn() {
 #endif
 #endif  // ready-made CUDA engine
 }
-// `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
+// `PRE` picks PR #540's kernel; the environment's choice is SLENDER_ATTN_CHUNK.
 #if defined(__HIPCC__)
-#define STRATA_ATTN_CHUNK_SEL(G_, M, PRE) ((PRE) ? attn_chunk_kernel_pre75<G_, M, 8, true> : attn_chunk_kernel<G_, M>)
+#define SLENDER_ATTN_CHUNK_SEL(G_, M, PRE) ((PRE) ? attn_chunk_kernel_pre75<G_, M, 8, true> : attn_chunk_kernel<G_, M>)
 #else
-#define STRATA_ATTN_CHUNK_SEL(G_, M, PRE) ((PRE) ? attn_chunk_kernel_pre75<G_, M> : attn_chunk_kernel<G_, M>)
+#define SLENDER_ATTN_CHUNK_SEL(G_, M, PRE) ((PRE) ? attn_chunk_kernel_pre75<G_, M> : attn_chunk_kernel<G_, M>)
 #endif
-#define STRATA_ATTN_CHUNK(G_, M) STRATA_ATTN_CHUNK_SEL(G_, M, pre75_attn())
+#define SLENDER_ATTN_CHUNK(G_, M) SLENDER_ATTN_CHUNK_SEL(G_, M, pre75_attn())
 #else
-#define STRATA_ATTN_CHUNK_SEL(G_, M, PRE) attn_chunk_kernel<G_, M>
-#define STRATA_ATTN_CHUNK(G_, M) attn_chunk_kernel<G_, M>
+#define SLENDER_ATTN_CHUNK_SEL(G_, M, PRE) attn_chunk_kernel<G_, M>
+#define SLENDER_ATTN_CHUNK(G_, M) attn_chunk_kernel<G_, M>
 #endif
 
-// S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
+// S25: SLENDER_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
 bool lane_cell_attn() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("SLENDER_ATTN_LANECELL"); return v && v[0] == '1'; }();
     return on;
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 // Pillar A07: Coalesced NC=4 fdot2 NVFP4 decode kernel enabled by default on all wave32 HIP GPUs
-// (gfx103x/gfx11xx/gfx120x); STRATA_ATTN_PRE75=0 or STRATA_HIP_NVFP4_FAST=0 opts out for A/B.
+// (gfx103x/gfx11xx/gfx120x); SLENDER_ATTN_PRE75=0 or SLENDER_HIP_NVFP4_FAST=0 opts out for A/B.
 bool hip_nvfp4_fast_on() {
     static const bool on = [] {
-        const char* e0 = std::getenv("STRATA_ATTN_PRE75");
+        const char* e0 = std::getenv("SLENDER_ATTN_PRE75");
         if (e0 != nullptr && e0[0] == '0' && e0[1] == '\0') return false;
-        const char* e1 = std::getenv("STRATA_HIP_NVFP4_FAST");
+        const char* e1 = std::getenv("SLENDER_HIP_NVFP4_FAST");
         if (e1 != nullptr && e1[0] == '0' && e1[1] == '\0') return false;
         return true;
     }();
@@ -3785,11 +3785,11 @@ int attn_kv_mode(const QsaAttnPools& p) {
     return p.k_nvfp4 != nullptr ? 4 : (p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0)));
 }
 
-// STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
-// STRATA_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.
+// SLENDER_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
+// SLENDER_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.
 int attn_merge_v2() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
+        const char* v = std::getenv("SLENDER_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
@@ -3798,13 +3798,13 @@ int attn_merge_v2() {
 // Queue 6.15 + 8.6: 8-warp split-KV heuristic (CHUNK=32 / 256 threads when base_programs = n_q * n_head_kv <= 24).
 // Default ON on sm_120, any cc >= 89 CUDA card with >= 48 SMs (RTX 4070 Super 56, RTX 4070 Ti 60, RTX 4080 76,
 // RTX 4090 128, H100, GB10 48), or any cc >= 80 CUDA card with >= 80 SMs (RTX 3090 82, A6000 84, A100 108);
-// STRATA_QSA_SM120_8W=0 opts out, =1 enables on any CUDA card; off on HIP.
+// SLENDER_QSA_SM120_8W=0 opts out, =1 enables on any CUDA card; off on HIP.
 bool sm120_8w_on() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_QSA_SM120_8W");
+        const char* v = std::getenv("SLENDER_QSA_SM120_8W");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -3818,21 +3818,21 @@ bool sm120_8w_on() {
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
-        per_dev[dev] = (ok && (strata::is_sm120(maj, mnr) || (cc >= 80 && sms >= 80) || (cc >= 89 && sms >= 48))) ? 2 : 1;
+        const int cc = ok ? 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr) : 0;
+        per_dev[dev] = (ok && (slender::is_sm120(maj, mnr) || (cc >= 80 && sms >= 80) || (cc >= 89 && sms >= 48))) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
 }
 
-// Queue 6.15: FP16 half2 P@V dot opt-in path for --kv int8 (STRATA_QSA_FP16_PV=1 enables on sm_80+ CUDA).
+// Queue 6.15: FP16 half2 P@V dot opt-in path for --kv int8 (SLENDER_QSA_FP16_PV=1 enables on sm_80+ CUDA).
 // Default OFF because FP32 P@V is faster (21.3 vs 23.5 ms @ 32K) and 800x closer to FP64 (2.4e-6 vs 1.6e-3) on sm_120.
 bool fp16_pv_on() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_QSA_FP16_PV");
+        const char* v = std::getenv("SLENDER_QSA_FP16_PV");
         if (v == nullptr || v[0] == '\0') return 0;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -3844,7 +3844,7 @@ bool fp16_pv_on() {
         int maj = 0, mnr = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            cc[dev] = 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr);
+            cc[dev] = 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr);
         } else {
             cudaGetLastError();
             return false;
@@ -3855,14 +3855,14 @@ bool fp16_pv_on() {
 }
 
 // Wave 2A / Pillar A07: Shared-KV multi-query QSA decode attention (default ON on CUDA and wave32 HIP;
-// SLENDER_QSA_SHARED_KV=0 / STRATA_QSA_SHARED_KV=0 opts out; off on gfx906).
+// SLENDER_QSA_SHARED_KV=0 / SLENDER_QSA_SHARED_KV=0 opts out; off on gfx906).
 bool shared_kv_on() {
-#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && defined(SLENDER_HIP_GFX906)
     return false;
 #else
     static const bool on = [] {
         const char* v = std::getenv("SLENDER_QSA_SHARED_KV");
-        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_QSA_SHARED_KV");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_QSA_SHARED_KV");
         if (v == nullptr || v[0] == '\0') return true;
         return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
                std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 &&
@@ -3874,16 +3874,16 @@ bool shared_kv_on() {
 
 // Pillar L05: SM-matched dynamic split-K + block-contiguous QSA decode attention.
 // Default ON (=1) on Ampere+ (cc >= 80) CUDA cards.
-// Opt-out via STRATA_QSA_ATTN_SM_MATCH=0 (clean A/B), OR when STRATA_QSA_ATTN_SM_MATCH is unset and
-// STRATA_QSA_SM120_8W=0 is explicitly set (keeps ctest qsa_merge_daily_parity_* bit-exact).
+// Opt-out via SLENDER_QSA_ATTN_SM_MATCH=0 (clean A/B), OR when SLENDER_QSA_ATTN_SM_MATCH is unset and
+// SLENDER_QSA_SM120_8W=0 is explicitly set (keeps ctest qsa_merge_daily_parity_* bit-exact).
 bool sm_match_on() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_QSA_ATTN_SM_MATCH");
+        const char* v = std::getenv("SLENDER_QSA_ATTN_SM_MATCH");
         if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0 ? 1 : 0;
-        const char* v8w = std::getenv("STRATA_QSA_SM120_8W");
+        const char* v8w = std::getenv("SLENDER_QSA_SM120_8W");
         if (v8w != nullptr && v8w[0] != '\0' && std::atoi(v8w) == 0) return 0;
         return -1;
     }();
@@ -3896,7 +3896,7 @@ bool sm_match_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
+        const int cc = ok ? 10 * slender::cc_major_of(maj) + slender::cc_minor_of(mnr) : 0;
         per_dev[dev] = (ok && cc >= 80) ? 2 : 1;
     }
     return per_dev[dev] == 2;
@@ -3904,13 +3904,13 @@ bool sm_match_on() {
 }
 
 // Pillar L05: Fused attn_merge + qsa_gate_apply + quantize_q8_1 (default ON when sm_match_on();
-// STRATA_QSA_FUSE_GATE_Q8=0 opts out for ablation).
+// SLENDER_QSA_FUSE_GATE_Q8=0 opts out for ablation).
 bool fuse_gate_q8_on() {
 #if defined(__HIPCC__)
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_QSA_FUSE_GATE_Q8");
+        const char* v = std::getenv("SLENDER_QSA_FUSE_GATE_Q8");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -4060,16 +4060,16 @@ void launch_sm_matched_g(const float* q, const QsaAttnPools& pools, const int32_
     // For cap > 64 (including cap == 512), SM-matched split-K saturates all SMs and beats 1-pass cleanly.
     if (cap <= 64) {
         const dim3 grid((unsigned) s.n_head, (unsigned) n_q);
-#define STRATA_ATTN_1PASS(M)                                                                                        \
+#define SLENDER_ATTN_1PASS(M)                                                                                        \
     launch_pdl(attn_1pass_kernel<G, M, FUSED_GATE_Q8>, grid, dim3(THREADS), 0, st, q, pools, ids, steps,            \
                (int) s.n_head_kv, (int) s.page_size, scale, (int) cap, phys_slots, identity_pt, attn_out, q_full,   \
                out_f32, q8_ptr)
-        if (kv_mode == 4) STRATA_ATTN_1PASS(4);
-        else if (kv_mode == 3) STRATA_ATTN_1PASS(3);
-        else if (kv_mode == 2) STRATA_ATTN_1PASS(2);
-        else if (kv_mode == 1) STRATA_ATTN_1PASS(1);
-        else STRATA_ATTN_1PASS(0);
-#undef STRATA_ATTN_1PASS
+        if (kv_mode == 4) SLENDER_ATTN_1PASS(4);
+        else if (kv_mode == 3) SLENDER_ATTN_1PASS(3);
+        else if (kv_mode == 2) SLENDER_ATTN_1PASS(2);
+        else if (kv_mode == 1) SLENDER_ATTN_1PASS(1);
+        else SLENDER_ATTN_1PASS(0);
+#undef SLENDER_ATTN_1PASS
         return;
     }
 
@@ -4079,16 +4079,16 @@ void launch_sm_matched_g(const float* q, const QsaAttnPools& pools, const int32_
     float* part_m = scratch + (size_t) n_splits * (size_t) s.n_head * HD;
     float* part_l = part_m + (size_t) n_splits * (size_t) s.n_head;
     const dim3 grid((unsigned) n_splits, (unsigned) s.n_head_kv, (unsigned) n_q);
-#define STRATA_ATTN_SM_MATCH(M)                                                                                     \
+#define SLENDER_ATTN_SM_MATCH(M)                                                                                     \
     launch_pdl(attn_sm_matched_split_kernel<G, M>, grid, dim3(THREADS), 0, st, q, pools, ids, steps,                \
                (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride,  \
                phys_slots, identity_pt)
-    if (kv_mode == 4) STRATA_ATTN_SM_MATCH(4);
-    else if (kv_mode == 3) STRATA_ATTN_SM_MATCH(3);
-    else if (kv_mode == 2) STRATA_ATTN_SM_MATCH(2);
-    else if (kv_mode == 1) STRATA_ATTN_SM_MATCH(1);
-    else STRATA_ATTN_SM_MATCH(0);
-#undef STRATA_ATTN_SM_MATCH
+    if (kv_mode == 4) SLENDER_ATTN_SM_MATCH(4);
+    else if (kv_mode == 3) SLENDER_ATTN_SM_MATCH(3);
+    else if (kv_mode == 2) SLENDER_ATTN_SM_MATCH(2);
+    else if (kv_mode == 1) SLENDER_ATTN_SM_MATCH(1);
+    else SLENDER_ATTN_SM_MATCH(0);
+#undef SLENDER_ATTN_SM_MATCH
 
     launch_merge_l05<G, true, FUSED_GATE_Q8>(part_acc, part_m, part_l, n_splits, steps, (int) cap, stride,
                                              (unsigned) s.n_head, (unsigned) n_q, attn_out, q_full, out_f32, out_q8_1,
@@ -4100,25 +4100,25 @@ void launch_shared_nq(const float* q, const QsaAttnPools& pools, const int32_t* 
                       int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int n_chunks,
                       int64_t n_q, float scale, dim3 grid, long long stride, const int32_t* phys_slots,
                       cudaStream_t st, bool identity_pt = false) {
-#define STRATA_ATTN_SHARED_NQ(NQ_)                                                                                  \
+#define SLENDER_ATTN_SHARED_NQ(NQ_)                                                                                  \
     attn_chunk_shared_kernel<G, KV_MODE, CH_SZ, NQ_><<<grid, THREADS, 0, st>>>(                                     \
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks,      \
         (int) cap, stride, phys_slots, identity_pt)
     switch (n_q) {
-        case 2: STRATA_ATTN_SHARED_NQ(2); break;
-        case 3: STRATA_ATTN_SHARED_NQ(3); break;
-        case 4: STRATA_ATTN_SHARED_NQ(4); break;
-        case 5: STRATA_ATTN_SHARED_NQ(5); break;
-        case 6: STRATA_ATTN_SHARED_NQ(6); break;
+        case 2: SLENDER_ATTN_SHARED_NQ(2); break;
+        case 3: SLENDER_ATTN_SHARED_NQ(3); break;
+        case 4: SLENDER_ATTN_SHARED_NQ(4); break;
+        case 5: SLENDER_ATTN_SHARED_NQ(5); break;
+        case 6: SLENDER_ATTN_SHARED_NQ(6); break;
         case 7:
-            if constexpr (CH_SZ == 32 && G <= 8) { STRATA_ATTN_SHARED_NQ(7); }
+            if constexpr (CH_SZ == 32 && G <= 8) { SLENDER_ATTN_SHARED_NQ(7); }
             break;
         case 8:
-            if constexpr (CH_SZ == 32 && G <= 8) { STRATA_ATTN_SHARED_NQ(8); }
+            if constexpr (CH_SZ == 32 && G <= 8) { SLENDER_ATTN_SHARED_NQ(8); }
             break;
         default: break;
     }
-#undef STRATA_ATTN_SHARED_NQ
+#undef SLENDER_ATTN_SHARED_NQ
 }
 
 template <int G>
@@ -4157,31 +4157,31 @@ void launch_shared_g(const float* q, const QsaAttnPools& pools, const int32_t* i
                         (unsigned) n_q, st, ch_sz);
     }
 }
-#elif !defined(STRATA_HIP_GFX906)
+#elif !defined(SLENDER_HIP_GFX906)
 template <int G, int KV_MODE, int CH_SZ>
 void launch_shared_nq_hip(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                           int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int n_chunks,
                           int64_t n_q, float scale, dim3 grid, long long stride, const int32_t* phys_slots,
                           cudaStream_t st) {
-#define STRATA_ATTN_SHARED_HIP_NQ(NQ_)                                                                              \
+#define SLENDER_ATTN_SHARED_HIP_NQ(NQ_)                                                                              \
     attn_chunk_shared_hip_kernel<G, KV_MODE, CH_SZ, NQ_><<<grid, THREADS, 0, st>>>(                                 \
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks,      \
         (int) cap, stride, phys_slots)
     switch (n_q) {
-        case 2: STRATA_ATTN_SHARED_HIP_NQ(2); break;
-        case 3: STRATA_ATTN_SHARED_HIP_NQ(3); break;
-        case 4: STRATA_ATTN_SHARED_HIP_NQ(4); break;
-        case 5: STRATA_ATTN_SHARED_HIP_NQ(5); break;
-        case 6: STRATA_ATTN_SHARED_HIP_NQ(6); break;
+        case 2: SLENDER_ATTN_SHARED_HIP_NQ(2); break;
+        case 3: SLENDER_ATTN_SHARED_HIP_NQ(3); break;
+        case 4: SLENDER_ATTN_SHARED_HIP_NQ(4); break;
+        case 5: SLENDER_ATTN_SHARED_HIP_NQ(5); break;
+        case 6: SLENDER_ATTN_SHARED_HIP_NQ(6); break;
         case 7:
-            if constexpr (G <= 8) { STRATA_ATTN_SHARED_HIP_NQ(7); }
+            if constexpr (G <= 8) { SLENDER_ATTN_SHARED_HIP_NQ(7); }
             break;
         case 8:
-            if constexpr (G <= 8) { STRATA_ATTN_SHARED_HIP_NQ(8); }
+            if constexpr (G <= 8) { SLENDER_ATTN_SHARED_HIP_NQ(8); }
             break;
         default: break;
     }
-#undef STRATA_ATTN_SHARED_HIP_NQ
+#undef SLENDER_ATTN_SHARED_HIP_NQ
 }
 
 template <int G>
@@ -4216,7 +4216,7 @@ void launch_shared_g_hip(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 
 // qsa_decode_attn_batch's chunk pass: `n_q` queries' partials into `scratch` (one stride each).  `kernel` < 0 is the
-// environment's choice (lane cell, gfx906 swizzle, SM120 8W / FP16 PV, STRATA_ATTN_DAILY / PR #540); 0 is
+// environment's choice (lane cell, gfx906 swizzle, SM120 8W / FP16 PV, SLENDER_ATTN_DAILY / PR #540); 0 is
 // attn_chunk_kernel and 1 PR #540's kernel where it is built (the parity harness: never the environment).
 template <int G>
 void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -4231,40 +4231,40 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-#if defined(STRATA_ATTN_PRE75_BUILT)
+#if defined(SLENDER_ATTN_PRE75_BUILT)
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif
-    // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
+    // S25: SLENDER_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     // Pillar A07: Disable LANE_CELL for KV_MODE == 4 (--kv nvfp4) on HIP (avoids 96-VGPR scalar uncoalesced loads).
 #if defined(__HIPCC__)
     const bool lane_cell = kernel < 0 && lane_cell_attn() && kv_mode != 4;
 #else
     const bool lane_cell = kernel < 0 && lane_cell_attn();
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     static const bool query_swizzle = [] {
-        const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
+        const char* v = std::getenv("SLENDER_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
     const bool use_query_swizzle = kernel < 0 && query_swizzle && !lane_cell && kv_mode == 1 &&
                                    query_swizzle_gfx906_device();
-    static const bool query_swizzle_trace = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
+    static const bool query_swizzle_trace = std::getenv("SLENDER_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
     static thread_local bool query_swizzle_said = false;
     if (query_swizzle_trace && !query_swizzle_said) {
         query_swizzle_said = true;
-        std::fprintf(stderr, "strata attn-query-swizzle: active=%d nq=%lld cap=%lld kv_mode=%d lane_cell=%d\n",
+        std::fprintf(stderr, "slender attn-query-swizzle: active=%d nq=%lld cap=%lld kv_mode=%d lane_cell=%d\n",
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
-#define STRATA_ATTN_LC(M) attn_chunk_kernel<G, M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
+#define SLENDER_ATTN_LC(M) attn_chunk_kernel<G, M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
     if (lane_cell) {
-        if (kv_mode == 4) STRATA_ATTN_LC(4);
-        else if (kv_mode == 3) STRATA_ATTN_LC(3);
-        else if (kv_mode == 2) STRATA_ATTN_LC(2);
-        else if (kv_mode == 1) STRATA_ATTN_LC(1);
-        else STRATA_ATTN_LC(0);
+        if (kv_mode == 4) SLENDER_ATTN_LC(4);
+        else if (kv_mode == 3) SLENDER_ATTN_LC(3);
+        else if (kv_mode == 2) SLENDER_ATTN_LC(2);
+        else if (kv_mode == 1) SLENDER_ATTN_LC(1);
+        else SLENDER_ATTN_LC(0);
     } else
-#undef STRATA_ATTN_LC
-#if defined(STRATA_HIP_GFX906)
+#undef SLENDER_ATTN_LC
+#if defined(SLENDER_HIP_GFX906)
     // Opt-in INT8 batched attention: prefill, verification and MTP (including n_q=1).
     // Other pool formats and lane-cell scoring keep their paths; qsa_decode_attn_step is unchanged.
     // A k8v4 model's MTP drafter uses INT8 pools and can therefore take this path.
@@ -4272,20 +4272,20 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         // use_query_swizzle already requires INT8, warp scoring, and the calling
         // thread's current device to be exactly gfx906 with a 64-lane wavefront.
         static const bool reduce12 = [] {
-            const char* v = std::getenv("STRATA_GFX906_ATTN_REDUCE12");
+            const char* v = std::getenv("SLENDER_GFX906_ATTN_REDUCE12");
             return v && v[0] == '1' && v[1] == '\0';
         }();
         if (reduce12) {
             attn_chunk_kernel<G, 1, false, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
                 (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots);
             static const bool trace = [] {
-                const char* v = std::getenv("STRATA_GFX906_ATTN_REDUCE12_TRACE");
+                const char* v = std::getenv("SLENDER_GFX906_ATTN_REDUCE12_TRACE");
                 return v && v[0] == '1' && v[1] == '\0';
             }();
             static thread_local bool said = false;
             if (trace && !said) {
                 said = true;
-                std::fprintf(stderr, "strata attn-reduce12: selected=1 query_swizzle=1 kv_mode=1 nq=%lld cap=%lld\n",
+                std::fprintf(stderr, "slender attn-reduce12: selected=1 query_swizzle=1 kv_mode=1 nq=%lld cap=%lld\n",
                              (long long) n_q, (long long) cap);
             }
         } else {
@@ -4297,50 +4297,50 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #if !defined(__HIPCC__)
     if (kernel < 0 && (ch_sz == 32 || (kv_mode == 1 && fp16_pv_on()))) {
         const bool use_fp16_pv = (kv_mode == 1) && fp16_pv_on();
-#define STRATA_ATTN_SM80(M, CH_, FP16_) \
+#define SLENDER_ATTN_SM80(M, CH_, FP16_) \
     launch_pdl(attn_chunk_sm80_kernel<G, M, CH_, FP16_>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
         if (ch_sz == 32) {
-            if (use_fp16_pv) STRATA_ATTN_SM80(1, 32, true);
-            else if (kv_mode == 4) STRATA_ATTN_SM80(4, 32, false);
-            else if (kv_mode == 3) STRATA_ATTN_SM80(3, 32, false);
-            else if (kv_mode == 2) STRATA_ATTN_SM80(2, 32, false);
-            else if (kv_mode == 1) STRATA_ATTN_SM80(1, 32, false);
-            else STRATA_ATTN_SM80(0, 32, false);
+            if (use_fp16_pv) SLENDER_ATTN_SM80(1, 32, true);
+            else if (kv_mode == 4) SLENDER_ATTN_SM80(4, 32, false);
+            else if (kv_mode == 3) SLENDER_ATTN_SM80(3, 32, false);
+            else if (kv_mode == 2) SLENDER_ATTN_SM80(2, 32, false);
+            else if (kv_mode == 1) SLENDER_ATTN_SM80(1, 32, false);
+            else SLENDER_ATTN_SM80(0, 32, false);
         } else {
-            STRATA_ATTN_SM80(1, 64, true);
+            SLENDER_ATTN_SM80(1, 64, true);
         }
-#undef STRATA_ATTN_SM80
+#undef SLENDER_ATTN_SM80
     } else if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
         attn_chunk_q8_v3_kernel<G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                              scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots);
     else
 #endif
     if (kv_mode == 4) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         if (kernel < 0 && hip_nvfp4_fast_on()) {
             attn_chunk_nvfp4_hip_kernel<G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                      (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                      n_chunks, (int) cap, stride, phys_slots);
         } else
 #endif
-        STRATA_ATTN_CHUNK_SEL(G, 4, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        SLENDER_ATTN_CHUNK_SEL(G, 4, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
     } else if (kv_mode == 3)
-        STRATA_ATTN_CHUNK_SEL(G, 3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        SLENDER_ATTN_CHUNK_SEL(G, 3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK_SEL(G, 2, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        SLENDER_ATTN_CHUNK_SEL(G, 2, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK_SEL(G, 1, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        SLENDER_ATTN_CHUNK_SEL(G, 1, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
     else
-        STRATA_ATTN_CHUNK_SEL(G, 0, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+        SLENDER_ATTN_CHUNK_SEL(G, 0, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
 }
@@ -4368,21 +4368,21 @@ void launch_slots_g(const float* q, const QsaAttnSlotPools& pools, const int32_t
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-#define STRATA_ATTN_SLOTS(M, LC) attn_chunk_slots_kernel<G, M, LC><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define SLENDER_ATTN_SLOTS(M, LC) attn_chunk_slots_kernel<G, M, LC><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 4) STRATA_ATTN_SLOTS(4, true);
-        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
-        else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
-        else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
-        else STRATA_ATTN_SLOTS(0, true);
+        if (kv_mode == 4) SLENDER_ATTN_SLOTS(4, true);
+        else if (kv_mode == 3) SLENDER_ATTN_SLOTS(3, true);
+        else if (kv_mode == 2) SLENDER_ATTN_SLOTS(2, true);
+        else if (kv_mode == 1) SLENDER_ATTN_SLOTS(1, true);
+        else SLENDER_ATTN_SLOTS(0, true);
     } else {
-        if (kv_mode == 4) STRATA_ATTN_SLOTS(4, false);
-        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
-        else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
-        else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
-        else STRATA_ATTN_SLOTS(0, false);
+        if (kv_mode == 4) SLENDER_ATTN_SLOTS(4, false);
+        else if (kv_mode == 3) SLENDER_ATTN_SLOTS(3, false);
+        else if (kv_mode == 2) SLENDER_ATTN_SLOTS(2, false);
+        else if (kv_mode == 1) SLENDER_ATTN_SLOTS(1, false);
+        else SLENDER_ATTN_SLOTS(0, false);
     }
-#undef STRATA_ATTN_SLOTS
+#undef SLENDER_ATTN_SLOTS
     launch_merge<G>(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
                     (unsigned) n_q, st);
 }
@@ -4398,14 +4398,14 @@ void launch_rows_g(const float* q, const QsaAttnPoolsRows& rows, const int32_t* 
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-#define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<G, M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
+#define SLENDER_ATTN_ROWS(M) attn_chunk_rows_kernel<G, M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-    if (kv_mode == 4) STRATA_ATTN_ROWS(4);
-    else if (kv_mode == 3) STRATA_ATTN_ROWS(3);
-    else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
-    else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
-    else STRATA_ATTN_ROWS(0);
-#undef STRATA_ATTN_ROWS
+    if (kv_mode == 4) SLENDER_ATTN_ROWS(4);
+    else if (kv_mode == 3) SLENDER_ATTN_ROWS(3);
+    else if (kv_mode == 2) SLENDER_ATTN_ROWS(2);
+    else if (kv_mode == 1) SLENDER_ATTN_ROWS(1);
+    else SLENDER_ATTN_ROWS(0);
+#undef SLENDER_ATTN_ROWS
     launch_merge<G>(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
                     (unsigned) n_q, st);
 }
@@ -4424,46 +4424,46 @@ void launch_step_g(const float* q, const QsaAttnPools& pools, const int32_t* ids
 #if !defined(__HIPCC__)
     if (ch_sz == 32 || (kv_mode == 1 && fp16_pv_on())) {
         const bool use_fp16_pv = (kv_mode == 1) && fp16_pv_on();
-#define STRATA_ATTN_STEP_SM80(M, CH_, FP16_) \
+#define SLENDER_ATTN_STEP_SM80(M, CH_, FP16_) \
     launch_pdl(attn_chunk_sm80_kernel<G, M, CH_, FP16_>, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0LL, phys_slots)
         if (ch_sz == 32) {
-            if (use_fp16_pv) STRATA_ATTN_STEP_SM80(1, 32, true);
-            else if (kv_mode == 4) STRATA_ATTN_STEP_SM80(4, 32, false);
-            else if (kv_mode == 3) STRATA_ATTN_STEP_SM80(3, 32, false);
-            else if (kv_mode == 2) STRATA_ATTN_STEP_SM80(2, 32, false);
-            else if (kv_mode == 1) STRATA_ATTN_STEP_SM80(1, 32, false);
-            else STRATA_ATTN_STEP_SM80(0, 32, false);
+            if (use_fp16_pv) SLENDER_ATTN_STEP_SM80(1, 32, true);
+            else if (kv_mode == 4) SLENDER_ATTN_STEP_SM80(4, 32, false);
+            else if (kv_mode == 3) SLENDER_ATTN_STEP_SM80(3, 32, false);
+            else if (kv_mode == 2) SLENDER_ATTN_STEP_SM80(2, 32, false);
+            else if (kv_mode == 1) SLENDER_ATTN_STEP_SM80(1, 32, false);
+            else SLENDER_ATTN_STEP_SM80(0, 32, false);
         } else {
-            STRATA_ATTN_STEP_SM80(1, 64, true);
+            SLENDER_ATTN_STEP_SM80(1, 64, true);
         }
-#undef STRATA_ATTN_STEP_SM80
+#undef SLENDER_ATTN_STEP_SM80
     } else if (kv_mode == 1 && attn_v3_on())
         attn_chunk_q8_v3_kernel<G><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                              scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else
 #endif
     if (kv_mode == 4) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         if (hip_nvfp4_fast_on()) {
             attn_chunk_nvfp4_hip_kernel<G><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
                                                                      (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                      n_chunks, 0, 0, phys_slots);
         } else
 #endif
-        STRATA_ATTN_CHUNK(G, 4)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        SLENDER_ATTN_CHUNK(G, 4)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     } else if (kv_mode == 3)
-        STRATA_ATTN_CHUNK(G, 3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        SLENDER_ATTN_CHUNK(G, 3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK(G, 2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        SLENDER_ATTN_CHUNK(G, 2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK(G, 1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        SLENDER_ATTN_CHUNK(G, 1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else
-        STRATA_ATTN_CHUNK(G, 0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        SLENDER_ATTN_CHUNK(G, 0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     launch_merge<G>(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st, ch_sz);
 }
@@ -4630,7 +4630,7 @@ bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, con
                                   const int32_t* steps, int64_t cap, const QsaShapes& s,
                                   float* scratch, uint64_t scratch_stride_floats, float* out,
                                   int64_t n_q, void* stream, const int32_t* phys_slots) {
-#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && defined(SLENDER_HIP_GFX906)
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
     (void) scratch; (void) scratch_stride_floats; (void) out; (void) n_q;
     (void) stream; (void) phys_slots;
@@ -4775,15 +4775,15 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     if (!lane_cell && (sm_match_on() || (sm120_8w_on() && s.n_head_kv <= 24) ||
                        (kv_mode == 1 && (fp16_pv_on() || attn_v3_on()))))
         return false;
-#elif !defined(STRATA_HIP_GFX906)
+#elif !defined(SLENDER_HIP_GFX906)
     if (kv_mode == 4 && hip_nvfp4_fast_on()) return false;
 #endif
-#if defined(STRATA_ATTN_PRE75_BUILT)
+#if defined(SLENDER_ATTN_PRE75_BUILT)
     if (!lane_cell && pre75_attn()) return false;
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     static const bool query_swizzle = [] {
-        const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
+        const char* v = std::getenv("SLENDER_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
     if (query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device()) return false;
 #endif
@@ -4813,18 +4813,18 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     cudaStream_t st = (cudaStream_t) stream;
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
-    static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
+    static const bool lane_cell_rows = [] { const char* v = std::getenv("SLENDER_ATTN_LANECELL"); return v && v[0] == '1'; }();
     bool per_row = lane_cell_rows;
 #if !defined(__HIPCC__)
     per_row = per_row || (!lane_cell_rows && (sm_match_on() || (sm120_8w_on() && s.n_head_kv <= 24) ||
                                               (kv_mode == 1 && (fp16_pv_on() || attn_v3_on()))));
-#elif !defined(STRATA_HIP_GFX906)
+#elif !defined(SLENDER_HIP_GFX906)
     per_row = per_row || (kv_mode == 4 && hip_nvfp4_fast_on());
 #endif
-#if defined(STRATA_ATTN_PRE75_BUILT)
+#if defined(SLENDER_ATTN_PRE75_BUILT)
     per_row = per_row || pre75_attn();
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     per_row = true;
 #endif
     if (per_row) {
@@ -4932,4 +4932,4 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

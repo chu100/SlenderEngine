@@ -1,9 +1,9 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/dp4a.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/dp4a.hpp"
 
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/f16_bits.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -14,7 +14,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int THREADS = 256;
@@ -219,7 +219,7 @@ __global__ void doorbell_ring_kernel(uint32_t* seq) {
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
-    while (*flag != want) strata_spin_pause();
+    while (*flag != want) slender_spin_pause();
     __threadfence_system();
 }
 
@@ -238,7 +238,7 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 
 __device__ __forceinline__ unsigned long long elem_now_ns() {
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     t = wall_clock64() * 40ull;
 #elif defined(__HIPCC__)
     t = wall_clock64() * 10ull;
@@ -259,7 +259,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     if (threadIdx.x == 0) {
         if (t_in != nullptr && row == 0) *t_in = elem_now_ns();
         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
-            while (*wait_flag < wait_value) strata_spin_pause();
+            while (*wait_flag < wait_value) slender_spin_pause();
             __threadfence_system();
         }
         int h = 0;
@@ -382,7 +382,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
 }
 
-// #649 (HIP, STRATA_DOORBELL_STORE=1) & CUDA: the same publish, but the ring is STORED (the step's own number,
+// #649 (HIP, SLENDER_DOORBELL_STORE=1) & CUDA: the same publish, but the ring is STORED (the step's own number,
 // known at capture) instead of read-modify-written over PCIe - one posted store, no read of host memory from the GPU.
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
@@ -507,7 +507,7 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
-    const char* e = std::getenv("STRATA_MTP_MULTI_COPY");
+    const char* e = std::getenv("SLENDER_MTP_MULTI_COPY");
     const bool multi_on = e == nullptr || e[0] != '0';
     if (!multi_on) {
         for (int i = 0; i < n; ++i) {
@@ -549,7 +549,7 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     sync_if_needed(stream, "rms_norm_weighted");
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
 namespace {
 
 __device__ __forceinline__ float hip_router_warp_sum(float value) {
@@ -881,4 +881,4 @@ void hip_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* 
 }
 #endif
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -6,7 +6,7 @@
 //   * Gated attention: attn_out = attn_out * sigmoid(attn_gate @ attn_norm(x)) BEFORE attn_output projection
 //   * Router: sigmoid(gate_inp @ h_ffn) -> top-16 on (probs + exp_probs_b) -> gather UNBIASED probs ->
 //     normalize by max(sum, 6.103515625e-5f) -> multiply by expert_weights_scale (3.66f)
-//   * GPU forward (`strata::mcpm5gpu::GpuModel`) is default; `STRATA_MCPM5_HOST=1` selects the CPU FP32 reference oracle.
+//   * GPU forward (`slender::mcpm5gpu::GpuModel`) is default; `SLENDER_MCPM5_HOST=1` selects the CPU FP32 reference oracle.
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -30,17 +30,17 @@
 #define GGML_COMMON_IMPL_CPP
 #include "../../../third_party/ggml/ggml-common.h"
 
-#include "strata/artifact/dequant.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/ctx_bound.hpp"
-#include "strata/models/minicpm5.hpp"
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/cli.hpp"
-#include "strata/runtime/driver.hpp"
+#include "slender/artifact/dequant.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/core/ctx_bound.hpp"
+#include "slender/models/minicpm5.hpp"
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/cli.hpp"
+#include "slender/runtime/driver.hpp"
 #include "models/minicpm5/minicpm5.hpp"
 #include "models/minicpm5/minicpm5_gpu.hpp"
 
-namespace strata::mcpm5 {
+namespace slender::mcpm5 {
 namespace {
 
 // ---- lightweight lazy thread pool for the CPU FP32 oracle (never spawned on the GPU path) ------------------
@@ -73,7 +73,7 @@ private:
     HostPool() {
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
-        if (const char* env = std::getenv("STRATA_MCPM5_HOST_THREADS")) {
+        if (const char* env = std::getenv("SLENDER_MCPM5_HOST_THREADS")) {
             const int v = std::atoi(env);
             if (v > 0) hw = (unsigned) v;
         }
@@ -147,8 +147,8 @@ inline float ue4m3_to_fp32_half_host(uint8_t x) {
 }
 
 inline void dequantize_q4_1_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
-    const float m = strata::fp16_to_fp32(strata::read_u16(block + 2));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
+    const float m = slender::fp16_to_fp32(slender::read_u16(block + 2));
     const uint8_t* qs = block + 4;
     for (int j = 0; j < 16; ++j) {
         out[j + 0]  = (float) (qs[j] & 0x0F) * d + m;
@@ -159,8 +159,8 @@ inline void dequantize_q4_1_host(const uint8_t* block, float* out) {
 inline void dequantize_q2_K_host(const uint8_t* block, float* out) {
     const uint8_t* scales = block;
     const uint8_t* q = block + 16;
-    const float d = strata::fp16_to_fp32(strata::read_u16(block + 80));
-    const float mn = strata::fp16_to_fp32(strata::read_u16(block + 82));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block + 80));
+    const float mn = slender::fp16_to_fp32(slender::read_u16(block + 82));
     float* y = out;
     int is = 0;
     for (int n = 0; n < 256; n += 128) {
@@ -180,7 +180,7 @@ inline void dequantize_q2_K_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq2_xxs_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs = block + 2;
     uint32_t aux32[2];
     const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
@@ -200,7 +200,7 @@ inline void dequantize_iq2_xxs_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq2_xs_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs_raw = block + 2;
     const uint8_t* scales = block + 66;
     float* y = out;
@@ -210,7 +210,7 @@ inline void dequantize_iq2_xs_host(const uint8_t* block, float* out) {
             d * (0.5f + (float) (scales[ib32] >> 4)) * 0.25f,
         };
         for (int l = 0; l < 4; ++l) {
-            const uint16_t q = strata::read_u16(qs_raw + 2 * (4 * ib32 + l));
+            const uint16_t q = slender::read_u16(qs_raw + 2 * (4 * ib32 + l));
             const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (q & 511u));
             const uint8_t signs = ksigns_iq2xs[q >> 9];
             const float dl = db[l / 2];
@@ -223,7 +223,7 @@ inline void dequantize_iq2_xs_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq2_s_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs = block + 2;
     const uint8_t* signs = qs + 32;
     const uint8_t* qh = block + 66;
@@ -249,7 +249,7 @@ inline void dequantize_iq2_s_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq3_xxs_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs = block + 2;
     const uint8_t* scales_and_signs = qs + 64;
     float* y = out;
@@ -272,7 +272,7 @@ inline void dequantize_iq3_xxs_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq3_s_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs = block + 2;
     const uint8_t* qh = block + 66;
     const uint8_t* signs = block + 74;
@@ -308,12 +308,12 @@ inline void dequantize_iq3_s_host(const uint8_t* block, float* out) {
 }
 
 inline void dequantize_iq1_s_host(const uint8_t* block, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float d = slender::fp16_to_fp32(slender::read_u16(block));
     const uint8_t* qs = block + 2;
     const uint8_t* qh_raw = block + 34;
     float* y = out;
     for (int ib = 0; ib < 8; ++ib) {
-        const uint16_t qhi = strata::read_u16(qh_raw + 2 * ib);
+        const uint16_t qhi = slender::read_u16(qh_raw + 2 * ib);
         const float dl = d * (float) (2 * ((qhi >> 12) & 7u) + 1);
         const float delta = (qhi & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
         for (int l = 0; l < 4; ++l) {
@@ -331,12 +331,12 @@ inline void dequantize_iq1_m_host(const uint8_t* block, float* out) {
     const uint8_t* qh = block + 32;
     const uint8_t* sc_raw = block + 48;
     const uint16_t sc[4] = {
-        strata::read_u16(sc_raw + 0), strata::read_u16(sc_raw + 2),
-        strata::read_u16(sc_raw + 4), strata::read_u16(sc_raw + 6),
+        slender::read_u16(sc_raw + 0), slender::read_u16(sc_raw + 2),
+        slender::read_u16(sc_raw + 4), slender::read_u16(sc_raw + 6),
     };
     const uint16_t d_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
                                        ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-    const float d = strata::fp16_to_fp32(d_u16);
+    const float d = slender::fp16_to_fp32(d_u16);
     float* y = out;
     for (int ib = 0; ib < 8; ++ib) {
         const float dl1 = d * (float) (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7u) + 1);
@@ -401,7 +401,7 @@ inline float dot_row(uint32_t type, const uint8_t* row, const float* x, int n, f
         const int nb = n / 32;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = row + (size_t) b * 34;
-            const float d = strata::fp16_to_fp32(strata::read_u16(blk));
+            const float d = slender::fp16_to_fp32(slender::read_u16(blk));
             const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
             const float* xb = x + (size_t) b * 32;
             float s = 0.0f;
@@ -418,12 +418,12 @@ inline float dot_row(uint32_t type, const uint8_t* row, const float* x, int n, f
     }
     if (type == 1) {  // F16 fast path
         double acc = 0.0;
-        for (int i = 0; i < n; ++i) acc += (double) strata::fp16_to_fp32(strata::read_u16(row + (size_t) i * 2)) * (double) x[i];
+        for (int i = 0; i < n; ++i) acc += (double) slender::fp16_to_fp32(slender::read_u16(row + (size_t) i * 2)) * (double) x[i];
         return (float) acc;
     }
     if (type == 30) {  // BF16 fast path
         double acc = 0.0;
-        for (int i = 0; i < n; ++i) acc += (double) strata::bf16_to_fp32(strata::read_u16(row + (size_t) i * 2)) * (double) x[i];
+        for (int i = 0; i < n; ++i) acc += (double) slender::bf16_to_fp32(slender::read_u16(row + (size_t) i * 2)) * (double) x[i];
         return (float) acc;
     }
     // Generic K-quant / I-quant / FP4 fallback
@@ -539,7 +539,7 @@ bool block_geometry_host(uint32_t type, int& elems, int& bytes) noexcept {
         bytes = 50;
         return true;
     }
-    return strata::block_geometry(type, elems, bytes);
+    return slender::block_geometry(type, elems, bytes);
 }
 
 bool dequantize_row_host(uint32_t type, const uint8_t* src, float* out, int n) {
@@ -548,9 +548,9 @@ bool dequantize_row_host(uint32_t type, const uint8_t* src, float* out, int n) {
     int el = 0, by = 0;
     if (!block_geometry_host(type, el, by) || (n % el) != 0) return false;
     switch (type) {
-    case 0:  strata::dequantize_f32(src, out, n); return true;
-    case 1:  strata::dequantize_f16(src, out, n); return true;
-    case 30: strata::dequantize_bf16(src, out, n); return true;
+    case 0:  slender::dequantize_f32(src, out, n); return true;
+    case 1:  slender::dequantize_f16(src, out, n); return true;
+    case 30: slender::dequantize_bf16(src, out, n); return true;
     default: break;
     }
     const int nb = n / el;
@@ -558,28 +558,28 @@ bool dequantize_row_host(uint32_t type, const uint8_t* src, float* out, int n) {
         const uint8_t* p = src + (size_t) b * (size_t) by;
         float* y = out + (size_t) b * (size_t) el;
         switch (type) {
-        case 2:  strata::dequantize_q4_0(p, y); break;
+        case 2:  slender::dequantize_q4_0(p, y); break;
         case 3:  dequantize_q4_1_host(p, y); break;
-        case 6:  strata::dequantize_q5_0(p, y); break;
-        case 7:  strata::dequantize_q5_1(p, y); break;
-        case 8:  strata::dequantize_q8_0(p, y); break;
+        case 6:  slender::dequantize_q5_0(p, y); break;
+        case 7:  slender::dequantize_q5_1(p, y); break;
+        case 8:  slender::dequantize_q8_0(p, y); break;
         case 10: dequantize_q2_K_host(p, y); break;
-        case 11: strata::dequantize_q3_K(p, y); break;
-        case 12: strata::dequantize_q4_K(p, y); break;
-        case 13: strata::dequantize_q5_K(p, y); break;
-        case 14: strata::dequantize_q6_K(p, y); break;
+        case 11: slender::dequantize_q3_K(p, y); break;
+        case 12: slender::dequantize_q4_K(p, y); break;
+        case 13: slender::dequantize_q5_K(p, y); break;
+        case 14: slender::dequantize_q6_K(p, y); break;
         case 16: dequantize_iq2_xxs_host(p, y); break;
         case 17: dequantize_iq2_xs_host(p, y); break;
         case 18: dequantize_iq3_xxs_host(p, y); break;
         case 19: dequantize_iq1_s_host(p, y); break;
-        case 20: strata::dequantize_iq4_nl(p, y); break;
+        case 20: slender::dequantize_iq4_nl(p, y); break;
         case 21: dequantize_iq3_s_host(p, y); break;
         case 22: dequantize_iq2_s_host(p, y); break;
-        case 23: strata::dequantize_iq4_xs(p, y); break;
+        case 23: slender::dequantize_iq4_xs(p, y); break;
         case 29: dequantize_iq1_m_host(p, y); break;
         case 39: dequantize_mxfp4_host(p, y); break;
         case 40: dequantize_nvfp4_host(p, y); break;
-        case 42: strata::dequantize_q2_0(p, y); break;
+        case 42: slender::dequantize_q2_0(p, y); break;
         default: return false;
         }
     }
@@ -603,14 +603,14 @@ void Mcpm5HostState::reset() {
 
 // ---- GGUF loader -------------------------------------------------------------------------------------------
 
-bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& path,
+bool load_model(std::shared_ptr<const slender::GgufModel> gm, const std::string& path,
                 Mcpm5Model& out, std::string& err) {
     if (!gm) {
         err = "minicpm5_moe: null GgufModel";
         return false;
     }
-    const strata::GgufFile& meta = gm->meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufFile& meta = gm->meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "minicpm5_moe") {
         err = "not a minicpm5_moe file";
         return false;
@@ -618,16 +618,16 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
 
     const std::string p = "minicpm5_moe.";
     auto read_num = [&](const char* key, double dflt) -> double {
-        const strata::MetaValue* v = meta.get(p + key);
+        const slender::MetaValue* v = meta.get(p + key);
         if (!v) return dflt;
         if (v->is_num()) return v->num();
-        if (v->type == strata::MetaType::ARRAY && !v->items.empty() && v->items[0].is_num()) {
+        if (v->type == slender::MetaType::ARRAY && !v->items.empty() && v->items[0].is_num()) {
             return v->items[0].num();
         }
         return dflt;
     };
     auto read_bool = [&](const char* key, bool dflt) -> bool {
-        const strata::MetaValue* v = meta.get(p + key);
+        const slender::MetaValue* v = meta.get(p + key);
         if (!v || !v->is_num()) return dflt;
         return v->u != 0;
     };
@@ -655,8 +655,8 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
     hp.rms_eps              = (float) read_num("attention.layer_norm_rms_epsilon", 1e-6);
     hp.rope_theta           = (float) read_num("rope.freq_base", 5000000.0);
     hp.vocab_size           = 130560;
-    if (const strata::MetaValue* tok = meta.get("tokenizer.ggml.tokens")) {
-        if (tok->type == strata::MetaType::ARRAY && tok->count > 0) {
+    if (const slender::MetaValue* tok = meta.get("tokenizer.ggml.tokens")) {
+        if (tok->type == slender::MetaType::ARRAY && tok->count > 0) {
             hp.vocab_size = (int) tok->count;
         }
     }
@@ -678,7 +678,7 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
     auto bind = [&](const std::string& name, Mcpm5Tensor& dst, int want_dims,
                     uint64_t e0, uint64_t e1, uint64_t e2, bool required) -> bool {
         size_t sh = 0;
-        const strata::TensorInfo* ti = out.gm->find(name, &sh);
+        const slender::TensorInfo* ti = out.gm->find(name, &sh);
         if (!ti) {
             if (!required) return true;
             err = "minicpm5_moe: missing tensor '" + name + "'";
@@ -707,7 +707,7 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
         }
         dst.data = out.gm->shard(sh).tensor_data(*ti);
         dst.type = ti->type;
-        dst.bytes = strata::tensor_payload_bytes(*ti);
+        dst.bytes = slender::tensor_payload_bytes(*ti);
         dst.n_dims = want_dims;
         for (int d = 0; d < 4; ++d) dst.ne[d] = (d < want_dims) ? ti->shape[(size_t) d] : 1;
         dst.row_bytes = (dst.ne[0] / (uint64_t) be) * (uint64_t) bb;
@@ -777,7 +777,7 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
                  hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_exp, hp.n_exp_used, hp.n_exp_shared,
                  hp.n_ff_exp, (double) hp.expert_weights_scale, hp.expert_weights_norm ? 1 : 0,
                  hp.vocab_size, (double) hp.rope_theta, bound_count,
-                 strata::ggml_type_name(out.layers[0].attn_q.type));
+                 slender::ggml_type_name(out.layers[0].attn_q.type));
     return true;
 }
 
@@ -994,27 +994,27 @@ bool host_prefill(const Mcpm5Model& model, Mcpm5HostState& st, const int32_t* to
     return true;
 }
 
-}  // namespace strata::mcpm5
+}  // namespace slender::mcpm5
 
 // ====================================================================================================
 // Runtime Backend (`Mcpm5Session` / `Mcpm5Backend` / `minicpm5_open`)
 // ====================================================================================================
-namespace strata::models {
+namespace slender::models {
 namespace {
 
 constexpr int64_t kMcpm5DefaultContext = 32768;
 
-class Mcpm5Session final : public strata::runtime::Session {
+class Mcpm5Session final : public slender::runtime::Session {
 public:
-    Mcpm5Session(const strata::mcpm5::Mcpm5Model& model, bool force_host, int64_t ctx,
-                 const strata::mcpm5gpu::GpuOptions& gpu_opt)
+    Mcpm5Session(const slender::mcpm5::Mcpm5Model& model, bool force_host, int64_t ctx,
+                 const slender::mcpm5gpu::GpuOptions& gpu_opt)
         : model_(model), host_only_(force_host), ctx_(ctx > 0 ? ctx : kMcpm5DefaultContext), gpu_opt_(gpu_opt) {
         logits_.assign((size_t) model_.hp.vocab_size, 0.0f);
         gpu_opt_.max_context = (int) ctx_;
         if (!host_only_) {
             open_gpu();
         } else {
-            std::fprintf(stderr, "slenderengine: minicpm5_moe: using CPU FP32 reference oracle (STRATA_MCPM5_HOST=1)\n");
+            std::fprintf(stderr, "slenderengine: minicpm5_moe: using CPU FP32 reference oracle (SLENDER_MCPM5_HOST=1)\n");
             host_st_.init(model_.hp, (int) ctx_);
         }
     }
@@ -1022,13 +1022,13 @@ public:
     int slot() const override { return 0; }
     int64_t position() const override { return (int64_t) ids_.size(); }
     std::vector<int32_t>& held() override { return held_; }
-    std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
+    std::vector<slender::runtime::PictureRef>& held_pictures() override { return imgs_; }
     int64_t capacity() const override { return ctx_; }
     bool busy() const override { return false; }
     uint64_t stamp() const override { return ++stamp_; }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
-        if (n < 0 || !strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), n)) return false;
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
+        if (n < 0 || !slender::core::ctx_fits(ctx_, (int64_t) ids_.size(), n)) return false;
         if (n == 0) return sink.on_chunk(0);
 
         const int64_t pos0 = (int64_t) ids_.size();
@@ -1070,14 +1070,14 @@ public:
         }
 
         host_st_.pos = (int) pos0;
-        if (!strata::mcpm5::host_prefill(model_, host_st_, safe_ids, (int) n, logits_.data())) return false;
+        if (!slender::mcpm5::host_prefill(model_, host_st_, safe_ids, (int) n, logits_.data())) return false;
         return sink.on_chunk(n);
     }
 
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1 || rows[0].n < 1) return false;
         const int64_t pos0 = (int64_t) ids_.size();
-        if (!strata::core::ctx_fits(ctx_, pos0, rows[0].n)) return false;
+        if (!slender::core::ctx_fits(ctx_, pos0, rows[0].n)) return false;
 
         const int vocab = model_.hp.vocab_size;
         auto clamp_tok = [vocab](int32_t t) -> int32_t {
@@ -1115,7 +1115,7 @@ public:
         }
 
         for (int k = 0; k < rows[0].n; ++k) {
-            if (!strata::mcpm5::host_forward_token(model_, host_st_, clamp_tok(rows[0].tok[k]),
+            if (!slender::mcpm5::host_forward_token(model_, host_st_, clamp_tok(rows[0].tok[k]),
                                                    (int) (pos0 + k), logits_.data())) {
                 return false;
             }
@@ -1147,7 +1147,7 @@ public:
         if (host_only_) host_st_.reset();
     }
 
-    strata::mcpm5gpu::GpuModel* gpu_model() const { return gpu_.get(); }
+    slender::mcpm5gpu::GpuModel* gpu_model() const { return gpu_.get(); }
 
 private:
     void clear_spec_buf() {
@@ -1158,7 +1158,7 @@ private:
 
     void open_gpu() {
         std::string err;
-        gpu_ = strata::mcpm5gpu::GpuModel::open(model_, gpu_opt_, err);
+        gpu_ = slender::mcpm5gpu::GpuModel::open(model_, gpu_opt_, err);
         if (!gpu_) {
             std::fprintf(stderr,
                          "slenderengine: minicpm5_moe: GPU path unavailable (%s); falling back to host FP32 oracle\n",
@@ -1168,12 +1168,12 @@ private:
         }
     }
 
-    const strata::mcpm5::Mcpm5Model& model_;
+    const slender::mcpm5::Mcpm5Model& model_;
     bool host_only_ = false;
     int64_t ctx_ = kMcpm5DefaultContext;
-    strata::mcpm5gpu::GpuOptions gpu_opt_;
-    std::unique_ptr<strata::mcpm5gpu::GpuModel> gpu_;
-    strata::mcpm5::Mcpm5HostState host_st_;
+    slender::mcpm5gpu::GpuOptions gpu_opt_;
+    std::unique_ptr<slender::mcpm5gpu::GpuModel> gpu_;
+    slender::mcpm5::Mcpm5HostState host_st_;
 
     std::vector<int32_t> ids_;
     std::vector<float> logits_;
@@ -1181,25 +1181,25 @@ private:
     size_t spec_idx_ = 0;
     int32_t spec_pick_ = -1;
     std::vector<int32_t> held_;
-    std::vector<strata::runtime::PictureRef> imgs_;
+    std::vector<slender::runtime::PictureRef> imgs_;
     mutable uint64_t stamp_ = 0;
 };
 
-class Mcpm5Backend final : public strata::runtime::ModelBackend {
+class Mcpm5Backend final : public slender::runtime::ModelBackend {
 public:
-    Mcpm5Backend(strata::mcpm5::Mcpm5Model model, bool force_host, int64_t ctx,
-                 const strata::mcpm5gpu::GpuOptions& gpu_opt)
+    Mcpm5Backend(slender::mcpm5::Mcpm5Model model, bool force_host, int64_t ctx,
+                 const slender::mcpm5gpu::GpuOptions& gpu_opt)
         : model_(std::move(model)), force_host_(force_host), ctx_(ctx), gpu_opt_(gpu_opt) {}
 
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo kInfo{"minicpm5_moe", "MiniCPM5-15B-A2.5B"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo kInfo{"minicpm5_moe", "MiniCPM5-15B-A2.5B"};
         return kInfo;
     }
-    strata::runtime::BackendCaps caps() const override { return strata::runtime::BackendCaps{}; }
+    slender::runtime::BackendCaps caps() const override { return slender::runtime::BackendCaps{}; }
     int64_t vocab() const override { return (int64_t) model_.hp.vocab_size; }
     int slots() const override { return 1; }
 
-    strata::runtime::Session* session(int slot) override {
+    slender::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!session_) {
             session_ = std::make_unique<Mcpm5Session>(model_, force_host_, ctx_, gpu_opt_);
@@ -1224,74 +1224,74 @@ public:
     }
 
 private:
-    strata::mcpm5::Mcpm5Model model_;
+    slender::mcpm5::Mcpm5Model model_;
     bool force_host_ = false;
     int64_t ctx_ = kMcpm5DefaultContext;
-    strata::mcpm5gpu::GpuOptions gpu_opt_;
+    slender::mcpm5gpu::GpuOptions gpu_opt_;
     std::unique_ptr<Mcpm5Session> session_;
 };
 
 }  // namespace
 
-std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runtime::OpenRequest& req,
+std::unique_ptr<slender::runtime::ModelBackend> minicpm5_open(const slender::runtime::OpenRequest& req,
                                                              std::string& err) {
-    const std::string path = strata::runtime::model_path(req.argc, req.argv);
+    const std::string path = slender::runtime::model_path(req.argc, req.argv);
     if (path.empty()) {
         err = "bad arguments";
         return nullptr;
     }
     try {
-        auto gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
-        strata::mcpm5::Mcpm5Model model;
-        if (!strata::mcpm5::load_model(gm, path, model, err)) {
+        auto gm = std::make_shared<slender::GgufModel>(slender::GgufModel::open(path));
+        slender::mcpm5::Mcpm5Model model;
+        if (!slender::mcpm5::load_model(gm, path, model, err)) {
             return nullptr;
         }
 
         auto arg_of = [&](const char* name) -> std::string {
             // Last-wins so CLI overrides --config (merged before CLI flags by merge_config_argv).
-            return strata::runtime::flag_value(req.argc, req.argv, name);
+            return slender::runtime::flag_value(req.argc, req.argv, name);
         };
 
-        const char* host_env = std::getenv("STRATA_MCPM5_HOST");
-        const bool force_host = strata::runtime::has_flag(req.argc, req.argv, "--minicpm5-cpu") ||
-                                strata::runtime::has_flag(req.argc, req.argv, "--mcpm5-host") ||
+        const char* host_env = std::getenv("SLENDER_MCPM5_HOST");
+        const bool force_host = slender::runtime::has_flag(req.argc, req.argv, "--minicpm5-cpu") ||
+                                slender::runtime::has_flag(req.argc, req.argv, "--mcpm5-host") ||
                                 (host_env != nullptr && *host_env && std::strcmp(host_env, "0") != 0);
 
-        const int64_t ctx = strata::runtime::context_from_args(req.argc, req.argv, kMcpm5DefaultContext);
+        const int64_t ctx = slender::runtime::context_from_args(req.argc, req.argv, kMcpm5DefaultContext);
 
-        strata::mcpm5gpu::GpuOptions gpu_opt;
+        slender::mcpm5gpu::GpuOptions gpu_opt;
         gpu_opt.max_context = (int) ctx;
 
         const std::string mc = arg_of("--max-cols");
         if (!mc.empty()) {
             gpu_opt.max_cols = std::atoi(mc.c_str());
-        } else if (const char* mce = std::getenv("STRATA_MCPM5_MAX_COLS")) {
+        } else if (const char* mce = std::getenv("SLENDER_MCPM5_MAX_COLS")) {
             if (*mce) gpu_opt.max_cols = std::atoi(mce);
         }
 
         const std::string vb = arg_of("--vram-budget");
         if (!vb.empty() && vb != "auto") {
             gpu_opt.vram_budget_gib = std::strtod(vb.c_str(), nullptr);
-        } else if (const char* vmib = std::getenv("STRATA_MCPM5_VRAM_MIB")) {
+        } else if (const char* vmib = std::getenv("SLENDER_MCPM5_VRAM_MIB")) {
             if (*vmib) gpu_opt.vram_budget_gib = std::strtod(vmib, nullptr) / 1024.0;
         }
         const std::string ev = arg_of("--expert-vram");
         if (!ev.empty() && ev != "auto") {
             gpu_opt.expert_vram_gib = std::strtod(ev.c_str(), nullptr);
-        } else if (const char* egib = std::getenv("STRATA_MCPM5_EXPERT_VRAM_GIB")) {
+        } else if (const char* egib = std::getenv("SLENDER_MCPM5_EXPERT_VRAM_GIB")) {
             if (*egib) gpu_opt.expert_vram_gib = std::strtod(egib, nullptr);
         }
 
-        // Speculative drafting (`--spec N`, `STRATA_MCPM5_SPEC=N`, or `--mtp N` / `--mtp <dspark_path>`).
+        // Speculative drafting (`--spec N`, `SLENDER_MCPM5_SPEC=N`, or `--mtp N` / `--mtp <dspark_path>`).
         // U1: `--drafter auto|none|mtp|dspark|<path>` is the model-agnostic spelling of the same request, read only
         // when the family-specific flags named nothing (so an existing command line keeps its exact meaning).  `auto`
         // and `dspark` ask for the family's default window (8, the measured one) and set no path; a bare path is the
         // DSpark pack, and asks for the same window.
         const std::string sp = arg_of("--spec");
-        const char* spe = std::getenv("STRATA_MCPM5_SPEC");
+        const char* spe = std::getenv("SLENDER_MCPM5_SPEC");
         std::string mtp = arg_of("--mtp");
         const std::string dsp = arg_of("--dspark");
-        const char* dspe = std::getenv("STRATA_MCPM5_DSPARK");
+        const char* dspe = std::getenv("SLENDER_MCPM5_DSPARK");
         const std::string drafter = arg_of("--drafter");
         std::string drafter_path;   // a --drafter path: the DSpark pack, never the literal word "auto"
         int drafter_spec = 0;       // a --drafter window: 0 = the family's default
@@ -1340,4 +1340,4 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
     }
 }
 
-}  // namespace strata::models
+}  // namespace slender::models

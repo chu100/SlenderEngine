@@ -5,9 +5,9 @@
 // Strictly portable sm_80 / sm_89 / sm_120 CUDA (cudaDeviceEnablePeerAccess + __threadfence_system()).
 // ZERO sm_100-only instructions (no multimem, no MNNVL, no tcgen05).
 // Compiles cleanly under HIP (__HIPCC__) via host-staged fallback stubs.
-#include "strata/kernels/p2p_allreduce.hpp"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/f16_bits.hpp"
+#include "slender/kernels/p2p_allreduce.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/f16_bits.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -22,7 +22,7 @@
 #include <limits>
 #include <mutex>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kP2pBlocks = 16;
@@ -46,8 +46,8 @@ struct ScopedDevice {
 };
 
 inline bool env_p2p_disabled() {
-    if (const char* p = std::getenv("STRATA_NO_P2P"); p != nullptr && std::atoi(p) != 0) return true;
-    if (const char* p = std::getenv("STRATA_PEER_NO_P2P"); p != nullptr && std::atoi(p) != 0) return true;
+    if (const char* p = std::getenv("SLENDER_NO_P2P"); p != nullptr && std::atoi(p) != 0) return true;
+    if (const char* p = std::getenv("SLENDER_PEER_NO_P2P"); p != nullptr && std::atoi(p) != 0) return true;
     return false;
 }
 
@@ -923,7 +923,7 @@ struct P2pAllReduceContext::Impl {
     int ngpu = 0;
     size_t max_bytes = 0;
     size_t two_shot_threshold = kP2pTwoShotThresholdBytes;
-    strata::core::P2PMatrix matrix;
+    slender::core::P2PMatrix matrix;
 
     // P2P direct device resources (allocated when uses_p2p == true, CUDA only).
     void* dev_buf[kP2pMaxGpus][2] = {};
@@ -1215,11 +1215,11 @@ P2pAllReduceContext::P2pAllReduceContext(P2pAllReduceContext&&) noexcept = defau
 P2pAllReduceContext& P2pAllReduceContext::operator=(P2pAllReduceContext&&) noexcept = default;
 
 bool P2pAllReduceContext::init(const std::vector<int>& devs, size_t max_bytes, bool probe_bw) {
-    strata::core::P2PMatrix m = strata::core::enable_p2p_matrix(devs, probe_bw);
+    slender::core::P2PMatrix m = slender::core::enable_p2p_matrix(devs, probe_bw);
     return init(m, max_bytes);
 }
 
-bool P2pAllReduceContext::init(const strata::core::P2PMatrix& matrix, size_t max_bytes) {
+bool P2pAllReduceContext::init(const slender::core::P2PMatrix& matrix, size_t max_bytes) {
     impl_->release();
     const int n = static_cast<int>(matrix.devs.size());
     if (n < 1 || n > kP2pMaxGpus) return false;
@@ -1291,7 +1291,7 @@ int P2pAllReduceContext::ngpu() const { return impl_->ngpu; }
 const std::vector<int>& P2pAllReduceContext::devs() const { return impl_->matrix.devs; }
 bool P2pAllReduceContext::uses_p2p() const { return impl_->uses_p2p; }
 bool P2pAllReduceContext::p2p_can(int i, int j) const { return impl_->matrix.p2p_can(i, j); }
-const strata::core::P2PMatrix& P2pAllReduceContext::p2p_matrix() const { return impl_->matrix; }
+const slender::core::P2PMatrix& P2pAllReduceContext::p2p_matrix() const { return impl_->matrix; }
 size_t P2pAllReduceContext::buffer_bytes() const { return impl_->max_bytes; }
 size_t P2pAllReduceContext::two_shot_threshold_bytes() const { return impl_->two_shot_threshold; }
 void P2pAllReduceContext::set_two_shot_threshold_bytes(size_t bytes) { impl_->two_shot_threshold = bytes; }
@@ -1973,4 +1973,4 @@ void P2pAllReduceContext::hc_all_gather(const void* const* shard_ins, void* cons
     }
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

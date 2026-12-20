@@ -21,7 +21,7 @@
 #include "g4_kernels.hpp"
 #include "g4_kv.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 struct G4MtpDraftOut {
     int32_t tok[16];
@@ -76,4 +76,4 @@ void g4_mtp_dequantize_q4_0(const uint8_t* src, float* dst, int n_in, int n_out)
 void g4_mtp_gemv_q4_0(const uint8_t* w0, const uint8_t* w1, size_t row_bytes, const float* x,
                       float* y0, float* y1, int n_in, int n_out, bool pair, bool fuse_geglu, void* stream);
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

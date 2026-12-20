@@ -1,7 +1,7 @@
 """tools/tailscale_share.py - open the web app to your own Tailscale devices, safely, in one step.
 
     python tools/tailscale_share.py status                     what is set up now (changes nothing)
-    python tools/tailscale_share.py on  --config strata-x.json  share: HTTPS on your tailnet, with an API key
+    python tools/tailscale_share.py on  --config slender-x.json  share: HTTPS on your tailnet, with an API key
     python tools/tailscale_share.py off                        stop sharing
 
 What `on` does (it shows the plan and asks first; --yes skips the question, --dry-run only shows it):
@@ -157,7 +157,7 @@ def need_tailscale() -> tuple[str, dict]:
 
 
 def config_path(arg: str | None) -> Path | None:
-    p = arg or os.environ.get("STRATA_LAUNCH_CONFIG")
+    p = arg or os.environ.get("SLENDER_LAUNCH_CONFIG")
     return Path(p).expanduser().resolve() if p else None
 
 
@@ -227,7 +227,7 @@ def cmd_on(a) -> int:
             print(f"{BAD} --no-key: anyone who can reach this PC on your tailnet can use the model and its tools. "
                   "Fine for a tailnet that is only you; not for a shared one.")
     else:
-        print(f"{NOTE} no --config given (or STRATA_LAUNCH_CONFIG): the run config is not changed. Without an API key and "
+        print(f"{NOTE} no --config given (or SLENDER_LAUNCH_CONFIG): the run config is not changed. Without an API key and "
               f'without "{name}" in "allowed_hosts", the server refuses the shared address (HTTP 403).')
     if not mine:
         plan.append(f"run: tailscale serve --bg --https={a.https_port} {target}")
@@ -314,7 +314,7 @@ def main(argv=None) -> int:
     ap.add_argument("command", nargs="?", default="status", choices=["status", "on", "off"])
     ap.add_argument("--port", type=int, default=8080, help="the server's port on 127.0.0.1 (default 8080)")
     ap.add_argument("--https-port", type=int, default=8443, help="the HTTPS port on the tailnet (default 8443; 443 if it is free)")
-    ap.add_argument("--config", help="the run config the server starts with (default: $STRATA_LAUNCH_CONFIG)")
+    ap.add_argument("--config", help="the run config the server starts with (default: $SLENDER_LAUNCH_CONFIG)")
     ap.add_argument("--no-key", action="store_true", help="do not add an API key (only for a tailnet that is you alone)")
     ap.add_argument("--yes", action="store_true", help="do not ask before changing anything")
     ap.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")

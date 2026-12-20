@@ -3,10 +3,10 @@
 //
 // Combines:
 //   - Dynamic VRAM-aware chunk sizing (chunk_T <= 512, <= window, respecting reserve_bytes)
-//   - Dense projections via strata::prefill::Gemm (zero-dequant Q8_0 INT8 Tensor Cores via q8tc + cuBLAS FP16 TC
+//   - Dense projections via slender::prefill::Gemm (zero-dequant Q8_0 INT8 Tensor Cores via q8tc + cuBLAS FP16 TC
 //     + exact FP32 cublasSgemm for F32 router gate_inp)
 //   - Tensor-Core FlashAttention-2 prefill via g4_prefill_attn.hpp (SWA hd=256 + Global k_eq_v hd=512)
-//   - Batched MoE via strata::prefill::mmq (grouped Q4_K / Q5_1 / Q8_0 INT8 TC) with automatic FP16 TC fallback,
+//   - Batched MoE via slender::prefill::mmq (grouped Q4_K / Q5_1 / Q8_0 INT8 TC) with automatic FP16 TC fallback,
 //     resident-first expert ordering, and double-buffered ping-pong cold-expert PCIe DMA over G4Tier::stage_
 //   - Single transient VRAM arena released at end of run() so decode keeps 100% of reserve_bytes free.
 #pragma once
@@ -22,14 +22,14 @@
 #include "g4_kv.hpp"
 #include "g4_tier.hpp"
 
-namespace strata::prefill {
+namespace slender::prefill {
 class Gemm;
 namespace mmq {
 class Context;
 }  // namespace mmq
-}  // namespace strata::prefill
+}  // namespace slender::prefill
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 /// Read-only view of Gemma 4 model weights and geometry needed by the batched prefill engine.
 struct G4PrefillModelView {
@@ -121,9 +121,9 @@ public:
 
 private:
     // Lightweight reusable handles (detached from transient workspace on release()).
-    strata::prefill::Gemm* gemm_ = nullptr;
+    slender::prefill::Gemm* gemm_ = nullptr;
     void* gemm_stream_ = nullptr;
-    strata::prefill::mmq::Context* mmq_ctx_ = nullptr;
+    slender::prefill::mmq::Context* mmq_ctx_ = nullptr;
 
     // Optional owned copy stream (created lazily only if caller passes copy_stream == nullptr).
     void* own_copy_stream_ = nullptr;
@@ -154,4 +154,4 @@ private:
     bool ensure_host_buffers(size_t tok_cap, size_t bounds_cap, std::string& err);
 };
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

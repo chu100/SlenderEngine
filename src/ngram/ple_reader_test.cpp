@@ -6,10 +6,10 @@
 //
 // Every row the synthetic table holds encodes its own index, so a wrong offset, a straddle mishandled or a
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
-#include "strata/kernels/ngram.hpp"
-#include "strata/ngram/ple_reader.hpp"
-#include "strata/platform/direct_file.hpp"
-#include "strata/platform/test_temp.hpp"
+#include "slender/kernels/ngram.hpp"
+#include "slender/ngram/ple_reader.hpp"
+#include "slender/platform/direct_file.hpp"
+#include "slender/platform/test_temp.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -27,9 +27,9 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ng = strata::ngram;
-namespace k = strata::kernels;
-using strata::platform::now_us;
+namespace ng = slender::ngram;
+namespace k = slender::kernels;
+using slender::platform::now_us;
 
 namespace {
 
@@ -118,7 +118,7 @@ uint32_t gguf_type_id(const char* name) {
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
 std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
-    const std::string path = dir + "/ple_format_selftest_" + strata::test_util::unique_tag() + ".gguf";
+    const std::string path = dir + "/ple_format_selftest_" + slender::test_util::unique_tag() + ".gguf";
     std::ofstream out(path, std::ios::binary);
     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
     const auto le = [](auto value, int bytes) {
@@ -129,13 +129,13 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
     const uint64_t n_kv = f.needs_scale ? 3 : 1;
     std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(n_kv, 8);
-    head += str("general.architecture") + le(8u, 4) + str("strata-ple");
+    head += str("general.architecture") + le(8u, 4) + str("slender-ple");
     if (f.needs_scale) {
         const float scale = 0.75f;
         uint32_t sb;
         std::memcpy(&sb, &scale, 4);
-        head += str("strata.ple.format") + le(8u, 4) + str(f.id == k::PleFormat::NVFP4 ? "nvfp4x16" : "f8_e4m3");
-        head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
+        head += str("slender.ple.format") + le(8u, 4) + str(f.id == k::PleFormat::NVFP4 ? "nvfp4x16" : "f8_e4m3");
+        head += str("slender.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
     head += le(f.id == k::PleFormat::NVFP4 ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
@@ -453,7 +453,7 @@ void all_formats_round_trip(const std::string& dir) {
     for (int i = 0; i < k::ple_format_count(); ++i) {
         const k::PleFormatInfo& f = k::ple_formats()[i];
         CHECK((int) f.id == i, "%s: the table is not in PleFormat order", f.name);
-        // NVFP4 and F8_E4M3 are both I8 bytes: the type finds the FP8 entry, `strata.ple.format` picks NVFP4 in PleTable::open
+        // NVFP4 and F8_E4M3 are both I8 bytes: the type finds the FP8 entry, `slender.ple.format` picks NVFP4 in PleTable::open
         const k::PleFormatInfo* want = f.id == k::PleFormat::NVFP4 ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
         CHECK(k::ple_format_for_type(f.gguf_type) == want, "%s: type lookup", f.name);
         format_round_trip(dir, f, 2000);
@@ -471,7 +471,7 @@ void all_formats_round_trip(const std::string& dir) {
 // size run here is the correctness evidence for lifting ngram.cpp's "Q5_0 PLE requires --ple-io mmap" refusal.
 int selftest(const std::string& dir, uint32_t rb) {
     const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
-    const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + "_" + strata::test_util::unique_tag() + ".bin";
+    const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + "_" + slender::test_util::unique_tag() + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
     for (bool thr : {false, true})
@@ -668,7 +668,7 @@ static void set_env_var(const char* k, const char* v) {
 void tinylfu_zipf_selftest(const std::string& dir) {
     const uint32_t rb = 72;   // Qwen3.5 head_dim=128 IQ4_NL row size
     const uint32_t N = 160000;
-    const std::string path = dir + "/ple_tinylfu_zipf_" + strata::test_util::unique_tag() + ".bin";
+    const std::string path = dir + "/ple_tinylfu_zipf_" + slender::test_util::unique_tag() + ".bin";
     if (!make_table(path, N, rb)) { CHECK(false, "tinylfu_zipf: cannot write %s", path.c_str()); return; }
 
     // Zipfian(s=1.08) hot/warm tokens + cold one-hit-wonder scan bursts
@@ -699,7 +699,7 @@ void tinylfu_zipf_selftest(const std::string& dir) {
     }
 
     auto run_cfg = [&](const char* label, bool tinylfu, uint64_t cache_rows, ng::ReaderStats& out_stats) {
-        set_env_var("STRATA_PLE_TINYLFU", tinylfu ? "1" : "0");
+        set_env_var("SLENDER_PLE_TINYLFU", tinylfu ? "1" : "0");
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 32, cache_rows, err, true, rb), "%s: open: %s", label, err.c_str());
@@ -724,7 +724,7 @@ void tinylfu_zipf_selftest(const std::string& dir) {
     run_cfg("RR-8K", false, 8192, s_rr);
     run_cfg("TinyLFU-8K", true, 8192, s_lfu_same);
     run_cfg("TinyLFU-32K", true, 32768, s_lfu_4x);
-    set_env_var("STRATA_PLE_TINYLFU", nullptr);
+    set_env_var("SLENDER_PLE_TINYLFU", nullptr);
 
     const double hit_rr = 100.0 * (double) s_rr.cache_hits / (double) s_rr.requests;
     const double hit_same = 100.0 * (double) s_lfu_same.cache_hits / (double) s_lfu_same.requests;
@@ -780,11 +780,11 @@ int tinylfu_trace_bench(const std::string& dir, const std::vector<std::string>& 
     }
     const uint32_t rb = 72;
     const uint32_t N = next_id;
-    const std::string path = dir + "/ple_tinylfu_trace_" + strata::test_util::unique_tag() + ".bin";
+    const std::string path = dir + "/ple_tinylfu_trace_" + slender::test_util::unique_tag() + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
 
     auto run_cfg = [&](const char* label, bool tinylfu, uint64_t cache_rows, ng::ReaderStats& st) {
-        set_env_var("STRATA_PLE_TINYLFU", tinylfu ? "1" : "0");
+        set_env_var("SLENDER_PLE_TINYLFU", tinylfu ? "1" : "0");
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 64, cache_rows, err, true, rb), "%s: open: %s", label, err.c_str());
@@ -812,7 +812,7 @@ int tinylfu_trace_bench(const std::string& dir, const std::vector<std::string>& 
     run_cfg("1M-RR", false, 1ull << 20, s_1m_rr);
     run_cfg("1M-TinyLFU", true, 1ull << 20, s_1m_lfu);
     run_cfg("4M-TinyLFU", true, 4ull << 20, s_4m_lfu);
-    set_env_var("STRATA_PLE_TINYLFU", nullptr);
+    set_env_var("SLENDER_PLE_TINYLFU", nullptr);
 
     std::error_code rm_ec;
     std::filesystem::remove(path, rm_ec);
@@ -841,7 +841,7 @@ int tinylfu_trace_bench(const std::string& dir, const std::vector<std::string>& 
 int main(int argc, char** argv) {
     try {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // (progress lines survive a crash)
-    std::string gguf, dir = strata::test_util::temp_root().string(), tokens;
+    std::string gguf, dir = slender::test_util::temp_root().string(), tokens;
     int rows = 20000;
     uint32_t inflight = 64;
     bool direct_first = false;

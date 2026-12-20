@@ -1,7 +1,7 @@
 // MR-7c P8 Step 3 + Stage 2 Prefill: high-throughput 2-term NVFP4 grouped MoE prefill.
 //
-// Compiled in its own static target `strata_ink2_fp4` with `12x -> 12xa` CUDA arch rewriting (identical to
-// `strata_mmq_w4a4`):
+// Compiled in its own static target `slender_ink2_fp4` with `12x -> 12xa` CUDA arch rewriting (identical to
+// `slender_mmq_w4a4`):
 //   - Blackwell (`sm_120a`): 256 weight rows x 128 tokens (2x64 tiles) x K=128, 2-term shared-g activation planes,
 //     2-stage `cp.async.cg 16B` coalesced pipeline, `ldmatrix.x4` XOR-swizzled A loads, `mxf4nvf4` Tensor Cores,
 //     token-space X quantization (8x fewer quantize rows), FP16 H intermediate, and FP16 rank-ordered combine.
@@ -12,7 +12,7 @@
 
 #include "ink2_nvfp4_prefill.hpp"
 #include "ink2_kernels.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -24,7 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::ink2gpu::fp4pf {
+namespace slender::ink2gpu::fp4pf {
 namespace {
 
 constexpr int kTileTokens = 64;
@@ -1151,7 +1151,7 @@ size_t payload_bytes_for(int ncols) {
 bool fp4_tc_available() {
     static int cached = -1;
     if (cached >= 0) return cached == 1;
-    if (strata::emulated_cc() > 0 && strata::emulated_cc() < 120) {
+    if (slender::emulated_cc() > 0 && slender::emulated_cc() < 120) {
         cached = 0;
         return false;
     }
@@ -1353,4 +1353,4 @@ void moe_2term_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const*
     combine_f16_rank_order_kernel<<<(unsigned) ncols, kCombThreads, 0, s>>>(parts_f16, weights, ids_stride, out);
 }
 
-}  // namespace strata::ink2gpu::fp4pf
+}  // namespace slender::ink2gpu::fp4pf

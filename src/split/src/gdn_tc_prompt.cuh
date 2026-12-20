@@ -1,22 +1,22 @@
-// src/split/src/gdn_tc_prompt.cuh - Strata's tensor-core chunk scan for the delta rule (src/prefill/gdn_tc.cuh) in the split's prompt GDN
+// src/split/src/gdn_tc_prompt.cuh - Slender's tensor-core chunk scan for the delta rule (src/prefill/gdn_tc.cuh) in the split's prompt GDN
 // (FNX_PFX_GDN_TC=1, sm_80+ CUDA only; the HIP build and every card the scan does not fit keep k_gdn_ch_prep / k_gdn_ch_rec).
 //
 // Included by kernels.cu inside the anonymous namespace, after gdn_prompt.cuh (it uses HS, GCH and k_gdn_pf_norm_own from there).
-// The algebra, the f16 hi / lo split products, the scaling by powers of two and the register-resident state are Strata's, unchanged;
+// The algebra, the f16 hi / lo split products, the scaling by powers of two and the register-resident state are Slender's, unchanged;
 // what changes is the geometry: the card's slice has nv local value heads (vmap: local key head | first-of-its-key-head << 8), the
 // state is [local value head][key row][value column] (the split's S), the conv output xc has the row stride (2 nk + nv) HS, and
 // the gate and beta come from ab (the alpha / beta logits) as k_gdn_ch_prep makes them.  The scan runs NTL column tiles a head so
-// that a card with 24 heads fills its SMs.  Tolerances: the harness of Strata holds this scan within 1e-4 of the fp32 chunk kernel.
+// that a card with 24 heads fills its SMs.  Tolerances: the harness of Slender holds this scan within 1e-4 of the fp32 chunk kernel.
 #pragma once
 // compiled in the part that holds gdn_prompt() only (kernels.cu is built in nine parts)
 #if FNX_KPART == 4 && !FNX_HIP
 #define FNX_GDN_TC_ON 1
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-#define STRATA_GDN_TC_SM80 1
-#define STRATA_GDN_CP_ASYNC 1
+#define SLENDER_GDN_TC_SM80 1
+#define SLENDER_GDN_CP_ASYNC 1
 #else
-#define STRATA_GDN_TC_SM80 0   // device code for older cards: the wrappers trap (the scan never launches there)
-#define STRATA_GDN_CP_ASYNC 0
+#define SLENDER_GDN_TC_SM80 0   // device code for older cards: the wrappers trap (the scan never launches there)
+#define SLENDER_GDN_CP_ASYNC 0
 #endif
 
 constexpr int GTS = HS;            // head size
@@ -25,26 +25,26 @@ constexpr int GTC_GSB = 2048;      // tokens a super-block: the prep's scratch i
 static_assert(GCH == 32, "gdn_tc_prompt.cuh: a lane per token of the chunk");
 
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 #else
     *smem = *gmem;
 #endif
 }
 __device__ __forceinline__ void gdn_cp16(float* smem, const float* gmem) {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 #else
     *reinterpret_cast<float4*>(smem) = *reinterpret_cast<const float4*>(gmem);
 #endif
 }
 __device__ __forceinline__ void gdn_cp_commit() {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 __device__ __forceinline__ void gdn_cp_wait_all() {
-#if STRATA_GDN_CP_ASYNC
+#if SLENDER_GDN_CP_ASYNC
     asm volatile("cp.async.wait_all;\n" ::);
 #endif
 }
@@ -118,7 +118,7 @@ inline GtcScratch gtc_scratch(int nk, int nv) {
 // happened to close that branch (BSYNC) before the REDUX.MAX; the engine's build is a separate compile that nothing
 // checks.  The kernel has no early return, so the full mask costs no reconvergence code.
 __device__ __forceinline__ float gtc_warp_max(float v) {
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(v)));
 #else
 #pragma unroll
@@ -142,7 +142,7 @@ __device__ __forceinline__ int gtc_scale_exp(float m) {
 //   ldmatrix m8n8.x4.b16: lanes 8m..8m+7 give the row addresses of matrix m; a lane gets (row gid, cols 2tig, 2tig+1)
 //                 of each matrix (the lower column in the low half), or with .trans (rows 2tig, 2tig+1; col gid)
 __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem) {
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
@@ -151,7 +151,7 @@ __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem) 
 #endif
 }
 __device__ __forceinline__ void gtc_ldsm_x4_trans(uint32_t (&r)[4], const void* smem) {
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
@@ -160,7 +160,7 @@ __device__ __forceinline__ void gtc_ldsm_x4_trans(uint32_t (&r)[4], const void* 
 #endif
 }
 __device__ __forceinline__ void gtc_mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -175,7 +175,7 @@ __device__ __forceinline__ void gtc_mma3_f16(float (&c)[4], const uint32_t (&ah)
     gtc_mma_f16(c, ah, bl0, bl1);
     gtc_mma_f16(c, ah, bh0, bh1);
 }
-// NP (experiment, STRATA_GDN_TC split kernels only): 3 = every product on the three passes above (the default); 2 = only the products
+// NP (experiment, SLENDER_GDN_TC split kernels only): 3 = every product on the three passes above (the default); 2 = only the products
 // that reach the OUTPUT alone (q.GTS and D.P) on one pass, the state's products (k.GTS, Y.T, the update) on three; 1 = every product on one pass
 // (hi.hi, plain f16 operands as the gfx11 WMMA path).  A single-pass product does not read its B operand's lo image.
 template <int NP>
@@ -210,7 +210,7 @@ __device__ __forceinline__ void gtc_split_store4(uint16_t* hi, uint16_t* lo, flo
 // a component each, and kept across them they cost 24 registers a thread
 __device__ __forceinline__ float4 gtc_lds128(const float4* p) {
     float4 v;
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                  : "r"((unsigned) __cvta_generic_to_shared(p)));
@@ -318,7 +318,7 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(1 * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
 // A block per (chunk, LOCAL value head): the split's card holds nv value heads, vmap[lv] = local key head | first-of-its-key-head << 8.  The Gram of
-// the key head is done by each of its value heads' blocks (Strata's block did it once for its VPK heads); the k / q images in the scratch are written by
+// the key head is done by each of its value heads' blocks (Slender's block did it once for its VPK heads); the k / q images in the scratch are written by
 // the first one.  The gate and beta come from ab (nv alpha then nv beta logits a row) as k_gdn_ch_prep makes them.
 __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ ab,
                                                           const float* __restrict__ dtb, const float* __restrict__ ssm_a,
@@ -802,7 +802,7 @@ __device__ __forceinline__ float gwy_exp_neg_exact(float x) {
 }
 
 __device__ __forceinline__ uint32_t gwy_movm_trans(uint32_t x) {
-#if STRATA_GDN_TC_SM80
+#if SLENDER_GDN_TC_SM80
     uint32_t y;
     asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
     return y;

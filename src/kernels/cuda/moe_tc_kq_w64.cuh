@@ -14,7 +14,7 @@
 //      0 atomicAdd, <=19 KiB SMEM -> 4-6 CTAs/SM).
 #pragma once
 
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if SLENDER_EXP_LAYOUTS && !defined(__HIPCC__) && (SLENDER_VERIFY_MAX_T > 8)
 
 
 #include <atomic>
@@ -98,10 +98,10 @@ __global__ void __launch_bounds__(512) moe_tc_kq_build_tiles_kernel(
     int max_tiles,
     int min_cnt) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
-    int32_t* STRATA_PDL_RESTRICT total_ntiles = total_ntiles_;
-    uint32_t* STRATA_PDL_RESTRICT tile_desc = tile_desc_;
+    const int32_t* SLENDER_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* SLENDER_PDL_RESTRICT n_groups = n_groups_;
+    int32_t* SLENDER_PDL_RESTRICT total_ntiles = total_ntiles_;
+    uint32_t* SLENDER_PDL_RESTRICT tile_desc = tile_desc_;
 
     __shared__ int32_t s_warp_sum[16];
     const int tid = (int) threadIdx.x;
@@ -442,12 +442,12 @@ __global__ void __launch_bounds__(128, 4) moe_tc_kq_gu_kernel(
     NativeExpertLayout L,
     block_q8_1* hq_) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
-    const int32_t* STRATA_PDL_RESTRICT total_ntiles_p = total_ntiles_;
-    const uint32_t* STRATA_PDL_RESTRICT tile_desc = tile_desc_;
-    const block_q8_1* STRATA_PDL_RESTRICT X = X_;
-    block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_tok = ent_tok_;
+    const int32_t* SLENDER_PDL_RESTRICT total_ntiles_p = total_ntiles_;
+    const uint32_t* SLENDER_PDL_RESTRICT tile_desc = tile_desc_;
+    const block_q8_1* SLENDER_PDL_RESTRICT X = X_;
+    block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
 
     constexpr int SB_B = w64_tc_sb_bytes<TG>();
     constexpr int SB_S = w64_tc_sb_stride<TG>();
@@ -579,12 +579,12 @@ __global__ void __launch_bounds__(128, 4) moe_tc_kq_down_kernel(
     NativeExpertLayout L,
     float* out_) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
-    const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
-    const int32_t* STRATA_PDL_RESTRICT total_ntiles_p = total_ntiles_;
-    const uint32_t* STRATA_PDL_RESTRICT tile_desc = tile_desc_;
-    const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
-    float* STRATA_PDL_RESTRICT out = out_;
+    const unsigned long long* SLENDER_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* SLENDER_PDL_RESTRICT ent_dst = ent_dst_;
+    const int32_t* SLENDER_PDL_RESTRICT total_ntiles_p = total_ntiles_;
+    const uint32_t* SLENDER_PDL_RESTRICT tile_desc = tile_desc_;
+    const block_q8_1* SLENDER_PDL_RESTRICT hq = hq_;
+    float* SLENDER_PDL_RESTRICT out = out_;
 
     constexpr int SB_B = w64_tc_sb_bytes<TD>();
     constexpr int SB_S = w64_tc_sb_stride<TD>();
@@ -699,7 +699,7 @@ __global__ void __launch_bounds__(128, 4) moe_tc_kq_down_kernel(
 
 static bool moe_w64_tc_type_ok(int t) noexcept {
     return t == kW64TcQ4K || t == kW64TcQ5K
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
            || t == kW64TcQ6K
 #endif
         ;
@@ -707,8 +707,8 @@ static bool moe_w64_tc_type_ok(int t) noexcept {
 
 static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     // Opt-in INT8 TC K-quant grouped MoE for Wide-64 suffix bursts (T>=32, cap_entries>=256):
-    // non-bitwise vs dp4a T=1 (rel_rms ~1e-4), so strictly opt-in (STRATA_MOE_W64_TC=1..7) to keep default 0-ULP exact.
-    const char* e = std::getenv("STRATA_MOE_W64_TC");
+    // non-bitwise vs dp4a T=1 (rel_rms ~1e-4), so strictly opt-in (SLENDER_MOE_W64_TC=1..7) to keep default 0-ULP exact.
+    const char* e = std::getenv("SLENDER_MOE_W64_TC");
     if (e == nullptr || e[0] == 0) e = std::getenv("SLENDER_MOE_W64_TC");
     if (e == nullptr || e[0] == 0) return 0;
     const int want = std::atoi(e);
@@ -724,7 +724,7 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
         cudaFuncAttributes fa{};
         const bool ok_bin = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                            strata::cc_major_of(maj) >= 8 && sms > 0 &&
+                            slender::cc_major_of(maj) >= 8 && sms > 0 &&
                             cudaFuncGetAttributes(&fa, moe_tc_kq_gu_kernel<kW64TcQ4K>) == cudaSuccess &&
                             fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (!ok_bin) {
@@ -758,7 +758,7 @@ static int launch_moe_w64_tc_kq(
     if ((L.up_off & 15u) != 0 || (L.down_off & 15u) != 0) return 0;
     if (!moe_w64_tc_type_ok(L.gu_type) || !moe_w64_tc_type_ok(L.d_type)) return 0;
     int sm_cnt = 1;
-    // STRATA_SM120_PERF=1 sets STRATA_EXP_MODE=8 at startup; allow default auto-dispatch when exp_mode() == 8!
+    // SLENDER_SM120_PERF=1 sets SLENDER_EXP_MODE=8 at startup; allow default auto-dispatch when exp_mode() == 8!
     const int mode = moe_w64_tc_mode(sm_cnt, exp_mode() == 8);
     (void) sm_cnt;
     if (mode <= 0) return 0;
@@ -797,7 +797,7 @@ static int launch_moe_w64_tc_kq(
             launch_pdl(moe_tc_kq_gu_kernel<kW64TcQ5K>, grid_gu, dim3(128), 0, s,
                        grp_ptr, ent_tok, total_ntiles, tile_desc, X, L, hq);
             break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
         case kW64TcQ6K:
             launch_pdl(moe_tc_kq_gu_kernel<kW64TcQ6K>, grid_gu, dim3(128), 0, s,
                        grp_ptr, ent_tok, total_ntiles, tile_desc, X, L, hq);
@@ -817,7 +817,7 @@ static int launch_moe_w64_tc_kq(
             launch_pdl(moe_tc_kq_down_kernel<kW64TcQ5K>, grid_dn, dim3(128), 0, s,
                        grp_ptr, ent_dst, total_ntiles, tile_desc, hq, L, out);
             break;
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SLENDER_Q6K_EXPERTS
         case kW64TcQ6K:
             launch_pdl(moe_tc_kq_down_kernel<kW64TcQ6K>, grid_dn, dim3(128), 0, s,
                        grp_ptr, ent_dst, total_ntiles, tile_desc, hq, L, out);

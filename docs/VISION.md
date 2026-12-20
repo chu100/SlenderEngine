@@ -1,9 +1,9 @@
-# In-Process Vision (`libstrata_vision`)
+# In-Process Vision (`libslender_vision`)
 
-SlenderEngine includes a built-in, in-process CUDA vision encoder (`libstrata_vision`) for **Qwen4-35B-A3B** (Qwen3-VL projector) and **Gemma 4 26B-A4B** (SigLIP2 projector).
+SlenderEngine includes a built-in, in-process CUDA vision encoder (`libslender_vision`) for **Qwen4-35B-A3B** (Qwen3-VL projector) and **Gemma 4 26B-A4B** (SigLIP2 projector).
 
 > [!NOTE]
-> The legacy external `strata-vision` subprocess (and its separate `llama.cpp` build step / 2 GiB VRAM reserve) is **retired** for Qwen4 and Gemma 4. Vision runs directly inside `slenderengine` with **0 MiB VRAM at rest**.
+> The legacy external `slender-vision` subprocess (and its separate `llama.cpp` build step / 2 GiB VRAM reserve) is **retired** for Qwen4 and Gemma 4. Vision runs directly inside `slenderengine` with **0 MiB VRAM at rest**.
 
 ---
 
@@ -25,7 +25,7 @@ When running `python -m server` with `slenderengine --serve`, in-process CUDA vi
 1. `python -m server` accepts OpenAI `image_url` parts (`data:` base64 URLs, local uploads, or `http(s)://` URLs with `--allow-remote-images`), Anthropic `image` blocks, Codex `/v1/responses` image inputs, and drag-and-drop uploads in the Web UI (`web/`).
 2. `server/media.py` applies EXIF orientation, normalizes to RGB PNG/JPEG, resizes oversized images safely, and cleans up temporary files automatically.
 3. Each image receives a stable 64-bit content hash (`img_keys=`) so repeated turns in the same image conversation hit the engine's KV / prefix cache without re-encoding or re-prefilling.
-4. `python -m server` sends normalized image path(s) to the worker over `GENI` / `BGENI`, and `slenderengine` encodes them in-process via `libstrata_vision` and expands the image placeholder (`<|image_pad|>` on Qwen4, `<|image|>` on Gemma 4) to the exact visual token count before prefill.
+4. `python -m server` sends normalized image path(s) to the worker over `GENI` / `BGENI`, and `slenderengine` encodes them in-process via `libslender_vision` and expands the image placeholder (`<|image_pad|>` on Qwen4, `<|image|>` on Gemma 4) to the exact visual token count before prefill.
 
 ```bash
 # Zero-config server with automatic sibling *mmproj*.gguf discovery

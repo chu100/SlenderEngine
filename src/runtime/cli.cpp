@@ -5,7 +5,7 @@
 // writes; none of the old names is removed, and a command line that carries both is read old-name-then-alias, which is
 // what a caller that wraps one in the other expects.  `--config` is the one addition that has to reach a backend: its
 // flags are expanded into a vector a caller passes BESIDE argv (merge_config_argv), never spliced into argv in place.
-#include "strata/runtime/cli.hpp"
+#include "slender/runtime/cli.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,14 +13,14 @@
 #include <fstream>
 #include <iterator>
 
-#include "strata/artifact/json.hpp"
+#include "slender/artifact/json.hpp"
 
-namespace strata::runtime {
+namespace slender::runtime {
 
 namespace {
 
 /// The flags `--config` may carry, with whether each takes a value.  A flat JSON key that is not on this list is
-/// refused by name rather than ignored: `strata.json` is a defaults file, and a typo that silently does nothing is the
+/// refused by name rather than ignored: `slender.json` is a defaults file, and a typo that silently does nothing is the
 /// one failure mode a config must not have.
 struct ConfigFlag {
     const char* name;
@@ -61,6 +61,10 @@ const ConfigFlag kConfigFlags[] = {
     {"ple-inflight", true}, {"mtp-draft-vocab", true}, {"expert-cache", true}, {"resident-experts", false},
     {"resident-cpu-experts", false}, {"resident-budget-gib", true}, {"mmap-experts", false}, {"ram-keep-gib", true},
     {"layer-split", true},  {"split-device", true}, {"batch-groups", true}, {"trim-stage-weights", false},
+    // NemoChonk's bank / RAM-cache / placement flags are accepted in a flat --config file too.
+    {"ssd", true},          {"ssd2", true},        {"bank", true},          {"bank2", true},
+    {"ram-cache-gib", true}, {"ram", true},        {"host-embed", false},   {"no-host-embed", false},
+    {"vram-slots", true},
     {"pipeline-windows", true}, {"peer-device", true}, {"vram-reserve-mib", true}, {"adapt-every", true},
     {"adapt-swaps", true},  {"adapt-async", true},  {"pcie-frac", true},    {"prompt-cache", true},
     {"conversation-cache-mib", true}, {"eos-ids", true}, {"stop-eos", false}, {"ignore-eos", false},
@@ -76,7 +80,7 @@ const ConfigFlag* config_flag(const std::string& name) {
 
 /// A number's text as the command line would have typed it: an integer without a fractional part, otherwise the
 /// shortest form the parser kept (the literal it read, so `4096` stays `4096` and not `4096.0`).
-std::string number_text(const strata::json::Value& v) { return v.text.empty() ? std::to_string(v.number) : v.text; }
+std::string number_text(const slender::json::Value& v) { return v.text.empty() ? std::to_string(v.number) : v.text; }
 
 }  // namespace
 
@@ -115,9 +119,9 @@ bool load_config(const std::string& path, std::vector<std::string>& out_args, st
         err = "cannot read the config " + path;
         return false;
     }
-    strata::json::Value doc;
+    slender::json::Value doc;
     try {
-        doc = strata::json::parse(text.data(), text.size(), path.c_str());
+        doc = slender::json::parse(text.data(), text.size(), path.c_str());
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -127,7 +131,7 @@ bool load_config(const std::string& path, std::vector<std::string>& out_args, st
         return false;
     }
     for (const auto& kv : doc.object) {
-        // A key that starts with "//" or "_" is a comment, not a flag (examples/strata.example.json documents itself
+        // A key that starts with "//" or "_" is a comment, not a flag (examples/slender.example.json documents itself
         // that way).  Everything else must be a flag this engine takes.
         if (kv.first.rfind("//", 0) == 0 || kv.first.rfind("_", 0) == 0) continue;
         const ConfigFlag* f = config_flag(kv.first);
@@ -135,7 +139,7 @@ bool load_config(const std::string& path, std::vector<std::string>& out_args, st
             err = path + ": \"" + kv.first + "\" is not a flag this engine takes";
             return false;
         }
-        const strata::json::Value& v = kv.second;
+        const slender::json::Value& v = kv.second;
         if (f->takes_value) {
             if (v.is_str()) {
                 out_args.push_back("--" + kv.first);
@@ -143,18 +147,18 @@ bool load_config(const std::string& path, std::vector<std::string>& out_args, st
             } else if (v.is_num()) {
                 out_args.push_back("--" + kv.first);
                 out_args.push_back(number_text(v));
-            } else if (v.kind == strata::json::Kind::Null) {
+            } else if (v.kind == slender::json::Kind::Null) {
                 // an explicit null is "leave this flag alone" - how a shared file disables a default it carries
             } else {
                 err = path + ": \"" + kv.first + "\" takes a string or a number";
                 return false;
             }
         } else {
-            if (v.kind == strata::json::Kind::Bool) {
+            if (v.kind == slender::json::Kind::Bool) {
                 // true: the flag is present; false: it is not (a config's own switch is honoured, a plain `--config`
                 // never turns one on that the file said no to)
                 if (v.boolean) out_args.push_back("--" + kv.first);
-            } else if (v.kind == strata::json::Kind::Null) {
+            } else if (v.kind == slender::json::Kind::Null) {
                 // "leave it alone"
             } else {
                 err = path + ": \"" + kv.first + "\" is a switch and takes true or false";
@@ -198,12 +202,12 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             if (i + 1 >= argc) { std::fprintf(stderr, "slenderengine: %s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        // strata's names where they mean the same thing (the family switch passes strata's command line on)
+        // slender's names where they mean the same thing (the family switch passes slender's command line on)
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--max-new") o.n_gen = std::atoi(next().c_str());
         else if (a == "--no-token-graph") o.graph = false;
         else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
-        else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
+        else if (a == "--gpu") (void) next();   // applied by slender before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") o.serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") o.ctx = std::atoi(next().c_str());
@@ -220,7 +224,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         else if (a == "--ignore-eos") { o.ignore_eos = true; o.stop_eos = false; }
         else if (a == "--eos-ids") { o.eos_ids = parse_ids(next()); o.stop_eos = true; o.ignore_eos = false; }
         else if (a == "--force") o.force = next();
-        else if (a == "--emb") o.emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
+        else if (a == "--emb") o.emb_file = next();   // --tokens with pictures: a slender-vision file (the ids carry <|image_pad|> runs)
         else if (a == "--dump-full-logits") o.dump_full = next();
         else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
@@ -264,7 +268,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         // MR-6: Inkling's whole-sequence replay, kept as the internal oracle the stateful decode is gated against.
         // No other family has this path, so it is parsed here and simply unused by them.
         else if (a == "--inkling-replay") o.inkling_replay = true;
-        // MR-7a: the host forward, kept as the oracle the GPU path is gated against (STRATA_INK2_CPU=1 is the same
+        // MR-7a: the host forward, kept as the oracle the GPU path is gated against (SLENDER_INK2_CPU=1 is the same
         // switch from the environment, which is how a gate script reaches it without editing a command line).
         else if (a == "--inkling-cpu") o.inkling_cpu = true;
         // MR-7b: the KV storage and the accumulator width (both also settable from the environment, which is how
@@ -272,7 +276,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         else if (a == "--inkling-kv" && i + 1 < argc) o.inkling_kv = argv[++i];
         else if (a == "--inkling-acc" && i + 1 < argc) o.inkling_acc = argv[++i];
         // MR-7c P5: the paged-sparse full-attention KV, its format/top-K/hot budget, the block-sparse prefill's
-        // threshold, and the Split-K kernel (default on; STRATA_INK2_NO_FLASH_ATTN=1 is its oracle).  Parsed here so
+        // threshold, and the Split-K kernel (default on; SLENDER_INK2_NO_FLASH_ATTN=1 is its oracle).  Parsed here so
         // the shared command line accepts them in every mode, serve included; the Inkling 2 factory reads them.
         else if (a == "--inkling-sparse-kv") o.inkling_sparse_kv = true;
         else if (a == "--inkling-sparse-topk" && i + 1 < argc) o.inkling_sparse_topk = argv[++i];
@@ -308,7 +312,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             o.config_args.clear();
             std::string err;
             std::vector<std::string> args;
-            if (!strata::runtime::load_config(path, args, err)) {
+            if (!slender::runtime::load_config(path, args, err)) {
                 std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 2;
             }
@@ -368,4 +372,4 @@ std::string model_path(int argc, char** argv) {
     return out;
 }
 
-}  // namespace strata::runtime
+}  // namespace slender::runtime

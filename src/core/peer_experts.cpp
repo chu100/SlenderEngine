@@ -1,15 +1,15 @@
-// src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
-#include "strata/core/peer_experts.hpp"
+// src/core/peer_experts.cpp - see include/slender/core/peer_experts.hpp.
+#include "slender/core/peer_experts.hpp"
 
-#include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
-#include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/window_limits.hpp"
+#include "slender/core/device.hpp"   // primary_device() (SLENDER_PRIMARY_DEVICE)
+#include "slender/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/hadamard.hpp"
+#include "slender/kernels/elementwise.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/quantize_act.hpp"
+#include "slender/kernels/s2_expert_grouped.hpp"
+#include "slender/kernels/window_limits.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace strata::core {
+namespace slender::core {
 
 static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
@@ -27,8 +27,8 @@ bool peer_portable() { return g_peer_portable; }
 
 namespace {
 
-constexpr int64_t kDefaultH = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 16;   // entries per layer: a window's rows x up to top-16
+constexpr int64_t kDefaultH = slender::kernels::cpu::H;
+constexpr int64_t CAP = slender::kernels::kWindowMaxT * 16;   // entries per layer: a window's rows x up to top-16
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
@@ -36,7 +36,7 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t dst[CAP];
     int32_t tok[CAP];
     int32_t count[4];                   // [0] groups, [1] entries
-    int32_t tier_count[strata::kernels::cpu::kMaxExpertTiers];
+    int32_t tier_count[slender::kernels::cpu::kMaxExpertTiers];
     int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
 };
 
@@ -136,7 +136,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
               "; set CUDA_VISIBLE_DEVICES)";
         return false;
     }
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     src_ = &src;
@@ -145,7 +145,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         int a = 0, b = 0;
         cudaDeviceCanAccessPeer(&a, primary_device(), device);
         cudaDeviceCanAccessPeer(&b, device, primary_device());
-        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
+        if (const char* np = std::getenv("SLENDER_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
         p2p_ = a && b;
         if (p2p_) {
             On on0(primary_device());
@@ -159,7 +159,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
             if (p2p_ && !p2p_copies_data(device)) {
                 std::fprintf(stderr, "slenderengine: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
                                      "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
-                                     "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
+                                     "(SLENDER_PEER_NO_P2P=1 does that by hand)\n", device);
                 { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
                 { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
                 p2p_ = false;
@@ -170,7 +170,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     device_ = device;
     // scratch first, so the slots take what is really left
     int64_t max_embd = kDefaultH;
-    int64_t max_ff = strata::kernels::cpu::FF;
+    int64_t max_ff = slender::kernels::cpu::FF;
     if (lay.native) {
         for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
             const int nt = lay.num_tiers(l);
@@ -183,8 +183,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     }
     max_embd_ = max_embd;
     max_ff_ = max_ff;
-    const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
-                                            strata::kernels::native_expert_scratch_bytes(CAP, max_ff_));
+    const size_t scratch = std::max<size_t>((size_t) slender::kernels::moe_hit_grouped_scratch_bytes(CAP, max_embd_, max_ff_),
+                                            slender::kernels::native_expert_scratch_bytes(CAP, max_ff_));
     const bool alloc_ok =
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
@@ -198,11 +198,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (size_t) (max_embd_ / 32) * 36), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
-    if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
+    if (slender::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
         const int64_t h_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : max_embd_;
         const int64_t ff_sign = lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0 ? lay.fmt[0].n_ff : max_ff_;
-        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
-        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
+        d_sx_ = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) h_sign), (int) h_sign);
+        d_sh_ = slender::kernels::hadamard_device_signs(slender::kernels::cpu::hadamard_signs((int) ff_sign), (int) ff_sign);
     }
 
     // the pairs the primary does not hold, in rank order, as many as fit
@@ -277,12 +277,12 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         }
         return true;
     }
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     const int64_t embd = (lay.native && layer >= 0 && (size_t) layer < lay.fmt.size() && lay.fmt[(size_t) layer].n_embd > 0)
                              ? lay.fmt[(size_t) layer].n_embd
                              : kDefaultH;
     launched_embd_ = embd;
-    static const bool direct_env = [] { const char* v = std::getenv("STRATA_PEER_DIRECT"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool direct_env = [] { const char* v = std::getenv("SLENDER_PEER_DIRECT"); return v == nullptr || std::atoi(v) != 0; }();
     const bool direct = direct_env && out != nullptr;
     Meta& m = *(Meta*) h_meta_;
     const bool mixed_layer = lay.native && lay.has_cold(layer);
@@ -293,15 +293,15 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         all_exl3_l = (nt > 0);
         for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
             const auto& tf = lay.tier_format(layer, ti);
-            if (!strata::kernels::is_exl3_type(tf.gu_type) ||
-                !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
-                !strata::kernels::is_exl3_type(tf.d_type)) {
+            if (!slender::kernels::is_exl3_type(tf.gu_type) ||
+                !slender::kernels::is_exl3_type(tf.eff_up_type()) ||
+                !slender::kernels::is_exl3_type(tf.d_type)) {
                 all_exl3_l = false;
                 break;
             }
-            const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
-            const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
-            const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+            const int bg = slender::kernels::exl3_bpw_x2(tf.gu_type);
+            const int bu = slender::kernels::exl3_bpw_x2(tf.eff_up_type());
+            const int bd = slender::kernels::exl3_bpw_x2(tf.d_type);
             if (ti == 0) {
                 bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
             } else {
@@ -312,9 +312,9 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         }
     }
     const bool partition_by_tier = mixed_layer && !all_exl3_l;
-    int tier_g0[strata::kernels::cpu::kMaxExpertTiers] = {};
-    int tier_gn[strata::kernels::cpu::kMaxExpertTiers] = {};
-    for (int ti = 0; ti < strata::kernels::cpu::kMaxExpertTiers; ++ti) m.tier_count[ti] = 0;
+    int tier_g0[slender::kernels::cpu::kMaxExpertTiers] = {};
+    int tier_gn[slender::kernels::cpu::kMaxExpertTiers] = {};
+    for (int ti = 0; ti < slender::kernels::cpu::kMaxExpertTiers; ++ti) m.tier_count[ti] = 0;
     int groups = 0, rows = 0;
     // distinct experts in routing order (partitioned by tier only when mixed non-all-EXL3)
     const int pass_cnt = partition_by_tier ? nt : 1;
@@ -362,7 +362,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (lay.native) {
         if (all_exl3_l) {
             const auto& f0 = lay.tier_format(layer, 0);
-            strata::kernels::exl3_expert_grouped_mixed(
+            slender::kernels::exl3_expert_grouped_mixed(
                 f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
                 dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows,
                 d_x_, d_scratch_, d_out_, s);
@@ -372,28 +372,28 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
             for (int ti = 0; ti < nt; ++ti) {
                 if (tier_gn[ti] <= 0) continue;
                 const auto& tf = lay.tier_format(layer, ti);
-                const bool tier_exl3 = strata::kernels::is_exl3_type(tf.gu_type) &&
-                                       strata::kernels::is_exl3_type(tf.eff_up_type()) &&
-                                       strata::kernels::is_exl3_type(tf.d_type);
+                const bool tier_exl3 = slender::kernels::is_exl3_type(tf.gu_type) &&
+                                       slender::kernels::is_exl3_type(tf.eff_up_type()) &&
+                                       slender::kernels::is_exl3_type(tf.d_type);
                 if (!tier_exl3 && !q8_ready) {
-                    if (f0.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f0.had_block, d_sx_, s);
-                    strata::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
+                    if (f0.had_gu) slender::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f0.had_block, d_sx_, s);
+                    slender::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
                     q8_ready = true;
                 }
-                auto L = strata::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                auto L = slender::kernels::native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
                 if (tf.had_d) { L.had_block = tf.had_block; L.d_signs = d_sh_; }
-                strata::kernels::native_expert_grouped(L, dm->ptr + tier_g0[ti], dm->start + tier_g0[ti],
+                slender::kernels::native_expert_grouped(L, dm->ptr + tier_g0[ti], dm->start + tier_g0[ti],
                                                        &dm->tier_count[ti], dm->dst, dm->tok, tier_gn[ti], rows,
                                                        d_q8_, d_scratch_, d_out_, s, 0, d_x_);
             }
         } else {
             const auto& f = lay.fmt[(size_t) layer];
             // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-            if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f.had_block, d_sx_, s);
-            strata::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
-            auto L = strata::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
+            if (f.had_gu) slender::kernels::hadamard_rows(d_x_, d_x_, n_tok, embd, f.had_block, d_sx_, s);
+            slender::kernels::quantize_q8_1_rows(d_x_, n_tok, embd, d_q8_, s);
+            auto L = slender::kernels::native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
-            strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
+            slender::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                                    d_scratch_, d_out_, s, 0, d_x_);
         }
     } else {
@@ -402,7 +402,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
-            strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, embd, s);
+            slender::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, embd, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
         launched_direct_ = true;
         return true;
@@ -433,7 +433,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
     if (!pending_.empty() || max_swaps <= 0) return true;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    const auto& lay = slender::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
     std::vector<Swap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
@@ -488,4 +488,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace strata::core
+}  // namespace slender::core

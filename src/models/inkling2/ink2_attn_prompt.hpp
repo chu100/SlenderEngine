@@ -3,10 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 /// Runtime probe: true when active GPU is sm_80+ (Ampere/Ada sm_89/Hopper/Blackwell sm_120) and
-/// STRATA_INK2_NO_TC_PREFILL is not set.
+/// SLENDER_INK2_NO_TC_PREFILL is not set.
 bool attn_prompt_tc_available();
 
 /// Pre-load CUDA module and configure dynamic SMEM attribute at model open.
@@ -30,4 +30,4 @@ void attention_prompt_q8_tc(const float* q, const float* r, const float* sink, c
 void kv_stage_to_ring_q8(void* k_ring, void* v_ring, const void* k_chunk, const void* v_chunk,
                          int pos0, int rows, int ring_cap, void* stream);
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

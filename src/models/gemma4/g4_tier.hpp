@@ -24,7 +24,7 @@
 
 #include "g4_profile.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 /// Where one expert lives: a device slot in the arena, or a pinned host byte range that is DMA-staged on use.
 struct G4TierSlot {
@@ -53,7 +53,7 @@ struct G4TierStats {
 /// Probes standard shipped locations for `gemma4-30x128.prof`; returns the first readable path, or "" if none found.
 std::string g4_find_default_profile();
 
-/// Free VRAM clamped against Windows DXGI local VRAM budget headroom (on Windows WDDM, unless STRATA_WDDM_BUDGET=0).
+/// Free VRAM clamped against Windows DXGI local VRAM budget headroom (on Windows WDDM, unless SLENDER_WDDM_BUDGET=0).
 /// Optionally writes total card VRAM to `*out_tot` and whether DXGI clamping succeeded to `*out_dxgi_clamped`.
 size_t g4_effective_vram_free(size_t* out_tot = nullptr, bool* out_dxgi_clamped = nullptr);
 
@@ -157,7 +157,7 @@ public:
     /// Lends `slru_arena_` (~550-600 MiB) to transient prefill with zero new WDDM allocation pressure.
     /// Synchronizes streams, evicts all active SLRU slots back to their pinned cold homes (updating device
     /// pointer/cold tables in-place so captured decode graphs stay valid), and returns the raw device buffer.
-    /// Opt-out: `STRATA_G4_SLRU_LEND=0`.
+    /// Opt-out: `SLENDER_G4_SLRU_LEND=0`.
     bool borrow_slru_arena(void*& ptr, size_t& bytes, void* compute_stream = nullptr, void* copy_stream = nullptr);
     /// Returns the previously borrowed SLRU arena after prefill streams have synchronized.
     void return_slru_arena();
@@ -228,4 +228,4 @@ private:
     uint32_t* h_cold_hits_pin_ = nullptr;
 };
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

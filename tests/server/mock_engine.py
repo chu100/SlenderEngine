@@ -21,6 +21,8 @@ def main() -> int:
     ap.add_argument("--mode", default="slenderengine", choices=("slenderengine", "serve_cpp", "sfnx"))
     ap.add_argument("--ctx", "--max-context", type=int, default=8192, dest="ctx")
     ap.add_argument("--batch", type=int, default=1)
+    # Force `INFO batch_slots=<N>` even when N == 1 (the real single-slot backends now always report batch_slots=1).
+    ap.add_argument("--info-batch-slots", type=int, default=None)
     ap.add_argument("--vision", action="store_true")
     ap.add_argument("--reply-tokens", default="10,11,12")
     ap.add_argument("--eos-id", type=int, default=2)
@@ -49,7 +51,9 @@ def main() -> int:
     info_parts = ["INFO"]
     if args.mode == "sfnx":
         info_parts.append("engine=sfnx version=0.2")
-    if args.batch > 1:
+    if args.info_batch_slots is not None:
+        info_parts.append(f"batch_slots={args.info_batch_slots} slot_cache=1")
+    elif args.batch > 1:
         info_parts.append(f"batch_slots={args.batch} slot_cache=1")
     if args.vision:
         info_parts.append("vision=inproc")

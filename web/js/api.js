@@ -4,7 +4,7 @@ import { ls } from "./utils.js";
 let apiKey = ls.get("apikey", null);
 if (apiKey == null) {
   try {
-    apiKey = JSON.parse(localStorage.getItem("strata.apikey") || '""') || "";
+    apiKey = JSON.parse(localStorage.getItem("slender.apikey") || '""') || "";
   } catch (_) {
     apiKey = "";
   }

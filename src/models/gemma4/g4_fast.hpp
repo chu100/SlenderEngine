@@ -24,7 +24,7 @@
 #include "g4_cpu_experts.hpp"
 #include "g4_kernels.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 /// The q8_1 activation image of `n` floats (llama.cpp's 36 bytes per 32 values).
 size_t q8_1_bytes(int n);
@@ -233,4 +233,4 @@ inline constexpr int kTopKMax = 512;
 const uint64_t* topk_row(const float* logits, int n_vocab, int k, uint64_t* d_buf_a, uint64_t* d_buf_b,
                          const int32_t* d_ids, int n_ids, float* d_vals, void* stream);
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

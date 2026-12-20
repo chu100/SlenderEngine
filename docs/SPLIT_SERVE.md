@@ -5,7 +5,7 @@
 >
 > **For mismatched multi-GPU setups on Linux or Windows** (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB`, `RTX 3060 Ti 8 GB + RTX 4060 8 GB`, or `V100 + 2× P100`), use SlenderEngine's native **`--tp auto`** / **`--tp 2`** / **`--tp 4`** / **`--tp-weights`** Weighted Asymmetric TP (embedded directly into the single unified `slenderengine` / `slenderengine.exe` binary on both Linux and Windows MSVC + WDDM) and **Smart Asymmetric Layer-Split** instead — see **[MULTI_GPU.md](MULTI_GPU.md#mismatched-gpus---tp-auto---kv-nvfp4--multi-gpu-lora)** and **[SPLIT_ENGINE.md](SPLIT_ENGINE.md)**.
 
-The historical upstream Strata design notes below are preserved only as engineering context.
+The historical upstream Slender design notes below are preserved only as engineering context.
 
 The idea, the hand-made setup and the first measurements are by @MarcoTool in issue #4000: a router in front of two
 engines, an RTX 3070 reading the prompt and two MI50 cards making the answer, with the session handed over through
@@ -31,7 +31,7 @@ without the option. Only a long new part goes to the prefill engine.
 
 ## Turning it on
 
-In the run config (`strata-<model>.json`), next to the other keys:
+In the run config (`slender-<model>.json`), next to the other keys:
 
 ```json
 {
@@ -54,7 +54,7 @@ server stops at start and says which).
 The startup line says what was chosen, including when the arena cannot be shared:
 
 ```
-[strata] split serving: the prompt is read on card 0, the answer is made on card 1 (prompts with 2048+ new tokens are handed over); one shared expert arena in /dev/shm (32.0 GiB)
+[slender] split serving: the prompt is read on card 0, the answer is made on card 1 (prompts with 2048+ new tokens are handed over); one shared expert arena in /dev/shm (32.0 GiB)
 ```
 
 `/metrics` has a `split_serve` block: requests, hand-overs, fallbacks, bytes moved and the time spent saving and restoring.
@@ -123,9 +123,9 @@ Where the time goes:
 | the same | IQ3_S, 2x RTX A6000 | 4,096 | 64 | tokens equal, state fingerprints equal |
 | the same | IQ3_S, 2x RTX A6000 | 16,384 | 128 | tokens equal, state fingerprints equal |
 
-"State fingerprint" is the engine's `STRATA_STATE_HASH`: the whole session (running state, K/V of every layer, the draft layer's K/V) hashed after
+"State fingerprint" is the engine's `SLENDER_STATE_HASH`: the whole session (running state, K/V of every layer, the draft layer's K/V) hashed after
 the request. The fingerprint of the prefill engine's session also equals the decode engine's right after the restore. The check ran with
-`--adapt-swaps 0 --pcie-frac 0 STRATA_IQ_MT_MIN=1`, the settings under which two fresh single engines already give the same answer
+`--adapt-swaps 0 --pcie-frac 0 SLENDER_IQ_MT_MIN=1`, the settings under which two fresh single engines already give the same answer
 (without them the engine is not always deterministic from run to run, with or without this option). The tool is `tools/split_serve_check.py exact`.
 
 On two alike cards, split serving does not pay for one request at a time. It can pay when one card is clearly better at reading
@@ -159,7 +159,7 @@ they would not if `prefill_args`/`decode_args` changed them:
 
 - the model files (sampled by size and first and last MiB) and the engine version;
 - the backend (CUDA or HIP): **no cross-backend restore**;
-- `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, `STRATA_KV_ROT`, the resolved rope settings, a loaded control vector;
+- `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, `SLENDER_KV_ROT`, the resolved rope settings, a loaded control vector;
 - the arithmetic switches that change the computed state (the engine lists them in the file's fingerprint).
 
 These may differ between the two engines: the expert cache size, `--prefill` chunk, sampling, drafting depth, the expert tier.
@@ -187,7 +187,7 @@ built or measured here:
 
 - *The session file must be allowed across backends.* Today the file's fingerprint contains the backend (`cuda` or `hip`) and the
   arithmetic switches that differ per card family, so a restore is refused. A cross-backend mode has to compare only what defines the
-  bytes: model files, engine version, `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, the rope settings, `STRATA_KV_ROT`. The K/V,
+  bytes: model files, engine version, `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, the rope settings, `SLENDER_KV_ROT`. The K/V,
   running-state and draft-layer layouts come from one source tree, but nobody has checked that the bytes are interchangeable on both
   backends.
 - *A byte check is no longer possible.* The two backends do not compute the same bits, so the proof is not a state fingerprint. It
@@ -218,4 +218,4 @@ alike cards. This version runs one request at a time. Overlapping needs the serv
 decode queue), and the decode engine to take a restore between two of its own requests, which the session file already allows.
 
 Credit: the idea, the hand-built router and the first measurements are @MarcoTool's (issue #4000, repository
-`MarcoTool/PDHyperMix-Strata-MI50`).
+`MarcoTool/PDHyperMix-Slender-MI50`).

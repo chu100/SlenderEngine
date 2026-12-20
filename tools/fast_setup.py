@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tunes an installed Qwen3.8-Flash-Next IQ3_S for a 32 GB PC on Windows and, if you want, sets up dual SSD streaming.
 
-It reads the config setup wrote, and writes its own config and launcher beside it (strata-fast.json, run-fast.bat).
+It reads the config setup wrote, and writes its own config and launcher beside it (slender-fast.json, run-fast.bat).
 Setup's files are not changed. Nothing is written with --dry-run. FAST-SETUP.bat runs this.
 
   --dry-run           show what would happen and stop
@@ -11,7 +11,7 @@ Setup's files are not changed. Nothing is written with --dry-run. FAST-SETUP.bat
   --mirror-dir PATH  the folder for the copy of experts.bin (it must be on another physical drive)
   --no-mirror         one drive only
   --verify            compare an existing copy with the original by hash, too
-  --config PATH       the config to start from (default strata-iq3_s.json, else strata-iq3_xxs.json)
+  --config PATH       the config to start from (default slender-iq3_s.json, else slender-iq3_xxs.json)
   --out-dir PATH      where to write the config and launcher (default this folder)
 """
 import argparse
@@ -29,7 +29,7 @@ from pathlib import Path
 HOME = Path(__file__).resolve().parent.parent
 GIB = 1024 ** 3
 MIRROR_SPARE = 5 * GIB
-PATCHED_MARK = b"STRATA_FORK_DEFAULTS"   # only this fork's engine holds this name, from the build that applies its defaults itself
+PATCHED_MARK = b"SLENDER_FORK_DEFAULTS"   # only this fork's engine holds this name, from the build that applies its defaults itself
 SETUP_ARGS = "--family qwen --model IQ3_S --build --context 262144 --kv int8 --vision gpu --no-start"
 
 
@@ -234,7 +234,7 @@ def choose_mirror(a, src, vols):
                 say("Dual SSD: off.")
                 return None
             pick = found[int(ans) - 1]
-        dst = Path(f"{pick['letter']}:\\StrataMirror") / src.name
+        dst = Path(f"{pick['letter']}:\\SlenderMirror") / src.name
     if dst.exists() and dst.stat().st_size == size:
         say(f"Dual SSD: {dst} is already there with the right size.")
         n = file_extents(dst)
@@ -320,7 +320,7 @@ def launcher(cfg_path, env):
     py = HOME / ".venv" / "Scripts" / "python.exe"
     lines = ["@echo off", "rem Written by FAST-SETUP.bat. Chat page and API: http://127.0.0.1:8080", "title SlenderEngine (32 GB tuned)"]
     lines += [f'set "{k}={v}"' for k, v in env.items()]
-    lines += ['set "PYTHONUTF8=1"', f'cd /d "{HOME}"', f'"{py}" "{HOME / "serve" / "server.py"}" --engine strata --config "{cfg_path}" --port 8080 --open %*', "if errorlevel 1 pause", ""]
+    lines += ['set "PYTHONUTF8=1"', f'cd /d "{HOME}"', f'"{py}" "{HOME / "serve" / "server.py"}" --engine slender --config "{cfg_path}" --port 8080 --open %*', "if errorlevel 1 pause", ""]
     return "\r\n".join(lines)
 
 
@@ -339,7 +339,7 @@ def main():
     ap.add_argument("--out-dir", default=str(HOME))
     a = ap.parse_args()
 
-    source = Path(a.config) if a.config else next((p for p in (HOME / "strata-iq3_s.json", HOME / "strata-iq3_xxs.json") if p.exists()), None)
+    source = Path(a.config) if a.config else next((p for p in (HOME / "slender-iq3_s.json", HOME / "slender-iq3_xxs.json") if p.exists()), None)
     if source is None or not source.exists():
         sys.exit(f"No model is installed yet. Run FAST-SETUP.bat, or: START-HERE.bat {SETUP_ARGS}")
     cfg = json.loads(source.read_text(encoding="utf-8"))
@@ -381,17 +381,17 @@ def main():
         set_arg(args, k, v)
     # The fork's lossless switches (K/V lending, the stager, read-through, one VRAM arena, 16K prompt chunks
     # with a RAM budget ...) and skip 0 are the engine's own defaults now (FORK.md, "Defaults"), so only this PC's settings go here.
-    env = {"STRATA_RESIDENT_HEADROOM_GIB": "1.5"}
+    env = {"SLENDER_RESIDENT_HEADROOM_GIB": "1.5"}
     if skip != 0:
-        env["STRATA_ROUTE_TAIL_SKIP"] = str(skip)
+        env["SLENDER_ROUTE_TAIL_SKIP"] = str(skip)
     if cpu["hybrid"]:
         set_arg(args, "--pool-workers", str(len(cpu["workers"])))
-        env["STRATA_POOL_CORES"] = ",".join(map(str, cpu["workers"]))
+        env["SLENDER_POOL_CORES"] = ",".join(map(str, cpu["workers"]))
         if cpu["readers"]:
-            env["STRATA_COLD_READER_CPUS"] = ",".join(map(str, cpu["readers"]))
+            env["SLENDER_COLD_READER_CPUS"] = ",".join(map(str, cpu["readers"]))
     if mirror is not None:
-        env["STRATA_EXPERTS_MIRROR"] = str(mirror)
-    # DFlash2 drafts instead of the MTP layer when its drafter is on disk (Strata-data\dflash2\*.pack): on the PC this was tuned on, follow-ups
+        env["SLENDER_EXPERTS_MIRROR"] = str(mirror)
+    # DFlash2 drafts instead of the MTP layer when its drafter is on disk (Slender-data\dflash2\*.pack): on the PC this was tuned on, follow-ups
     # +5% and 50K prompt reading +11%, thinking-on short answers level (FORK.md). The server then sets --draft dflash2 --spec 6 --draft-conf 0.8.
     data_dir = Path(args[args.index("--pack") + 1]).parent.parent
     df2_packs = sorted((data_dir / "dflash2").glob("*.pack"))
@@ -399,7 +399,7 @@ def main():
         cfg["drafting"] = "dflash2"
     out = Path(a.out_dir)
     cfg["args"] = args
-    cfg["log"] = str(out / "strata-fast.log")
+    cfg["log"] = str(out / "slender-fast.log")
     cfg["vram_elastic"] = True
     if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu"):
         cfg["vision"].update({"elastic": True, "elastic_mib": 1536, "elastic_idle_s": 45})
@@ -409,14 +409,14 @@ def main():
     for k, v in env.items():
         say(f"  {k}={v}")
     say(f"  Expert skip {skip}" + (" (none: every expert computed)" if skip == 0 else " (answers change)"))
-    say("  Plus the fork's defaults, which the engine applies by itself (FORK.md, \"Defaults\"; STRATA_FORK_DEFAULTS=0 turns them off)")
+    say("  Plus the fork's defaults, which the engine applies by itself (FORK.md, \"Defaults\"; SLENDER_FORK_DEFAULTS=0 turns them off)")
     say(("  DFlash2 drafter" if df2_packs else "  MTP drafter, " + " ".join(args[args.index("--spec"):args.index("--spec") + 2])) +
         f", {budget:g} GiB of experts in RAM, conversations not saved in RAM")
     if a.dry_run:
         say("\nDry run: nothing was written.")
         return 0
     out.mkdir(parents=True, exist_ok=True)
-    cfg_path = out / "strata-fast.json"
+    cfg_path = out / "slender-fast.json"
     cfg_path.write_text(json.dumps(cfg, indent=1, ensure_ascii=False), encoding="utf-8")
     (out / "run-fast.bat").write_text(launcher(cfg_path, env), encoding="utf-8", newline="")
     say(f"\nDone. Start it with {out / 'run-fast.bat'}")

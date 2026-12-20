@@ -1,10 +1,10 @@
-#include "strata/core/expert_source.hpp"
-#include "strata/core/foresight_swap.hpp"
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "slender/core/expert_source.hpp"
+#include "slender/core/foresight_swap.hpp"
+#include "slender/kernels/cpu/expert.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
 
-#if defined(STRATA_NATIVE_EXPERTS)
-#include "strata/kernels/cpu/native_expert.hpp"
+#if defined(SLENDER_NATIVE_EXPERTS)
+#include "slender/kernels/cpu/native_expert.hpp"
 #include "ggml.h"
 #endif
 
@@ -43,7 +43,7 @@
 
 namespace fs = std::filesystem;
 
-#include "strata/platform/test_temp.hpp"
+#include "slender/platform/test_temp.hpp"
 
 namespace {
 
@@ -54,8 +54,8 @@ void require(bool ok, const std::string& message) {
 struct TempDirectory {
     fs::path path;
 
-    explicit TempDirectory(const fs::path& base = strata::test_util::temp_root()) {
-        path = base / ("strata-file-source-test-" + strata::test_util::unique_tag());
+    explicit TempDirectory(const fs::path& base = slender::test_util::temp_root()) {
+        path = base / ("slender-file-source-test-" + slender::test_util::unique_tag());
         fs::create_directories(path);
     }
 
@@ -86,7 +86,7 @@ void create_pack(const fs::path& dir, uint64_t bytes, const std::vector<std::pai
     }
 }
 
-void check_file_size_rejection(strata::core::FileExpertSource& source, const fs::path& dir, int64_t layers,
+void check_file_size_rejection(slender::core::FileExpertSource& source, const fs::path& dir, int64_t layers,
                                int64_t experts, uint64_t expected_bytes) {
     std::string err;
     source.close();
@@ -101,7 +101,7 @@ void check_file_size_rejection(strata::core::FileExpertSource& source, const fs:
 }
 
 #if defined(_WIN32)
-void check_mapped_release(strata::core::FileExpertSource& source, int64_t layer, int64_t expert, uint64_t bytes) {
+void check_mapped_release(slender::core::FileExpertSource& source, int64_t layer, int64_t expert, uint64_t bytes) {
     const uint8_t* p = source.blob(layer, expert);
     require(p != nullptr, "release fixture has no mapped blob");
     const std::vector<uint8_t> saved(p, p + (size_t) bytes);
@@ -118,7 +118,7 @@ void check_mapped_release(strata::core::FileExpertSource& source, int64_t layer,
                 "QueryWorkingSetEx failed for the release fixture");
         return state.VirtualAttributes.Valid != 0;
     };
-    const char* setting = std::getenv("STRATA_FILE_RELEASE");
+    const char* setting = std::getenv("SLENDER_FILE_RELEASE");
     const bool enabled = setting != nullptr && std::strcmp(setting, "1") == 0;
     for (int round = 0; round < 3; ++round) {
         require(std::memcmp(p, saved.data(), saved.size()) == 0, "release changed the mapped expert bytes");
@@ -143,8 +143,8 @@ void check_mapped_release(strata::core::FileExpertSource& source, int64_t layer,
 #endif
 
 void test_canonical_layout() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     const uint64_t layer_bytes = (uint64_t) experts * BLOB;
@@ -189,10 +189,10 @@ void test_canonical_layout() {
     require(source.release(0, 0) == 0, "a closed file source released pages");
 }
 
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SLENDER_NATIVE_EXPERTS)
 void test_native_variable_layout() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     constexpr int64_t embedding = 2560;
@@ -258,7 +258,7 @@ void test_native_variable_layout() {
 #endif
 
 void test_complement_plan() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -280,7 +280,7 @@ void test_complement_plan() {
 }
 
 void test_resident_lend_region() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     // four slots (sizes 5, 3, 3, 5); the experts no slot holds take 10 bytes
     const std::vector<uint64_t> slots{5, 3, 3, 5};
     require(choose_resident_keep_from(slots, 10, 9, 1) == -1, "a base larger than the budget was accepted");
@@ -295,7 +295,7 @@ void test_resident_lend_region() {
 }
 
 void test_split_lend_regions() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     // two layers, three experts; a layer-0 blob is 5 bytes and a layer-1 blob 3.  The plan under
     // construction already holds the (0,1) expert (an expert no cache holds); stage 0's region lends
     // (0,2) and (0,1) from its highest slots, stage 1's lends (1,2), (1,0), (1,1) in that order.
@@ -340,8 +340,8 @@ void test_split_lend_regions() {
 }
 
 void test_resident_exchange() {
-    using namespace strata::core;
-    using namespace strata::core::detail;
+    using namespace slender::core;
+    using namespace slender::core::detail;
     // 2 layers x 3 experts; the GPU holds (0,1) and (1,2): the compact copy holds the other four
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
@@ -372,7 +372,7 @@ void test_resident_exchange() {
 
 // #4051: the wait for the RAM an arena needs (an engine still exiting gives it back a few seconds late)
 void test_wait_for_ram() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
     double waited = -1.0;
     uint64_t avail = 0;
@@ -404,7 +404,7 @@ void test_wait_for_ram() {
 
 // #1250: when the page-locked complement is registered in steps, and what a meminfo reading says
 void test_pin_pacing() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
     // the reporter's reading: 54 GiB available but 16 GiB really free for a 26 GiB complement
     require(pin_depends_on_reclaim(16 * GiB, 26 * GiB, 4 * GiB), "a complement bigger than the free pages was not flagged");
@@ -427,14 +427,14 @@ void test_pin_pacing() {
     require(pin_depends_on_reclaim(numa_pin_free(90 * GiB, {88 * GiB, 2 * GiB}), 26 * GiB, 4 * GiB),
             "an unbalanced two-node host was not paced");
     require(page_cache_hint(info).find("drop_caches") != std::string::npos &&
-            page_cache_hint(info).find("STRATA_DROP_CACHE_ON_EXIT") != std::string::npos &&
+            page_cache_hint(info).find("SLENDER_DROP_CACHE_ON_EXIT") != std::string::npos &&
             page_cache_hint(info).find("52.0 GiB") != std::string::npos, "the cache hint is incomplete");
     require(page_cache_hint("MemFree: 100 kB\nCached: 1000 kB\n").empty(), "a small cache was reported");
 }
 
 // NUMA split: per-slice byte ranges of one complement slot (page rule: a page holding a slice-0 byte is slice 0's)
 void test_numa_slice_ranges() {
-    using strata::core::detail::numa_slice_ranges;
+    using slender::core::detail::numa_slice_ranges;
     constexpr uint64_t P = 4096;
     const uint64_t roles[3] = {870400, 870400, 921600};
     const uint64_t slot_bytes = roles[0] + roles[1] + roles[2];
@@ -478,7 +478,7 @@ void test_numa_slice_ranges() {
 }
 
 void test_resident_memory_budget() {
-    using strata::core::detail::clamp_resident_budget;
+    using slender::core::detail::clamp_resident_budget;
     constexpr uint64_t GiB = 1ull << 30, margin = 256ull << 20, headroom = 4 * GiB;
     constexpr uint64_t unlimited = std::numeric_limits<uint64_t>::max();
     // #730: RAM can hold the requested cache, but Windows cannot commit it.
@@ -507,8 +507,8 @@ void test_resident_memory_budget() {
 }
 
 void test_kv_lazy_reserve_cap() {
-    using strata::core::detail::cap_kv_lazy_reserve;
-    using strata::core::detail::clamp_resident_budget;
+    using slender::core::detail::cap_kv_lazy_reserve;
+    using slender::core::detail::clamp_resident_budget;
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t MiB = 1ull << 20;
     constexpr uint64_t unlimited = std::numeric_limits<uint64_t>::max();
@@ -550,7 +550,7 @@ void test_kv_lazy_reserve_cap() {
 }
 
 void test_post_complement_reserve() {
-    using strata::core::detail::compute_post_complement_reserve;
+    using slender::core::detail::compute_post_complement_reserve;
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t MiB = 1ull << 20;
     // 32 GiB host with generous --ram-keep-gib 4 (1.5 GiB slack above 2.5 GiB floor):
@@ -569,7 +569,7 @@ void test_post_complement_reserve() {
 }
 
 void test_partial_resident_defaults() {
-    using strata::core::detail::choose_partial_resident_defaults;
+    using slender::core::detail::choose_partial_resident_defaults;
     // Partial complement with unset env -> auto-enables RAM_ADAPT=4, DIRECT_AHEAD=2
     const auto p_unset = choose_partial_resident_defaults(true, nullptr, nullptr);
     require(p_unset.set_ram_adapt && p_unset.ram_adapt == 4 &&
@@ -605,7 +605,7 @@ void test_partial_resident_defaults() {
 }
 
 void test_cgroup_memory_budget() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
     uint64_t bytes = 0;
 
@@ -676,8 +676,8 @@ void set_env(const char* name, const char* value) {
 // never falls back to the mapping.  The pack lives in the working directory, not the temp directory: a tmpfs /tmp has
 // no O_DIRECT, and there the test says so and skips.
 void test_unbuffered_reads() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     const uint64_t layer_bytes = (uint64_t) experts * BLOB;
@@ -698,10 +698,10 @@ void test_unbuffered_reads() {
     }
     FileExpertSource source;
     require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
-    set_env("STRATA_UNBUFFERED_LOAD", "1");
+    set_env("SLENDER_UNBUFFERED_LOAD", "1");
     std::string why;
     const bool unbuffered = source.set_unbuffered(0, why);
-    set_env("STRATA_UNBUFFERED_LOAD", nullptr);
+    set_env("SLENDER_UNBUFFERED_LOAD", nullptr);
 #if defined(_WIN32) || defined(__linux__)
     if (!unbuffered) {
         std::cout << "file_expert_source_test: unbuffered reads skipped (" << why << ")\n";
@@ -735,7 +735,7 @@ void test_unbuffered_reads() {
 // #633: the host RAM probe with fake /proc and cgroup trees: v2 (a limit, "max", a missing or malformed limit), v1
 // (a limit, unlimited), and no cgroup line at all.  Elsewhere than Linux it reads the machine's RAM.
 void test_host_memory() {
-    using namespace strata::core::detail;
+    using namespace slender::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
     HostMemory m;
 #if defined(__linux__)
@@ -796,11 +796,11 @@ void test_host_memory() {
 #endif
 }
 
-// STRATA_IO_PREFETCH: the experts.bin file tier hands out the same bytes with the Linux I/O path on (whole-blob
+// SLENDER_IO_PREFETCH: the experts.bin file tier hands out the same bytes with the Linux I/O path on (whole-blob
 // preads, the read-ahead workers, the mapping for cached blobs), however the reads and the predictions interleave.
 void test_io_prefetch() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
     constexpr int64_t layers = 3;
     constexpr int64_t experts = 8;
     const uint64_t layer_bytes = (uint64_t) experts * BLOB;
@@ -858,12 +858,12 @@ void test_io_prefetch() {
 }
 
 void test_rotating_source(bool rotate, bool pin) {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
 #if defined(_WIN32)
-    _putenv_s("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0");
+    _putenv_s("SLENDER_EXCHANGE_ROTATE", rotate ? "1" : "0");
 #else
-    setenv("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0", 1);
+    setenv("SLENDER_EXCHANGE_ROTATE", rotate ? "1" : "0", 1);
 #endif
     TempDirectory dir;
     std::string err;
@@ -948,12 +948,12 @@ void test_rotating_source(bool rotate, bool pin) {
 // experts an exchange moves get no copy between commit_copies and commit_flip; and a dropped slot that a window may
 // still read waits `depth` finished windows before it is refilled.
 void test_foresight_exchange(bool two_phase) {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
 #if defined(_WIN32)
-    _putenv_s("STRATA_EXCHANGE_ROTATE", "0");
+    _putenv_s("SLENDER_EXCHANGE_ROTATE", "0");
 #else
-    setenv("STRATA_EXCHANGE_ROTATE", "0", 1);
+    setenv("SLENDER_EXCHANGE_ROTATE", "0", 1);
 #endif
     TempDirectory dir;
     std::string err;
@@ -1035,14 +1035,14 @@ void test_foresight_exchange(bool two_phase) {
     src.close();
 }
 
-// STRATA_RAM_ADAPT: an expert read from the file takes the RAM place of another of its layer.
+// SLENDER_RAM_ADAPT: an expert read from the file takes the RAM place of another of its layer.
 void test_replace_resident(bool pin) {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace slender::core;
+    using namespace slender::kernels::cpu;
 #if defined(_WIN32)
-    _putenv_s("STRATA_EXCHANGE_ROTATE", "0");
+    _putenv_s("SLENDER_EXCHANGE_ROTATE", "0");
 #else
-    setenv("STRATA_EXCHANGE_ROTATE", "0", 1);
+    setenv("SLENDER_EXCHANGE_ROTATE", "0", 1);
 #endif
     TempDirectory dir;
     std::string err;
@@ -1114,9 +1114,9 @@ void test_replace_resident(bool pin) {
     require(!src.replace_resident_staged(0, 4, 3) && src.has_resident(0, 3) && src.ram_adapts() == 2,
             "an unstaged expert moved");
     std::string why;
-    set_env("STRATA_UNBUFFERED_LOAD", "1");
+    set_env("SLENDER_UNBUFFERED_LOAD", "1");
     const bool unbuffered = src.set_unbuffered(0, why);
-    set_env("STRATA_UNBUFFERED_LOAD", nullptr);
+    set_env("SLENDER_UNBUFFERED_LOAD", nullptr);
     if (unbuffered && src.stages_blobs()) {
         require(!src.replace_resident_staged(0, 4, 3) && holds(3), "moved before any demand read");
         require(!src.has_resident(0, 4) && holds(4), "demand read wrong");   // leaves 4 in a stage buffer
@@ -1136,7 +1136,7 @@ void test_replace_resident(bool pin) {
 }
 
 void test_complement_first_le_36gib_planner() {
-    using namespace strata::core;
+    using namespace slender::core;
     constexpr uint64_t GiB = 1ull << 30;
     const uint64_t rx6600_vram_experts = (uint64_t) (4.8 * (double) GiB);
 
@@ -1184,7 +1184,7 @@ void test_complement_first_le_36gib_planner() {
 }
 
 void test_adapt_fetch2_res_comp_gating() {
-    using namespace strata::core;
+    using namespace slender::core;
     // Outside RES_COMP (require_ram_victim == false): any PCIe fetch marks layer available for ADAPT_FETCH=2
     require(should_mark_fetch_avail(false, 0, false), "FULL_ARENA mode must always mark fetch_avail");
     // Inside RES_COMP (require_ram_victim == true): mark only when layer actually has RAM-backed VRAM victims
@@ -1218,7 +1218,7 @@ int main(int argc, char** argv) {
         test_canonical_layout();
         test_unbuffered_reads();
         test_io_prefetch();
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SLENDER_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif
         if (argc == 2 && std::string(argv[1]) == "--rotation-gpu") {

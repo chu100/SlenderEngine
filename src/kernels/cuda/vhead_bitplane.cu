@@ -1,7 +1,7 @@
 // src/kernels/cuda/vhead_bitplane.cu - Clean-room MIT exact 2-stage bit-plane LM head (Q8_0, Q6_K, Q4_K, Q5_K).
 //
 // MIT License
-// Copyright (c) 2026 Niko1221 and the Strata contributors
+// Copyright (c) 2026 Niko1221 and the Slender contributors
 //
 // Derived strictly from NVIDIA PTX ISA mma.sync.aligned.m16n8k32 (sm_80+) and group-wise Cauchy-Schwarz interval
 // bounds on exact 4-bit bit-plane decompositions (ALL types packed as 4-bit nibbles -> 254 MiB for 248K x 2048):
@@ -20,9 +20,9 @@
 //   - Stage 2 scans `tile_hi[t][tile] >= d_max_lo[t]` across all SMs (in L2, ~3 us) and evaluates the exact dot
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax.
-#include "strata/kernels/vhead_bitplane.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/kernels/dp4a.hpp"
+#include "slender/kernels/vhead_bitplane.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,7 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 
 struct BitplaneHeadHandle {
     int type = 0;            // 8 = Q8_0, 12 = Q4_K, 13 = Q5_K, 14 = Q6_K
@@ -72,9 +72,9 @@ struct Q81Block {
 static_assert(sizeof(Q81Block) == 36);
 
 #if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
-#define STRATA_VHEAD_SM80 1
+#define SLENDER_VHEAD_SM80 1
 #else
-#define STRATA_VHEAD_SM80 0
+#define SLENDER_VHEAD_SM80 0
 #endif
 
 // Bit-exact IEEE-754 int32 -> float conversion for |x| <= 2^22 (k=32 dot is at most 32 * 8 * 128 = 32,768).
@@ -119,7 +119,7 @@ __device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
     return v | ((v & 0x08080808u) * 0x1Eu);
 }
 
-#if STRATA_VHEAD_SM80
+#if SLENDER_VHEAD_SM80
 __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -500,7 +500,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const float* __restrict__ x_sum, int n_in, int n_out, int T,
     int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_seed_best) {
-#if STRATA_VHEAD_SM80
+#if SLENDER_VHEAD_SM80
     constexpr bool IS_Q6K = (MODE == 1);
     constexpr bool HAS_OFF = (MODE == 2);
     constexpr int WARPS = 4;
@@ -718,7 +718,7 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         for (int j = 0; j < 8; ++j) {
             const uint8_t* p = blk + 2 + j * 4;
             const int wv = (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
-            dot = STRATA_DP4A(wv, x4[j], dot);
+            dot = SLENDER_DP4A(wv, x4[j], dot);
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
@@ -764,7 +764,7 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
             const uint32_t vi = ((u4 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
             const int u = reinterpret_cast<const int*>(xb[bq8_offset + 2 * i].qs)[u_idx];
             const float d8 = __low2float(xb[bq8_offset + 2 * i].ds);
-            sumf += d8 * (float) (STRATA_DP4A((int) vi, u, 0) * sc);
+            sumf += d8 * (float) (SLENDER_DP4A((int) vi, u, 0) * sc);
         }
         sum += d_all * sumf;
     }
@@ -808,8 +808,8 @@ __device__ __forceinline__ float exact_dot_q45_k_warp(const uint8_t* __restrict_
                 uint32_t h4 = (uint32_t) hp[0] | ((uint32_t) hp[1] << 8) | ((uint32_t) hp[2] << 16) | ((uint32_t) hp[3] << 24);
                 wv |= ((h4 >> sub) & 0x01010101u) << 4;
             }
-            dot1 = STRATA_DP4A((int) wv, x4[j], dot1);
-            sumq = STRATA_DP4A(0x01010101, x4[j], sumq);
+            dot1 = SLENDER_DP4A((int) wv, x4[j], dot1);
+            sumq = SLENDER_DP4A(0x01010101, x4[j], sumq);
         }
         sum = fmaf(d_sub * dx, (float) dot1, fmaf(-m_sub * dx, (float) sumq, sum));
     }
@@ -916,7 +916,7 @@ int current_cc() {
         (void) cudaGetLastError();
         return 0;
     }
-    return strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
+    return slender::cc_major_of(mj) * 10 + slender::cc_minor_of(mn);
 #endif
 }
 
@@ -928,7 +928,7 @@ bool vhead_bitplane_supported() {
 
 bool vhead_bitplane_enabled() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_VHEAD_BITPLANE");
+        const char* v = std::getenv("SLENDER_VHEAD_BITPLANE");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -1121,4 +1121,4 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     return cudaGetLastError() == cudaSuccess;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -2,8 +2,8 @@
 // wave32 grouped decode MoE kernels (SLENDER_HIP_NATIVE_MOE=1 vs SLENDER_HIP_NATIVE_MOE=0)
 // across ALL 21 UD/GGUF quant types (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
 // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, MXFP4, NVFP4) + mixed_gu at T = 1, 4, 8.
-#include "strata/kernels/hip_moe_decode.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/hip_moe_decode.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -43,7 +43,7 @@ uint16_t make_small_f16(uint32_t& rng) {
 void fill_quant_matrix(int ggml_type, uint8_t* dst, int64_t n_rows, int64_t n_cols, uint32_t& rng) {
     const size_t row_bytes = (ggml_type == 39)
                                  ? static_cast<size_t>(n_cols / 32) * 17u
-                                 : strata::kernels::iq_row_bytes(ggml_type, n_cols);
+                                 : slender::kernels::iq_row_bytes(ggml_type, n_cols);
     for (int64_t r = 0; r < n_rows; ++r) {
         uint8_t* row = dst + static_cast<size_t>(r) * row_bytes;
         for (size_t i = 0; i < row_bytes; ++i) {
@@ -218,7 +218,7 @@ struct CaseResult {
 };
 
 int run_case(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff, int T, int n_groups, CaseResult& res) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     const NativeExpertLayout L = (gate_type == up_type)
                                      ? native_expert_layout(gate_type, d_type, n_embd, n_ff)
                                      : native_expert_layout(gate_type, up_type, d_type, n_embd, n_ff);
@@ -449,7 +449,7 @@ int main() {
                         (rc == 0 && r.ok) ? "PASS" : "FAIL");
         }
     }
-    strata::kernels::hip_native_moe_set_enabled(-1);
+    slender::kernels::hip_native_moe_set_enabled(-1);
     if (fails != 0) {
         std::fprintf(stderr, "hip_moe_decode_kq_parity: %d / %d FAILED\n", fails, total);
         return 1;

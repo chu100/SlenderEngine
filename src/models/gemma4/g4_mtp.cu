@@ -33,10 +33,10 @@
 #include <unistd.h>
 #endif
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/runtime/gguf_eos.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/runtime/gguf_eos.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 namespace {
 
@@ -59,7 +59,7 @@ inline void mtp_ck(cudaError_t e, const char* what, int line) {
 
 inline size_t mtp_row_bytes(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (!slender::block_geometry((uint32_t) type, be, bb)) return 0;
     if (n % be != 0) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
@@ -281,7 +281,7 @@ inline void requantize_rows_to_q4_0_host(int src_type, const uint8_t* src, size_
 int find_gemma4_single_char_start(const std::string& path, int vocab) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return -1;
-    strata::runtime::detail::GgufBufReader r(f);
+    slender::runtime::detail::GgufBufReader r(f);
     char magic[4] = {};
     uint32_t ver = 0;
     uint64_t n_tensors = 0, n_kv = 0;
@@ -2189,15 +2189,15 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
         return false;
     };
 
-    std::unique_ptr<strata::GgufModel> file;
+    std::unique_ptr<slender::GgufModel> file;
     try {
-        file = std::make_unique<strata::GgufModel>(strata::GgufModel::open(path));
+        file = std::make_unique<slender::GgufModel>(slender::GgufModel::open(path));
     } catch (const std::exception& e) {
         return fail(std::string("g4_mtp: open failed: ") + e.what());
     }
 
-    const strata::GgufFile& meta = file->meta();
-    const strata::MetaValue* arch = meta.get("general.architecture");
+    const slender::GgufFile& meta = file->meta();
+    const slender::MetaValue* arch = meta.get("general.architecture");
     if (!arch || arch->s != "gemma4-assistant") {
         return fail("g4_mtp: expected general.architecture == \"gemma4-assistant\", got \"" +
                     (arch ? arch->s : std::string("<missing>")) + "\"");
@@ -2205,14 +2205,14 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
 
     const std::string pfx = "gemma4-assistant.";
     auto num = [&](const char* k, double dflt) {
-        const strata::MetaValue* v = meta.get(pfx + k);
+        const slender::MetaValue* v = meta.get(pfx + k);
         return (v && v->is_num()) ? v->num() : dflt;
     };
     auto arr = [&](const char* k, int n, std::vector<int>& out) -> bool {
-        const strata::MetaValue* v = meta.get(pfx + k);
+        const slender::MetaValue* v = meta.get(pfx + k);
         if (!v) return false;
         out.assign((size_t) n, 0);
-        if (v->type == strata::MetaType::ARRAY) {
+        if (v->type == slender::MetaType::ARRAY) {
             if ((int) v->items.size() < n) return false;
             for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
         } else {
@@ -2264,10 +2264,10 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
     // = 65,536 rows covers ~96.3% of real English/code tokens while reclaiming 204 MiB VRAM and cutting MTP head BW 4x!
     int sub_n_lo = 0, sub_char_start = -1, sub_n_hi = 0;
     {
-        const char* env_full = std::getenv("STRATA_G4_MTP_FULL_VOCAB");
+        const char* env_full = std::getenv("SLENDER_G4_MTP_FULL_VOCAB");
         const bool force_full = (env_full && env_full[0] == '1');
         int want_dv = 65536;
-        if (const char* env_dv = std::getenv("STRATA_G4_MTP_DRAFT_VOCAB"); env_dv && env_dv[0] != '\0') {
+        if (const char* env_dv = std::getenv("SLENDER_G4_MTP_DRAFT_VOCAB"); env_dv && env_dv[0] != '\0') {
             want_dv = std::atoi(env_dv);
         }
         if (!force_full && want_dv >= 4096 && want_dv < m.V) {
@@ -2311,7 +2311,7 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                 eff_q4 = G4MtpQ4Mode::All;
             }
         } else {
-            const char* env_auto = std::getenv("STRATA_MTP_Q4_AUTO");
+            const char* env_auto = std::getenv("SLENDER_MTP_Q4_AUTO");
             const bool auto_ok = !(env_auto && env_auto[0] == '0' && env_auto[1] == '\0');
             if (auto_ok) {
                 size_t fr = 0, tot = 0;
@@ -2340,9 +2340,9 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
     std::vector<float> host_rope_freqs;
 
     for (size_t sh = 0; sh < file->size(); ++sh) {
-        const strata::GgufFile& f = file->shard(sh);
-        for (const strata::TensorInfo& ti : f.tensors()) {
-            const uint64_t nb = strata::tensor_payload_bytes(ti);
+        const slender::GgufFile& f = file->shard(sh);
+        for (const slender::TensorInfo& ti : f.tensors()) {
+            const uint64_t nb = slender::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
             if (!src || nb == 0) {
                 return fail("g4_mtp: empty tensor payload for " + ti.name);
@@ -2396,7 +2396,7 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                         ++q4_tensors;
                         std::fprintf(stderr,
                                      "g4_mtp: smart vocab head %d/%d Q4_0 ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
-                                     "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
+                                     "SLENDER_G4_MTP_FULL_VOCAB=1 for full)\n",
                                      m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
                                      (double) sub_bytes / 1048576.0, (double) orig_sub_bytes / 1048576.0);
                         W w;
@@ -2424,7 +2424,7 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                         mtp_trim_pages(src, (size_t) nb);
                         std::fprintf(stderr,
                                      "g4_mtp: smart vocab head %d/%d ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
-                                     "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
+                                     "SLENDER_G4_MTP_FULL_VOCAB=1 for full)\n",
                                      m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
                                      (double) orig_sub_bytes / 1048576.0, (double) nb / 1048576.0);
                         W w;
@@ -2804,4 +2804,4 @@ void g4_mtp_gemv_q4_0(const uint8_t* w0, const uint8_t* w1, size_t row_bytes, co
     }
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

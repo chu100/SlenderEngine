@@ -1,6 +1,6 @@
 # Unsloth UD-Q4_K_XL
 
-This page is for people who want to run Unsloth's 4-bit Qwen3.8-Flash-Next file (UD-Q4_K_XL) with Strata, and for
+This page is for people who want to run Unsloth's 4-bit Qwen3.8-Flash-Next file (UD-Q4_K_XL) with Slender, and for
 people who pack it by hand. It also covers UD-IQ4_XS and plain Q4_0 files. For UD-Q5_K_XL, UD-Q6_K_XL and Q8_0, see
 [UNSLOTH_Q6.md](UNSLOTH_Q6.md). Quality, speed and images across the Unsloth sizes are in [QUANTS.md](QUANTS.md).
 
@@ -15,10 +15,10 @@ The target is Unsloth's 4-bit quantization of the same model the other packs use
 
 ## Quick start
 
-Run `strata launch` and choose **Qwen3.8-Flash-Next (Unsloth)**, or:
+Run `slender launch` and choose **Qwen3.8-Flash-Next (Unsloth)**, or:
 
 ```sh
-strata launch --family unsloth --model UD-Q4_K_XL
+slender launch --family unsloth --model UD-Q4_K_XL
 ```
 
 ## What setup does
@@ -34,10 +34,10 @@ strata launch --family unsloth --model UD-Q4_K_XL
   SHA-256 against the table below once and remembers it in the file's finish mark. A file with the wrong hash is
   deleted, so the next run downloads it again.
 - **Packing.** `--compat-bf16`, and never an `experts.bin` (`--low-ram` does not apply).
-- **Defaults it writes** into the run config's `env`: `STRATA_HC_Q8=1` on CUDA (the GGUF's own Q8_0 hyper-connection
-  projections, closer to the file and faster), and `STRATA_ROUTE_TAIL_SKIP=0` where every expert is in RAM, except on
+- **Defaults it writes** into the run config's `env`: `SLENDER_HC_Q8=1` on CUDA (the GGUF's own Q8_0 hyper-connection
+  projections, closer to the file and faster), and `SLENDER_ROUTE_TAIL_SKIP=0` where every expert is in RAM, except on
   Linux AMD gfx12 (R9700, RX 9000), where the engine's own default (the skip on, rank 7) stays: UD-Q4_K_XL decodes 6-16%
-  faster there at an unchanged 61-task suite (`STRATA_ROUTE_TAIL_SKIP=0` turns it off). UD-Q4_K_XL keeps `STRATA_MMQ_KQ`
+  faster there at an unchanged 61-task suite (`SLENDER_ROUTE_TAIL_SKIP=0` turns it off). UD-Q4_K_XL keeps `SLENDER_MMQ_KQ`
   opt-in in the config (the Linux gfx12 engine takes it by itself since 0.2.10.1).
 - **Context.** It recommends 8K on a GPU under 14 GB, because every GB of KV cache is a GB less of cached experts.
 - **GPUs.** NVIDIA or AMD. One GPU is the default in the budget mode. With several GPUs, each card caches the experts of
@@ -72,8 +72,8 @@ Windows). Hugging Face snapshot symlinks work if you pass the snapshot's file na
 
 ## The pack (by hand)
 
-Build Strata, then from the repository root, with gguf-py from the pinned llama.cpp (setup installs it;
-`STRATA_GGUF_PY` can point to its `gguf-py` folder):
+Build Slender, then from the repository root, with gguf-py from the pinned llama.cpp (setup installs it;
+`SLENDER_GGUF_PY` can point to its `gguf-py` folder):
 
 ```sh
 .venv/bin/python tools/iq_pack.py \
@@ -105,20 +105,20 @@ the same file ([Quality](#quality-against-llamacpp-on-the-same-file)).
 
 ## The MTP draft layer
 
-The draft layer is the base model's, the same one the other packs use. If setup installed Strata, you have it (`mtp/rt`
-in `Strata-data`). Otherwise build it as [ORCA.md](ORCA.md#preparation) shows (`tools/mtp_fetch.py`,
+The draft layer is the base model's, the same one the other packs use. If setup installed Slender, you have it (`mtp/rt`
+in `Slender-data`). Otherwise build it as [ORCA.md](ORCA.md#preparation) shows (`tools/mtp_fetch.py`,
 `tools/mtp_pack.py`, `tools/mtp_rt.py`, then copy `data/draft_vocab.bin` to `mtp/rt/`).
 
 ## The server
 
-Save as `strata-ud-q4_k_xl.json` at the repository root (or next to setup's other `strata-*.json`), with `/path/to/`
+Save as `slender-ud-q4_k_xl.json` at the repository root (or next to setup's other `slender-*.json`), with `/path/to/`
 pointing at **shard 1**. `--ple-gguf` is not needed: the engine finds the shard that holds the PLE table
 (`per_layer_token_embd.weight`, shard 2) by name. `--resident-budget-gib` turns on the mapped mode with a RAM budget (it
 implies `--mmap-experts`).
 
 ```json
 {
-  "exe": "engine/strata.exe",
+  "exe": "engine/slender.exe",
   "args": [
     "--pack", "packs/ud-q4_k_xl",
     "--native", "/path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
@@ -130,7 +130,7 @@ implies `--mmap-experts`).
   "cwd": ".",
   "tokenizer": "packs/ud-q4_k_xl/tokenizer",
   "model_name": "qwen3.8-flash-next-ud-q4_k_xl",
-  "log": "strata-ud-q4_k_xl.log",
+  "log": "slender-ud-q4_k_xl.log",
   "host": "127.0.0.1",
   "port": 8080
 }
@@ -140,7 +140,7 @@ implies `--mmap-experts`).
 python -m server -m /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf --pack packs/ud-q4_k_xl --max-context 8192 --port 8080
 ```
 
-`engine/strata.exe` is setup's engine on Windows; a self-built one is `build/strata`. The expert profile is the base
+`engine/slender.exe` is setup's engine on Windows; a self-built one is `build/slender`. The expert profile is the base
 model's (`data/expert-profile.bin`). It ranks the same 48 x 512 experts and decides which ones the GPU cache and the RAM
 budget take first.
 
@@ -151,7 +151,7 @@ available commit capacity. If N exceeds the smaller value minus 4 GiB headroom, 
 setting that matters most; a bigger budget was faster in every measurement (24 / 32 / 40 GiB).
 
 When the driver page-locks the whole budget, the GPU also computes a share of the misses over PCIe, as in the resident
-low-RAM mode. `STRATA_RESIDENT_PIN=0` uses ordinary pageable memory instead, and the CPU then computes every miss. On
+low-RAM mode. `SLENDER_RESIDENT_PIN=0` uses ordinary pageable memory instead, and the CPU then computes every miss. On
 Windows the allocation log reports available physical RAM and commit capacity before allocation and after a failure,
 because free RAM alone does not guarantee that Windows can commit the requested memory.
 
@@ -160,37 +160,37 @@ start on 12 GB. `--kv int8` halves the KV cache's VRAM.
 
 ## Quality: against llama.cpp on the same file
 
-> **Measured on:** Strata 0.1.32 era engine against llama.cpp pinned commit `3cf0325` (CPU build, GGUF memory-mapped).
-> Strata ran with RAM budget 40 GiB, the MTP draft layer on, greedy and `--adapt-every 100000`. Hardware is not recorded
+> **Measured on:** Slender 0.1.32 era engine against llama.cpp pinned commit `3cf0325` (CPU build, GGUF memory-mapped).
+> Slender ran with RAM budget 40 GiB, the MTP draft layer on, greedy and `--adapt-every 100000`. Hardware is not recorded
 > on this page.
 
 Both were given the same token sequences, and at every position each wrote its 20 most likely next tokens with their
-log-probabilities. Strata used its verify windows (`STRATA_LOGPOS` with `STRATA_LOGPOS_TOPK=20`), llama.cpp used
+log-probabilities. Slender used its verify windows (`SLENDER_LOGPOS` with `SLENDER_LOGPOS_TOPK=20`), llama.cpp used
 `llama_get_logits_ith` over one batch. Per position: whether the most likely token is the same (argmax agreement), how
-many of the 5 and 10 most likely tokens both have, the KL divergence (llama.cpp's distribution against Strata's, over
+many of the 5 and 10 most likely tokens both have, the KL divergence (llama.cpp's distribution against Slender's, over
 llama.cpp's top 20 plus one bucket for the rest), and the perplexity of the sequence under each.
 
-| Token set | Positions | Argmax agreement | Top-5 / top-10 overlap | KL | Perplexity Strata / llama.cpp |
+| Token set | Positions | Argmax agreement | Top-5 / top-10 overlap | KL | Perplexity Slender / llama.cpp |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Code: Strata's greedy answer to a coding prompt (an LRU cache in Python, 56-token prompt) | 400 | **99.0%** | 95.6% / 95.3% | 0.0008 | 1.067 / 1.070 |
-| Thinking: Strata's greedy answer to a reasoning puzzle (with thinking, 55-token prompt) | 324 | **97.5%** | 96.2% / 96.4% | 0.0016 | 1.107 / 1.106 |
-| After a 16K prompt: Strata's greedy continuation (256 tokens) of the 16,384 real-text tokens below | 256 | 90.2% | 88.1% / 89.3% | 0.039 | 1.619 / 1.623 |
+| Code: Slender's greedy answer to a coding prompt (an LRU cache in Python, 56-token prompt) | 400 | **99.0%** | 95.6% / 95.3% | 0.0008 | 1.067 / 1.070 |
+| Thinking: Slender's greedy answer to a reasoning puzzle (with thinking, 55-token prompt) | 324 | **97.5%** | 96.2% / 96.4% | 0.0016 | 1.107 / 1.106 |
+| After a 16K prompt: Slender's greedy continuation (256 tokens) of the 16,384 real-text tokens below | 256 | 90.2% | 88.1% / 89.3% | 0.039 | 1.619 / 1.623 |
 | Real text after a 16K prompt: the last 510 tokens of 16,384 tokens of this repository's docs and code | 510 | 91.2% | 88.3% / 89.9% | 0.035 | 4.27 / 4.29 |
 | The same 511 positions with only 512 tokens before them | 511 | 89.2% | 86.0% / 86.3% | 0.061 | 8.99 / 8.87 |
 
-For comparison, [eddoursul/Strata](https://github.com/eddoursul/Strata) reported 98.2 to 99.3% (code), 95.6 to 95.8%
+For comparison, [eddoursul/Slender](https://github.com/eddoursul/Strata) reported 98.2 to 99.3% (code), 95.6 to 95.8%
 (thinking) and 97.7% (after a 16K prompt) for the same file against llama.cpp on an RTX 3090.
 
-The two differ at near-ties. Where llama.cpp's own gap between its two most likely tokens is 0.2 or more, Strata picks
+The two differ at near-ties. Where llama.cpp's own gap between its two most likely tokens is 0.2 or more, Slender picks
 the same token at every position of the code and thinking answers (695 of 695). After the 16K prompt it does so at every
 position where the gap is 0.5 or more (144 of 144 in the continuation, 254 of 254 in the real text). Text after a long
 document has many more near-ties than a short answer (58 of the continuation's 256 positions and 135 of the real text's
 510 have a gap under 0.2, against 13 of the code answer's 400), which is why its agreement is lower. The perplexities
-match within 3% in every set. The 16K prompts were read by Strata's batched prompt path (15,872 tokens), the rest
-through the verify windows. These numbers are the FP16 prompt path's. With the MMQ prompt path (`STRATA_MMQ_KQ=1`) the
+match within 3% in every set. The 16K prompts were read by Slender's batched prompt path (15,872 tokens), the rest
+through the verify windows. These numbers are the FP16 prompt path's. With the MMQ prompt path (`SLENDER_MMQ_KQ=1`) the
 continuation after the 16K prompt agrees at 92.2% (KL 0.029, three runs, identical).
 
-To repeat it, set `STRATA_LOGPOS=<file>` with `STRATA_LOGPOS_TOPK=20` on a serve engine with `--short-read` covering the
+To repeat it, set `SLENDER_LOGPOS=<file>` with `SLENDER_LOGPOS_TOPK=20` on a serve engine with `--short-read` covering the
 positions to compare. llama.cpp's side was a short program over `llama_decode` and `llama_get_logits_ith` writing the
 same top 20 per position.
 
@@ -198,19 +198,19 @@ same top 20 per position.
 
 | Variable | Effect |
 | --- | --- |
-| `STRATA_LOOKAHEAD=0` | Turns off the routing-aware prefetch (on by default in this mode). While the CPU works on a layer, a thread applies the next layer's router to this layer's input and asks the OS to read the predicted experts' pages. Pages only; the answers are the same. `STRATA_LOOKAHEAD_K` sets the experts per token (default 10). |
-| `STRATA_MMQ_KQ=1` | Multiplies the Q4_K / Q5_K / Q5_1 experts of a prompt with llama.cpp's MMQ kernels instead of dequantizing them to FP16. It rounds differently from the FP16 path, so it is opt-in for this file. On CUDA the kernels are a library next to the engine (`libstrata_kq.so` / `strata_kq.dll`), opened only then, so they take no VRAM from other models ([QUANTS.md](QUANTS.md)). |
-| `STRATA_KQ256=1` | Multi-token AVX2 kernels for the Q4_K / Q5_1 / Q8_0 experts. Bit-exact with ggml's, but measured no faster, so off. |
-| `STRATA_PARTIAL_PIN=1` | Registers the hottest part of the RAM budget (up to `STRATA_PARTIAL_PIN_GIB`, default 24) with the GPU driver, so the GPU computes a share of the misses over PCIe (`--pcie-frac`). Measured no faster, and it changes the numerics of those experts, so off. |
-| `STRATA_FETCH_THREADS=N` | Threads that read the experts from the GGUF while it answers (default 8). The prompt path has its own: `STRATA_STAGER_THREADS` (default 32 here) and `STRATA_STAGER_RING` (128). |
-| `STRATA_RESIDENT_PIN=0` | Ordinary pageable memory for the RAM budget (see above). |
+| `SLENDER_LOOKAHEAD=0` | Turns off the routing-aware prefetch (on by default in this mode). While the CPU works on a layer, a thread applies the next layer's router to this layer's input and asks the OS to read the predicted experts' pages. Pages only; the answers are the same. `SLENDER_LOOKAHEAD_K` sets the experts per token (default 10). |
+| `SLENDER_MMQ_KQ=1` | Multiplies the Q4_K / Q5_K / Q5_1 experts of a prompt with llama.cpp's MMQ kernels instead of dequantizing them to FP16. It rounds differently from the FP16 path, so it is opt-in for this file. On CUDA the kernels are a library next to the engine (`libslender_kq.so` / `slender_kq.dll`), opened only then, so they take no VRAM from other models ([QUANTS.md](QUANTS.md)). |
+| `SLENDER_KQ256=1` | Multi-token AVX2 kernels for the Q4_K / Q5_1 / Q8_0 experts. Bit-exact with ggml's, but measured no faster, so off. |
+| `SLENDER_PARTIAL_PIN=1` | Registers the hottest part of the RAM budget (up to `SLENDER_PARTIAL_PIN_GIB`, default 24) with the GPU driver, so the GPU computes a share of the misses over PCIe (`--pcie-frac`). Measured no faster, and it changes the numerics of those experts, so off. |
+| `SLENDER_FETCH_THREADS=N` | Threads that read the experts from the GGUF while it answers (default 8). The prompt path has its own: `SLENDER_STAGER_THREADS` (default 32 here) and `SLENDER_STAGER_RING` (128). |
+| `SLENDER_RESIDENT_PIN=0` | Ordinary pageable memory for the RAM budget (see above). |
 
 ## UD-IQ4_XS
 
 Unsloth's `UD-IQ4_XS` at the same revision is in setup as a regular choice, the Unsloth family's first size:
 
 ```sh
-strata launch --family unsloth --model UD-IQ4_XS
+slender launch --family unsloth --model UD-IQ4_XS
 ```
 
 It sits between IQ3_S and UD-Q4_K_XL. Its routed experts are IQ3_S gate/up (IQ4_XS in one layer) with IQ4_NL downs (Q8_0
@@ -233,7 +233,7 @@ what you see.
 
 One fidelity note applies to every `--compat-bf16` pack, UD-Q4_K_XL included. The pack rounds the file's Q8_0
 hyper-connection projections to BF16, and on the Strix Halo that put perplexity 6 to 9% above llama.cpp's on the same
-file (teacher-forced, short context). `STRATA_HC_Q8=1`, which setup writes on CUDA for the UD files, reads the file's Q8_0
+file (teacher-forced, short context). `SLENDER_HC_Q8=1`, which setup writes on CUDA for the UD files, reads the file's Q8_0
 values instead of the rounded BF16. The 6 to 9% gap was measured on AMD, where setup does not write it.
 
 ## Q4_0 files
@@ -253,7 +253,7 @@ gives a relative error against the float product of 1.1 to 1.3e-2 on the CPU and
 
 > **Measured on:** one RTX 3060 12 GB (PCIe 3.0 x16), Xeon E5-2696 v4, 121 GiB DDR4-2400, Linux, CUDA 12.4. Every
 > expert in RAM, `--max-context 131072 --kv int8 --kv-resident 20480`, expert cache `auto` (1,960 slots, 5.06 GiB),
-> prompt chunk `auto` (6,144 tokens), greedy, `reasoning_effort` medium, one request at a time. Strata version not
+> prompt chunk `auto` (6,144 tokens), greedy, `reasoning_effort` medium, one request at a time. Slender version not
 > recorded.
 
 | Prompt | Prompt read | Output |
@@ -274,14 +274,14 @@ bartowski's Swift-1.5 Q4_0, whose header shows the same formats.
 - Tests: the packer's synthetic 4-shard and conversion tests
   (`.venv/bin/python -m unittest discover -s tools -p test_iq_pack.py`) and the CTests `gguf_split_test`,
   `expert_layout_test`, `native_expert_parity_*` (the three real expert format pairs against ggml-cpu, the Q5_1 min term,
-  Q8_0 rows, Q4_0/Q4_0 and Q4_0/Q4_1). With `-DSTRATA_MMQ_KQUANTS=ON`, `prefill_mmq_kquant_test` checks the prompt path's
+  Q8_0 rows, Q4_0/Q4_0 and Q4_0/Q4_1). With `-DSLENDER_MMQ_KQUANTS=ON`, `prefill_mmq_kquant_test` checks the prompt path's
   MMQ products for Q4_K / Q5_K / Q5_1 / Q8_0 against ggml's dequantized weights.
 - Not validated: sampled decoding and long conversations. Please report what you see.
 
 ## Credits
 
 The split-artifact loader, the expert formats' GPU kernels and the packing of Unsloth's files follow
-[eddoursul/Strata](https://github.com/eddoursul/Strata) (PR #245), which ran these files first. The Q8_0 kernels, the
+[eddoursul/Slender](https://github.com/eddoursul/Strata) (PR #245), which ran these files first. The Q8_0 kernels, the
 per-role shard column and the PLE convolution's F32 to F16 fix come from @gopinath87607's PR #255. Per-role shard names
 were also proposed by @jagsan-cyber in PR #247. The quantization is [Unsloth](https://huggingface.co/unsloth)'s; the
 model is Qwen's ([license](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)).
@@ -303,7 +303,7 @@ model is Qwen's ([license](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)).
 - A 16K prompt was read at 160 tokens/s (15,873 tokens in 99 s) on engine 0.1.32, up from 57 tokens/s (273 to 282 s) on
   0.1.31, after the prompt path began reading experts with 32 threads and up to 128 blobs in flight.
 - The routing-aware prefetch added a mean of +14% (6.9 to 7.9 tok/s); about half of the SSD reads were predicted.
-- With `STRATA_MMQ_KQ=1` the products took 4x less GPU time, but on this PC the prompt waited for the SSD either way (29 s
+- With `SLENDER_MMQ_KQ=1` the products took 4x less GPU time, but on this PC the prompt waited for the SSD either way (29 s
   per 4K chunk).
 - Where the time goes at 40 GiB (`--stats`): about 550 to 750 ms of each verify round (3.5 tokens) reading experts from
   the SSD, about 75 ms the CPU's expert kernels, about 13 ms the GPU.

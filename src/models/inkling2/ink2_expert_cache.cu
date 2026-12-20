@@ -13,7 +13,7 @@
 #include <cstring>
 #include <new>
 
-namespace strata::ink2gpu {
+namespace slender::ink2gpu {
 
 bool ExpertCache::open(const ResidencyMap& res, void* stream) {
     close();
@@ -24,7 +24,7 @@ bool ExpertCache::open(const ResidencyMap& res, void* stream) {
     expert_bytes_ = res.nvfp4_expert_bytes();
     pool_cap_ = res.pool_slots();
     loan_allowed_ = [] {
-        const char* e = std::getenv("STRATA_INK2_NO_PROMPT_LOAN");
+        const char* e = std::getenv("SLENDER_INK2_NO_PROMPT_LOAN");
         return !(e != nullptr && e[0] == '1');
     }();
     // If any spilled layer fell back to pageable host RAM (`L.devmap == nullptr`) OR is non-NVFP4 (unmanaged by
@@ -732,4 +732,4 @@ void ExpertCache::print_stats(const ResidencyMap& res, void* stream) {
                  (unsigned long long) total_wave_dma_staged_);
 }
 
-}  // namespace strata::ink2gpu
+}  // namespace slender::ink2gpu

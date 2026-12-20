@@ -1,4 +1,4 @@
-// src/kernels/cpu/nvfp4_avx2.cpp - see include/strata/kernels/cpu/nvfp4_avx2.hpp.
+// src/kernels/cpu/nvfp4_avx2.cpp - see include/slender/kernels/cpu/nvfp4_avx2.hpp.
 //
 // Per 64-value block, once: its E2M1 values in element order as two 32-byte registers (ggml's reordering: sub-block
 // s keeps value j in the low nibble of qs[8 s + j] and value j + 8 in the high one), their magnitudes, and the four
@@ -7,8 +7,8 @@
 // ue4m3(d[s]) * d_q8, and hsum_float_8's order sums the lanes.
 //
 // Needs AVX2, FMA and F16C - what cpu_avx2_ok() checks before anything here is called.
-#include "strata/kernels/cpu/nvfp4_avx2.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/nvfp4_avx2.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
 // A compile-time table, not a constructor: this file is compiled for a wide ISA, and a namespace-scope object with a
@@ -45,11 +45,11 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
 };
 constexpr Ue4m3Table kUe4m3;
 
-// software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
+// software prefetch distance in bytes (SLENDER_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
 // (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
 inline int prefetch_distance() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
+        const char* e = std::getenv("SLENDER_NVFP4_PREFETCH");
         return e ? std::atoi(e) : 2048;
     }();
     return v;
@@ -163,7 +163,7 @@ bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlo
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
-#if (defined(STRATA_HAVE_AVX_VNNI) && STRATA_HAVE_AVX_VNNI) || (defined(STRATA_AVXVNNI) && STRATA_AVXVNNI)
+#if (defined(SLENDER_HAVE_AVX_VNNI) && SLENDER_HAVE_AVX_VNNI) || (defined(SLENDER_AVXVNNI) && SLENDER_AVXVNNI)
     if (cpu_avxvnni_ok()) {
         nvfp4_avx2_vnni_gu_rows(blob, gu_row, up_off, n, act, nt, ff, r0, r1, s_gate, s_up);
         return;
@@ -187,7 +187,7 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
-#if (defined(STRATA_HAVE_AVX_VNNI) && STRATA_HAVE_AVX_VNNI) || (defined(STRATA_AVXVNNI) && STRATA_AVXVNNI)
+#if (defined(SLENDER_HAVE_AVX_VNNI) && SLENDER_HAVE_AVX_VNNI) || (defined(SLENDER_AVXVNNI) && SLENDER_AVXVNNI)
     if (cpu_avxvnni_ok()) {
         nvfp4_avx2_vnni_rows(w, row_bytes, n, act, nt, out, r0, r1, scale);
         return;
@@ -209,4 +209,4 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     });
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

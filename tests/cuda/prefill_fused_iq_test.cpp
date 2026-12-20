@@ -1,4 +1,4 @@
-// prefill_fused_iq_test - #136: the fused int8 expert kernels for the native packs (moe_fused_iq.hpp, STRATA_PF_FUSED=1)
+// prefill_fused_iq_test - #136: the fused int8 expert kernels for the native packs (moe_fused_iq.hpp, SLENDER_PF_FUSED=1)
 // on random native expert blobs ([gate rows | up rows | down rows], GGUF blocks) and random routing, per format pair,
 // against
 //   - a double-precision reference: the weights dequantized by ggml's own to_float, times the FP32 activations
@@ -13,11 +13,11 @@
 // different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
 // top 10) on both paths and on MMQ's products alone (no gathers), for the IQ2_XS, IQ3_XXS and IQ3_S packs' most
 // common layers, with the grouping checked and a sample of rows against the reference.  --no-ref, --no-timing,
-// --only=NAME, --chunks=A,B, --unset-pf-fused (STRATA_PF_FUSED left unset instead of set to 1: the engine's default, for the
-// STRATA_PF_FUSED_Q2N=1 ctest entry).  Exit 77 without a CUDA device of sm_80 or newer.
-#include "strata/core/emulate.hpp"
-#include "strata/prefill/moe_fused_iq.hpp"
-#include "strata/prefill/moe_mmq.hpp"
+// --only=NAME, --chunks=A,B, --unset-pf-fused (SLENDER_PF_FUSED left unset instead of set to 1: the engine's default, for the
+// SLENDER_PF_FUSED_Q2N=1 ctest entry).  Exit 77 without a CUDA device of sm_80 or newer.
+#include "slender/core/emulate.hpp"
+#include "slender/prefill/moe_fused_iq.hpp"
+#include "slender/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
 
@@ -37,8 +37,8 @@
 #include <vector>
 
 namespace {
-namespace mmq = strata::prefill::mmq;
-namespace fused = strata::prefill::fused;
+namespace mmq = slender::prefill::mmq;
+namespace fused = slender::prefill::fused;
 
 int N = 2560, FF = 640, K = 10, DEFAULT_E = 512;
 constexpr int GROUP = 16;
@@ -83,12 +83,12 @@ struct Geo {
 };
 
 // random blocks with a sane fp16 scale `d` at each block's start (every format here begins with it): scales chosen so
-// STRATA_PF_F16=1: the covered formats run on F16 weights (moe_f16_kq.cu, native_f16_kernel), not the int8 kernels
+// SLENDER_PF_F16=1: the covered formats run on F16 weights (moe_f16_kq.cu, native_f16_kernel), not the int8 kernels
 bool f16_on() {
-    const char* v = std::getenv("STRATA_PF_F16");
-    // STRATA_PF_FUSED_F16=1 / STRATA_PF_FUSED_WS=1 (the int8 kernels' f16 mma form, #3779): F16 products too, so the same limits
-    const char* f = std::getenv("STRATA_PF_FUSED_F16");
-    const char* w = std::getenv("STRATA_PF_FUSED_WS");
+    const char* v = std::getenv("SLENDER_PF_F16");
+    // SLENDER_PF_FUSED_F16=1 / SLENDER_PF_FUSED_WS=1 (the int8 kernels' f16 mma form, #3779): F16 products too, so the same limits
+    const char* f = std::getenv("SLENDER_PF_FUSED_F16");
+    const char* w = std::getenv("SLENDER_PF_FUSED_WS");
     return (v != nullptr && v[0] == '1') || (f != nullptr && f[0] == '1') || (w != nullptr && w[0] == '1');
 }
 
@@ -474,7 +474,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     const Err er2 = !mq ? compare(ref2, pair, ref, pair, (size_t) rows) : Err{};
     std::printf("  fused vs the int8-rounded model (same activation / H rounding, double sums): rel RMS %.3e  worst %.3e\n",
                 e2.rms, e2.worst);
-    // STRATA_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
+    // SLENDER_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
     // checks below stay as they are
     if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2) {
         std::fprintf(stderr, "  %s e2 worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e\n",
@@ -767,7 +767,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     cudaEventDestroy(b);
     delete mbp;
     // the two int8 paths at the real shape, every tile of the layer: R9700 rel RMS 1.3-1.9e-4, worst row 2.9e-3-8.3e-3
-    // (STRATA_PF_F16=1: F16 products against MMQ's int8, gfx1151 rel RMS 2.5-2.7e-3, worst row 6.4e-3-8.8e-3)
+    // (SLENDER_PF_F16=1: F16 products against MMQ's int8, gfx1151 rel RMS 2.5-2.7e-3, worst row 6.4e-3-8.8e-3)
     if (mq && !no_mmq && (efm.rms > (f16_on() ? 5e-3 : 1e-3) || efm.worst > 2e-2))
         throw std::runtime_error(std::string(p.name) + ": the paths disagree at the real shape");
 }
@@ -775,7 +775,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
 
 int main(int argc, char** argv) {
     try {
-        // --unset-pf-fused: STRATA_PF_FUSED unset, as the engine's default (the ctest entry for the opt-in STRATA_PF_FUSED_Q2N=1,
+        // --unset-pf-fused: SLENDER_PF_FUSED unset, as the engine's default (the ctest entry for the opt-in SLENDER_PF_FUSED_Q2N=1,
         // whose Q2_0 / Q2_0 pair the engine takes with the old variable unset or at 1)
         bool unset_pf = false;
         for (int i = 1; i < argc; ++i) {
@@ -788,10 +788,10 @@ int main(int argc, char** argv) {
             }
         }
 #ifdef _WIN32
-        if (unset_pf) _putenv_s("STRATA_PF_FUSED", ""); else _putenv_s("STRATA_PF_FUSED", "1");   // (an empty value removes it)
+        if (unset_pf) _putenv_s("SLENDER_PF_FUSED", ""); else _putenv_s("SLENDER_PF_FUSED", "1");   // (an empty value removes it)
 #else
-        if (unset_pf) unsetenv("STRATA_PF_FUSED"); else setenv("STRATA_PF_FUSED", "1", 1);
-        setenv("STRATA_PF_FUSED_KQ", "1", 1);   // (the HIP build's Q4_K / Q5_K / Q5_1 / Q8_0 pairs)
+        if (unset_pf) unsetenv("SLENDER_PF_FUSED"); else setenv("SLENDER_PF_FUSED", "1", 1);
+        setenv("SLENDER_PF_FUSED_KQ", "1", 1);   // (the HIP build's Q4_K / Q5_K / Q5_1 / Q8_0 pairs)
 #endif
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
@@ -800,21 +800,21 @@ int main(int argc, char** argv) {
             std::printf("the fused kernels need sm_80 or newer (or gfx11 / gfx12 matrix cores): skipped\n");
             return 77;
         }
-        // with STRATA_PF_FUSED unset nothing is set up below sm_80 (Turing's pair is STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1's)
+        // with SLENDER_PF_FUSED unset nothing is set up below sm_80 (Turing's pair is SLENDER_PF_FUSED=1 SLENDER_PF_FUSED_SM75=1's)
         if (unset_pf) {
             int major = 0;
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-            if (strata::cc_major_of(major) < 8) { std::printf("STRATA_PF_FUSED unset: nothing is set up below sm_80 (skipped)\n"); return 77; }
+            if (slender::cc_major_of(major) < 8) { std::printf("SLENDER_PF_FUSED unset: nothing is set up below sm_80 (skipped)\n"); return 77; }
         }
-        // the opt-in kernel sets (STRATA_PF_FUSED_NT=256, _F16=1, _WS=1): a card that cannot set them up (shared memory,
+        // the opt-in kernel sets (SLENDER_PF_FUSED_NT=256, _F16=1, _WS=1): a card that cannot set them up (shared memory,
         // occupancy) falls back to the 512-thread kernels, and a run of those would pass for the wrong kernels - skip it
         {
-            const char* nt = std::getenv("STRATA_PF_FUSED_NT");
-            const char* f16 = std::getenv("STRATA_PF_FUSED_F16");
-            const char* ws = std::getenv("STRATA_PF_FUSED_WS");
+            const char* nt = std::getenv("SLENDER_PF_FUSED_NT");
+            const char* f16 = std::getenv("SLENDER_PF_FUSED_F16");
+            const char* ws = std::getenv("SLENDER_PF_FUSED_WS");
             const bool asked = (nt && std::atoi(nt) == 256) || (f16 && f16[0] == '1') || (ws && ws[0] == '1');
             if (asked && !fused::native_wide()) {
-                std::printf("STRATA_PF_FUSED_NT / _F16 / _WS: those kernels are not set up on this device (skipped)\n");
+                std::printf("SLENDER_PF_FUSED_NT / _F16 / _WS: those kernels are not set up on this device (skipped)\n");
                 return 77;
             }
         }
@@ -866,7 +866,7 @@ int main(int argc, char** argv) {
                     continue;
             }
             if (!fused::native_supported((int) p.gu, (int) p.d, N, FF)) {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(SLENDER_USE_HIP)
                 // Multi-arch HIP builds register hip_prefill_fused_iq_qwen4_q8 when gfx1151 is in CMAKE_HIP_ARCHITECTURES,
                 // but Q8_0 / Q8_0 at 2048x512 is only covered on a gfx1151 runtime device: skip cleanly elsewhere.
                 if (only && geom2048 && p.gu == GGML_TYPE_Q8_0 && p.d == GGML_TYPE_Q8_0) {
@@ -875,8 +875,8 @@ int main(int argc, char** argv) {
                     return 77;
                 }
 #endif
-                // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
-                // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
+                // the Q2_0 / Q2_0 pair is the Turing opt-in's (SLENDER_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
+                // SLENDER_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
                 int major = 0;
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);

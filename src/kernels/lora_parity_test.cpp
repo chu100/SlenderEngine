@@ -9,10 +9,10 @@
 //   6. lora_moe_prefill_add    (FP32 & F16 inputs, src_idx & interleaved out_col_stride=2, r={1,2,8,32}, T={1,4,8,64})
 //   7. LoraSet::load           (synthetic GGUF v3 single + stacked multi-adapter round-trip: dense + embd + 3D MoE)
 
-#include "strata/core/lora.hpp"
-#include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/lora.hpp"
+#include "slender/core/lora.hpp"
+#include "slender/kernels/bf16_bits.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/lora.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -28,8 +28,8 @@
 #include <string>
 #include <vector>
 
-namespace core = strata::core;
-namespace k = strata::kernels;
+namespace core = slender::core;
+namespace k = slender::kernels;
 
 namespace {
 

@@ -1,4 +1,4 @@
-#include "strata/core/conversation_memory.hpp"
+#include "slender/core/conversation_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,20 +19,20 @@
 #endif
 #include <windows.h>
 
-#include "strata/platform/commit.hpp"
+#include "slender/platform/commit.hpp"
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
 
-namespace strata::core {
+namespace slender::core {
 
 namespace fs = std::filesystem;
 
 namespace {
 
 std::atomic<uint64_t> g_memory_limit_bytes{0};
-// -1 = unset (read STRATA_GDN_SPARSE_CKPT, default ON), 0 = explicitly disabled, 1 = explicitly enabled.
+// -1 = unset (read SLENDER_GDN_SPARSE_CKPT, default ON), 0 = explicitly disabled, 1 = explicitly enabled.
 std::atomic<int> g_sparse_gdn_ckpt_override{-1};
 
 bool parse_env_bool_default_true(const char* name) {
@@ -304,8 +304,8 @@ std::optional<HostMemoryReading> sample_host_memory() {
     if (!GlobalMemoryStatusEx(&status)) return {};
     // #5742: the commit with the room the page files may still grow by (a page file set to 8 GB initial and 32 GB
     // maximum read as 8 GB turned the automatic conversation cache off on a 40 GB machine)
-    const uint64_t commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
-                                                               strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
+    const uint64_t commit = slender::platform::commit_available((uint64_t) status.ullAvailPageFile,
+                                                               slender::platform::commit_growth((uint64_t) status.ullTotalPhys));
     return combine((std::min)(static_cast<uint64_t>(status.ullAvailPhys), commit), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
@@ -337,7 +337,7 @@ std::optional<uint64_t> available_host_bytes() {
 bool gdn_sparse_ckpt_enabled() {
     const int ov = g_sparse_gdn_ckpt_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return parse_env_bool_default_true("STRATA_GDN_SPARSE_CKPT");
+    return parse_env_bool_default_true("SLENDER_GDN_SPARSE_CKPT");
 }
 
 void set_gdn_sparse_ckpt_enabled(bool enabled) {
@@ -347,7 +347,7 @@ void set_gdn_sparse_ckpt_enabled(bool enabled) {
 SparseGdnCheckpointPolicy default_sparse_gdn_checkpoint_policy() {
     SparseGdnCheckpointPolicy p;
     p.enabled = gdn_sparse_ckpt_enabled();
-    if (const char* stride_env = std::getenv("STRATA_GDN_CKPT_STRIDE"); stride_env != nullptr && stride_env[0] != '\0') {
+    if (const char* stride_env = std::getenv("SLENDER_GDN_CKPT_STRIDE"); stride_env != nullptr && stride_env[0] != '\0') {
         const long long s = std::atoll(stride_env);
         if (s >= 64) p.checkpoint_stride = static_cast<int64_t>(s);
     }
@@ -500,4 +500,4 @@ size_t select_eviction_victim_tiered(const EvictionCandidate* items, size_t n) {
     return best_idx;
 }
 
-} // namespace strata::core
+} // namespace slender::core

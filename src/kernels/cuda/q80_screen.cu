@@ -7,11 +7,11 @@
 //   - Stage 1 streams 1 uint4 weight + 1 uint32_t scale pair at a time with compile-time column indexing.
 //   - Stage 2 computes the exact Q8_0 dot product in-place in registers (no Q80Row struct arrays) and performs the
 //     64-bit radix select histogram scan directly from shared memory (no local b[8] array).
-#include "strata/kernels/q80_screen.hpp"
+#include "slender/kernels/q80_screen.hpp"
 
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/platform/slender_env.hpp"
+#include "slender/kernels/dp4a.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -22,7 +22,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int kTopPer = 8;      // candidates emitted per 32-row tile and column in Stage 1
@@ -364,8 +364,8 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     constexpr int NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 128, "N_IN must be a multiple of 256 with NB <= 128");
 
-    const Q81B* STRATA_PDL_RESTRICT x = x_;
-    float2* STRATA_PDL_RESTRICT cand = cand_;
+    const Q81B* SLENDER_PDL_RESTRICT x = x_;
+    float2* SLENDER_PDL_RESTRICT cand = cand_;
 
     __shared__ __align__(16) int xi[NC_MAX][N_IN / 4];
     __shared__ float xs[NC_MAX][NB];
@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
         const int* q = reinterpret_cast<const int*>(x[(size_t) c * NB + b].qs);
         int sum = 0;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) sum = STRATA_DP4A(0x01010101, q[k], sum);
+        for (int k = 0; k < 8; ++k) sum = SLENDER_DP4A(0x01010101, q[k], sum);
         const float d8 = __low2float(x[(size_t) c * NB + b].ds);
         xdd[c][b] = d8;
         xs[c][b] = d8 * (float) sum;
@@ -430,14 +430,14 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                 if (c < nc) {
                     const int4 x0 = *reinterpret_cast<const int4*>(&xi[c][g * 8]);
                     const int4 x1 = *reinterpret_cast<const int4*>(&xi[c][g * 8 + 4]);
-                    int P = STRATA_DP4A(m00, x0.x, 0);
-                    P = STRATA_DP4A(m01, x0.y, P);
-                    P = STRATA_DP4A(m02, x0.z, P);
-                    P = STRATA_DP4A(m03, x0.w, P);
-                    P = STRATA_DP4A(m10, x1.x, P);
-                    P = STRATA_DP4A(m11, x1.y, P);
-                    P = STRATA_DP4A(m12, x1.z, P);
-                    P = STRATA_DP4A(m13, x1.w, P);
+                    int P = SLENDER_DP4A(m00, x0.x, 0);
+                    P = SLENDER_DP4A(m01, x0.y, P);
+                    P = SLENDER_DP4A(m02, x0.z, P);
+                    P = SLENDER_DP4A(m03, x0.w, P);
+                    P = SLENDER_DP4A(m10, x1.x, P);
+                    P = SLENDER_DP4A(m11, x1.y, P);
+                    P = SLENDER_DP4A(m12, x1.z, P);
+                    P = SLENDER_DP4A(m13, x1.w, P);
                     acc[c] = fmaf(sg, xdd[c][g] * (float) P - 1.5f * xs[c][g], acc[c]);
                 }
             }
@@ -501,8 +501,8 @@ __device__ __forceinline__ float q80_row_dot_exact(const uint8_t* __restrict__ h
             w0 = q80_word(blk->qs, kqs);
             w1 = q80_word(blk->qs, kqs + 1);
         }
-        int sumi = STRATA_DP4A(w0, e.x, 0);
-        sumi = STRATA_DP4A(w1, e.y, sumi);
+        int sumi = SLENDER_DP4A(w0, e.x, 0);
+        sumi = SLENDER_DP4A(w1, e.y, sumi);
         acc += d * __int_as_float(e.z) * (float) sumi;
     };
 #pragma unroll
@@ -540,10 +540,10 @@ __device__ __forceinline__ float q8s_row_dot_exact(const int8_t* __restrict__ wq
 #endif
         const int4 a = xq16[h];
         const float da = xd[b];
-        int s = STRATA_DP4A(w.x, a.x, 0);
-        s = STRATA_DP4A(w.y, a.y, s);
-        s = STRATA_DP4A(w.z, a.z, s);
-        s = STRATA_DP4A(w.w, a.w, s);
+        int s = SLENDER_DP4A(w.x, a.x, 0);
+        s = SLENDER_DP4A(w.y, a.y, s);
+        s = SLENDER_DP4A(w.z, a.z, s);
+        s = SLENDER_DP4A(w.w, a.w, s);
         acc = fmaf(dw * da, (float) s, acc);
     }
     return warp_sum(acc);
@@ -576,10 +576,10 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const uint8_t* __r
                                                               const int32_t* __restrict__ idx_map, int mapped_head,
                                                               float* out_val_, int32_t* out_tok_) {
     constexpr int NB = N_IN / 32;
-    const Q81B* STRATA_PDL_RESTRICT x = x_;
-    const float2* STRATA_PDL_RESTRICT cand_all = cand_all_;
-    float* STRATA_PDL_RESTRICT out_val = out_val_;
-    int32_t* STRATA_PDL_RESTRICT out_tok = out_tok_;
+    const Q81B* SLENDER_PDL_RESTRICT x = x_;
+    const float2* SLENDER_PDL_RESTRICT cand_all = cand_all_;
+    float* SLENDER_PDL_RESTRICT out_val = out_val_;
+    int32_t* SLENDER_PDL_RESTRICT out_tok = out_tok_;
 
     __shared__ __align__(16) int4 xe[NB * 4];
     __shared__ TopShared f;
@@ -715,9 +715,9 @@ struct SelectShared {
 __global__ void __launch_bounds__(512) q80_screen_select_kernel(int n_rows, int64_t n_tiles,
                                                                 const float2* cand_all_, int k_cand,
                                                                 int32_t* cand_ids_, int32_t* cand_counts_) {
-    const float2* STRATA_PDL_RESTRICT cand_all = cand_all_;
-    int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
-    int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
+    const float2* SLENDER_PDL_RESTRICT cand_all = cand_all_;
+    int32_t* SLENDER_PDL_RESTRICT cand_ids = cand_ids_;
+    int32_t* SLENDER_PDL_RESTRICT cand_counts = cand_counts_;
 
     __shared__ SelectShared f;
 
@@ -819,10 +819,10 @@ __global__ void __launch_bounds__(512) q80_screen_rescore_kernel(const uint8_t* 
                                                                  int mapped_head, const int32_t* cand_ids_,
                                                                  const int32_t* cand_counts_, float* cand_scores_) {
     constexpr int NB = N_IN / 32;
-    const Q81B* STRATA_PDL_RESTRICT x = x_;
-    const int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
-    const int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
-    float* STRATA_PDL_RESTRICT cand_scores = cand_scores_;
+    const Q81B* SLENDER_PDL_RESTRICT x = x_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_ids = cand_ids_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_counts = cand_counts_;
+    float* SLENDER_PDL_RESTRICT cand_scores = cand_scores_;
 
     __shared__ __align__(16) int4 xe[NB * 4];
 
@@ -873,10 +873,10 @@ __global__ void __launch_bounds__(512) q8s_screen_rescore_kernel(const int8_t* _
                                                                  int64_t n_rows, const int32_t* cand_ids_,
                                                                  const int32_t* cand_counts_, float* cand_scores_) {
     constexpr int NB = N_IN / 32;
-    const Q81B* STRATA_PDL_RESTRICT x = x_;
-    const int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
-    const int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
-    float* STRATA_PDL_RESTRICT cand_scores = cand_scores_;
+    const Q81B* SLENDER_PDL_RESTRICT x = x_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_ids = cand_ids_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_counts = cand_counts_;
+    float* SLENDER_PDL_RESTRICT cand_scores = cand_scores_;
 
     __shared__ __align__(16) int4 xq16[NB * 2];
     __shared__ float xd[NB];
@@ -929,10 +929,10 @@ __global__ void __launch_bounds__(512) q8s_screen_topk_kernel(const int8_t* __re
                                                               int k, int k_cand, int32_t tok_offset, float* out_val_,
                                                               int32_t* out_tok_) {
     constexpr int NB = N_IN / 32;
-    const Q81B* STRATA_PDL_RESTRICT x = x_;
-    const float2* STRATA_PDL_RESTRICT cand_all = cand_all_;
-    float* STRATA_PDL_RESTRICT out_val = out_val_;
-    int32_t* STRATA_PDL_RESTRICT out_tok = out_tok_;
+    const Q81B* SLENDER_PDL_RESTRICT x = x_;
+    const float2* SLENDER_PDL_RESTRICT cand_all = cand_all_;
+    float* SLENDER_PDL_RESTRICT out_val = out_val_;
+    int32_t* SLENDER_PDL_RESTRICT out_tok = out_tok_;
 
     __shared__ __align__(16) int4 xq16[NB * 2];
     __shared__ float xd[NB];
@@ -1063,11 +1063,11 @@ __global__ void __launch_bounds__(512) q80_screen_finalize_kernel(const int32_t*
                                                                   const int32_t* __restrict__ idx_map,
                                                                   int32_t tok_offset, float* out_val_,
                                                                   int32_t* out_tok_) {
-    const int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
-    const float* STRATA_PDL_RESTRICT cand_scores = cand_scores_;
-    const int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
-    float* STRATA_PDL_RESTRICT out_val = out_val_;
-    int32_t* STRATA_PDL_RESTRICT out_tok = out_tok_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_ids = cand_ids_;
+    const float* SLENDER_PDL_RESTRICT cand_scores = cand_scores_;
+    const int32_t* SLENDER_PDL_RESTRICT cand_counts = cand_counts_;
+    float* SLENDER_PDL_RESTRICT out_val = out_val_;
+    int32_t* SLENDER_PDL_RESTRICT out_tok = out_tok_;
 
     __shared__ int32_t s_list[kQ80ScreenMaxCand];
     __shared__ float s_ex[kQ80ScreenMaxCand];
@@ -1331,4 +1331,4 @@ void q8s_screen_topk(const void* screen, const int8_t* wq_s, const uint16_t* wd_
     check_cuda("q8s_topk");
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

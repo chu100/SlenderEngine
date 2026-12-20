@@ -6,10 +6,10 @@
 //   2. Prefill V2Traits<T_IQ3_S> (moe_fused_iq v2) at 2048x512 (Qwen4) & 2560x640 (Flash-Next) vs FP64 CPU reference,
 //      plus 3-tier mixed per-expert prefill (Q5_K + IQ4_XS + IQ3_S in one layer via null-masked batches), plus
 //      microbench comparing V2Traits<T_IQ3_S> fused prefill vs MMQ fallback.
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/verify_kernels.hpp"
-#include "strata/prefill/moe_fused_iq.hpp"
-#include "strata/prefill/moe_mmq.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/kernels/verify_kernels.hpp"
+#include "slender/prefill/moe_fused_iq.hpp"
+#include "slender/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
 
@@ -29,9 +29,9 @@
 
 namespace {
 
-namespace K = strata::kernels;
-namespace mmq = strata::prefill::mmq;
-namespace fused = strata::prefill::fused;
+namespace K = slender::kernels;
+namespace mmq = slender::prefill::mmq;
+namespace fused = slender::prefill::fused;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));

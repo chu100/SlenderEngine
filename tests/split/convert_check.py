@@ -44,7 +44,7 @@ def main():
             continue
         name, ty = p[0], int(p[1])
         t = tensors[name]
-        if t.tensor_type.name == "Q2_0":   # Strata's type 42, not in gguf-py's dequantizers: (code - 1) * d, value j in byte j / 4 at bit 2 (j % 4)
+        if t.tensor_type.name == "Q2_0":   # Slender's type 42, not in gguf-py's dequantizers: (code - 1) * d, value j in byte j / 4 at bit 2 (j % 4)
             raw = np.ascontiguousarray(t.data).reshape(-1, 18)
             d = raw[:, :2].copy().view(np.float16).astype(np.float64).reshape(-1, 1)
             qs = raw[:, 2:]

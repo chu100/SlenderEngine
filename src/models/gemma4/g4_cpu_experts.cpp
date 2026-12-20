@@ -2,9 +2,9 @@
 #include "g4_cpu_experts.hpp"
 #include "g4_tier.hpp"
 
-#include "strata/kernels/cpu/native_expert.hpp"
-#include "strata/kernels/cpu/pool.hpp"
-#include "strata/platform/cpu_relax.hpp"
+#include "slender/kernels/cpu/native_expert.hpp"
+#include "slender/kernels/cpu/pool.hpp"
+#include "slender/platform/cpu_relax.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,8 +23,8 @@
 #include <malloc.h>
 #endif
 
-namespace strata::models::gemma4 {
-namespace cpu = strata::kernels::cpu;
+namespace slender::models::gemma4 {
+namespace cpu = slender::kernels::cpu;
 
 namespace {
 
@@ -211,7 +211,7 @@ struct G4CpuExperts::Impl {
                 continue;
             }
             if (stop.load(std::memory_order_relaxed)) break;
-            strata_cpu_pause();
+            slender_cpu_pause();
             if ((++spins & 63u) != 0u) continue;
             const auto now = std::chrono::steady_clock::now();
             if (const uint32_t wk = wakes.load(std::memory_order_acquire); wk != seen) {
@@ -377,4 +377,4 @@ void G4CpuExperts::reset_cold_cands() {
     p.window_cold_picks = 0;
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

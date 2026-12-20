@@ -14,7 +14,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "../../../third_party/ggml/ggml-common.h"
 
-namespace strata::mcpm5gpu::qdev {
+namespace slender::mcpm5gpu::qdev {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
 #define MCPM5_DP4A(a, b, c) __dp4a((a), (b), (c))
@@ -27,7 +27,7 @@ __device__ __forceinline__ int mcpm5_dp4a_sw(int a, int b, int c) {
     s += static_cast<int>(static_cast<int8_t>((a >> 24) & 0xFF)) * static_cast<int>(static_cast<int8_t>((b >> 24) & 0xFF));
     return s;
 }
-#define MCPM5_DP4A(a, b, c) ::strata::mcpm5gpu::qdev::mcpm5_dp4a_sw((a), (b), (c))
+#define MCPM5_DP4A(a, b, c) ::slender::mcpm5gpu::qdev::mcpm5_dp4a_sw((a), (b), (c))
 #endif
 
 __device__ __forceinline__ int get_int_b1(const void* x, int byte_off) {
@@ -719,4 +719,4 @@ template <> struct Mcpm5Fmt<42> { static constexpr int qk = 64,  ipb = 2,       
     X(0) X(1) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) \
     X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(39) X(40) X(42)
 
-}  // namespace strata::mcpm5gpu::qdev
+}  // namespace slender::mcpm5gpu::qdev

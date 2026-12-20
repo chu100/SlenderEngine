@@ -25,7 +25,7 @@
 
 namespace {
 
-using namespace strata::ink2gpu;
+using namespace slender::ink2gpu;
 
 int g_checks = 0;
 
@@ -55,7 +55,7 @@ T* dalloc(size_t n) {
     return p;
 }
 
-/// Exported symbol names are the plain file-scope ones (`namespace strata::ink2gpu`), so the declarations above are all
+/// Exported symbol names are the plain file-scope ones (`namespace slender::ink2gpu`), so the declarations above are all
 /// this test needs; no helper is duplicated from the engine.
 struct Case {
     const char* name;
@@ -134,8 +134,8 @@ double one_case(const Case& c, std::mt19937& g) {
 // ---------------------------------------------------------------------------------------------------------------
 namespace {
 
-double paged_case(const char* name, strata::memory::KvFmt fk, strata::memory::KvFmt fv, int mode_k, int mode_v,
-                  int keys, std::mt19937& g) {    using namespace strata::memory;
+double paged_case(const char* name, slender::memory::KvFmt fk, slender::memory::KvFmt fv, int mode_k, int mode_v,
+                  int keys, std::mt19937& g) {    using namespace slender::memory;
     const int P = 64;
     const int pages = (keys + P - 1) / P;
     PagedKvCfg cfg{};
@@ -273,7 +273,7 @@ double paged_case(const char* name, strata::memory::KvFmt fk, strata::memory::Kv
         worst = std::max(worst, wd);
         // the store's Q4_0 is a different quantizer than the dense cache's (see the q8_0/q4_0 case above), so a V-side
         // q4_0 walk is gated on the same tenth-of-a-block-scale bound, not on equalling the dense one
-        const double bound = (fv == strata::memory::KvFmt::Q4_0) ? 0.2 : 2.0e-4;
+        const double bound = (fv == slender::memory::KvFmt::Q4_0) ? 0.2 : 2.0e-4;
         checkf(wd < bound, "%s: the %d-window walk within %.1e (worst %.8f)", name, windows, bound, wd);
         cudaFree(part);
         paged_select_free(win);
@@ -318,7 +318,7 @@ int main() {
     }
 
     // the paged reader: the store's own K/V layouts and the union's order, against the same dense oracle
-    using strata::memory::KvFmt;
+    using slender::memory::KvFmt;
     const double pd = paged_case("paged q8_0/q8_0, 13", KvFmt::Q8_0, KvFmt::Q8_0, KV_MODE_Q8, KV_MODE_Q8, 13, g);
     worst = std::max(worst, pd);
     checkf(pd < 2.0e-4, "paged q8_0/q8_0, 13 keys: within 2.0e-4 (worst %.8f)", pd);

@@ -2,10 +2,10 @@
 // wave32 fused grouped prefill MoE kernels (SLENDER_HIP_NATIVE_PREFILL_MOE=1 vs MMQ baseline =0)
 // across IQ4_XS+Q5_K, Q4_K+Q5_K, Q5_K+Q6_K, and Q8_0+Q8_0 at M = 16, 64, 256, 512 (2048x512 Qwen4).
 
-#include "strata/kernels/hip_moe_prefill.hpp"
-#include "strata/prefill/moe_fused.hpp"
-#include "strata/prefill/moe_fused_iq.hpp"
-#include "strata/prefill/moe_mmq.hpp"
+#include "slender/kernels/hip_moe_prefill.hpp"
+#include "slender/prefill/moe_fused.hpp"
+#include "slender/prefill/moe_fused_iq.hpp"
+#include "slender/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
 
@@ -29,8 +29,8 @@
 
 namespace {
 
-namespace fused = strata::prefill::fused;
-namespace mmq = strata::prefill::mmq;
+namespace fused = slender::prefill::fused;
+namespace mmq = slender::prefill::mmq;
 
 constexpr int kN = 2048;
 constexpr int kFF = 512;
@@ -170,7 +170,7 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     mmq::iota(d_iota, total_rows, nullptr);
 
     // Ensure override=1 before querying act_bytes so FP16 buffers are allocated for every case.
-    strata::kernels::hip_native_prefill_moe_set_enabled(1);
+    slender::kernels::hip_native_prefill_moe_set_enabled(1);
     const size_t out_bytes = static_cast<size_t>(total_rows) * kN * sizeof(float);
     CHECK_HIP(hipMalloc(&d_scratch, fused::group_bytes(total_rows, kExperts)));
     CHECK_HIP(hipMalloc(&d_xa, fused::act_bytes(n_tokens, kN)));
@@ -186,7 +186,7 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     }
 
     // ---- 1. Native HIP Fused Prefill MoE (SLENDER_HIP_NATIVE_PREFILL_MOE=1) ----
-    strata::kernels::hip_native_prefill_moe_set_enabled(1);
+    slender::kernels::hip_native_prefill_moe_set_enabled(1);
     if (!fused::native_supported(geom.gu_type, geom.d_type, kN, kFF)) {
         std::fprintf(stderr, "native_supported returned false for %s/%s with override=1\n",
                      type_name(gu_ty), type_name(d_ty));
@@ -199,7 +199,7 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     CHECK_HIP(hipDeviceSynchronize());
 
     // ---- 2. MMQ Baseline (SLENDER_HIP_NATIVE_PREFILL_MOE=0 path) ----
-    strata::kernels::hip_native_prefill_moe_set_enabled(0);
+    slender::kernels::hip_native_prefill_moe_set_enabled(0);
     if (fused::native_supported(geom.gu_type, geom.d_type, kN, kFF)) {
         std::fprintf(stderr, "native_supported returned true for %s/%s with override=0\n",
                      type_name(gu_ty), type_name(d_ty));
@@ -370,7 +370,7 @@ int run_case(ggml_type gu_ty, ggml_type d_ty, int M_per_expert, CaseResult& res,
     CHECK_HIP(hipEventElapsedTime(&res.ms_mmq, ev0, ev1));
     res.ms_mmq /= iters;
 
-    strata::kernels::hip_native_prefill_moe_set_enabled(1);
+    slender::kernels::hip_native_prefill_moe_set_enabled(1);
     auto run_hip = [&]() {
         fused::group_bounds(d_bounds, kExperts, d_scratch, nullptr);
         fused::quantize_act_native(d_x, n_tokens, kN, d_xa, nullptr);
@@ -438,7 +438,7 @@ int main() {
                         (rc == 0 && r.ok) ? "PASS" : "FAIL");
         }
     }
-    strata::kernels::hip_native_prefill_moe_set_enabled(-1);
+    slender::kernels::hip_native_prefill_moe_set_enabled(-1);
     if (fails != 0) {
         std::fprintf(stderr, "hip_moe_prefill_kq_parity: %d FAILED\n", fails);
         return 1;

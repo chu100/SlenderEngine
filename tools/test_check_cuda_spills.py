@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_cuda_spills as CS  # noqa: E402
 
-MANGLED = "_ZN6strata7kernels10test_spillEv"
-DEMANGLED = "void strata::kernels::test_spill()"
+MANGLED = "_ZN6slender7kernels10test_spillEv"
+DEMANGLED = "void slender::kernels::test_spill()"
 ROWS = [("test.cu.o", "sm_86", MANGLED, {"REG": 32, "STACK": 64, "LOCAL": 0})]   # a spilling kernel, not in ALLOWED
 
 
@@ -38,7 +38,7 @@ def quiet(fn, *args):
 
 def run_main(d, filt, lib_rows=ROWS, argv=()):
     """main() with tool discovery and cuobjdump's rows stood in: the demangler is the only real process."""
-    lib = Path(d, "libstrata_kernels.a")
+    lib = Path(d, "libslender_kernels.a")
     lib.write_bytes(b"")
     with mock.patch.object(CS, "find_tools", return_value=("cuobjdump", filt)), \
          mock.patch.object(CS, "resource_usage", return_value=lib_rows), \
@@ -47,18 +47,18 @@ def run_main(d, filt, lib_rows=ROWS, argv=()):
 
 
 class Classification(unittest.TestCase):
-    def test_a_spilling_strata_kernel_is_a_violation(self):
+    def test_a_spilling_slender_kernel_is_a_violation(self):
         rc, out = quiet(CS.check, "x.a", ROWS, {MANGLED: DEMANGLED})
         self.assertEqual(rc, 1)
         self.assertIn("not in ALLOWED", out)
 
     def test_the_shipped_table_allows_its_own_measurements_and_a_lowered_allowance_fails(self):
-        mangled = "_ZN6strata7kernels12_GLOBAL__N_113rope_table_kernelEPKiifPf"
-        demangled = "strata::kernels::(anonymous namespace)::rope_table_kernel(int const*, int, float, float*)"
+        mangled = "_ZN6slender7kernels12_GLOBAL__N_113rope_table_kernelEPKiifPf"
+        demangled = "slender::kernels::(anonymous namespace)::rope_table_kernel(int const*, int, float, float*)"
         rows = [("dflash2.cu.o", "sm_86", mangled, {"REG": 16, "STACK": 32, "LOCAL": 0})]
         rc, out = quiet(CS.check, "x.a", rows, {mangled: demangled})
         self.assertEqual(rc, 0, out)                       # the measured frame is the allowance
-        key = "strata::kernels::{anonymous}::rope_table_kernel"
+        key = "slender::kernels::{anonymous}::rope_table_kernel"
         self.assertEqual(CS.ALLOWED[key]["sm_86"], (32, 0))
         with mock.patch.dict(CS.ALLOWED, {key: {"sm_86": (16, 0)}}):
             rc, out = quiet(CS.check, "x.a", rows, {mangled: demangled})
@@ -103,7 +103,7 @@ class Demangling(unittest.TestCase):
         rc, out = quiet(CS.demangle, None, [MANGLED])
         self.assertIsNone(rc)
         with tempfile.TemporaryDirectory() as d:
-            lib = Path(d, "libstrata_kernels.a")
+            lib = Path(d, "libslender_kernels.a")
             lib.write_bytes(b"")
             with mock.patch.object(CS, "find_tools", return_value=("cuobjdump", None)), \
                  mock.patch.object(CS, "resource_usage", side_effect=AssertionError("read a library with no demangler")), \
@@ -141,7 +141,7 @@ class Demangling(unittest.TestCase):
 
     def test_a_demangler_that_prints_a_blank_name_is_not_a_pass(self):
         # exit 0 and one line per name, but the line is empty: the key would be "" and vendored("") is true, so a
-        # spilling Strata kernel would be skipped as ggml's
+        # spilling Slender kernel would be skipped as ggml's
         with tempfile.TemporaryDirectory() as d:
             filt = demangler(d, "while read -r n; do echo; done")
             self.assertIsNone(quiet(CS.demangle, filt, [MANGLED])[0])

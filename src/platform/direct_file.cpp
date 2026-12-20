@@ -1,12 +1,14 @@
-// src/platform/direct_file.cpp - see include/strata/platform/direct_file.hpp.
-#include "strata/platform/direct_file.hpp"
-#include "strata/platform/aux_cpus.hpp"
+// src/platform/direct_file.cpp - see include/slender/platform/direct_file.hpp.
+#include "slender/platform/direct_file.hpp"
+#include "slender/platform/aux_cpus.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -25,7 +27,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::platform {
+namespace slender::platform {
 
 double now_us() {
     using namespace std::chrono;
@@ -61,10 +63,10 @@ struct Pending {
     uint64_t tag;
 };
 
-/// The number of issuing threads: STRATA_IO_THREADS, else 4..8 (Windows: overlapped submits) / 16 (Linux: each
+/// The number of issuing threads: SLENDER_IO_THREADS, else 4..8 (Windows: overlapped submits) / 16 (Linux: each
 /// thread does one blocking pread, so the thread count is the queue depth).
 int io_threads(int dflt) {
-    const char* v = std::getenv("STRATA_IO_THREADS");
+    const char* v = std::getenv("SLENDER_IO_THREADS");
     const int n = v ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }
@@ -149,6 +151,19 @@ struct LockFreeRing {
 };
 
 constexpr size_t kRingCap = 2048;
+
+/// One message for both platforms' `submit`: the read contract is that offset, length and buffer address are
+/// multiples of alignment(), and a zero-length read is refused.  All four values are named so a bad reader (a custom
+/// repack whose record size is not a multiple of alignment(), say) is diagnosable from the error alone.
+std::string unaligned_request_message(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) {
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "DirectFile: unaligned request (offset %llu, length %u, buffer 0x%llx, alignment %u; offset, length "
+                  "and buffer address must be multiples of %u)",
+                  (unsigned long long) offset, (unsigned) length, (unsigned long long) (uintptr_t) buffer,
+                  (unsigned) align, (unsigned) align);
+    return std::string(buf);
+}
 }  // namespace
 
 #if defined(_WIN32)
@@ -166,6 +181,43 @@ struct Req {
     uint32_t pool_idx;
 };
 static_assert(offsetof(Req, ov) == 0, "OVERLAPPED must be the first member of Req");
+
+/// A failed `CreateFileW`: the system's own text (FormatMessageA, trailing CR/LF/whitespace trimmed), a plain-language
+/// meaning for the three errors users actually hit so the fix is clear without decoding a Win32 number, and the code.
+/// Final form: `DirectFile: cannot open <path>: <human text> (Win32 error <code>)`; if FormatMessageA fails, the
+/// message falls back to `DirectFile: cannot open <path>: Win32 error <code>`.
+std::string win_open_error(const std::string& path, DWORD e) {
+    char* msg = nullptr;
+    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_ALLOCATE_BUFFER,
+                                   nullptr, e, 0, (LPSTR) &msg, 0, nullptr);
+    std::string human;
+    if (n > 0 && msg != nullptr) human.assign(msg, (size_t) n);
+    if (msg != nullptr) LocalFree(msg);
+    while (!human.empty() && (human.back() == '\r' || human.back() == '\n' || human.back() == ' ' || human.back() == '\t'))
+        human.pop_back();
+    const char* meaning = nullptr;
+    switch (e) {
+        case ERROR_FILE_NOT_FOUND:
+            meaning = "file not found: no file exists at this path - check the spelling, the folder and that the drive is connected";
+            break;
+        case ERROR_PATH_NOT_FOUND:
+            meaning = "path not found: a folder in the path does not exist - check the spelling and that the drive is connected";
+            break;
+        case ERROR_ACCESS_DENIED:
+            meaning = "access denied: the file cannot be read - check its permissions, whether another program has it open, or whether the path is a folder";
+            break;
+        default: break;
+    }
+    std::string out = "DirectFile: cannot open " + path + ": ";
+    if (human.empty()) {
+        out += "Win32 error " + std::to_string((unsigned long) e);
+    } else {
+        out += human;
+        if (meaning != nullptr) { out += " ("; out += meaning; out += ")"; }
+        out += " (Win32 error " + std::to_string((unsigned long) e) + ")";
+    }
+    return out;
+}
 }  // namespace
 
 struct DirectFile::Impl {
@@ -351,7 +403,8 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     impl_->file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
-        err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        const DWORD e = GetLastError();   // (the failed CreateFileW's error: capture it before anything else runs)
+        err = win_open_error(path, e);
         return false;
     }
     LARGE_INTEGER sz;
@@ -371,7 +424,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     // produces exactly one packet; `wait` is the only completion path.
     const int default_win_thr = std::clamp((int) (std::thread::hardware_concurrency() / 2u), 4, 8);
     const int n = io_threads(default_win_thr);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { slender::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }
 
@@ -402,7 +455,7 @@ uint64_t DirectFile::size() const { return impl_->size; }
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
+        err = unaligned_request_message(offset, buffer, length, alignment());
         return false;
     }
     const Pending p{offset, buffer, length, tag};
@@ -636,12 +689,23 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 #else
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
 #endif
-    if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
+    if (impl_->fd < 0) {
+        const int e = errno;   // (the failed open()'s error - or, on macOS, the failed fcntl(F_NOCACHE)'s)
+        err = "DirectFile: cannot open " + path + ": " + std::strerror(e) + " (errno " + std::to_string(e) + ")";
+#if !defined(__APPLE__)
+        // O_DIRECT is the Linux flag: EINVAL on open() means the mount itself refused direct I/O (the flag is not
+        // supported there), not that the file is bad.  Name the usual filesystems so the fix is to move the bank/pack.
+        if (e == EINVAL)
+            err += "; the filesystem/mount may not support O_DIRECT (for example tmpfs, WSL 9p, overlayfs or some "
+                   "containers) - move the bank/pack to a local ext4/xfs/NVMe path and try again";
+#endif
+        return false;
+    }
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
     const int n = io_threads(16);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { slender::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }
 
@@ -672,7 +736,7 @@ uint64_t DirectFile::size() const { return impl_->size; }
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
+        err = unaligned_request_message(offset, buffer, length, alignment());
         return false;
     }
     const Pending p{offset, buffer, length, tag};
@@ -723,4 +787,4 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 #endif
 
-}  // namespace strata::platform
+}  // namespace slender::platform

@@ -12,28 +12,28 @@
 #include <string>
 #include <vector>
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/models/backends.hpp"
-#include "strata/models/gemma4.hpp"
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/cli.hpp"
-#include "strata/runtime/driver.hpp"
-#include "strata/runtime/gguf_eos.hpp"
-#include "strata/runtime/serve.hpp"
-#if defined(STRATA_G4_HAVE_VISION)
-#include "strata/vision/mmproj.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/models/backends.hpp"
+#include "slender/models/gemma4.hpp"
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/cli.hpp"
+#include "slender/runtime/driver.hpp"
+#include "slender/runtime/gguf_eos.hpp"
+#include "slender/runtime/serve.hpp"
+#if defined(SLENDER_G4_HAVE_VISION)
+#include "slender/vision/mmproj.hpp"
 #endif
 
 #include "g4_api.hpp"
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
 
-namespace strata::models {
+namespace slender::models {
 namespace {
 
-using strata::models::gemma4::G4Engine;
-using strata::models::gemma4::G4Opts;
-using strata::models::gemma4::KvType;
+using slender::models::gemma4::G4Engine;
+using slender::models::gemma4::G4Opts;
+using slender::models::gemma4::KvType;
 
 /// The option names this backend reads.  `--ctx` and `--kv` are the run's own; `--attn` names which attention lane the
 /// engine uses (exact is the reference's kernel), and the placement flags are the reference's too.
@@ -77,7 +77,7 @@ struct Cli {
 };
 
 std::string resolve_g4_mmproj(const std::string& explicit_path, const std::string& model_path, std::string* diag_err) {
-#if defined(STRATA_G4_HAVE_VISION)
+#if defined(SLENDER_G4_HAVE_VISION)
     std::vector<std::string> search_dirs;
     if (!model_path.empty()) {
         std::error_code ec;
@@ -89,7 +89,7 @@ std::string resolve_g4_mmproj(const std::string& explicit_path, const std::strin
             if (!parent.empty() && parent != dir) search_dirs.push_back(parent.string());
         }
     }
-    return strata::vision::resolve_mmproj_path(explicit_path, search_dirs, strata::vision::ProjectorKind::Gemma4V, 0,
+    return slender::vision::resolve_mmproj_path(explicit_path, search_dirs, slender::vision::ProjectorKind::Gemma4V, 0,
                                                diag_err);
 #else
     (void) explicit_path;
@@ -101,15 +101,15 @@ std::string resolve_g4_mmproj(const std::string& explicit_path, const std::strin
 
 std::string arg(int argc, char** argv, const char* name) {
     // Last-wins so CLI overrides --config (merged before CLI flags by merge_config_argv).
-    return strata::runtime::flag_value(argc, argv, name);
+    return slender::runtime::flag_value(argc, argv, name);
 }
 
 Cli parse(int argc, char** argv) {
     Cli c;
-    c.model = strata::runtime::model_path(argc, argv);
-    const std::string ctx = strata::runtime::flag_value(argc, argv, "--ctx", "--max-context");
+    c.model = slender::runtime::model_path(argc, argv);
+    const std::string ctx = slender::runtime::flag_value(argc, argv, "--ctx", "--max-context");
     if (!ctx.empty()) c.ctx = std::atoi(ctx.c_str());
-    const std::string kv = strata::runtime::flag_value(argc, argv, "--kv");
+    const std::string kv = slender::runtime::flag_value(argc, argv, "--kv");
     if (!kv.empty()) c.kv = kv;
     const std::string attn = arg(argc, argv, "--attn");
     if (!attn.empty()) c.attn = attn;
@@ -122,9 +122,9 @@ Cli parse(int argc, char** argv) {
         c.reserve_mib = std::atoi(rm.c_str());
         c.reserve_explicit = true;
     }
-    c.kv_derive = !strata::runtime::has_flag(argc, argv, "--kv-keys");
+    c.kv_derive = !slender::runtime::has_flag(argc, argv, "--kv-keys");
     // ---- G1b-2: the tier, the profile and the two fast lanes.  Same names g4_run and g4_test_parity take, so a run
-    // that was measured on the tool is reproduced through `strata` without a translation table.  These are switches
+    // that was measured on the tool is reproduced through `slender` without a translation table.  These are switches
     // (no value), read with has_flag: `arg()` would need a following argument and would miss one at the end of a line.
     // The lane switches are scanned in order, so the last one written wins - the way a command line reads.
     c.tier = true;
@@ -161,10 +161,10 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--attn" && i + 1 < argc) {
             c.attn = argv[++i];
         } else if (a == "--fast") {
-            const char* legacy = std::getenv("STRATA_G4_LEGACY_DP4A_DENSE");
+            const char* legacy = std::getenv("SLENDER_G4_LEGACY_DP4A_DENSE");
             if (legacy != nullptr && legacy[0] != '\0' && std::strcmp(legacy, "0") != 0) {
                 std::fprintf(stderr,
-                             "slenderengine: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
+                             "slenderengine: warning: --fast with SLENDER_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
                              "(disables CUDA Graphs, TC prefill, bp_head, and MTP).\n");
                 c.fast = true;
                 c.fast_experts_only = false;
@@ -173,7 +173,7 @@ Cli parse(int argc, char** argv) {
                 std::fprintf(stderr,
                              "slenderengine: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
                              "bit-plane head, and MTP — is already ON by default; legacy --fast disabled those paths "
-                             "and degraded quality). Set STRATA_G4_LEGACY_DP4A_DENSE=1 only for legacy debugging.\n");
+                             "and degraded quality). Set SLENDER_G4_LEGACY_DP4A_DENSE=1 only for legacy debugging.\n");
             }
         } else if (a == "--fast-experts") {
             c.fast = false;
@@ -245,7 +245,7 @@ Cli parse(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: mmproj discovery note: %s\n", diag.c_str());
         }
     }
-    c.kv = strata::runtime::kv_name_for(c.kv);
+    c.kv = slender::runtime::kv_name_for(c.kv);
     return c;
 }
 
@@ -274,28 +274,28 @@ std::vector<std::string> split_media_paths(const std::string& path) {
     return out;
 }
 
-class G4Pictures final : public strata::runtime::PictureHooks {
+class G4Pictures final : public slender::runtime::PictureHooks {
 public:
-    G4Pictures(G4Engine* e, std::vector<int32_t>& held, std::vector<strata::runtime::PictureRef>& held_pics,
-               std::vector<strata::runtime::PictureRef>& staged_pics)
+    G4Pictures(G4Engine* e, std::vector<int32_t>& held, std::vector<slender::runtime::PictureRef>& held_pics,
+               std::vector<slender::runtime::PictureRef>& staged_pics)
         : e_(e), held_(held), held_pics_(held_pics), staged_pics_(staged_pics) {}
 
     std::string load(const std::string& path, const std::vector<int32_t>& ids,
                      const std::vector<uint64_t>& keys) override {
         const std::vector<std::string> paths = split_media_paths(path);
-        std::vector<strata::models::gemma4::G4ImageRef> refs;
+        std::vector<slender::models::gemma4::G4ImageRef> refs;
         std::string err;
-        if (!strata::models::gemma4::g4_load_images(e_, paths, ids, keys, refs, err)) {
+        if (!slender::models::gemma4::g4_load_images(e_, paths, ids, keys, refs, err)) {
             return err;
         }
-        std::vector<strata::runtime::PictureRef> next_pics;
+        std::vector<slender::runtime::PictureRef> next_pics;
         next_pics.reserve(refs.size());
         for (const auto& r : refs) next_pics.push_back({r.cell, r.n, r.hash});
 
         // If any picture inside the already-held prefix changed, invalidate prefix reuse so serve.cpp resets cleanly.
         const int64_t live_len = (int64_t) held_.size();
         if (live_len > 0) {
-            std::vector<strata::runtime::PictureRef> new_in_live;
+            std::vector<slender::runtime::PictureRef> new_in_live;
             bool cuts_pic = false;
             for (const auto& p : next_pics) {
                 if (p.cell + p.n <= live_len) new_in_live.push_back(p);
@@ -312,7 +312,7 @@ public:
     }
 
     void clear() override {
-        strata::models::gemma4::g4_clear_images(e_);
+        slender::models::gemma4::g4_clear_images(e_);
         held_pics_.clear();
         staged_pics_.clear();
     }
@@ -320,11 +320,11 @@ public:
 private:
     G4Engine* e_ = nullptr;
     std::vector<int32_t>& held_;
-    std::vector<strata::runtime::PictureRef>& held_pics_;
-    std::vector<strata::runtime::PictureRef>& staged_pics_;
+    std::vector<slender::runtime::PictureRef>& held_pics_;
+    std::vector<slender::runtime::PictureRef>& staged_pics_;
 };
 
-class G4Session final : public strata::runtime::Session {
+class G4Session final : public slender::runtime::Session {
 public:
     explicit G4Session(G4Engine* e, std::vector<std::string> cli_media_paths = {})
         : e_(e),
@@ -332,29 +332,29 @@ public:
           pics_(e, held_, held_pics_, staged_pics_) {}
 
     int slot() const override { return 0; }
-    int64_t position() const override { return strata::models::gemma4::g4_position(e_); }
+    int64_t position() const override { return slender::models::gemma4::g4_position(e_); }
     std::vector<int32_t>& held() override { return held_; }
-    std::vector<strata::runtime::PictureRef>& held_pictures() override { return held_pics_; }
-    strata::runtime::PictureHooks* pictures() override {
-        return strata::models::gemma4::g4_has_vision(e_) ? &pics_ : nullptr;
+    std::vector<slender::runtime::PictureRef>& held_pictures() override { return held_pics_; }
+    slender::runtime::PictureHooks* pictures() override {
+        return slender::models::gemma4::g4_has_vision(e_) ? &pics_ : nullptr;
     }
     int64_t capacity() const override { return ctx_; }
     void set_ctx(int64_t c) { ctx_ = c; }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         if (n < 0 || position() + n > ctx_) return false;
         if (n > 0) {
             if (!cli_media_paths_.empty() && !cli_media_loaded_) {
                 std::vector<int32_t> id_vec(ids, ids + n);
-                std::vector<strata::models::gemma4::G4ImageRef> refs;
+                std::vector<slender::models::gemma4::G4ImageRef> refs;
                 std::string verr;
-                if (!strata::models::gemma4::g4_load_images(e_, cli_media_paths_, id_vec, {}, refs, verr)) {
+                if (!slender::models::gemma4::g4_load_images(e_, cli_media_paths_, id_vec, {}, refs, verr)) {
                     std::fprintf(stderr, "slenderengine: image load failed: %s\n", verr.c_str());
                     return false;
                 }
                 cli_media_loaded_ = true;
             }
-            strata::models::gemma4::g4_prefill(e_, ids, (int) n);
+            slender::models::gemma4::g4_prefill(e_, ids, (int) n);
             held_.insert(held_.end(), ids, ids + n);
             if (held_pics_.empty() && !staged_pics_.empty()) {
                 const int64_t cur_pos = position();
@@ -365,33 +365,33 @@ public:
         }
         // the first pick after a read is the logits of its last token, exactly as a step's would be: the plain modes
         // (and the serve loop) pick before the first step, so a stale value here would be the whole answer's first token
-        V_ = strata::models::gemma4::g4_vocab(e_);
-        last_ = strata::models::gemma4::g4_argmax(e_);
+        V_ = slender::models::gemma4::g4_vocab(e_);
+        last_ = slender::models::gemma4::g4_argmax(e_);
         return sink.on_chunk(n);
     }
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         for (int r = 0; r < n_rows; ++r) {
             for (int k = 0; k < rows[r].n; ++k) {
                 if (position() >= ctx_) return false;
-                strata::models::gemma4::g4_step(e_, (int) rows[r].tok[k]);
+                slender::models::gemma4::g4_step(e_, (int) rows[r].tok[k]);
                 held_.push_back(rows[r].tok[k]);
             }
         }
-        V_ = strata::models::gemma4::g4_vocab(e_);
-        last_ = strata::models::gemma4::g4_argmax(e_);
+        V_ = slender::models::gemma4::g4_vocab(e_);
+        last_ = slender::models::gemma4::g4_argmax(e_);
         return true;
     }
     int32_t pick(int) const override { return last_; }
     bool logits(int row, float* dst, int64_t n) const override {
-        return row == 0 ? strata::models::gemma4::g4_copy_logits(e_, dst, n)
-                        : strata::models::gemma4::g4_copy_logits_row(e_, row, dst, n);
+        return row == 0 ? slender::models::gemma4::g4_copy_logits(e_, dst, n)
+                        : slender::models::gemma4::g4_copy_logits_row(e_, row, dst, n);
     }
     bool topk(int row, int k, std::vector<std::pair<int, float>>& cands, const int32_t* ids, int n_ids,
               std::vector<float>& vals) const override {
-        return strata::models::gemma4::g4_topk(e_, row, k, cands, ids, n_ids, vals);
+        return slender::models::gemma4::g4_topk(e_, row, k, cands, ids, n_ids, vals);
     }
     void reset() override {
-        strata::models::gemma4::g4_reset(e_);
+        slender::models::gemma4::g4_reset(e_);
         held_.clear();
         held_pics_.clear();
         cli_media_loaded_ = false;
@@ -403,14 +403,14 @@ private:
     int64_t ctx_ = 4096;
     int V_ = 0, last_ = 0;
     std::vector<int32_t> held_;
-    std::vector<strata::runtime::PictureRef> held_pics_;
-    std::vector<strata::runtime::PictureRef> staged_pics_;
+    std::vector<slender::runtime::PictureRef> held_pics_;
+    std::vector<slender::runtime::PictureRef> staged_pics_;
     std::vector<std::string> cli_media_paths_;
     bool cli_media_loaded_ = false;
     G4Pictures pics_;
 };
 
-class G4Proposals final : public strata::runtime::ProposalHooks {
+class G4Proposals final : public slender::runtime::ProposalHooks {
 public:
     G4Proposals(G4Engine* e, int draft_n, float draft_pmin)
         : e_(e), draft_n_(std::clamp(draft_n, 1, 7)), draft_pmin_(draft_pmin) {}
@@ -422,8 +422,8 @@ public:
                   int32_t* picks, const std::atomic<bool>* cancel,
                   const std::function<int(int)>* sample_row) override {
         if (cancel && cancel->load()) {
-            strata::models::gemma4::g4_step(e_, (int) x);
-            picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) strata::models::gemma4::g4_argmax(e_);
+            slender::models::gemma4::g4_step(e_, (int) x);
+            picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) slender::models::gemma4::g4_argmax(e_);
             drafts.clear();
             skipped_ = draft_n_;
             return 0;
@@ -433,7 +433,7 @@ public:
         auto on_drafts = [&](const int32_t* dt, int nd) {
             drafts.assign(dt, dt + nd);
         };
-        const int n_emit = strata::models::gemma4::g4_spec_step_sampled(
+        const int n_emit = slender::models::gemma4::g4_spec_step_sampled(
             e_, (int) x, out_toks, draft_n_ + 1, &n_drafted, on_drafts, sample_row, cancel);
         const int n_acc = std::max(0, n_emit - 1);
         drafts.resize((size_t) n_acc);
@@ -448,15 +448,15 @@ public:
 
     int verify_drafts(int, int32_t x, std::vector<int32_t>& drafts, int32_t* picks,
                       const std::atomic<bool>*, const std::function<int(int)>* sample_row) override {
-        strata::models::gemma4::g4_step(e_, (int) x);
-        picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) strata::models::gemma4::g4_argmax(e_);
+        slender::models::gemma4::g4_step(e_, (int) x);
+        picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) slender::models::gemma4::g4_argmax(e_);
         drafts.clear();
         skipped_ = 0;
         return 0;
     }
 
-    bool window(const strata::runtime::Row*, int, int32_t*) override { return false; }
-    void commit(const strata::runtime::Row*, const int*, int) override {}
+    bool window(const slender::runtime::Row*, int, int32_t*) override { return false; }
+    void commit(const slender::runtime::Row*, const int*, int) override {}
     void drafts_for(const Seed*, int) override {}
     int32_t draft_pick(int) const override { return 0; }
     const float* seed_at(int, int) const override { return nullptr; }
@@ -471,7 +471,7 @@ private:
     int skipped_ = 0;
 };
 
-class G4Backend final : public strata::runtime::ModelBackend {
+class G4Backend final : public slender::runtime::ModelBackend {
 public:
     G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin, std::vector<int32_t> eos_ids,
               std::vector<std::string> cli_media_paths = {})
@@ -483,28 +483,28 @@ public:
         s_.set_ctx(ctx);
     }
     ~G4Backend() override {
-        const char* st = std::getenv("STRATA_G4_STATS");
+        const char* st = std::getenv("SLENDER_G4_STATS");
         if (st && st[0] != '\0' && std::atoi(st) != 0) report(stderr);
-        strata::models::gemma4::g4_close(e_);
+        slender::models::gemma4::g4_close(e_);
     }
 
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo i{"gemma4", "Gemma 4 26B-A4B"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo i{"gemma4", "Gemma 4 26B-A4B"};
         return i;
     }
-    strata::runtime::BackendCaps caps() const override {
-        strata::runtime::BackendCaps c;
+    slender::runtime::BackendCaps caps() const override {
+        slender::runtime::BackendCaps c;
         c.max_slots = 1;
-        c.speculative = strata::models::gemma4::g4_has_mtp(e_);
-        c.vision = strata::models::gemma4::g4_has_vision(e_);
+        c.speculative = slender::models::gemma4::g4_has_mtp(e_);
+        c.vision = slender::models::gemma4::g4_has_vision(e_);
         return c;
     }
-    int64_t vocab() const override { return strata::models::gemma4::g4_vocab(e_); }
+    int64_t vocab() const override { return slender::models::gemma4::g4_vocab(e_); }
     std::vector<int32_t> default_eos_ids() const override { return eos_ids_; }
     int slots() const override { return 1; }
-    strata::runtime::Session* session(int slot) override { return slot == 0 ? &s_ : nullptr; }
-    strata::runtime::ProposalHooks* proposals() override {
-        return strata::models::gemma4::g4_has_mtp(e_) ? &proposals_ : nullptr;
+    slender::runtime::Session* session(int slot) override { return slot == 0 ? &s_ : nullptr; }
+    slender::runtime::ProposalHooks* proposals() override {
+        return slender::models::gemma4::g4_has_mtp(e_) ? &proposals_ : nullptr;
     }
     void reset_all() override { s_.reset(); }
     void sync() override {}
@@ -512,32 +512,32 @@ public:
         if (!f) return;
         double rho = 0, wire_gib = 0;
         long long picks = 0, cold = 0;
-        if (strata::models::gemma4::g4_tier_stats(e_, &rho, &picks, &cold, &wire_gib)) {
+        if (slender::models::gemma4::g4_tier_stats(e_, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(f, "gemma4: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
         }
         long long c_rings = 0, c_uniq = 0, c_picks = 0;
         double c_ms = 0.0;
         int c_workers = 0;
-        if (strata::models::gemma4::g4_cpu_stats(e_, &c_rings, &c_uniq, &c_picks, &c_ms, &c_workers)) {
+        if (slender::models::gemma4::g4_cpu_stats(e_, &c_rings, &c_uniq, &c_picks, &c_ms, &c_workers)) {
             std::fprintf(f, "gemma4: cpu moe stats: workers=%d, rings=%lld, unique_exp=%lld, picks=%lld, cpu_ms=%.1f\n",
                          c_workers, c_rings, c_uniq, c_picks, c_ms);
         }
         unsigned long long bp_scored = 0, bp_surv = 0;
-        if (strata::models::gemma4::g4_bp_head_stats(e_, &bp_scored, &bp_surv) && bp_scored > 0) {
+        if (slender::models::gemma4::g4_bp_head_stats(e_, &bp_scored, &bp_surv) && bp_scored > 0) {
             std::fprintf(f, "gemma4: bp62 head stats: scored=%llu, survivors=%llu (%.3f%%)\n",
                          bp_scored, bp_surv, 100.0 * (double) bp_surv / (double) bp_scored);
         }
         long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
         double s_accept_rate = 0.0, s_avg_len = 0.0;
-        if (strata::models::gemma4::g4_spec_stats(e_, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+        if (slender::models::gemma4::g4_spec_stats(e_, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
             std::fprintf(f, "gemma4: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
                          s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
         }
         long long v_imgs = 0;
         double v_tot_ms = 0.0, v_last_ms = 0.0, v_peak_mib = 0.0;
         std::string v_mode;
-        if (strata::models::gemma4::g4_vision_stats(e_, &v_imgs, &v_tot_ms, &v_last_ms, &v_peak_mib, &v_mode)) {
+        if (slender::models::gemma4::g4_vision_stats(e_, &v_imgs, &v_tot_ms, &v_last_ms, &v_peak_mib, &v_mode)) {
             std::fprintf(f, "gemma4: vision stats: images=%lld, total_encode_ms=%.1f, last_ms=%.1f, peak_transient=%.1f MiB (%s)\n",
                          v_imgs, v_tot_ms, v_last_ms, v_peak_mib, v_mode.c_str());
         }
@@ -553,7 +553,7 @@ private:
 
 }  // namespace
 
-std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime::OpenRequest& req, std::string& err) {
+std::unique_ptr<slender::runtime::ModelBackend> gemma4_open(const slender::runtime::OpenRequest& req, std::string& err) {
     const Cli c = parse(req.argc, req.argv);
     if (c.model.empty()) {
         err = "bad arguments";
@@ -561,7 +561,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     }
     G4Opts o;
     o.ctx = c.ctx;
-    o.kv = strata::models::gemma4::kv_from_name(c.kv);
+    o.kv = slender::models::gemma4::kv_from_name(c.kv);
     o.attn = c.attn == "flash" ? 3 : (c.attn == "split" ? 1 : (c.attn == "mma" ? 2 : 0));
     o.kv_derive = c.kv_derive;
     o.gpu_exp_layers = c.gpu_exp_layers;
@@ -585,31 +585,31 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.mmproj_path = c.mmproj_path;
     o.vision_enabled = c.vision;
     o.vision_budget = c.vision_budget;
-    G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
+    G4Engine* e = slender::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
-    const int64_t vocab = strata::models::gemma4::g4_vocab(e);
+    const int64_t vocab = slender::models::gemma4::g4_vocab(e);
     std::string first_shard = c.model;
     try {
-        const auto shards = strata::gguf_split_paths(c.model);
+        const auto shards = slender::gguf_split_paths(c.model);
         if (!shards.empty()) first_shard = shards.front();
     } catch (const std::exception&) {}
     bool scanned_tokens = false;
     std::vector<int32_t> eos_ids =
-        strata::runtime::read_gguf_eos_ids(first_shard, {"<eos>", "<turn|>"}, vocab, &scanned_tokens);
+        slender::runtime::read_gguf_eos_ids(first_shard, {"<eos>", "<turn|>"}, vocab, &scanned_tokens);
     if (!scanned_tokens || eos_ids.empty()) {
         // Fallback for Gemma 4 variants / stripped GGUFs without tokenizer.ggml.tokens: <eos>=1, <turn|>=106
-        strata::runtime::append_unique_eos(eos_ids, 1, vocab);
-        strata::runtime::append_unique_eos(eos_ids, 106, vocab);
+        slender::runtime::append_unique_eos(eos_ids, 1, vocab);
+        slender::runtime::append_unique_eos(eos_ids, 106, vocab);
     }
     std::vector<std::string> cli_media = c.cli_images;
     if (cli_media.empty() && !c.cli_emb.empty()) cli_media.push_back(c.cli_emb);
-    if (strata::runtime::has_flag(req.argc, req.argv, "--serve") &&
-        strata::models::gemma4::g4_has_vision_encoder(e)) {
+    if (slender::runtime::has_flag(req.argc, req.argv, "--serve") &&
+        slender::models::gemma4::g4_has_vision_encoder(e)) {
         std::printf("INFO vision=inproc\n");
         std::fflush(stdout);
-        strata::models::gemma4::g4_start_vision_stage_async(e);
+        slender::models::gemma4::g4_start_vision_stage_async(e);
     }
     return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids), std::move(cli_media));
 }
 
-}  // namespace strata::models
+}  // namespace slender::models

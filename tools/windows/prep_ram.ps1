@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Gently trims idle working-set pages on Windows to free physical RAM for SlenderEngine / Strata without closing or freezing apps.
+    Gently trims idle working-set pages on Windows to free physical RAM for SlenderEngine / Slender without closing or freezing apps.
 .DESCRIPTION
     Before launching a large resident RAM complement on Windows (especially on 32 GB - 64 GB machines),
     background browsers, Electron apps, and IDE helpers often retain gigabytes of cold pages in their
@@ -13,7 +13,7 @@
     Administrator elevation is required.
 
     Critical Windows system/display/audio processes, the current shell, and running SlenderEngine /
-    Strata processes are always skipped.
+    Slender processes are always skipped.
 
 .PARAMETER CapBrowsersMiB
     Optional per-process working-set cap in MiB for browser processes (chrome, msedge, firefox, brave,
@@ -53,12 +53,12 @@ param (
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "SilentlyContinue"
 
-if (-not ("StrataRamPrep.NativeMethods" -as [type])) {
+if (-not ("SlenderRamPrep.NativeMethods" -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
-namespace StrataRamPrep {
+namespace SlenderRamPrep {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     public struct MEMORYSTATUSEX {
         public uint dwLength;
@@ -115,8 +115,8 @@ namespace StrataRamPrep {
 }
 
 function Get-MemorySnapshot {
-    $mem = New-Object StrataRamPrep.MEMORYSTATUSEX
-    if ([StrataRamPrep.NativeMethods]::TryGetMemoryStatus([ref]$mem)) {
+    $mem = New-Object SlenderRamPrep.MEMORYSTATUSEX
+    if ([SlenderRamPrep.NativeMethods]::TryGetMemoryStatus([ref]$mem)) {
         return $mem
     }
     return $null
@@ -137,11 +137,11 @@ $currentProc = [System.Diagnostics.Process]::GetCurrentProcess()
 $currentSessionId = $currentProc.SessionId
 $currentProc.Dispose()
 
-# Case-insensitive skip set: current shell, SlenderEngine / Strata, and critical Windows/display/audio processes.
+# Case-insensitive skip set: current shell, SlenderEngine / Slender, and critical Windows/display/audio processes.
 $skipNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($name in @(
     # Inference engine binaries
-    "strata", "strata-server", "strata_server", "slenderengine", "slender-engine",
+    "slender", "slender-server", "slender_server", "slenderengine", "slender-engine",
     "llama-server", "llama-cli",
     # Shells / terminals
     "powershell", "pwsh", "cmd", "WindowsTerminal", "conhost", "OpenConsole",
@@ -198,8 +198,8 @@ foreach ($proc in $procs) {
             $skippedCount++
             continue
         }
-        # Skip any process whose name starts with strata or slenderengine (e.g. versioned binaries)
-        if ($pname.StartsWith("strata", [System.StringComparison]::OrdinalIgnoreCase) -or
+        # Skip any process whose name starts with slender or slenderengine (e.g. versioned binaries)
+        if ($pname.StartsWith("slender", [System.StringComparison]::OrdinalIgnoreCase) -or
             $pname.StartsWith("slenderengine", [System.StringComparison]::OrdinalIgnoreCase)) {
             $skippedCount++
             continue
@@ -212,8 +212,8 @@ foreach ($proc in $procs) {
             continue
         }
 
-        $hProc = [StrataRamPrep.NativeMethods]::OpenProcess(
-            [StrataRamPrep.NativeMethods]::PROCESS_TRIM_ACCESS,
+        $hProc = [SlenderRamPrep.NativeMethods]::OpenProcess(
+            [SlenderRamPrep.NativeMethods]::PROCESS_TRIM_ACCESS,
             $false,
             $pidVal
         )
@@ -224,7 +224,7 @@ foreach ($proc in $procs) {
         }
 
         try {
-            if ([StrataRamPrep.NativeMethods]::EmptyWorkingSet($hProc)) {
+            if ([SlenderRamPrep.NativeMethods]::EmptyWorkingSet($hProc)) {
                 $trimmedCount++
             }
 
@@ -235,22 +235,22 @@ foreach ($proc in $procs) {
                 if ($minCapBytes -ge $maxCapBytes) {
                     $minCapBytes = [uint64][Math]::Max(4096, [int64]($maxCapBytes / 2))
                 }
-                $wsFlags = [StrataRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MIN_DISABLE -bor $(
+                $wsFlags = [SlenderRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MIN_DISABLE -bor $(
                     if ($HardBrowserCap) {
-                        [StrataRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MAX_ENABLE
+                        [SlenderRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MAX_ENABLE
                     } else {
-                        [StrataRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MAX_DISABLE
+                        [SlenderRamPrep.NativeMethods]::QUOTA_LIMITS_HARDWS_MAX_DISABLE
                     }
                 )
                 $minPtr = New-Object System.UIntPtr($minCapBytes)
                 $maxPtr = New-Object System.UIntPtr($maxCapBytes)
-                if ([StrataRamPrep.NativeMethods]::SetProcessWorkingSetSizeEx($hProc, $minPtr, $maxPtr, $wsFlags)) {
+                if ([SlenderRamPrep.NativeMethods]::SetProcessWorkingSetSizeEx($hProc, $minPtr, $maxPtr, $wsFlags)) {
                     $cappedCount++
                 }
             }
         }
         finally {
-            [void][StrataRamPrep.NativeMethods]::CloseHandle($hProc)
+            [void][SlenderRamPrep.NativeMethods]::CloseHandle($hProc)
         }
     }
     catch {

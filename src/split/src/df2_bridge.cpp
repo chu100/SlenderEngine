@@ -1,9 +1,9 @@
-// See df2_bridge.hpp. Compiled with the strata tree's headers (not the fnx ones).
+// See df2_bridge.hpp. Compiled with the slender tree's headers (not the fnx ones).
 #include "df2_bridge.hpp"
 #include "win_compat.hpp"
 
-#include "strata/core/dflash2.hpp"
-#include "strata/kernels/dflash2.hpp"
+#include "slender/core/dflash2.hpp"
+#include "slender/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +13,7 @@
 namespace fnx {
 namespace df2 {
 
-using strata::core::Dflash2Drafter;
+using slender::core::Dflash2Drafter;
 
 struct Bridge::Impl {
     int device = -1;
@@ -57,10 +57,10 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.device = device;
     I.embed = std::move(embed);
     // the ring log (host copies of the activation rows for a rebuild) is the main engine's way of resuming a conversation; the split starts a lane's ring over instead
-    fnx_setenv("STRATA_DF2_RING_LOG", "0", 0);
+    fnx_setenv("SLENDER_DF2_RING_LOG", "0", 0);
     // Multi-GPU split: default DF2_OVERLAP=0 unless explicitly set, so Dflash2Drafter::prepare() captures the fused
     // single-graph exec_[1..cap_n] without card-0 LM head / commit stream contention (+3.2..3.4 tok/s on TP4).
-    if (!std::getenv("SLENDER_DF2_OVERLAP") && !std::getenv("STRATA_DF2_OVERLAP"))
+    if (!std::getenv("SLENDER_DF2_OVERLAP") && !std::getenv("SLENDER_DF2_OVERLAP"))
         fnx_setenv("SLENDER_DF2_OVERLAP", "0", 0);
     if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
     I.d.emplace_back(new Dflash2Drafter);
@@ -192,11 +192,11 @@ uint64_t Bridge::vram_bytes() const {
 }
 
 void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream) {
-    strata::kernels::df2_tap_gr(R, (int64_t) 4 * n_embd, bo, n_embd, inj, 4, out + (size_t) slot * n_embd, out_stride, rows, n_embd, 4, stream);
+    slender::kernels::df2_tap_gr(R, (int64_t) 4 * n_embd, bo, n_embd, inj, 4, out + (size_t) slot * n_embd, out_stride, rows, n_embd, 4, stream);
 }
 
 void Bridge::tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream) {
-    strata::kernels::df2_tap_rows(mixed, out + (size_t) slot * n_embd, out_stride, n_embd, 1, rows, stream);
+    slender::kernels::df2_tap_rows(mixed, out + (size_t) slot * n_embd, out_stride, n_embd, 1, rows, stream);
 }
 
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }

@@ -13,7 +13,7 @@ from server.app import ServerConfig, create_app, parse_args
 from server.chat import ChatFormatter
 from server.console import ConsoleLog, resolve_log_level
 from server.engine import AsyncEngineSupervisor
-from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+from tools.slender_tokenizer import BYTE_TO_UNICODE, Tokenizer
 
 MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
 

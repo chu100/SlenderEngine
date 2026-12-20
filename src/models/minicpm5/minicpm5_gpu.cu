@@ -10,7 +10,7 @@
 #include "models/minicpm5/mcpm5_attn_prompt.hpp"
 #include "models/minicpm5/mcpm5_dspark.hpp"
 #include "memory/detail.hpp"
-#include "strata/artifact/dequant.hpp"
+#include "slender/artifact/dequant.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -40,7 +40,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 namespace {
 
 constexpr int kMaxVerify = 8;
@@ -157,7 +157,7 @@ inline bool query_host_ram(size_t& total_bytes, size_t& avail_bytes) {
 }
 
 inline size_t compute_safe_pin_cap() {
-    if (const char* env_cap = std::getenv("STRATA_MCPM5_PIN_CAP_MIB")) {
+    if (const char* env_cap = std::getenv("SLENDER_MCPM5_PIN_CAP_MIB")) {
         if (*env_cap) {
             const double mib = std::strtod(env_cap, nullptr);
             if (mib >= 0.0) return static_cast<size_t>(mib * 1024.0 * 1024.0);
@@ -186,7 +186,7 @@ inline size_t compute_safe_pin_cap() {
 }
 
 /// Validates any supported GGML quantized matrix (2D `[K, rows]` or 3D `[K, rows, exps]`).
-inline bool check_quant_tensor(const strata::mcpm5::Mcpm5Tensor& t, const char* name,
+inline bool check_quant_tensor(const slender::mcpm5::Mcpm5Tensor& t, const char* name,
                                int expected_k, int expected_rows, int expected_exps,
                                size_t& row_bytes_out, size_t& slice_bytes_out, std::string& err) {
     if (!t.valid()) {
@@ -194,11 +194,11 @@ inline bool check_quant_tensor(const strata::mcpm5::Mcpm5Tensor& t, const char* 
         return false;
     }
     int be = 0, bb = 0;
-    if (!strata::mcpm5::quant_type_supported(t.type) || !strata::mcpm5::block_geometry_host(t.type, be, bb)) {
+    if (!slender::mcpm5::quant_type_supported(t.type) || !slender::mcpm5::block_geometry_host(t.type, be, bb)) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "minicpm5_gpu: unsupported ggml type %u (%s) for tensor '%s'",
-                      t.type, strata::ggml_type_name(t.type), name);
+                      t.type, slender::ggml_type_name(t.type), name);
         err = buf;
         return false;
     }
@@ -228,7 +228,7 @@ inline bool check_quant_tensor(const strata::mcpm5::Mcpm5Tensor& t, const char* 
 }
 
 /// Converts a 1D or 2D GGUF tensor of ANY supported GGML quant type to contiguous FP32 and uploads to VRAM.
-bool upload_f32_tensor(const strata::mcpm5::Mcpm5Tensor& t, const char* name, size_t expected_elems,
+bool upload_f32_tensor(const slender::mcpm5::Mcpm5Tensor& t, const char* name, size_t expected_elems,
                        float*& dev_out, size_t& vram_acc, std::string& err) {
     if (!t.valid()) {
         err = std::string("minicpm5_gpu: missing required tensor '") + name + "'";
@@ -253,7 +253,7 @@ bool upload_f32_tensor(const strata::mcpm5::Mcpm5Tensor& t, const char* name, si
         const int row_elems = static_cast<int>(t.ne[0]);
         const size_t n_rows = (row_elems > 0) ? (n_elems / static_cast<size_t>(row_elems)) : 0;
         for (size_t r = 0; r < n_rows; ++r) {
-            if (!strata::mcpm5::dequantize_row_host(t.type, t.data + r * t.row_bytes,
+            if (!slender::mcpm5::dequantize_row_host(t.type, t.data + r * t.row_bytes,
                                                     tmp.data() + r * static_cast<size_t>(row_elems),
                                                     row_elems)) {
                 char buf[256];
@@ -284,7 +284,7 @@ struct QuantMat {
     size_t bytes = 0;
 };
 
-bool upload_quant_mat(const strata::mcpm5::Mcpm5Tensor& t, const char* name, int expected_k, int expected_rows,
+bool upload_quant_mat(const slender::mcpm5::Mcpm5Tensor& t, const char* name, int expected_k, int expected_rows,
                       QuantMat& out, size_t& vram_acc, std::string& err) {
     size_t rb = 0, sb = 0;
     if (!check_quant_tensor(t, name, expected_k, expected_rows, 1, rb, sb, err)) return false;
@@ -335,7 +335,7 @@ public:
         pool_dev_ = pool_dev;
         stage_dev_ = stage_dev;
         stage_bytes_ = stage_bytes;
-        loan_allowed_ = !env_flag_on("STRATA_MCPM5_NO_PROMPT_LOAN");
+        loan_allowed_ = !env_flag_on("SLENDER_MCPM5_NO_PROMPT_LOAN");
 
         if (n_managed_ == 0) return true;
 
@@ -909,7 +909,7 @@ struct GpuModel::Impl {
         uint8_t* pinned_uva = nullptr;
     };
 
-    strata::mcpm5::Mcpm5Hparams hp;
+    slender::mcpm5::Mcpm5Hparams hp;
     int vocab = 0;
     int max_context = 32768;
     int max_cols = 512;
@@ -1577,7 +1577,7 @@ struct GpuModel::Impl {
 GpuModel::GpuModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GpuModel::~GpuModel() = default;
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, const GpuOptions& opt,
+std::unique_ptr<GpuModel> GpuModel::open(const slender::mcpm5::Mcpm5Model& host, const GpuOptions& opt,
                                          std::string& err) {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
@@ -1589,7 +1589,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
     (void) cudaSetDeviceFlags(cudaDeviceMapHost);
     (void) cudaGetLastError();
 
-    const strata::mcpm5::Mcpm5Hparams& hp = host.hp;
+    const slender::mcpm5::Mcpm5Hparams& hp = host.hp;
     if (hp.n_layer != 28 || hp.n_layer_dense_lead != 1 || hp.n_embd != kNE ||
         hp.n_head != kNH || hp.n_head_kv != kNKVH || hp.head_dim != kHD || hp.n_rot != kHD ||
         hp.n_ff_dense != kNFFDense || hp.n_ff_exp != kNFFExp || hp.n_exp != kNExp ||
@@ -1609,7 +1609,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
     impl->vocab = hp.vocab_size;
     impl->max_context = (std::max)(64, opt.max_context);
     impl->spec_max = (std::max)(1, (std::min)(kMaxVerify, opt.spec_max));
-    impl->no_graph = env_flag_on("STRATA_MCPM5_NO_GRAPH");
+    impl->no_graph = env_flag_on("SLENDER_MCPM5_NO_GRAPH");
     impl->has_sm80_tc = mcpm5_device_has_sm80_tc();
     impl->no_tensor_cores = mcpm5_device_no_tensor_cores();
     for (int i = 0; i < 64; ++i) impl->tap_slot_of_layer[i] = -1;
@@ -1623,12 +1623,12 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
     if (!try_cuda(cudaEventCreateWithFlags(&impl->ev_copied, cudaEventDisableTiming), "ev_copied", err)) return nullptr;
     if (!try_cuda(cudaEventCreateWithFlags(&impl->ev_consumed, cudaEventDisableTiming), "ev_consumed", err)) return nullptr;
 
-    // Determine effective VRAM budget (handles 4 GB GTX 1650 & --vram-budget / STRATA_MCPM5_VRAM_MIB).
+    // Determine effective VRAM budget (handles 4 GB GTX 1650 & --vram-budget / SLENDER_MCPM5_VRAM_MIB).
     size_t free_b = 0, total_b = 0;
     if (!try_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) return nullptr;
     double vram_budget_gib = opt.vram_budget_gib;
     if (vram_budget_gib <= 0.0) {
-        if (const char* vmib = std::getenv("STRATA_MCPM5_VRAM_MIB")) {
+        if (const char* vmib = std::getenv("SLENDER_MCPM5_VRAM_MIB")) {
             if (*vmib) vram_budget_gib = std::strtod(vmib, nullptr) / 1024.0;
         }
     }
@@ -1708,7 +1708,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
     size_t total_all_moe_bytes = 0;
 
     for (int l = 0; l < hp.n_layer; ++l) {
-        const strata::mcpm5::Mcpm5Layer& HL = host.layers[static_cast<size_t>(l)];
+        const slender::mcpm5::Mcpm5Layer& HL = host.layers[static_cast<size_t>(l)];
         Impl::LayerGpu& DL = impl->layers[static_cast<size_t>(l)];
         DL.is_moe = HL.is_moe;
 
@@ -1899,7 +1899,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
     // -----------------------------------------------------------------------------------------------------------
     int cols = opt.max_cols;
     if (cols <= 0) {
-        if (const char* env_c = std::getenv("STRATA_MCPM5_COLS")) {
+        if (const char* env_c = std::getenv("SLENDER_MCPM5_COLS")) {
             if (*env_c) cols = std::atoi(env_c);
         }
     }
@@ -2067,7 +2067,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
 
     double expert_cap_gib = opt.expert_vram_gib;
     if (expert_cap_gib <= 0.0) {
-        if (const char* cap_env = std::getenv("STRATA_MCPM5_EXPERT_VRAM_GIB")) {
+        if (const char* cap_env = std::getenv("SLENDER_MCPM5_EXPERT_VRAM_GIB")) {
             if (*cap_env) expert_cap_gib = std::strtod(cap_env, nullptr);
         }
     }
@@ -2105,7 +2105,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
         impl->n_vram_whole = whole;
         impl->n_pinned = n_moe - impl->n_vram_whole;
         impl->pool_cap = (impl->max_slot_stride > 0) ? static_cast<int>(rem / impl->max_slot_stride) : 0;
-        if (impl->n_pinned == 1 && need_stage && !env_flag_on("STRATA_MCPM5_NO_PROMPT_LOAN")) {
+        if (impl->n_pinned == 1 && need_stage && !env_flag_on("SLENDER_MCPM5_NO_PROMPT_LOAN")) {
             impl->pool_cap = 0;
         }
         impl->pool_cap = (std::min)(impl->pool_cap, impl->n_pinned * kNExp);
@@ -2127,7 +2127,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::mcpm5::Mcpm5Model& host, 
 
     int moe_seen = 0;
     for (int l = 0; l < hp.n_layer; ++l) {
-        const strata::mcpm5::Mcpm5Layer& HL = host.layers[static_cast<size_t>(l)];
+        const slender::mcpm5::Mcpm5Layer& HL = host.layers[static_cast<size_t>(l)];
         Impl::LayerGpu& DL = impl->layers[static_cast<size_t>(l)];
         if (!HL.is_moe) continue;
 
@@ -2572,7 +2572,7 @@ int GpuModel::spec_step(int32_t tok, int pos, int32_t* out_tokens, int max_out, 
     }
 
     const int max_k = max_m - 1;
-    static const bool fixed_k = env_flag_on("STRATA_MCPM5_SPEC_FIXED");
+    static const bool fixed_k = env_flag_on("SLENDER_MCPM5_SPEC_FIXED");
     int K = max_k;
     if (!fixed_k && max_k >= 3) {
         const int adapt_k = static_cast<int>(std::lround(I.spec_ema_match)) + 1;
@@ -2587,7 +2587,7 @@ int GpuModel::spec_step(int32_t tok, int pos, int32_t* out_tokens, int max_out, 
     const auto t1 = Clock::now();
 
     static const float conf_thresh = []() -> float {
-        const char* e = std::getenv("STRATA_MCPM5_CONF_THRESH");
+        const char* e = std::getenv("SLENDER_MCPM5_CONF_THRESH");
         return (e != nullptr && e[0] != '\0') ? std::strtof(e, nullptr) : 0.25f;
     }();
     int K_eff = K;
@@ -2632,7 +2632,7 @@ int GpuModel::spec_step(int32_t tok, int pos, int32_t* out_tokens, int max_out, 
     }
     const int m_match = a - 1;
 
-    static const bool dbg_spec = env_flag_on("STRATA_MCPM5_DSPARK_DEBUG");
+    static const bool dbg_spec = env_flag_on("SLENDER_MCPM5_DSPARK_DEBUG");
     if (dbg_spec && I.spec_steps < 6) {
         std::fprintf(stderr, "mcpm5gpu DSPARK_DBG step=%llu pos=%d anchor=%d match=%d/%d (K=%d) | draft=[",
                      (unsigned long long) I.spec_steps, pos, anchor, m_match, K_eff, K);
@@ -2703,4 +2703,4 @@ void GpuModel::print_stats() const {
     }
 }
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

@@ -28,8 +28,8 @@
 #include <thread>
 #include <vector>
 
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/serve.hpp"
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/serve.hpp"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -59,7 +59,7 @@ constexpr int kVocab = 32;
 /// A session over a fixed token script: step() takes the next id, pick() returns the one after it.  No weights, no GPU.
 /// A step also costs `delay_us`, so a request that is STOPped mid-answer has room to be stopped whatever the machine's
 /// scheduling (the case is about the live signal, not about a race the test could lose).
-class ScriptSession final : public strata::runtime::Session {
+class ScriptSession final : public slender::runtime::Session {
 public:
     ScriptSession(const std::vector<int32_t>* script, int delay_us) : script_(script), delay_us_(delay_us) {}
 
@@ -67,12 +67,12 @@ public:
     int64_t position() const override { return (int64_t) ids_.size(); }
     int64_t capacity() const override { return 1 << 20; }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         for (int64_t i = 0; i < n; ++i) ids_.push_back(ids[i]);
         at_ = 0;
         return sink.on_chunk(n);
     }
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1) return false;
         if (delay_us_ > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us_));
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back(rows[0].tok[k]);
@@ -97,21 +97,21 @@ private:
     int64_t at_ = 0;
 };
 
-class ScriptBackend final : public strata::runtime::ModelBackend {
+class ScriptBackend final : public slender::runtime::ModelBackend {
 public:
     explicit ScriptBackend(int delay_us, std::vector<int32_t> default_eos = {})
         : script_{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, delay_us_(delay_us),
           default_eos_(std::move(default_eos)) {}
 
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo i{"serve-two-turns-test", "Two turns (test backend)"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo i{"serve-two-turns-test", "Two turns (test backend)"};
         return i;
     }
-    strata::runtime::BackendCaps caps() const override { return strata::runtime::BackendCaps{}; }
+    slender::runtime::BackendCaps caps() const override { return slender::runtime::BackendCaps{}; }
     int64_t vocab() const override { return kVocab; }
     int slots() const override { return 1; }
     std::vector<int32_t> default_eos_ids() const override { return default_eos_; }
-    strata::runtime::Session* session(int slot) override {
+    slender::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!s_) s_ = std::make_unique<ScriptSession>(&script_, delay_us_);
         return s_.get();
@@ -166,7 +166,7 @@ struct Protocol {
             char buf[4096];
             while (std::fgets(buf, (int) sizeof buf, from_engine) != nullptr) {
                 std::string line(buf);
-                while (!line.empty() && line.back() == '\r') line.pop_back();
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     lines.push_back(line);
@@ -253,7 +253,7 @@ int produced_of(const std::string& done) {
 }  // namespace
 
 int main() {
-    using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
+    using namespace slender::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
     // 200 us a step: a 5,000-token cap a live STOP can reach, and no measurable cost on the short turns.
     {
@@ -272,8 +272,12 @@ int main() {
         cv.notify_one();
     }).detach();
 
-    const std::string ready = p.read();
-    check(ready.rfind("READY ", 0) == 0, "the engine reports READY first");
+    // The INFO line now comes before READY for every backend (the server reads it for the slot count); this
+    // ScriptBackend has one slot and no vision, so the first line is exactly the single-slot INFO.
+    std::string ready = p.read();
+    check(ready == "INFO batch_slots=1", "the engine reports its single slot first");
+    while (ready.rfind("INFO", 0) == 0) ready = p.read();
+    check(ready.rfind("READY ", 0) == 0, "the engine reports READY after the INFO line");
     check(ready.find(" stop") != std::string::npos, "and says it honours STOP");
 
     // ---- Turn 1: a reply that ends at its own cap (the server then STOPs the engine, as it does for every turn that
@@ -349,7 +353,9 @@ int main() {
             done2 = true;
             cv2.notify_one();
         }).detach();
-        check(p2.read().rfind("READY ", 0) == 0, "eos serve reports READY");
+        std::string ready2 = p2.read();
+        while (ready2.rfind("INFO", 0) == 0) ready2 = p2.read();
+        check(ready2.rfind("READY ", 0) == 0, "eos serve reports READY");
         p2.send("GEN 10 1,2");
         const Reply r = read_reply(p2);
         check(r.tokens.size() == 4 && r.tokens.back() == 6,
@@ -378,7 +384,9 @@ int main() {
             done3 = true;
             cv3.notify_one();
         }).detach();
-        check(p3.read().rfind("READY ", 0) == 0, "explicit eos serve reports READY");
+        std::string ready3 = p3.read();
+        while (ready3.rfind("INFO", 0) == 0) ready3 = p3.read();
+        check(ready3.rfind("READY ", 0) == 0, "explicit eos serve reports READY");
         p3.send("GEN 10 1,2");
         const Reply r = read_reply(p3);
         check(r.tokens.size() == 3 && r.tokens.back() == 5,

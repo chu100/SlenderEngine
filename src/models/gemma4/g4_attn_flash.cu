@@ -24,9 +24,9 @@
 #include <vector>
 
 #include "g4_fast.hpp"
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define FLCK(x)                                                                                                        \
     do {                                                                                                               \
@@ -1269,7 +1269,7 @@ __global__ __launch_bounds__(256, 1) void k_flash_global_keqv_8h_batch4(
     const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi, int n_pairs,
     float* __restrict__ part, int n_head, int n_splits, const G4StepArgs* __restrict__ d_args, int pos_arg, int n_tok,
     int tok_off = 0) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(SLENDER_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int D = 512;
     constexpr int DS = 4;
     constexpr int SW = D / DS;            // 128 dims per slice-warp
@@ -2225,7 +2225,7 @@ int choose_global_splits_8h_nq4(int n_bucket, int grid_x) {
 }
 
 bool use_global_keqv_8h_nq4() {
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return false;
 #else
     const char* v = std::getenv("SLENDER_G4_GLOBAL_NQ4");
@@ -2235,11 +2235,11 @@ bool use_global_keqv_8h_nq4() {
 
 bool use_global_keqv_8h() {
     static const bool env_ok = []() {
-        const char* v = std::getenv("STRATA_G4_ATTN_8H");
+        const char* v = std::getenv("SLENDER_G4_ATTN_8H");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
     if (!env_ok) return false;
-#if defined(STRATA_USE_HIP)
+#if defined(SLENDER_USE_HIP)
     return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
 #endif
     static int dev_ok[64] = {};   // 0 unknown, 1 no (< sm_80), 2 yes (sm_80+)
@@ -2251,7 +2251,7 @@ bool use_global_keqv_8h() {
     if (dev_ok[dev] == 0) {
         int major = 0;
         const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
-                        (strata::cc_major_of(major) >= 8);
+                        (slender::cc_major_of(major) >= 8);
         if (!ok) (void) cudaGetLastError();
         dev_ok[dev] = ok ? 2 : 1;
     }
@@ -2584,4 +2584,4 @@ void attn_flash_global_keqv_batch(const G4KvLayer& kv, const float* q, const flo
     FLCK(cudaGetLastError());
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

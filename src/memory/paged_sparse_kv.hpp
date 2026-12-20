@@ -46,7 +46,7 @@
 
 #include <cuda_runtime.h>
 
-namespace strata::memory {
+namespace slender::memory {
 
 /// The rows the selection API is built for: a decode step has one row, a speculative/verify step up to eight.
 constexpr int PAGED_KV_MAX_ROWS = 8;
@@ -245,4 +245,4 @@ class PagedSparseKv {
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace strata::memory
+}  // namespace slender::memory

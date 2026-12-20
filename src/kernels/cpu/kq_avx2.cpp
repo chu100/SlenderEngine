@@ -16,8 +16,8 @@
 //   - No kq256_supported() here (lives in native_expert.cpp, baseline ISA).
 //   - Constexpr tables only -> zero runtime static initializers (_GLOBAL__sub_I_*).
 //   - No STL template containers -> zero weak/COMDAT symbols.
-#include "strata/kernels/cpu/kq_avx2.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "slender/kernels/cpu/kq_avx2.hpp"
+#include "slender/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -29,48 +29,48 @@
 #include <cstring>
 
 // Detect compiler support for VEX AVX-VNNI intrinsics (_mm256_dpwssd_avx_epi32 / _mm256_dpbusd_avx_epi32)
-// when STRATA_AVXVNNI is not explicitly passed by the build system.
-#if !defined(STRATA_AVXVNNI)
+// when SLENDER_AVXVNNI is not explicitly passed by the build system.
+#if !defined(SLENDER_AVXVNNI)
 #if defined(_MSC_VER) && !defined(__clang__)
 #if _MSC_VER >= 1930
-#define STRATA_AVXVNNI 1
+#define SLENDER_AVXVNNI 1
 #else
-#define STRATA_AVXVNNI 0
+#define SLENDER_AVXVNNI 0
 #endif
 #elif defined(__clang__)
 #if (!defined(__apple_build_version__) && __clang_major__ >= 12) || \
     (defined(__apple_build_version__) && __clang_major__ >= 13)
-#define STRATA_AVXVNNI 1
+#define SLENDER_AVXVNNI 1
 #else
-#define STRATA_AVXVNNI 0
+#define SLENDER_AVXVNNI 0
 #endif
 #elif defined(__GNUC__)
 #if __GNUC__ >= 11
-#define STRATA_AVXVNNI 1
+#define SLENDER_AVXVNNI 1
 #else
-#define STRATA_AVXVNNI 0
+#define SLENDER_AVXVNNI 0
 #endif
 #else
-#define STRATA_AVXVNNI 0
+#define SLENDER_AVXVNNI 0
 #endif
 #endif
 
-#define STRATA_KQ_PLAIN_FN
-#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
-#define STRATA_KQ_VNNI_FN __attribute__((target("avx2,fma,f16c,avxvnni")))
+#define SLENDER_KQ_PLAIN_FN
+#if SLENDER_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
+#define SLENDER_KQ_VNNI_FN __attribute__((target("avx2,fma,f16c,avxvnni")))
 #else
-#define STRATA_KQ_VNNI_FN
+#define SLENDER_KQ_VNNI_FN
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
-#define STRATA_KQ_NOINLINE __attribute__((noinline))
+#define SLENDER_KQ_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
-#define STRATA_KQ_NOINLINE __declspec(noinline)
+#define SLENDER_KQ_NOINLINE __declspec(noinline)
 #else
-#define STRATA_KQ_NOINLINE
+#define SLENDER_KQ_NOINLINE
 #endif
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
 inline float h2f(ggml_half h) {
@@ -214,7 +214,7 @@ inline int tile_size_for(int type) {
 // macro.  For NT == 1, K-quants use two independent int32 accumulators per block (halving the 5-cycle vpdpwssd /
 // madd+add latency chain; integer addition is strictly associative so the result is 0-ULP bit-identical) and hoist
 // the format switch outside the row loop.
-#define STRATA_KQ_DEFINE_KERNELS(FN_ATTR)                                                                                \
+#define SLENDER_KQ_DEFINE_KERNELS(FN_ATTR)                                                                                \
     /* ---- Q2_K (10) x Q8_K (ggml_vec_dot_q2_K_q8_K, __AVX2__), register-resident NT <= 4 */                            \
     template <int NT> FN_ATTR inline void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {     \
         static_assert(sizeof(block_q2_K) == 84, "block_q2_K layout");                                                    \
@@ -779,7 +779,7 @@ inline int tile_size_for(int type) {
     /* Dedicated hoisted row loops for NT = 1..4: switch (nt) + switch (type) ONCE per expert call instead of on         \
        every row, keep per-row constants and output/act pointers in registers, and prefetch only r + 2. */               \
     template <typename Block, int QK, int NT, void (*DotN)(const Block*, int, const void* const*, float*), int Act = 0>  \
-    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n,                 \
+    SLENDER_KQ_NOINLINE FN_ATTR void gu_rows_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n,                 \
                                                const void* const* act, float* const* ff, int r0, int r1) {               \
         const int nb = n / QK;                                                                                           \
         const void* act_local[NT];                                                                                       \
@@ -810,7 +810,7 @@ inline int tile_size_for(int type) {
     }                                                                                                                    \
                                                                                                                          \
     template <typename Block, int QK, int NT, void (*DotN)(const Block*, int, const void* const*, float*)>               \
-    STRATA_KQ_NOINLINE FN_ATTR void rows_nt(const uint8_t* w, size_t row_bytes, int n, const void* const* act,           \
+    SLENDER_KQ_NOINLINE FN_ATTR void rows_nt(const uint8_t* w, size_t row_bytes, int n, const void* const* act,           \
                                             float* const* out, int r0, int r1) {                                         \
         const int nb = n / QK;                                                                                           \
         const void* act_local[NT];                                                                                       \
@@ -865,7 +865,7 @@ inline int tile_size_for(int type) {
     }                                                                                                                    \
                                                                                                                          \
     template <int Act>                                                                                                   \
-    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,      \
+    SLENDER_KQ_NOINLINE FN_ATTR void gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,      \
                                                 const void* const* act, int nt, float* const* ff, int r0, int r1) {      \
         if (nt <= 0 || r0 >= r1) return;                                                                                 \
         switch (nt) {                                                                                                    \
@@ -901,17 +901,17 @@ inline int tile_size_for(int type) {
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    STRATA_KQ_NOINLINE FN_ATTR void gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,          \
+    SLENDER_KQ_NOINLINE FN_ATTR void gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,          \
                                             const void* const* act, int nt, float* const* ff, int r0, int r1) {          \
         gu_rows_act<0>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);                                              \
     }                                                                                                                    \
                                                                                                                          \
-    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,    \
+    SLENDER_KQ_NOINLINE FN_ATTR void gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,    \
                                                   const void* const* act, int nt, float* const* ff, int r0, int r1) {    \
         gu_rows_act<1>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);                                              \
     }                                                                                                                    \
                                                                                                                          \
-    STRATA_KQ_NOINLINE FN_ATTR void rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,    \
+    SLENDER_KQ_NOINLINE FN_ATTR void rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,    \
                                          int nt, float* const* out, int r0, int r1) {                                    \
         if (nt <= 0 || r0 >= r1) return;                                                                                 \
         switch (nt) {                                                                                                    \
@@ -941,27 +941,27 @@ inline __m256i madd_add(const __m256i acc, const __m256i sc, const __m256i p16) 
 inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
     return sum_i16_pairs_float(_mm256_maddubs_epi16(ax, sy));
 }
-STRATA_KQ_DEFINE_KERNELS(STRATA_KQ_PLAIN_FN)
+SLENDER_KQ_DEFINE_KERNELS(SLENDER_KQ_PLAIN_FN)
 }  // namespace plain
 
-#if STRATA_AVXVNNI
+#if SLENDER_AVXVNNI
 namespace vnni {
 // acc + madd(sc, p16): VEX vpdpwssd is bit-identical to vpmaddwd + vpaddd.
-STRATA_KQ_VNNI_FN inline __m256i madd_add(const __m256i acc, const __m256i sc, const __m256i p16) {
+SLENDER_KQ_VNNI_FN inline __m256i madd_add(const __m256i acc, const __m256i sc, const __m256i p16) {
     return _mm256_dpwssd_avx_epi32(acc, sc, p16);
 }
 // Exact for ax in [0, 128] (Q8_0/Q5_0/Q4_0 abs; Q5_1/Q4_1 unsigned) and sy in [-128, 127]:
 // pair sums stay in [-32768, 32512], so maddubs_epi16 never saturates and VEX vpdpbusd is bit-identical.
-STRATA_KQ_VNNI_FN inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
+SLENDER_KQ_VNNI_FN inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
     return _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ax, sy));
 }
-STRATA_KQ_DEFINE_KERNELS(STRATA_KQ_VNNI_FN)
+SLENDER_KQ_DEFINE_KERNELS(SLENDER_KQ_VNNI_FN)
 }  // namespace vnni
 #endif
 
-#undef STRATA_KQ_DEFINE_KERNELS
+#undef SLENDER_KQ_DEFINE_KERNELS
 
-inline bool vnni_on() { return STRATA_AVXVNNI && cpu_avxvnni_ok(); }
+inline bool vnni_on() { return SLENDER_AVXVNNI && cpu_avxvnni_ok(); }
 
 }  // namespace
 
@@ -1014,7 +1014,7 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-#if STRATA_AVXVNNI
+#if SLENDER_AVXVNNI
     if (vnni_on()) {
         vnni::gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
         return;
@@ -1025,7 +1025,7 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                          int nt, float* const* ff, int r0, int r1) {
-#if STRATA_AVXVNNI
+#if SLENDER_AVXVNNI
     if (vnni_on()) {
         vnni::gu_rows_geglu(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
         return;
@@ -1036,7 +1036,7 @@ void kq256_gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-#if STRATA_AVXVNNI
+#if SLENDER_AVXVNNI
     if (vnni_on()) {
         vnni::rows(type, w, row_bytes, n, act, nt, out, r0, r1);
         return;
@@ -1045,4 +1045,4 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     plain::rows(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

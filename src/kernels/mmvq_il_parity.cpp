@@ -7,7 +7,7 @@
 // integer forms, 4 = 3 at 5 blocks a SM, 2 / 5 = 3 / 4 with a ring) are each bit-checked against native_mmvq, and with
 // --bench timed interleaved per (case, T, rows): N rounds
 // (default 5) of 100 calls each, variant after variant, the median of the rounds printed per variant (PFBENCH lines; the
-// table cells take the first listed variant).  Without --pf every call takes STRATA_MMVQ_IL_PF (unset: today's kernel).
+// table cells take the first listed variant).  Without --pf every call takes SLENDER_MMVQ_IL_PF (unset: today's kernel).
 //
 // --hot times one copy of the weights (they sit in L2 after the first call: the ceiling of an L2
 // prefetch); --gap MB reads MB megabytes of OTHER weights (native_mmvq over other copies) before every timed call, as
@@ -23,10 +23,10 @@
 // The same Q8_1 bytes feed both paths (quantize_q8_1_rows, then native_q8_1_interleave). Weights are random bytes with
 // the block scales rewritten as normal fp16 values, so every output is finite (a NaN would compare equal whatever
 // produced it). The bench cycles through enough copies of the weights to miss the L2 cache, as a layer's call does.
-#include "strata/kernels/iq_kernels.hpp"
-#include "strata/core/defaults_026.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/kernels/iq_kernels.hpp"
+#include "slender/core/defaults_026.hpp"
+#include "slender/core/sm120_series.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -42,7 +42,7 @@
 #include <vector>
 
 namespace {
-using namespace strata::kernels;
+using namespace slender::kernels;
 
 struct Cell { int type, T, n_out, pf; double ref; double il[5]; };   // pf: the variant the il[] times ran (-1: the environment's)
 std::vector<Cell> g_cells;
@@ -85,7 +85,7 @@ double time_us(F fn, int reps, cudaStream_t s, G gap) {
 }
 // --persist: the matrix `w` (wbytes) persisting in L2 for every kernel on `s`; off: the window cleared
 void persist_window(cudaStream_t s, void* w, std::size_t wbytes, bool on) {
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     cudaStreamAttrValue v{};
     v.accessPolicyWindow.base_ptr = on ? w : nullptr;
     v.accessPolicyWindow.num_bytes = on ? wbytes : 0;
@@ -401,8 +401,8 @@ const int kAda4080[5][3][5] = {
     {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}};
 int check_tables() {
     int bad = 0;
-    const char* e89 = std::getenv("STRATA_MMVQ_IL_89");
-    const bool opt89 = strata::mmvq_il_89_resolve(e89, false, 89, strata::qwen_defaults_026());
+    const char* e89 = std::getenv("SLENDER_MMVQ_IL_89");
+    const bool opt89 = slender::mmvq_il_89_resolve(e89, false, 89, slender::qwen_defaults_026());
     for (int cc : {80, 86, 89, 120})
         for (int type : {8, 23, 12, 13, 14, 11})
             for (int nc = 1; nc <= 8; ++nc)
@@ -441,7 +441,7 @@ int check_tables() {
         ++bad;
         std::printf("FAIL table: the sm_89 one-column Q3_K row mismatch\n");
     }
-    // sm_80 has its own tables (kIlRows_80 / kIlRows58_80 / kIl1Rows_80: a CMP 170HX's); the key 81 is what STRATA_MMVQ_IL_SM80=0
+    // sm_80 has its own tables (kIlRows_80 / kIlRows58_80 / kIl1Rows_80: a CMP 170HX's); the key 81 is what SLENDER_MMVQ_IL_SM80=0
     // gives an sm_80 card: no table of its own, so the shared one (and no one-column table).  Every answer is 0, 1, 2 or 4.
     {
         bool differs = false;
@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     cudaStreamCreate(&s);
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
     if (g_persist || g_ab) {
         int dev = 0, l2 = 0, maxp = 0, maxw = 0;
         cudaGetDevice(&dev);

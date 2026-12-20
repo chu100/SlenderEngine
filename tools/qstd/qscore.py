@@ -1,4 +1,4 @@
-"""Q-STD row scoring (docs/fork/QUALITY.md). Everything is computed in FP64 over the valid vocabulary (the BF16 set's vocab.json).
+"""Q-STD row scoring (docs/models/QUALITY.md). Everything is computed in FP64 over the valid vocabulary (the BF16 set's vocab.json).
 
 Reference (R), per scored position (compact, so nothing large is stored):
   - the top TOPK token ids with their log probabilities, and the log probability of all the other tokens together (the tail

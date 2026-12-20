@@ -16,7 +16,7 @@
 
 #include "g4_profile.hpp"
 
-namespace strata::models::gemma4 {
+namespace slender::models::gemma4 {
 
 namespace {
 constexpr size_t kAlign = 256;
@@ -440,4 +440,4 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     return p;
 }
 
-}  // namespace strata::models::gemma4
+}  // namespace slender::models::gemma4

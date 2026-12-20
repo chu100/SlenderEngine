@@ -1,5 +1,5 @@
 // src/split/src/exl3_pack.hpp - Native v8 EXL3 pack loader, 0-ULP H_128-aligned TP2/TP4/EP2/EP4
-// slicer, and strata_kernels decode/prefill adapter for strata-split.
+// slicer, and slender_kernels decode/prefill adapter for slender-split.
 //
 // Mathematical basis (0-ULP exact EXL3 TP sharding):
 //   EXL3 encodes W = diag(suh) @ H_128 @ W_hat @ H_128 @ diag(svh) with block-diagonal H_128.

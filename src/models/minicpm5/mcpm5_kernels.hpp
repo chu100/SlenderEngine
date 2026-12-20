@@ -6,12 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 
-#if !defined(STRATA_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
+#if !defined(SLENDER_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 #endif
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Exact MiniCPM5 dimensions & GGML Q8_0 / Q8_1 block geometry
@@ -72,7 +72,7 @@ size_t q8_act_bytes(int ncols, int K) noexcept;
 void mcpm5_kernels_warmup();
 
 /// Returns true if the current CUDA device supports sm_80+ Tensor-Core PTX kernels (Ampere/Ada/Blackwell)
-/// and Tensor-Core execution is not disabled (returns false on sm_75 Turing / GTX 16xx / T-series / STRATA_MCPM5_NO_TC=1).
+/// and Tensor-Core execution is not disabled (returns false on sm_75 Turing / GTX 16xx / T-series / SLENDER_MCPM5_NO_TC=1).
 bool mcpm5_device_has_sm80_tc() noexcept;
 
 /// Returns true if the current CUDA device is a known non-TC Turing GPU (GTX 16xx, Quadro T400..T2000) or cc < 75.
@@ -244,4 +244,4 @@ inline void gemm_q8_0(const void* w_q8, const void* act_buf, float* y,
     gemm_q8_0_multi(w_q8, act_buf, ncols, nrows, K, &seg, 1, s);
 }
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

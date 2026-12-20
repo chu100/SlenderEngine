@@ -5,7 +5,7 @@
 // functions.  Names and layout are unchanged: raw little-endian f32, row-major [rows][cols] with rows = channels and
 // cols = tokens, <dir>/<ll>_<what>.f32, <dir>/index.txt listing "name rows cols", <dir>/ids.i32 the prompt.
 //
-// Default off (STRATA_INK2_DUMP_TENSORS=<dir>): with it unset every call here is one predictable branch.
+// Default off (SLENDER_INK2_DUMP_TENSORS=<dir>): with it unset every call here is one predictable branch.
 #pragma once
 
 #include <cstdint>

@@ -1,4 +1,4 @@
-// src/kernels/cuda/qsa.cu - P2.S2: the QSA cache, indexer and attention (see include/strata/kernels/qsa.hpp).
+// src/kernels/cuda/qsa.cu - P2.S2: the QSA cache, indexer and attention (see include/slender/kernels/qsa.hpp).
 //
 // The header documents the layouts and the scope; this file documents the four decisions that are about the
 // KERNEL rather than about the interface.
@@ -40,15 +40,15 @@
 //    Every comparison still passed at any sane tolerance, the spare key landing 0.4 f32 ulp away; only a
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
-#include "strata/core/emulate.hpp"
-#include "strata/kernels/qsa.hpp"
+#include "slender/core/emulate.hpp"
+#include "slender/kernels/qsa.hpp"
 
-#include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/kernels/rope.hpp"
-#include "strata/kernels/mrope.hpp"
-#include "strata/core/rope_table_skip.hpp"
+#include "slender/kernels/f16_bits.hpp"
+#include "slender/kernels/kv_stream.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/kernels/rope.hpp"
+#include "slender/kernels/mrope.hpp"
+#include "slender/core/rope_table_skip.hpp"
 
 #include <cuda_runtime.h>
 
@@ -58,7 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 constexpr int THREADS = 128;
@@ -126,10 +126,10 @@ __global__ void __launch_bounds__(THREADS) kv_append_kernel(
     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
     int head_dim, int page_size, uint16_t* host_k_, uint16_t* host_v_, bool vram_only) {
     pdl_wait();
-    uint16_t* STRATA_PDL_RESTRICT k_pool = k_pool_;
-    uint16_t* STRATA_PDL_RESTRICT v_pool = v_pool_;
-    const int32_t* STRATA_PDL_RESTRICT table = table_;
-    const int32_t* STRATA_PDL_RESTRICT step = step_;
+    uint16_t* SLENDER_PDL_RESTRICT k_pool = k_pool_;
+    uint16_t* SLENDER_PDL_RESTRICT v_pool = v_pool_;
+    const int32_t* SLENDER_PDL_RESTRICT table = table_;
+    const int32_t* SLENDER_PDL_RESTRICT step = step_;
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) {
@@ -175,7 +175,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab,
-                                          strata::core::RopeSkipDeviceArgs rskip) {
+                                          slender::core::RopeSkipDeviceArgs rskip) {
     extern __shared__ double s_mean[];   // idx_dim doubles
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
@@ -263,7 +263,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
             c = cos_tab[toff + d];
             s = sin_tab[toff + d];
         } else {
-            strata::core::rope_skip_cs(rskip, rp, d, n_rot, c, s);
+            slender::core::rope_skip_cs(rskip, rp, d, n_rot, c, s);
         }
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.
@@ -706,7 +706,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
         int dev = 0, max_shared = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        max_shared = strata::smem_optin_of(max_shared);
+        max_shared = slender::smem_optin_of(max_shared);
         if ((int) smem > max_shared) {
             std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
                          (long long) max_ids, smem, max_shared);
@@ -763,7 +763,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
-    const strata::core::RopeSkipDeviceArgs rskip = strata::core::make_rope_skip_device_args((int) s.n_rot, rope_scaling());
+    const slender::core::RopeSkipDeviceArgs rskip = slender::core::make_rope_skip_device_args((int) s.n_rot, rope_scaling());
     if (cos_tab != nullptr && sin_tab != nullptr) {
         indexer_key_append_kernel<true><<<1, threads, smem, (cudaStream_t) stream>>>(
             raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
@@ -857,4 +857,4 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
     if (stream == nullptr) check_sync("qsa_gate_apply");
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

@@ -1,10 +1,10 @@
-// src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/pdl.hpp"
-#include "strata/platform/slender_env.hpp"
+// src/kernels/cuda/kv_stream.cu - see include/slender/kernels/kv_stream.hpp.
+#include "slender/kernels/kv_stream.hpp"
+#include "slender/kernels/kv_nvfp4.hpp"
+#include "slender/kernels/kv_q4.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/pdl.hpp"
+#include "slender/platform/slender_env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 void check(const char* what) {
@@ -963,7 +963,7 @@ __global__ void __launch_bounds__(128) writehead_flush_kernel(const int32_t* pag
                                                               int step_stride, int kv_heads, int page_size,
                                                               int page_shift) {
     pdl_wait();
-    const int32_t* STRATA_PDL_RESTRICT page_table = page_table_;
+    const int32_t* SLENDER_PDL_RESTRICT page_table = page_table_;
     const int tok = (int) blockIdx.x;
     const int pos = __ldg(steps + (long long) tok * step_stride + kStepPos);
     const long long b = (long long) kv_block_of(pos, page_size, page_shift);
@@ -1320,4 +1320,4 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     return r;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

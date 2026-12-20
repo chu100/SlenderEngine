@@ -5,7 +5,7 @@
 // Inkling 2 loader fills this shape too.  MR-5 moved the definitions here verbatim - every field, every comment and
 // every default unchanged - so both translation units see one definition instead of one copy each.
 //
-// What changed in the move: the layout type is named `strata::kernels::NativeExpertLayout` (the engine's TU has a
+// What changed in the move: the layout type is named `slender::kernels::NativeExpertLayout` (the engine's TU has a
 // `K::` alias for the same type), `kMmqTail` is `inline constexpr` and `expert_blob` is `inline`, because one header
 // now defines them for two translation units.  Nothing about their values or their arithmetic changed.
 #pragma once
@@ -18,11 +18,11 @@
 #include <tuple>
 #include <vector>
 
-#include "strata/artifact/gguf_reader.hpp"   // strata::GgufModel, strata::TensorInfo
-#include "strata/core/geometry.hpp"          // strata::core::ModelGeometry
-#include "strata/kernels/iq_kernels.hpp"     // strata::kernels::NativeExpertLayout
+#include "slender/artifact/gguf_reader.hpp"   // slender::GgufModel, slender::TensorInfo
+#include "slender/core/geometry.hpp"          // slender::core::ModelGeometry
+#include "slender/kernels/iq_kernels.hpp"     // slender::kernels::NativeExpertLayout
 
-namespace strata::models {
+namespace slender::models {
 
 struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
@@ -50,7 +50,7 @@ struct Layer {
     float* router_ext = nullptr;     // the same with the shared expert's gate row appended: [n_expert + 1][N]
     Mat sh_gate, sh_up, sh_down;
     const float* sh_gate_inp = nullptr;   // [N]
-    strata::kernels::NativeExpertLayout L;
+    slender::kernels::NativeExpertLayout L;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
     size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
                                 // (hybrid mode: n_slots slots, see place_experts)
@@ -79,8 +79,8 @@ struct Model {
     const float* rope_freqs = nullptr;
     int window = 0;
     float softcap = 0.f;
-    strata::core::ModelGeometry g;
-    std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
+    slender::core::ModelGeometry g;
+    std::shared_ptr<slender::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     std::string path;                          // the GGUF (the expert blob cache is named after it)
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
@@ -119,4 +119,4 @@ inline void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
     std::memcpy(dst + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz);
 }
 
-}  // namespace strata::models
+}  // namespace slender::models

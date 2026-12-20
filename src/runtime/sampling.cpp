@@ -1,12 +1,12 @@
 // src/runtime/sampling.cpp - the runtime's host sampler.  Moved verbatim out of q36_engine.cu's anonymous namespace
 // (MR-2): the arithmetic, the RNG use and the tie order are unchanged, so a fixed seed and a fixed logit row give the
 // same token as before the move.
-#include "strata/runtime/sampling.hpp"
+#include "slender/runtime/sampling.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace strata::runtime {
+namespace slender::runtime {
 
 int draw_cands(const std::vector<int>& idx, const std::vector<float>& v, const Sampling& s, std::mt19937_64& rng) {
     std::vector<double> p(idx.size());
@@ -46,4 +46,4 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     return draw_cands(idx, v, s, rng);
 }
 
-}  // namespace strata::runtime
+}  // namespace slender::runtime

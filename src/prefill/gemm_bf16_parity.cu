@@ -1,14 +1,14 @@
 // src/prefill/gemm_bf16_parity.cu - Gemm::bf16 against cuBLAS's own BF16 product (GPU, synthetic, no model).
 //
 // Below sm_80 (no BF16 tensor cores) Gemm::bf16 converts the weight and the activations to FP16 and runs the FP16
-// tensor-core GEMM (Volta by default, Turing with STRATA_BF16_TC=1) or widens them to fp32 (Pascal); everywhere else
+// tensor-core GEMM (Volta by default, Turing with SLENDER_BF16_TC=1) or widens them to fp32 (Pascal); everywhere else
 // it is the cuBLAS BF16 call itself.  (On Pascal the cuBLAS BF16 reference itself may be refused: the test then fails
 // at the reference, which says so.)  This
 // checks the result against cublasGemmEx on the same BF16 inputs, within fp32-accumulation rounding, over the prompt
 // path's shapes: the hyper-connection down / up projections, the router and indexer rows, the PLE value matrix, a T
 // large enough to slice the activations, beta = 1 accumulation (the bf16x2 low parts) and an output row stride wider
 // than N.  --bench adds the time of each against the cuBLAS BF16 product.
-#include "strata/prefill/gemm.hpp"
+#include "slender/prefill/gemm.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
 
     cudaStream_t st = nullptr;
     if (!ok_or(cudaStreamCreate(&st), "stream")) return 1;
-    strata::prefill::Gemm gemm;
+    slender::prefill::Gemm gemm;
     std::string err;
     if (!gemm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
     cublasHandle_t h = nullptr;
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(dwb, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
         cudaMemset(dy, 0, ybytes);
         cudaMemset(dr, 0, ybytes);
-        const strata::prefill::BF16MultiSeg segs[2] = {{dwa, dy, hv, ldy}, {dwb, dy + hv, hv, ldy}};
+        const slender::prefill::BF16MultiSeg segs[2] = {{dwa, dy, hv, ldy}, {dwb, dy + hv, hv, ldy}};
         gemm.bf16_multi(dx, segs, 2, T, K, 0.0f);
         gemm.bf16_multi(dxlo, segs, 2, T, K, 1.0f);
         const float one = 1.0f, zero = 0.0f;

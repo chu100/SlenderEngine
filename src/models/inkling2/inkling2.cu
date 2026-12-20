@@ -1,7 +1,7 @@
 // src/qwen35/q36_engine.cu by MR-5.
 //
 // Three parts, in the order the old file had them:
-//   * load_inkling2: the family's geometry and tensor check, then (with STRATA_INK2_IDS) the native host forward;
+//   * load_inkling2: the family's geometry and tensor check, then (with SLENDER_INK2_IDS) the native host forward;
 //   * namespace ink2: the verified host forward (INK-6), the oracle every later step is measured against;
 //   * InkBackend / InkSession: the runtime contract over that forward (MR-4), whose Session re-runs the whole
 //     sequence per call.  MR-6 gives it per-application state; this path then stays as --inkling-replay.
@@ -30,17 +30,17 @@
 #include <sys/types.h>
 #endif
 
-#include "strata/artifact/dequant.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/native_ckpt.hpp"
-#include "strata/core/ctx_bound.hpp"      // ctx_room / ctx_fits: the --max-context boundary the session refuses on
-#include "strata/models/backends.hpp"     // kNeedsLegacyPath
-#include "strata/models/inkling2.hpp"     // inkling2_open
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/cli.hpp"         // runtime::model_path
-#include "strata/runtime/driver.hpp"      // runtime::has_flag
-#include "strata/runtime/gguf_eos.hpp"    // runtime::read_gguf_eos_ids
-#include "strata/runtime/serve.hpp"       // runtime::ProposalHooks
+#include "slender/artifact/dequant.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/native_ckpt.hpp"
+#include "slender/core/ctx_bound.hpp"      // ctx_room / ctx_fits: the --max-context boundary the session refuses on
+#include "slender/models/backends.hpp"     // kNeedsLegacyPath
+#include "slender/models/inkling2.hpp"     // inkling2_open
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/cli.hpp"         // runtime::model_path
+#include "slender/runtime/driver.hpp"      // runtime::has_flag
+#include "slender/runtime/gguf_eos.hpp"    // runtime::read_gguf_eos_ids
+#include "slender/runtime/serve.hpp"       // runtime::ProposalHooks
 #include "memory/detail.hpp"              // CK
 #include "models/inkling2/ink2_native_load_api.hpp"
 #include "models/inkling2/inkling2.hpp"
@@ -52,10 +52,10 @@
 #include "../../../third_party/ggml/ggml-common.h"
 
 namespace ink2 {
-int run_from_env(const strata::GgufModel& gm);   // INK-6, defined below
+int run_from_env(const slender::GgufModel& gm);   // INK-6, defined below
 }
 
-namespace strata::models {
+namespace slender::models {
 
 /// The context a command line that names no --max-context serves: the shared default (EngineOpts::ctx), which is what
 /// this engine reported before it answered READY with the model's own 1M ceiling instead.
@@ -65,18 +65,18 @@ constexpr int64_t kInkDefaultContext = 32768;
 /// times, so one token walks 24 + (passes - 1) * core blocks from 24 weight sets. 128 experts, top 8; relative
 /// position bias with L2 clips and no RoPE; sliding window on the local blocks, full attention on four.
 bool load_inkling2(Model& m, std::string& err) {
-    const strata::GgufModel& gm = *m.file;
-    const strata::GgufFile& meta = gm.meta();
+    const slender::GgufModel& gm = *m.file;
+    const slender::GgufFile& meta = gm.meta();
     const std::string p = "inkling2.";
     auto num = [&](const char* k, double dflt) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         return v && v->is_num() ? v->num() : dflt;
     };
     auto arr = [&](const char* k, int n, std::vector<int>& out) {
-        const strata::MetaValue* v = meta.get(p + k);
+        const slender::MetaValue* v = meta.get(p + k);
         if (!v) return false;
         out.assign((size_t) n, 0);
-        if (v->type == strata::MetaType::ARRAY) {
+        if (v->type == slender::MetaType::ARRAY) {
             if ((int) v->items.size() < n) return false;
             for (int i = 0; i < n; ++i) out[(size_t) i] = (int) v->items[(size_t) i].u;
         } else
@@ -84,8 +84,8 @@ bool load_inkling2(Model& m, std::string& err) {
         return true;
     };
     auto& g = m.g;
-    g = strata::core::ModelGeometry{};
-    g.family = strata::ModelFamily::Unknown;
+    g = slender::core::ModelGeometry{};
+    g.family = slender::ModelFamily::Unknown;
 
     const int n_blocks = (int) num("block_count", 0);
     m.loop_start  = (int) num("loop.core_start", 0);
@@ -115,7 +115,7 @@ bool load_inkling2(Model& m, std::string& err) {
     // positions.  They are read (and logged) at backend creation, where the GgufModel is first in hand; see the
     // "inkling2: tau log_scale_floor=..." line there.
     g.n_vocab = 0;
-    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) g.n_vocab = (int64_t) v->count;
+    if (const slender::MetaValue* v = meta.get("tokenizer.ggml.tokens")) g.n_vocab = (int64_t) v->count;
 
     g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_conv_channels = g.ssm_value_dim = 0;
     g.idx_q_heads = g.idx_key_dim = g.hc = g.hc_lr = 0;
@@ -192,12 +192,12 @@ bool load_inkling2(Model& m, std::string& err) {
                  (long long) m.top_k, (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, g.head_dim,
                  m.window, checked);
     std::fprintf(stderr, "slenderengine: the Inkling 2 forward is not in this build yet (INK-2)\n");
-    // INK-6: with STRATA_INK2_IDS set, run the native host forward instead of stopping here.
+    // INK-6: with SLENDER_INK2_IDS set, run the native host forward instead of stopping here.
     ink2::run_from_env(gm);
     std::exit(0);
 }
 
-}  // namespace strata::models
+}  // namespace slender::models
 
 // =====================================================================================================
 // INK-6: the Inkling 2 forward, host side, correctness first.
@@ -297,8 +297,8 @@ void dequant_nvfp4(const uint8_t* src, float* out, int64_t n) {
 }
 
 inline void dequant_q4_1_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
-    const float m = strata::fp16_to_fp32(strata::read_u16(b + 2));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
+    const float m = slender::fp16_to_fp32(slender::read_u16(b + 2));
     const uint8_t* qs = b + 4;
     for (int j = 0; j < 16; ++j) {
         out[j] = (float) (qs[j] & 0x0F) * d + m;
@@ -307,8 +307,8 @@ inline void dequant_q4_1_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_q2_K_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b + 80));
-    const float mn = strata::fp16_to_fp32(strata::read_u16(b + 82));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b + 80));
+    const float mn = slender::fp16_to_fp32(slender::read_u16(b + 82));
     const uint8_t* q = b + 16;
     float* y = out;
     int is = 0;
@@ -329,7 +329,7 @@ inline void dequant_q2_K_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq2_xxs_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     float* y = out;
     for (int ib32 = 0; ib32 < 8; ++ib32) {
         const uint8_t* p = b + 2 + ib32 * 8;
@@ -348,13 +348,13 @@ inline void dequant_iq2_xxs_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq2_xs_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     float* y = out;
     for (int ib32 = 0; ib32 < 8; ++ib32) {
         const uint8_t sc = b[66 + ib32];
         const float db[2] = {d * (0.5f + (float) (sc & 0x0F)) * 0.25f, d * (0.5f + (float) (sc >> 4)) * 0.25f};
         for (int l = 0; l < 4; ++l) {
-            const uint16_t q16 = strata::read_u16(b + 2 + (ib32 * 4 + l) * 2);
+            const uint16_t q16 = slender::read_u16(b + 2 + (ib32 * 4 + l) * 2);
             const uint64_t gw = iq2xs_grid[q16 & 511u];
             const uint8_t signs = ksigns_iq2xs[q16 >> 9];
             for (int j = 0; j < 8; ++j) {
@@ -367,7 +367,7 @@ inline void dequant_iq2_xs_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq3_xxs_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     const uint8_t* qs = b + 2;
     const uint8_t* ss = b + 66;
     float* y = out;
@@ -389,11 +389,11 @@ inline void dequant_iq3_xxs_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq1_s_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     const uint8_t* qs = b + 2;
     float* y = out;
     for (int ib = 0; ib < 8; ++ib) {
-        const uint16_t qh = strata::read_u16(b + 34 + ib * 2);
+        const uint16_t qh = slender::read_u16(b + 34 + ib * 2);
         const float dl = d * (float) (2 * ((qh >> 12) & 7u) + 1);
         const float delta = (qh & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
         for (int l = 0; l < 4; ++l) {
@@ -409,7 +409,7 @@ inline void dequant_iq1_s_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq3_s_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     const uint8_t* qs = b + 2;
     const uint8_t* qh = b + 66;
     const uint8_t* signs = b + 74;
@@ -432,7 +432,7 @@ inline void dequant_iq3_s_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq2_s_blk(const uint8_t* b, float* out) {
-    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float d = slender::fp16_to_fp32(slender::read_u16(b));
     const uint8_t* qs = b + 2;
     const uint8_t* signs = b + 34;
     const uint8_t* qh = b + 66;
@@ -455,11 +455,11 @@ inline void dequant_iq2_s_blk(const uint8_t* b, float* out) {
 }
 
 inline void dequant_iq1_m_blk(const uint8_t* b, float* out) {
-    const uint16_t sc[4] = {strata::read_u16(b + 48), strata::read_u16(b + 50),
-                            strata::read_u16(b + 52), strata::read_u16(b + 54)};
+    const uint16_t sc[4] = {slender::read_u16(b + 48), slender::read_u16(b + 50),
+                            slender::read_u16(b + 52), slender::read_u16(b + 54)};
     const uint16_t d_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
                                        ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-    const float d = strata::fp16_to_fp32(d_u16);
+    const float d = slender::fp16_to_fp32(d_u16);
     const uint8_t* qs = b;
     const uint8_t* qh = b + 32;
     float* y = out;
@@ -509,34 +509,34 @@ void dequant(uint32_t type, const uint8_t* src, float* out, int64_t n) {
     if (type == 40) { dequant_nvfp4(src, out, n); return; }
     int el = 0, by = 0;
     if (!blk_geom(type, el, by)) {
-        std::fprintf(stderr, "ink2: unsupported tensor type %u (%s)\n", type, strata::ggml_type_name(type));
+        std::fprintf(stderr, "ink2: unsupported tensor type %u (%s)\n", type, slender::ggml_type_name(type));
         std::exit(1);
     }
     for (int64_t i = 0; i < n; i += el) {
         const uint8_t* b = src + (size_t) (i / el) * (size_t) by;
         switch (type) {
-        case 0:  strata::dequantize_f32(b, out + i, (int) el); break;
-        case 1:  strata::dequantize_f16(b, out + i, (int) el); break;
-        case 2:  strata::dequantize_q4_0(b, out + i); break;
+        case 0:  slender::dequantize_f32(b, out + i, (int) el); break;
+        case 1:  slender::dequantize_f16(b, out + i, (int) el); break;
+        case 2:  slender::dequantize_q4_0(b, out + i); break;
         case 3:  dequant_q4_1_blk(b, out + i); break;
-        case 6:  strata::dequantize_q5_0(b, out + i); break;
-        case 7:  strata::dequantize_q5_1(b, out + i); break;
-        case 8:  strata::dequantize_q8_0(b, out + i); break;
+        case 6:  slender::dequantize_q5_0(b, out + i); break;
+        case 7:  slender::dequantize_q5_1(b, out + i); break;
+        case 8:  slender::dequantize_q8_0(b, out + i); break;
         case 10: dequant_q2_K_blk(b, out + i); break;
-        case 11: strata::dequantize_q3_K(b, out + i); break;
-        case 12: strata::dequantize_q4_K(b, out + i); break;
-        case 13: strata::dequantize_q5_K(b, out + i); break;
-        case 14: strata::dequantize_q6_K(b, out + i); break;
+        case 11: slender::dequantize_q3_K(b, out + i); break;
+        case 12: slender::dequantize_q4_K(b, out + i); break;
+        case 13: slender::dequantize_q5_K(b, out + i); break;
+        case 14: slender::dequantize_q6_K(b, out + i); break;
         case 16: dequant_iq2_xxs_blk(b, out + i); break;
         case 17: dequant_iq2_xs_blk(b, out + i); break;
         case 18: dequant_iq3_xxs_blk(b, out + i); break;
         case 19: dequant_iq1_s_blk(b, out + i); break;
-        case 20: strata::dequantize_iq4_nl(b, out + i); break;
+        case 20: slender::dequantize_iq4_nl(b, out + i); break;
         case 21: dequant_iq3_s_blk(b, out + i); break;
         case 22: dequant_iq2_s_blk(b, out + i); break;
-        case 23: strata::dequantize_iq4_xs(b, out + i); break;
+        case 23: slender::dequantize_iq4_xs(b, out + i); break;
         case 29: dequant_iq1_m_blk(b, out + i); break;
-        case 30: strata::dequantize_bf16(b, out + i, (int) el); break;
+        case 30: slender::dequantize_bf16(b, out + i, (int) el); break;
         case 39: dequant_mxfp4_blk(b, out + i); break;
         default: std::exit(1);
         }
@@ -556,8 +556,8 @@ struct M {
 // =====================================================================================================
 // MR-0b: intermediate tensor dumps, the C++ half of the comparison against the NumPy reference.
 //
-// STRATA_INK2_DUMP_TENSORS=<dir> - or STRATA_INK2_DUMP=<an existing directory> - turns it on for the FIRST
-// whole-prompt forward of the process; STRATA_INK2_DUMP_SLOTS=<csv of logical slots> picks the applications that
+// SLENDER_INK2_DUMP_TENSORS=<dir> - or SLENDER_INK2_DUMP=<an existing directory> - turns it on for the FIRST
+// whole-prompt forward of the process; SLENDER_INK2_DUMP_SLOTS=<csv of logical slots> picks the applications that
 // also get the attention/MoE detail (default 0,6,17,23,24,36,47 - the prelude's first, the loop core's first and
 // last, the post-loop's first and last, and both later passes' first and last).  Every application writes l_in and
 // l_out, whatever the slot list says.
@@ -594,7 +594,7 @@ struct TDump {
     void put(const std::string& n, const M& m) { putf(n, m.r, m.c, m.a.data()); }
     void putf(const std::string& n, int rows, int cols, const float* a);
     void puti(const std::string& n, int rows, int cols, const int* a);
-    /// parse STRATA_INK2_DUMP_TENSORS / STRATA_INK2_DUMP / STRATA_INK2_DUMP_SLOTS; idempotent
+    /// parse SLENDER_INK2_DUMP_TENSORS / SLENDER_INK2_DUMP / SLENDER_INK2_DUMP_SLOTS; idempotent
     void open_env();
 };
 
@@ -620,18 +620,18 @@ inline void make_dir_path(const std::string& p) {
 
 inline void TDump::open_env() {
     if (on) return;
-    const char* tens = std::getenv("STRATA_INK2_DUMP_TENSORS");
+    const char* tens = std::getenv("SLENDER_INK2_DUMP_TENSORS");
     if (!tens || !*tens) {
-        // the MR-0b switch also answers to STRATA_INK2_DUMP when that names an existing directory (its other use is a
+        // the MR-0b switch also answers to SLENDER_INK2_DUMP when that names an existing directory (its other use is a
         // logits file name, which is a path that is not a directory)
-        const char* d = std::getenv("STRATA_INK2_DUMP");
+        const char* d = std::getenv("SLENDER_INK2_DUMP");
         if (d && *d && is_dir_path(d)) tens = d;
     }
     if (!tens || !*tens) return;
     dir = tens;
     make_dir_path(dir);
     detail.assign((size_t) NLOG, 0);
-    const char* slots = std::getenv("STRATA_INK2_DUMP_SLOTS");
+    const char* slots = std::getenv("SLENDER_INK2_DUMP_SLOTS");
     if (slots && *slots) {
         for (const char* p = slots; *p;) {
             char* e = nullptr;
@@ -856,16 +856,16 @@ M control(const M& cur, const M& msg, const M& down, const M& gainw, const M& fo
 
 /// file access: whole tensors cached as f32, expert slices dequantized on demand
 struct Src {
-    const strata::GgufModel& gm;
+    const slender::GgufModel& gm;
     std::unordered_map<std::string, M> w;
     std::unordered_map<std::string, std::vector<float>> v;
     std::unordered_map<std::string, M> experts;
 
-    explicit Src(const strata::GgufModel& g) : gm(g) {}
+    explicit Src(const slender::GgufModel& g) : gm(g) {}
 
     bool has(const std::string& n) const { return gm.find(n, nullptr) != nullptr; }
 
-    const strata::TensorInfo& info(const std::string& n, size_t* sh) const {
+    const slender::TensorInfo& info(const std::string& n, size_t* sh) const {
         const auto* t = gm.find(n, sh);
         if (!t) {
             std::fprintf(stderr, "ink2: missing tensor %s\n", n.c_str());
@@ -1017,7 +1017,7 @@ struct Ctx {
     int tau_floor = TAU_FLOOR;
     float tau_alpha = TAU_ALPHA;
 
-    explicit Ctx(const strata::GgufModel& g) : src(g) {}
+    explicit Ctx(const slender::GgufModel& g) : src(g) {}
 
     void load() {
         blocks.resize(NPHYS);
@@ -1922,7 +1922,7 @@ std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids, int logit_co
     return logits;
 }
 
-std::vector<float> forward(const strata::GgufModel& gm, const std::vector<int>& ids) {
+std::vector<float> forward(const slender::GgufModel& gm, const std::vector<int>& ids) {
     Ctx c(gm);
     c.load();
     return forward_ctx(c, ids);
@@ -2027,10 +2027,10 @@ void dump_bin(const std::string& path, const std::vector<float>& v) {
     std::fprintf(stderr, "ink2: wrote %zu of %zu floats to %s\n", n, v.size(), path.c_str());
 }
 
-/// reads `STRATA_INK2_IDS` (comma separated token ids) and runs the forward; `STRATA_INK2_DUMP` writes the
-/// logits as f32, `STRATA_INK2_STEPS` also generates that many greedy tokens by re-running the sequence
-int run_from_env(const strata::GgufModel& gm) {
-    const char* ids_s = std::getenv("STRATA_INK2_IDS");
+/// reads `SLENDER_INK2_IDS` (comma separated token ids) and runs the forward; `SLENDER_INK2_DUMP` writes the
+/// logits as f32, `SLENDER_INK2_STEPS` also generates that many greedy tokens by re-running the sequence
+int run_from_env(const slender::GgufModel& gm) {
+    const char* ids_s = std::getenv("SLENDER_INK2_IDS");
     if (!ids_s || !*ids_s) return 0;
     std::vector<int> ids;
     for (const char* p = ids_s; *p;) {
@@ -2044,7 +2044,7 @@ int run_from_env(const strata::GgufModel& gm) {
     // MR-6's oracle: one whole-sequence forward over the given ids, every column dumped ([vocab][tokens], column j is
     // the logits after consuming tokens 0..j - the forward is causal).  A gate over a 16-step decode then costs one
     // forward instead of one per step, and each column is exactly what a re-forward of that prefix would produce.
-    if (const char* cols = std::getenv("STRATA_INK2_COLS")) {
+    if (const char* cols = std::getenv("SLENDER_INK2_COLS")) {
         Ctx c(gm);
         c.load();
         const std::vector<float> all = forward_ctx(c, ids, (int) ids.size());
@@ -2056,7 +2056,7 @@ int run_from_env(const strata::GgufModel& gm) {
                      cols);
         return 0;
     }
-    if (const char* d = std::getenv("STRATA_INK2_DUMP")) {
+    if (const char* d = std::getenv("SLENDER_INK2_DUMP")) {
         const std::vector<float> lg = forward(gm, ids);
         dump_bin(d, lg);
         int best = 0;
@@ -2064,7 +2064,7 @@ int run_from_env(const strata::GgufModel& gm) {
         std::fprintf(stderr, "ink2: %d tokens, argmax %d, written to %s\n", (int) ids.size(), best, d);
         return 0;
     }
-    const char* steps_env = std::getenv("STRATA_INK2_STEPS");
+    const char* steps_env = std::getenv("SLENDER_INK2_STEPS");
     const int steps = steps_env ? std::atoi(steps_env) : 0;
     Ctx c(gm);
     c.load();                                            // once, so each decode step does not reload the model
@@ -2087,27 +2087,28 @@ int run_from_env(const strata::GgufModel& gm) {
 }  // namespace ink2
 
 // ---- the Inkling 2 backend (MR-4): the host forward behind the runtime contract --------------------------------
-// A Session holds the token sequence and re-runs the whole forward per call - the same shape as STRATA_INK2_STEPS, so
+// A Session holds the token sequence and re-runs the whole forward per call - the same shape as SLENDER_INK2_STEPS, so
 // the logits are the reference's by construction.  MR-6 gives it per-application state; this path then stays as
-// --inkling-replay.  The INK-0 harness (STRATA_INK2_IDS) keeps the direct path: kNeedsLegacyPath.
-namespace strata::models {
+// --inkling-replay.  The INK-0 harness (SLENDER_INK2_IDS) keeps the direct path: inkling2_open runs load_inkling2 and
+// exits 0 without building a backend.
+namespace slender::models {
 namespace {
 
-class InkSink final : public strata::runtime::ChunkSink {
+class InkSink final : public slender::runtime::ChunkSink {
 public:
     bool on_chunk(int64_t) override { return true; }
 };
 
-class InkSession final : public strata::runtime::Session {
+class InkSession final : public slender::runtime::Session {
 public:
     /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  `cpu`: the stateful host path
-    /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.  `ctx`: the
+    /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or SLENDER_INK2_CPU=1.  `ctx`: the
     /// cells this run serves (`--max-context`, read by inkling2_open); 0 keeps the model's own ceiling.
-    InkSession(std::shared_ptr<const strata::GgufModel> gm,
-               std::shared_ptr<strata::inkling2native::NativeSource> native_src,
+    InkSession(std::shared_ptr<const slender::GgufModel> gm,
+               std::shared_ptr<slender::inkling2native::NativeSource> native_src,
                std::string native_path, bool dense_bf16,
                bool replay, bool cpu, int64_t ctx, int tau_floor,
-               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
+               float tau_alpha, const slender::ink2gpu::GpuModel::SparseCfg& sparse = {})
         : gm_(std::move(gm)), native_src_(std::move(native_src)), native_path_(std::move(native_path)),
           dense_bf16_(dense_bf16), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens),
           tau_floor_(tau_floor), tau_alpha_(tau_alpha), sparse_(sparse) {
@@ -2125,7 +2126,7 @@ public:
     int slot() const override { return 0; }
     int64_t position() const override { return (int64_t) ids_.size(); }
     std::vector<int32_t>& held() override { return held_; }
-    std::vector<strata::runtime::PictureRef>& held_pictures() override { return imgs_; }
+    std::vector<slender::runtime::PictureRef>& held_pictures() override { return imgs_; }
     /// The cells the serve loop may fill: `--max-context` (the number READY reports, and what the server plans every
     /// request against).  It used to answer the model's own ceiling (1M) whatever the command line said, so
     /// `--max-context 32768` printed `READY 1048576` and the server sized requests for a context the run had not
@@ -2137,10 +2138,10 @@ public:
 
     /// How many more tokens this sequence may take before it is out of cells.  A prompt longer than the run's
     /// context is refused here (as the q36 engine's prefill refuses it), not run until an allocation fails.
-    int64_t room() const { return strata::core::ctx_room(ctx_, (int64_t) ids_.size()); }
+    int64_t room() const { return slender::core::ctx_room(ctx_, (int64_t) ids_.size()); }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
-        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), n)) return false;
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
+        if (!slender::core::ctx_fits(ctx_, (int64_t) ids_.size(), n)) return false;
         ids_.reserve(ids_.size() + (size_t) n);
         for (int64_t i = 0; i < n; ++i) ids_.push_back((int) ids[i]);
         if (replay_) return run() && sink.on_chunk(n);
@@ -2165,11 +2166,11 @@ public:
         return sink.on_chunk(n);
     }
 
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1 || rows[0].n < 1) return false;
         // the same bound as prefill: a step that would land one cell past the run's context is refused here, so no
         // caller (the serve loop, --tokens, a verify window) can write a row the state was never sized for.
-        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), rows[0].n)) return false;
+        if (!slender::core::ctx_fits(ctx_, (int64_t) ids_.size(), rows[0].n)) return false;
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
         if (replay_) return run();
         if (gpu_) {
@@ -2228,7 +2229,7 @@ public:
         spec_idx_ = 0;
         spec_pick_ = -1;
         in_verify_ = false;
-        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), 1)) return false;
+        if (!slender::core::ctx_fits(ctx_, (int64_t) ids_.size(), 1)) return false;
         ids_.push_back((int) tok);
         if (gpu_) return gpu_->step((int) tok, logits_);
         return token((int) tok);
@@ -2304,7 +2305,7 @@ private:
         if (!gm_ && !native_path_.empty()) {
             native_src_.reset();
             std::string nerr;
-            gm_ = strata::inkling2native::open(native_path_, dense_bf16_, nerr);
+            gm_ = slender::inkling2native::open(native_path_, dense_bf16_, nerr);
             if (!gm_) {
                 std::fprintf(stderr, "slenderengine: inkling2: CPU fallback open failed: %s\n", nerr.c_str());
                 return false;
@@ -2321,7 +2322,7 @@ private:
     /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
     /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
     void open_gpu() {
-        const char* tr = std::getenv("STRATA_INK2_OPEN_TRACE");
+        const char* tr = std::getenv("SLENDER_INK2_OPEN_TRACE");
         const bool trace = (tr != nullptr && tr[0] == '1');
         if (trace) {
             std::fprintf(stderr, "ink2gpu: [trace] session:open_gpu enter (native=%d)\n", native_src_ != nullptr ? 1 : 0);
@@ -2330,13 +2331,13 @@ private:
         std::string err;
         // MR-7b.2 P1a: the tau the loader read from the GGUF (or its default) goes to the device path too, so the host
         // forward and the GPU forward scale the same positions by the same factor.
-        strata::ink2gpu::TauParams tp;
+        slender::ink2gpu::TauParams tp;
         tp.floor = tau_floor_;
         tp.alpha = tau_alpha_;
         if (native_src_) {
-            gpu_ = strata::ink2gpu::GpuModel::open_native(*native_src_, ctx_, tp, sparse_, err);
+            gpu_ = slender::ink2gpu::GpuModel::open_native(*native_src_, ctx_, tp, sparse_, err);
         } else if (gm_) {
-            gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, sparse_, err);
+            gpu_ = slender::ink2gpu::GpuModel::open(*gm_, ctx_, tp, sparse_, err);
         } else {
             err = "no model source";
         }
@@ -2395,28 +2396,28 @@ private:
         return !logits_.empty();
     }
 
-    std::shared_ptr<const strata::GgufModel> gm_;
-    std::shared_ptr<strata::inkling2native::NativeSource> native_src_;
+    std::shared_ptr<const slender::GgufModel> gm_;
+    std::shared_ptr<slender::inkling2native::NativeSource> native_src_;
     std::string native_path_;
     bool dense_bf16_ = false;
     std::unique_ptr<ink2::Ctx> c_;
     std::unique_ptr<ink2::State> st_;
-    std::unique_ptr<strata::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
+    std::unique_ptr<slender::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
     bool replay_ = false;
     bool cpu_ = false;
-    strata::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5: the paged-sparse / Split-K configuration
+    slender::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5: the paged-sparse / Split-K configuration
     std::vector<int> ids_;
     std::vector<float> logits_;
     std::vector<int32_t> held_;
-    std::vector<strata::runtime::PictureRef> imgs_;
+    std::vector<slender::runtime::PictureRef> imgs_;
     mutable uint64_t stamp_ = 0;
 
 public:
     /// M2: the device model, for the profile's ledger (null on the host/replay paths).
-    strata::ink2gpu::GpuModel* gpu_model() const { return gpu_.get(); }
+    slender::ink2gpu::GpuModel* gpu_model() const { return gpu_.get(); }
 };
 
-class InkProposals final : public strata::runtime::ProposalHooks {
+class InkProposals final : public slender::runtime::ProposalHooks {
 public:
     explicit InkProposals(InkSession* s) : s_(s) {
         if (s_ && s_->gpu_model() && s_->gpu_model()->spec_enabled()) {
@@ -2446,8 +2447,8 @@ public:
         return 0;
     }
 
-    bool window(const strata::runtime::Row*, int, int32_t*) override { return false; }
-    void commit(const strata::runtime::Row*, const int*, int) override {}
+    bool window(const slender::runtime::Row*, int, int32_t*) override { return false; }
+    void commit(const slender::runtime::Row*, const int*, int) override {}
     void drafts_for(const Seed*, int) override {}
     int32_t draft_pick(int) const override { return 0; }
     const float* seed_at(int, int) const override { return nullptr; }
@@ -2461,24 +2462,24 @@ private:
     int skipped_ = 0;
 };
 
-class InkBackend final : public strata::runtime::ModelBackend {
+class InkBackend final : public slender::runtime::ModelBackend {
 public:
-    InkBackend(std::shared_ptr<const strata::GgufModel> gm,
-               std::shared_ptr<strata::inkling2native::NativeSource> native_src,
+    InkBackend(std::shared_ptr<const slender::GgufModel> gm,
+               std::shared_ptr<slender::inkling2native::NativeSource> native_src,
                std::string native_path, bool dense_bf16,
                bool replay, bool cpu, int64_t ctx, int tau_floor,
-               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {},
+               float tau_alpha, const slender::ink2gpu::GpuModel::SparseCfg& sparse = {},
                std::vector<int32_t> eos_ids = {})
         : gm_(std::move(gm)), native_src_(std::move(native_src)), native_path_(std::move(native_path)),
           dense_bf16_(dense_bf16), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha),
           sparse_(sparse), eos_ids_(std::move(eos_ids)) {}
 
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
         return i;
     }
-    strata::runtime::BackendCaps caps() const override {
-        strata::runtime::BackendCaps c;
+    slender::runtime::BackendCaps caps() const override {
+        slender::runtime::BackendCaps c;
         c.max_slots = 1;
         c.speculative = s_
             ? (s_->gpu_model() != nullptr && s_->gpu_model()->spec_enabled())
@@ -2489,17 +2490,17 @@ public:
     int slots() const override { return 1; }
     std::vector<int32_t> default_eos_ids() const override { return eos_ids_; }
 
-    strata::runtime::ProposalHooks* proposals() override {
+    slender::runtime::ProposalHooks* proposals() override {
         session(0);
         if (!s_ || !s_->gpu_model() || !s_->gpu_model()->spec_enabled()) return nullptr;
         if (!proposals_) proposals_ = std::make_unique<InkProposals>(s_.get());
         return proposals_.get();
     }
 
-    strata::runtime::Session* session(int slot) override {
+    slender::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!s_) {
-            const char* tr = std::getenv("STRATA_INK2_OPEN_TRACE");
+            const char* tr = std::getenv("SLENDER_INK2_OPEN_TRACE");
             if (tr != nullptr && tr[0] == '1') {
                 std::fprintf(stderr, "ink2gpu: [trace] backend:session(0) enter\n");
                 std::fflush(stderr);
@@ -2517,15 +2518,15 @@ public:
     void reset_all() override {
         if (s_) s_->reset();
     }
-    /// M2: the decode step ledger, when STRATA_INK2_PROFILE=1 was set at open.  Nothing otherwise, so a default run's
+    /// M2: the decode step ledger, when SLENDER_INK2_PROFILE=1 was set at open.  Nothing otherwise, so a default run's
     /// output is unchanged.
     void print_profile() override {
         if (gpu() != nullptr) gpu()->print_profile();
     }
 
 private:
-    std::shared_ptr<const strata::GgufModel> gm_;
-    std::shared_ptr<strata::inkling2native::NativeSource> native_src_;
+    std::shared_ptr<const slender::GgufModel> gm_;
+    std::shared_ptr<slender::inkling2native::NativeSource> native_src_;
     std::string native_path_;
     bool dense_bf16_ = false;
     bool replay_ = false;
@@ -2533,49 +2534,66 @@ private:
     int64_t ctx_ = 0;
     int tau_floor_ = ink2::TAU_FLOOR;   ///< MR-7b.2 P1a: the GGUF's log_scale_floor / log_scale_alpha (or their defaults)
     float tau_alpha_ = ink2::TAU_ALPHA;
-    strata::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5
+    slender::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5
     std::vector<int32_t> eos_ids_;
     std::unique_ptr<InkSession> s_;
     std::unique_ptr<InkProposals> proposals_;
 
 public:
     /// M2: the session's device model (the profile prints the step ledger from the owner that holds it).
-    strata::ink2gpu::GpuModel* gpu() const { return s_ ? s_->gpu_model() : nullptr; }
+    slender::ink2gpu::GpuModel* gpu() const { return s_ ? s_->gpu_model() : nullptr; }
 };
 
 }  // namespace
 
-std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runtime::OpenRequest& req, std::string& err) {
-    if (std::getenv("STRATA_INK2_IDS") != nullptr) {   // the INK-0 reference harness keeps the model's own path
-        err = kNeedsLegacyPath;
-        return nullptr;
+std::unique_ptr<slender::runtime::ModelBackend> inkling2_open(const slender::runtime::OpenRequest& req, std::string& err) {
+    if (std::getenv("SLENDER_INK2_IDS") != nullptr) {
+        // The INK-0 reference harness keeps the model's own direct path: the family's loader and tensor check
+        // (load_inkling2), then the native host forward from SLENDER_INK2_IDS (ink2::run_from_env), which exits 0.  This
+        // used to be reached through the Qwen3.6 engine's legacy load(); that engine is retired from this build, so the
+        // direct route lives here.  Nothing about the check or the forward changes.
+        const std::string ink_path = slender::runtime::model_path(req.argc, req.argv);
+        if (ink_path.empty()) {
+            err = "bad arguments";
+            return nullptr;
+        }
+        try {
+            Model m;
+            m.file = std::make_shared<slender::GgufModel>(slender::GgufModel::open(ink_path));
+            m.path = ink_path;
+            if (!load_inkling2(m, err)) return nullptr;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return nullptr;
+        }
+        std::exit(0);   // load_inkling2 already ran the forward and exited; only reached if that ever returns
     }
-    const std::string path = strata::runtime::model_path(req.argc, req.argv);
+    const std::string path = slender::runtime::model_path(req.argc, req.argv);
     if (path.empty()) {
         err = "bad arguments";
         return nullptr;
     }
     try {
-        const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
-        const char* cpu_env = std::getenv("STRATA_INK2_CPU");
-        const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
+        const bool replay = slender::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
+        const char* cpu_env = std::getenv("SLENDER_INK2_CPU");
+        const bool cpu = slender::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
                          (cpu_env && *cpu_env && std::strcmp(cpu_env, "0") != 0);
-        const bool dense_bf16 = std::getenv("STRATA_INK2_DENSE_BF16") != nullptr;
+        const bool dense_bf16 = std::getenv("SLENDER_INK2_DENSE_BF16") != nullptr;
 
-        std::shared_ptr<strata::GgufModel> gm;
-        std::shared_ptr<strata::inkling2native::NativeSource> native_src;
+        std::shared_ptr<slender::GgufModel> gm;
+        std::shared_ptr<slender::inkling2native::NativeSource> native_src;
         std::string native_path;
-        const strata::MetaValue* tf = nullptr;
-        const strata::MetaValue* ta = nullptr;
+        const slender::MetaValue* tf = nullptr;
+        const slender::MetaValue* ta = nullptr;
 
-        if (strata::NativeCheckpoint::looks_native(path)) {
+        if (slender::NativeCheckpoint::looks_native(path)) {
             native_path = path;
             if (!replay && !cpu) {
                 // Streaming GPU path: open lightweight metadata + read-only mmap (< 2 MiB host RAM) and convert
                 // directly into VRAM / pinned arena inside `GpuModel::open_native()` — eliminating ~15.25 GiB of
                 // redundant host heap buffers!
                 std::string nerr;
-                native_src = strata::inkling2native::NativeSource::open(path, dense_bf16, nerr);
+                native_src = slender::inkling2native::NativeSource::open(path, dense_bf16, nerr);
                 if (!native_src) {
                     err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
                     return nullptr;
@@ -2588,7 +2606,7 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 }
                 std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n",
                              path.c_str(), native_src->tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
-                const strata::MetaValue* a = native_src->get_meta("general.architecture");
+                const slender::MetaValue* a = native_src->get_meta("general.architecture");
                 if (!a || a->s != "inkling2") {
                     err = "not an inkling2 file";
                     return nullptr;
@@ -2597,14 +2615,14 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 ta = native_src->get_meta("inkling2.attention.log_scale_alpha");
             } else {
                 std::string nerr;
-                gm = std::const_pointer_cast<strata::GgufModel>(strata::inkling2native::open(path, dense_bf16, nerr));
+                gm = std::const_pointer_cast<slender::GgufModel>(slender::inkling2native::open(path, dense_bf16, nerr));
                 if (!gm) {
                     err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
                     return nullptr;
                 }
                 std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n",
                              path.c_str(), gm->meta().tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
-                const strata::MetaValue* a = gm->meta().get("general.architecture");
+                const slender::MetaValue* a = gm->meta().get("general.architecture");
                 if (!a || a->s != "inkling2") {
                     err = "not an inkling2 file";
                     return nullptr;
@@ -2613,8 +2631,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 ta = gm->meta().get("inkling2.attention.log_scale_alpha");
             }
         } else {
-            gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
-            const strata::MetaValue* a = gm->meta().get("general.architecture");
+            gm = std::make_shared<slender::GgufModel>(slender::GgufModel::open(path));
+            const slender::MetaValue* a = gm->meta().get("general.architecture");
             if (!a || a->s != "inkling2") {
                 err = "not an inkling2 file";
                 return nullptr;
@@ -2622,7 +2640,7 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             tf = gm->meta().get("inkling2.attention.log_scale_floor");
             ta = gm->meta().get("inkling2.attention.log_scale_alpha");
         }
-        strata::ink2gpu::TauParams tau;
+        slender::ink2gpu::TauParams tau;
         if (tf && tf->is_num() && tf->num() >= 1.0) tau.floor = (int) tf->num();
         if (ta && ta->is_num() && ta->num() >= 0.0) tau.alpha = (float) ta->num();
         std::fprintf(stderr,
@@ -2635,27 +2653,27 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         // two variables at open, so a flag is applied by putting it where that one read looks - one decision site.
         // Last-wins via flag_value so CLI always overrides --config.
         auto arg_of = [&](const char* name, const char* alt = nullptr) -> std::string {
-            return strata::runtime::flag_value(req.argc, req.argv, name, alt);
+            return slender::runtime::flag_value(req.argc, req.argv, name, alt);
         };
         const std::string evram = arg_of("--expert-vram", "--vram-budget");
         if (!evram.empty() && evram != "auto") {
 #if defined(_WIN32)
-            _putenv_s("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str());
+            _putenv_s("SLENDER_INK2_EXPERT_VRAM_GIB", evram.c_str());
 #else
-            setenv("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str(), 1);
+            setenv("SLENDER_INK2_EXPERT_VRAM_GIB", evram.c_str(), 1);
 #endif
         }
         const std::string kv_raw = arg_of("--inkling-kv", "--kv");
-        const std::string kv = strata::runtime::kv_name_for(kv_raw);
+        const std::string kv = slender::runtime::kv_name_for(kv_raw);
         if (!kv.empty()) {
             if (kv != "q8_0" && kv != "q4_0" && kv != "f32") {
                 err = "--inkling-kv takes q8_0, q4_0 or f32 (got " + kv + ")";
                 return nullptr;
             }
 #if defined(_WIN32)
-            _putenv_s("STRATA_INK2_KV", kv.c_str());
+            _putenv_s("SLENDER_INK2_KV", kv.c_str());
 #else
-            setenv("STRATA_INK2_KV", kv.c_str(), 1);
+            setenv("SLENDER_INK2_KV", kv.c_str(), 1);
 #endif
         }
         const std::string acc = arg_of("--inkling-acc");
@@ -2665,27 +2683,27 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 return nullptr;
             }
 #if defined(_WIN32)
-            _putenv_s("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0");
+            _putenv_s("SLENDER_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0");
 #else
-            setenv("STRATA_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0", 1);
+            setenv("SLENDER_INK2_ACC_DOUBLE", acc == "double" ? "1" : "0", 1);
 #endif
         }
         // MR-7c P5: the Split-K kernel's oracle.  The flag lands where the device model reads the switch, exactly as
-        // --inkling-kv does, so the flag and STRATA_INK2_NO_FLASH_ATTN=1 cannot disagree.
-        if (strata::runtime::has_flag(req.argc, req.argv, "--inkling-no-flash-attn")) {
+        // --inkling-kv does, so the flag and SLENDER_INK2_NO_FLASH_ATTN=1 cannot disagree.
+        if (slender::runtime::has_flag(req.argc, req.argv, "--inkling-no-flash-attn")) {
 #if defined(_WIN32)
-            _putenv_s("STRATA_INK2_NO_FLASH_ATTN", "1");
+            _putenv_s("SLENDER_INK2_NO_FLASH_ATTN", "1");
 #else
-            setenv("STRATA_INK2_NO_FLASH_ATTN", "1", 1);
+            setenv("SLENDER_INK2_NO_FLASH_ATTN", "1", 1);
 #endif
         }
         // MR-7c P5: the paged-sparse full-attention KV, the Split-K kernel and the block-sparse prefill.  Every switch
         // lands where the device model already looks (the environment), so the flags and the env cannot disagree.
-        strata::ink2gpu::GpuModel::SparseCfg sparse_cfg;
-        const char* skv_env = std::getenv("STRATA_INK2_SPARSE_KV");
+        slender::ink2gpu::GpuModel::SparseCfg sparse_cfg;
+        const char* skv_env = std::getenv("SLENDER_INK2_SPARSE_KV");
         // U1: `--sparse-kv` / `--sparse-topk` are the model-agnostic spellings of the two flags below.
-        sparse_cfg.sparse_kv = strata::runtime::has_flag(req.argc, req.argv, "--inkling-sparse-kv") ||
-                               strata::runtime::has_flag(req.argc, req.argv, "--sparse-kv") ||
+        sparse_cfg.sparse_kv = slender::runtime::has_flag(req.argc, req.argv, "--inkling-sparse-kv") ||
+                               slender::runtime::has_flag(req.argc, req.argv, "--sparse-kv") ||
                                (skv_env != nullptr && *skv_env && std::strcmp(skv_env, "0") != 0);
         {
             // --sparse-topk / --inkling-sparse-topk takes a token budget (matching --help 16384; converted to
@@ -2704,15 +2722,15 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                     return nullptr;
                 }
                 sparse_cfg.sparse_topk = pages;
-            } else if (const char* e = std::getenv("STRATA_INK2_SPARSE_TOPK")) {
+            } else if (const char* e = std::getenv("SLENDER_INK2_SPARSE_TOPK")) {
                 const int pages = parse_sparse_topk_pages(std::string(e));
                 sparse_cfg.sparse_topk = (pages >= 0) ? pages : (16384 / 64);
             } else {
                 sparse_cfg.sparse_topk = 16384 / 64;   // 256 pages of P=64 (16384 tokens), the flag's documented default
             }
             const std::string f = arg_of("--inkling-sparse-kv-fmt");
-            const std::string fmt = !f.empty() ? f : (std::getenv("STRATA_INK2_SPARSE_KV_FMT") != nullptr
-                                                          ? std::getenv("STRATA_INK2_SPARSE_KV_FMT")
+            const std::string fmt = !f.empty() ? f : (std::getenv("SLENDER_INK2_SPARSE_KV_FMT") != nullptr
+                                                          ? std::getenv("SLENDER_INK2_SPARSE_KV_FMT")
                                                           : std::string("q8_q4"));
             if (fmt == "q8_q4") {
                 sparse_cfg.kv_k = 1;   // KV_MODE_Q8: the store's q8_0
@@ -2735,13 +2753,13 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             }
             const std::string h = arg_of("--inkling-sparse-hot-mib");
             sparse_cfg.hot_mib = !h.empty() ? (size_t) std::atoll(h.c_str())
-                                            : (size_t) std::atoll(std::getenv("STRATA_INK2_SPARSE_HOT_MIB") != nullptr
-                                                                      ? std::getenv("STRATA_INK2_SPARSE_HOT_MIB")
+                                            : (size_t) std::atoll(std::getenv("SLENDER_INK2_SPARSE_HOT_MIB") != nullptr
+                                                                      ? std::getenv("SLENDER_INK2_SPARSE_HOT_MIB")
                                                                       : "512");
             const std::string t = arg_of("--inkling-sparse-prefill-threshold");
             sparse_cfg.prefill_threshold = !t.empty() ? std::atoll(t.c_str())
-                                                      : (std::getenv("STRATA_INK2_SPARSE_PREFILL_THRESHOLD") != nullptr
-                                                             ? std::atoll(std::getenv("STRATA_INK2_SPARSE_PREFILL_THRESHOLD"))
+                                                      : (std::getenv("SLENDER_INK2_SPARSE_PREFILL_THRESHOLD") != nullptr
+                                                             ? std::atoll(std::getenv("SLENDER_INK2_SPARSE_PREFILL_THRESHOLD"))
                                                              : 65536);
             if (sparse_cfg.prefill_threshold < 0) sparse_cfg.prefill_threshold = 0;
             if (sparse_cfg.sparse_kv && !sparse_cfg.sparse_topk)
@@ -2760,9 +2778,9 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                              fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
             }
         }
-        // MR-7c P7b + Fix 3: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>`).
+        // MR-7c P7b + Fix 3: DSpark speculative drafting (`--spec N` or `SLENDER_INK2_SPEC=N`, N=2..8; `--mtp <path>`).
         // Auto-discover sibling `mtp.safetensors` by default with `sm = 6` (up to 5 draft tokens) unless explicitly
-        // disabled (`--drafter off|none`, `--no-mtp`, `--exact`, `--spec 0|1`, `STRATA_INK2_SPEC=0|1`, `--mtp 0`).
+        // disabled (`--drafter off|none`, `--no-mtp`, `--exact`, `--spec 0|1`, `SLENDER_INK2_SPEC=0|1`, `--mtp 0`).
         {
             auto is_plain_int = [](const std::string& s) {
                 if (s.empty()) return false;
@@ -2776,11 +2794,11 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             const std::string drafter = arg_of("--drafter");
             const std::string sp = arg_of("--spec");
             const std::string mtp_arg = arg_of("--mtp");
-            const char* spe = std::getenv("STRATA_INK2_SPEC");
+            const char* spe = std::getenv("SLENDER_INK2_SPEC");
             const bool explicit_off =
                 (drafter == "none" || drafter == "off") ||
-                strata::runtime::has_flag(req.argc, req.argv, "--no-mtp") ||
-                strata::runtime::has_flag(req.argc, req.argv, "--exact") ||
+                slender::runtime::has_flag(req.argc, req.argv, "--no-mtp") ||
+                slender::runtime::has_flag(req.argc, req.argv, "--exact") ||
                 (!sp.empty() && std::atoi(sp.c_str()) < 2) ||
                 (sp.empty() && spe != nullptr && *spe && std::atoi(spe) < 2) ||
                 (mtp_arg == "0" || mtp_arg == "off" || mtp_arg == "none");
@@ -2816,19 +2834,19 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         // Fix 4: Resolve model-aware EOS token IDs (native safetensors config/tokenizer or GGUF metadata, fallback 200006).
         std::vector<int32_t> eos_ids;
         if (!native_path.empty()) {
-            eos_ids = strata::inkling2native::read_native_eos_ids(native_path, (int64_t) ink2::N_VOCAB_UNPADDED);
+            eos_ids = slender::inkling2native::read_native_eos_ids(native_path, (int64_t) ink2::N_VOCAB_UNPADDED);
         } else {
-            eos_ids = strata::runtime::read_gguf_eos_ids(
+            eos_ids = slender::runtime::read_gguf_eos_ids(
                 path, {"<|content_model_end_sampling|>", "<|end_of_text|>"}, (int64_t) ink2::N_VOCAB_UNPADDED);
             if (eos_ids.empty()) eos_ids.push_back(200006);
         }
         return std::make_unique<InkBackend>(std::move(gm), std::move(native_src), std::move(native_path), dense_bf16,
                                             replay, cpu,
-                                            strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
+                                            slender::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
                                             tau.floor, tau.alpha, sparse_cfg, std::move(eos_ids));
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;
     }
 }
-}  // namespace strata::models
+}  // namespace slender::models

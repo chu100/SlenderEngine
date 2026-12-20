@@ -1,9 +1,9 @@
 // src/kernels/cuda/dense_q6k_cpasync.cuh - Double-buffered 128-bit cp.async.cg Q6_K INT8 Tensor Core GEMM (sm_80+).
 //
 // MIT License
-// Copyright (c) 2026 Niko1221 and the Strata / SlenderEngine contributors
+// Copyright (c) 2026 Niko1221 and the Slender / SlenderEngine contributors
 //
-// Included inside namespace strata::kernels in dense_i8_tc.cu.
+// Included inside namespace slender::kernels in dense_i8_tc.cu.
 // Eliminates the uncoalesced scalar ld32_b2/LDG.U16 global loads of Q6_K (210 B/superblock, 2 mod 4 on odd chunks)
 // by double-buffering 16-byte-aligned 224 B (14 x 16 B) weight slabs per row via L2-coherent cp.async.cg.shared.global
 // (LDGSTS.E.BYPASS.128) with exact zero-OOB boundary fixup for tensor head/tail edges, pipelined across mma.m16n8k16.
@@ -18,9 +18,9 @@
 #pragma once
 
 #if defined(_MSC_VER) && !defined(__clang__)
-#define STRATA_DENSE_UNLIKELY(x) (x)
+#define SLENDER_DENSE_UNLIKELY(x) (x)
 #else
-#define STRATA_DENSE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define SLENDER_DENSE_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -238,7 +238,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q6k_bm16_cpasync_kernel(
         const int cur = chunk & 1;
         load_q81_chunk_to_smem<BN>(xq, u.x.xq, u.x.dx, 0, T, nb32, chunk << 3, tid);
         asm volatile("cp.async.wait_group 0;" ::: "memory");
-        if (STRATA_DENSE_UNLIKELY(tile_has_edge && w_ok && (chunk == 0 || chunk == chunks - 1))) {
+        if (SLENDER_DENSE_UNLIKELY(tile_has_edge && w_ok && (chunk == 0 || chunk == chunks - 1))) {
             const uintptr_t raw = w_row_base + (size_t) chunk * 210u;
             const uintptr_t base16 = raw & ~uintptr_t(15);
             const uintptr_t addr = base16 + (size_t) w_seg * 16u;
@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(256, 3) dense_i8_tc_q6k_wide_cpasync_kernel(
             const int cur = chunk & 1;
             load_q81_chunk_to_smem<BN>(xq, s_xq, s_dx, n0, T, nb32, chunk << 3, tid);
             asm volatile("cp.async.wait_group 0;" ::: "memory");
-            if (STRATA_DENSE_UNLIKELY(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1))) {
+            if (SLENDER_DENSE_UNLIKELY(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1))) {
                 const size_t coff = (size_t) chunk * 210u;
 #pragma unroll 1
                 for (int p = 0; p < 2; ++p) {
@@ -541,7 +541,7 @@ __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
             }
 
             asm volatile("cp.async.wait_group 0;" ::: "memory");
-            if (STRATA_DENSE_UNLIKELY(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1))) {
+            if (SLENDER_DENSE_UNLIKELY(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1))) {
 #pragma unroll 1
                 for (int p = 0; p < 4; ++p) {
                     const int lr = p * 16 + w_row0;
@@ -650,7 +650,7 @@ __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
 static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
 #if !defined(__HIPCC__)
     static const int mode = [] {
-        const char* e = std::getenv("STRATA_Q6K_CPASYNC");
+        const char* e = std::getenv("SLENDER_Q6K_CPASYNC");
         if (e == nullptr || e[0] == '\0') return -1;
         return std::atoi(e);
     }();
@@ -679,7 +679,7 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
             v = -1;
         } else {
             // Default ON across all sm_80+ CUDA devices (Ampere sm_86, Ada sm_89, Hopper sm_90, Blackwell sm_120).
-            const bool def_on = !strata::qwen_defaults_026();
+            const bool def_on = !slender::qwen_defaults_026();
             v = def_on ? 2 : 1;
         }
         ready[dev].store(v, std::memory_order_release);

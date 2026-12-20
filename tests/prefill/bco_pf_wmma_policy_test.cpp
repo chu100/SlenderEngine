@@ -1,9 +1,9 @@
 // tests/prefill/bco_pf_wmma_policy_test.cpp - Unit tests for per-device PF_WMMA & BCO DFlash2 tap admission policy.
 #include <cstdio>
 
-#include "strata/prefill/pf_wmma_policy.hpp"
+#include "slender/prefill/pf_wmma_policy.hpp"
 
-using namespace strata::prefill;
+using namespace slender::prefill;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
@@ -32,7 +32,7 @@ int main() {
     CHECK(pf_wmma_enabled_for_cc("1", 12, 0, false));
     CHECK(!pf_wmma_enabled_for_cc("0", 12, 0, false));
 
-    // 4. Mixed V100 (sm_70) + 2x P100 (sm_60) with process env STRATA_PF_WMMA="1":
+    // 4. Mixed V100 (sm_70) + 2x P100 (sm_60) with process env SLENDER_PF_WMMA="1":
     //    V100 runs WMMA, both P100s cleanly stay off WMMA!
     CHECK(pf_wmma_enabled_for_cc("1", 7, 0, false));
     CHECK(!pf_wmma_enabled_for_cc("1", 6, 0, false));

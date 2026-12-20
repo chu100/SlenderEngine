@@ -12,8 +12,8 @@
 //   - No kq512_supported() here (lives in native_expert.cpp, baseline ISA).
 //   - No runtime static initializers (constexpr tables only -> zero _GLOBAL__sub_I_*).
 //   - No STL template containers -> zero weak/COMDAT symbols.
-#include "strata/kernels/cpu/kq_avx512.hpp"
-#include "strata/kernels/cpu/kq_avx2.hpp"
+#include "slender/kernels/cpu/kq_avx512.hpp"
+#include "slender/kernels/cpu/kq_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -24,15 +24,15 @@
 
 #if (defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)) || \
     (defined(_MSC_VER) && defined(__AVX512F__))
-#define STRATA_KQ512_IMPL 1
+#define SLENDER_KQ512_IMPL 1
 #include <immintrin.h>
 #else
-#define STRATA_KQ512_IMPL 0
+#define SLENDER_KQ512_IMPL 0
 #endif
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 
-#if STRATA_KQ512_IMPL
+#if SLENDER_KQ512_IMPL
 namespace {
 
 inline float h2f(ggml_half h) {
@@ -804,12 +804,12 @@ void dot_row_tile(int type, const uint8_t* row, int n, const void* const* act, i
 }
 
 }  // namespace
-#endif  // STRATA_KQ512_IMPL
+#endif  // SLENDER_KQ512_IMPL
 
 template <int Act>
 void kq512_gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                        int nt, float* const* ff, int r0, int r1) {
-#if STRATA_KQ512_IMPL
+#if SLENDER_KQ512_IMPL
     if (r0 + 1 < r1) {
         prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row);
         prefetch_row_lines(blob + up_off + (size_t) (r0 + 1) * gu_row, gu_row);
@@ -858,7 +858,7 @@ void kq512_gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-#if STRATA_KQ512_IMPL
+#if SLENDER_KQ512_IMPL
     if (r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
         if (r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes);
@@ -875,4 +875,4 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 #endif
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

@@ -3,10 +3,10 @@
 // (Qwen4-35B-A3B) and G = 12 (Flash-Next), verifying < 5e-4 relative error vs FP64 reference
 // and measuring speedup vs qsa_decode_attn_batch fallback.
 
-#include "strata/kernels/hip_qsa_attn.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_prompt_attn.hpp"
+#include "slender/kernels/hip_qsa_attn.hpp"
+#include "slender/kernels/kv_q8.hpp"
+#include "slender/kernels/qsa_decode_attn.hpp"
+#include "slender/kernels/qsa_prompt_attn.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -85,8 +85,8 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     const size_t kv_rows = static_cast<size_t>(n_pages) * tc.n_head_kv * kPageSize;
     std::vector<int8_t> h_kq(kv_rows * kHD);
     std::vector<int8_t> h_vq(kv_rows * kHD);
-    std::vector<uint16_t> h_ks(kv_rows * (kHD / strata::kernels::KV_Q8_GROUP));
-    std::vector<uint16_t> h_vs(kv_rows * (kHD / strata::kernels::KV_Q8_GROUP));
+    std::vector<uint16_t> h_ks(kv_rows * (kHD / slender::kernels::KV_Q8_GROUP));
+    std::vector<uint16_t> h_vs(kv_rows * (kHD / slender::kernels::KV_Q8_GROUP));
     for (size_t i = 0; i < h_kq.size(); ++i) {
         h_kq[i] = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 255u) - 127);
         h_vq[i] = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 255u) - 127);
@@ -104,11 +104,11 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     }
 
     std::vector<int32_t> h_ids(static_cast<size_t>(tc.n_q) * tc.cap, 0);
-    std::vector<int32_t> h_steps(static_cast<size_t>(tc.n_q) * strata::kernels::kStepCount, 0);
+    std::vector<int32_t> h_steps(static_cast<size_t>(tc.n_q) * slender::kernels::kStepCount, 0);
     for (int qi = 0; qi < tc.n_q; ++qi) {
         const int width = (qi == 0 && tc.mask_some_pages) ? 0
                         : (std::min)(tc.cap, (std::max)(1, (qi * 19 + 37) % (tc.cap + 1)));
-        h_steps[static_cast<size_t>(qi) * strata::kernels::kStepCount + strata::kernels::kStepWidth] = width;
+        h_steps[static_cast<size_t>(qi) * slender::kernels::kStepCount + slender::kernels::kStepWidth] = width;
         for (int j = 0; j < width; ++j) {
             h_ids[static_cast<size_t>(qi) * tc.cap + j] = static_cast<int32_t>(xorshift32(rng) % static_cast<uint32_t>(tc.n_cells));
         }
@@ -120,7 +120,7 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     std::vector<uint16_t> ref_o16(static_cast<size_t>(n_ref) * tc.n_head * kHD, 0);
     const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(kHD));
     for (int qi = 0; qi < n_ref; ++qi) {
-        const int width = h_steps[static_cast<size_t>(qi) * strata::kernels::kStepCount + strata::kernels::kStepWidth];
+        const int width = h_steps[static_cast<size_t>(qi) * slender::kernels::kStepCount + slender::kernels::kStepWidth];
         for (int kvh = 0; kvh < tc.n_head_kv; ++kvh) {
             for (int gh = 0; gh < G; ++gh) {
                 const int h = kvh * G + gh;
@@ -187,12 +187,12 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     uint16_t *d_ks = nullptr, *d_vs = nullptr;
     int32_t *d_pt = nullptr, *d_ids = nullptr, *d_steps = nullptr;
 
-    strata::kernels::QsaShapes shapes{};
+    slender::kernels::QsaShapes shapes{};
     shapes.n_head = tc.n_head;
     shapes.n_head_kv = tc.n_head_kv;
     shapes.head_dim = kHD;
     shapes.page_size = kPageSize;
-    const uint64_t scratch_floats = strata::kernels::qsa_decode_attn_scratch_floats(tc.cap, shapes) *
+    const uint64_t scratch_floats = slender::kernels::qsa_decode_attn_scratch_floats(tc.cap, shapes) *
                                     static_cast<uint64_t>(tc.n_q);
     const int64_t ld16 = static_cast<int64_t>(tc.n_head) * kHD + 64;  // test padded ld16 too
 
@@ -220,7 +220,7 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     CHECK_HIP(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
     CHECK_HIP(hipMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), hipMemcpyHostToDevice));
 
-    strata::kernels::QsaAttnPools pools{};
+    slender::kernels::QsaAttnPools pools{};
     pools.k_q = d_kq;
     pools.v_q = d_vq;
     pools.k_scale = d_ks;
@@ -228,17 +228,17 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     pools.page_table = d_pt;
 
     // 1. Run ungated native HIP prompt attention
-    if (!strata::kernels::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_attn_hip, tc.n_q, stream)) {
+    if (!slender::kernels::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_attn_hip, tc.n_q, stream)) {
         std::fprintf(stderr, "qsa_prompt_attn_batch returned false!\n");
         return 1;
     }
     // 2. Run gated native HIP prompt attention
-    if (!strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_qf, d_o16, ld16, tc.n_q, stream)) {
+    if (!slender::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_qf, d_o16, ld16, tc.n_q, stream)) {
         std::fprintf(stderr, "qsa_prompt_attn_batch_gated returned false!\n");
         return 1;
     }
     // 3. Run baseline decode split-K fallback
-    strata::kernels::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_scratch, d_attn_ref, tc.n_q, stream);
+    slender::kernels::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_scratch, d_attn_ref, tc.n_q, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
 
     std::vector<float> got_attn(h_q.size());
@@ -290,7 +290,7 @@ int run_case(const TestCase& tc, hipStream_t stream) {
     constexpr int kIters = 10;
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int it = 0; it < kIters; ++it) {
-        strata::kernels::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_scratch, d_attn_ref, tc.n_q, stream);
+        slender::kernels::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_scratch, d_attn_ref, tc.n_q, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
@@ -300,7 +300,7 @@ int run_case(const TestCase& tc, hipStream_t stream) {
 
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int it = 0; it < kIters; ++it) {
-        strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_qf, d_o16, ld16, tc.n_q, stream);
+        slender::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, tc.cap, shapes, d_qf, d_o16, ld16, tc.n_q, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
@@ -348,7 +348,7 @@ int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (%s)\n", prop.name, prop.gcnArchName);
-    if (!strata::kernels::hip_qsa_prompt_attn_enabled()) {
+    if (!slender::kernels::hip_qsa_prompt_attn_enabled()) {
         std::fprintf(stderr, "hip_qsa_prompt_attn_enabled() is false on this device, skipping\n");
         return 77;
     }

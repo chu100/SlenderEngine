@@ -17,16 +17,16 @@
 
 #include "memory/detail.hpp"
 
-namespace strata::memory::blobcache {
+namespace slender::memory::blobcache {
 
-using strata::models::expert_blob;
-using strata::models::kMmqTail;
-using strata::models::Layer;
+using slender::models::expert_blob;
+using slender::models::kMmqTail;
+using slender::models::Layer;
 
 constexpr size_t kHeader = 4096;   // the key, then zeros; the arena starts page-aligned after it
 
 static std::string file_key(const std::string& model, size_t host, int64_t ne, const std::vector<std::pair<size_t, size_t>>& layers) {
-    std::string k = "strata q36 blob cache v1\nmodel " + model + "\n";
+    std::string k = "slender q36 blob cache v1\nmodel " + model + "\n";
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA a{};
     if (GetFileAttributesExA(model.c_str(), GetFileExInfoStandard, &a)) {
@@ -146,9 +146,9 @@ static bool map(const std::string& path, size_t total, Map& out, std::string& er
 // the arena for `layers` (each L->stride * ne + kMmqTail), mapped from the cache file; false + why to keep the malloc
 bool arena(const std::string& model, const std::vector<Layer*>& layers, int64_t ne, size_t host, Map& out,
                   std::string& why) {
-    const char* env = std::getenv("STRATA_Q36_BLOB_CACHE");
+    const char* env = std::getenv("SLENDER_Q36_BLOB_CACHE");
     if (env && std::strcmp(env, "0") == 0) {
-        why = "STRATA_Q36_BLOB_CACHE=0";
+        why = "SLENDER_Q36_BLOB_CACHE=0";
         return false;
     }
     const std::string path = env && *env ? std::string(env) : model + ".q36blobs";
@@ -173,4 +173,4 @@ bool arena(const std::string& model, const std::vector<Layer*>& layers, int64_t 
     return true;
 }
 
-}  // namespace strata::memory::blobcache
+}  // namespace slender::memory::blobcache

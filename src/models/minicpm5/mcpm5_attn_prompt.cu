@@ -15,7 +15,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace strata::mcpm5gpu {
+namespace slender::mcpm5gpu {
 namespace {
 
 constexpr int kPos = 16;                        // query positions per CTA (1 m16 tile per warp)
@@ -682,4 +682,4 @@ void mcpm5_attn_prompt_q8_tc(const float* q, const void* k_cache, const void* v_
         pos0);
 }
 
-}  // namespace strata::mcpm5gpu
+}  // namespace slender::mcpm5gpu

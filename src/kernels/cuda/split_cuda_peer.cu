@@ -1,4 +1,4 @@
-#include "strata/kernels/split_cuda_peer.hpp"
+#include "slender/kernels/split_cuda_peer.hpp"
 
 #include <cuda_runtime.h>
 
@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 
 bool env_eq(const char* name, const char* val) {
@@ -100,7 +100,7 @@ long long one_second_cycles(int dev) {
     return 2000000000LL;
 }
 
-// Last 4-card probe matrix (populated by strata_cuda_peer_enable_and_probe for RTT/BW topology fallback).
+// Last 4-card probe matrix (populated by slender_cuda_peer_enable_and_probe for RTT/BW topology fallback).
 struct ProbeMatrix4 {
     bool valid = false;
     int devs[4] = {-1, -1, -1, -1};
@@ -176,7 +176,7 @@ void assign_2x2_pairs(int p0, int p1, int q0, int q1, int pix_peer[4], int pxb_p
 
 }  // namespace
 
-void* strata_cuda_peer_alloc(size_t bytes) {
+void* slender_cuda_peer_alloc(size_t bytes) {
     if (bytes == 0) bytes = 256;
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess || !p) {
@@ -191,20 +191,20 @@ void* strata_cuda_peer_alloc(size_t bytes) {
     return p;
 }
 
-void strata_cuda_peer_free(void* p) {
+void slender_cuda_peer_free(void* p) {
     if (!p) return;
     if (cudaFree(p) != cudaSuccess) {
         cudaGetLastError();
     }
 }
 
-bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string& why) {
-    if (env_eq("STRATA_NO_P2P", "1")) {
-        why = "disabled by STRATA_NO_P2P=1";
+bool slender_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string& why) {
+    if (env_eq("SLENDER_NO_P2P", "1")) {
+        why = "disabled by SLENDER_NO_P2P=1";
         return false;
     }
-    if (env_eq("STRATA_PEER_NO_P2P", "1")) {
-        why = "disabled by STRATA_PEER_NO_P2P=1";
+    if (env_eq("SLENDER_PEER_NO_P2P", "1")) {
+        why = "disabled by SLENDER_PEER_NO_P2P=1";
         return false;
     }
     if (env_eq("FNX_PEER", "0")) {
@@ -311,8 +311,8 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
             why = "card " + std::to_string(devs[i]) + ": set device";
             return false;
         }
-        scr[i].buf = (unsigned*) strata_cuda_peer_alloc(bytes);
-        scr[i].ctrl = (unsigned*) strata_cuda_peer_alloc(4096);
+        scr[i].buf = (unsigned*) slender_cuda_peer_alloc(bytes);
+        scr[i].ctrl = (unsigned*) slender_cuda_peer_alloc(4096);
         const cudaError_t se = cudaStreamCreateWithFlags(&scr[i].st, cudaStreamNonBlocking);
         scr[i].lim = one_second_cycles(devs[i]);
         if (!scr[i].buf || !scr[i].ctrl || se != cudaSuccess) {
@@ -515,7 +515,7 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
     return true;
 }
 
-bool strata_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[4], int pxb_peer[4]) {
+bool slender_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[4], int pxb_peer[4]) {
     if (devs.size() != 4) return false;
     static constexpr int kMatch[3][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2}};
 
@@ -597,7 +597,7 @@ bool strata_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[
     }
 #endif
 
-    // 3. Fallback: measured probe RTT / BW matrix from strata_cuda_peer_enable_and_probe.
+    // 3. Fallback: measured probe RTT / BW matrix from slender_cuda_peer_enable_and_probe.
     if (g_probe4.valid && g_probe4.devs[0] == devs[0] && g_probe4.devs[1] == devs[1] &&
         g_probe4.devs[2] == devs[2] && g_probe4.devs[3] == devs[3]) {
         int best_m = -1;
@@ -634,4 +634,4 @@ bool strata_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[
     return false;
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

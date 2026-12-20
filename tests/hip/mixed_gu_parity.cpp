@@ -3,8 +3,8 @@
 //   2. GPU prefill dequant (`iq_dequant_gu_f16(gate_type, up_type, ...)`)
 //   3. CPU miss path (`native_quant_act` + `native_gu_rows` + `native_quant_h` + `native_down_rows`, including dual-act)
 //   4. Multi-GPU Split load-time upcast (`fnx::conv::pack_mixed_expert_rows2_q8_0`, incl. bit-exact Q8_0 half copy)
-#include "strata/kernels/cpu/native_expert.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/cpu/native_expert.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 #include "tensor_convert.hpp"
 
 #include <hip/hip_runtime.h>
@@ -66,7 +66,7 @@ uint16_t make_f16_exp(uint32_t& rng, int exp_min, int exp_span) {
 }
 
 void fill_quant_matrix(int ggml_type, uint8_t* dst, int64_t n_rows, int64_t n_cols, uint32_t& rng) {
-    const size_t row_bytes = strata::kernels::iq_row_bytes(ggml_type, n_cols);
+    const size_t row_bytes = slender::kernels::iq_row_bytes(ggml_type, n_cols);
     for (int64_t r = 0; r < n_rows; ++r) {
         uint8_t* row = dst + static_cast<size_t>(r) * row_bytes;
         for (size_t i = 0; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(xorshift32(rng) & 0xffu);
@@ -200,7 +200,7 @@ void fp64_expert_ref(int gate_t, int up_t, int down_t, const uint8_t* blob, size
 }
 
 int test_gpu_and_cpu_case(int gate_t, int up_t, int down_t, int64_t n_embd, int64_t n_ff, int T, int& fails) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     if (!native_expert_supported(gate_t, up_t, down_t, n_embd, n_ff)) {
         std::fprintf(stderr, "FAIL: native_expert_supported(%s,%s,%s) returned false\n",
                      type_name(gate_t), type_name(up_t), type_name(down_t));
@@ -379,8 +379,8 @@ void test_split_upcast(int& fails) {
     uint32_t rng = 0x51a7c0deu;
 
     for (const Pair& p : pairs) {
-        const size_t rb1 = strata::kernels::iq_row_bytes(p.t1, n_in);
-        const size_t rb2 = strata::kernels::iq_row_bytes(p.t2, n_in);
+        const size_t rb1 = slender::kernels::iq_row_bytes(p.t1, n_in);
+        const size_t rb2 = slender::kernels::iq_row_bytes(p.t2, n_in);
         std::vector<uint8_t> b1(static_cast<size_t>(n_exp * n_ff) * rb1);
         std::vector<uint8_t> b2(static_cast<size_t>(n_exp * n_ff) * rb2);
         fill_quant_matrix(p.t1, b1.data(), n_exp * n_ff, n_in, rng);

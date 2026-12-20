@@ -3,21 +3,21 @@
 //
 // Two tile shapes, both 0 bytes stack / 0 spills on Ampere sm_86, Ada sm_89, and Blackwell sm_120:
 //   - 64x64   (4 warps = 1M x 4N, MT=4 NR=2): single-stage B superblock staging (26/29/31/32 KiB static SMEM ->
-//             3 CTAs/SM = 12 warps/SM on 100 KB SMs; STRATA_Q8TC_SINGLE_STAGE=0 restores 2-stage 36/38/42/46 KiB).
+//             3 CTAs/SM = 12 warps/SM on 100 KB SMs; SLENDER_Q8TC_SINGLE_STAGE=0 restores 2-stage 36/38/42/46 KiB).
 //   - 128x128 (8 warps = 2M x 4N, MT=4 NR=4): double-buffered dynamic SMEM (72/76/84/92 KiB, 1 CTA/SM, full cp.async
 //             overlap of B). Selected when `T >= 128 && total_N >= 2048`.
 // Also supports workspace-free FP32 atomicAdd Split-K (SK=2/4, default ON when N <= 256 and CTA count underfills or
-// suffers heavy wave quantization; STRATA_Q8TC_SPLITK=0 disables) and 1..3-segment fused multi-weight launches.
+// suffers heavy wave quantization; SLENDER_Q8TC_SPLITK=0 disables) and 1..3-segment fused multi-weight launches.
 
-#include "strata/kernels/q8_tc_gemm.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/kernels/q8_tc_gemm.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
 #if defined(__HIPCC__)
 
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -27,11 +27,11 @@
 #include <cstring>
 #endif
 
-namespace strata::kernels::q8tc {
+namespace slender::kernels::q8tc {
 namespace {
 inline size_t align256(size_t v) { return (v + 255u) & ~size_t(255u); }
 
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(SLENDER_HIP_GFX906)
 constexpr int kHipThreads = 256;
 constexpr int kHipBM = 64;
 constexpr int kHipBN = 128;
@@ -489,7 +489,7 @@ void launch_hip_q8tc_args(HipGemmArgs& p, void* stream) {
                        dim3(static_cast<unsigned>(acc_nt * t_tiles)), dim3(kHipThreads), 0,
                        static_cast<hipStream_t>(stream), p);
 }
-#endif  // !defined(STRATA_HIP_GFX906)
+#endif  // !defined(SLENDER_HIP_GFX906)
 }  // namespace
 
 size_t act_bytes(int T, int K) {
@@ -507,12 +507,12 @@ size_t act_bytes_kq(int T, int K) {
 }
 
 bool available(int dev) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) dev;
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HIP_Q8TC");
+        const char* v = std::getenv("SLENDER_HIP_Q8TC");
         if (v == nullptr || v[0] == '\0') return 0;   // opt-in (=1): rocBLAS Tensile FP16 fdot2 beat sdot4 on gfx1030
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -544,7 +544,7 @@ bool available(int dev) {
 }
 
 void quantize_act_f16(const uint16_t* x_f16, void* act_buf, int T, int K, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) x_f16; (void) act_buf; (void) T; (void) K; (void) stream;
 #else
     if (T <= 0 || K <= 0) return;
@@ -559,7 +559,7 @@ void quantize_act_f16(const uint16_t* x_f16, void* act_buf, int T, int K, void* 
 }
 
 void quantize_act_f16_kq(const uint16_t* x_f16, void* act_buf, int T, int K, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) x_f16; (void) act_buf; (void) T; (void) K; (void) stream;
 #else
     if (T <= 0 || K <= 0) return;
@@ -576,7 +576,7 @@ void quantize_act_f16_kq(const uint16_t* x_f16, void* act_buf, int T, int K, voi
 }
 
 void gemm_q8_0(const void* W_q8_0, const void* act_buf, float* Y, int T, int N, int K, int ldy, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) W_q8_0; (void) act_buf; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) stream;
 #else
     if (T <= 0 || N <= 0 || K < 256 || (K % 256) != 0) return;
@@ -586,7 +586,7 @@ void gemm_q8_0(const void* W_q8_0, const void* act_buf, float* Y, int T, int N, 
 }
 
 void gemm_q8_0_multi(const MultiSeg* segs, int num_segs, const void* act_buf, int T, int K, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) segs; (void) num_segs; (void) act_buf; (void) T; (void) K; (void) stream;
 #else
     if (segs == nullptr || num_segs <= 0 || num_segs > 3 || T <= 0 || K < 256 || (K % 256) != 0) return;
@@ -613,7 +613,7 @@ void gemm_q8_0_multi(const MultiSeg* segs, int num_segs, const void* act_buf, in
 }
 
 void gemm_kq(int ggml_type, const void* W_kq, const void* act_buf, float* Y, int T, int N, int K, int ldy, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) ggml_type; (void) W_kq; (void) act_buf; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) stream;
 #else
     if (T <= 0 || N <= 0 || (N % 64) != 0 || K < 256 || (K % 256) != 0) return;
@@ -623,7 +623,7 @@ void gemm_kq(int ggml_type, const void* W_kq, const void* act_buf, float* Y, int
 }
 
 void gemm_kq_multi(int ggml_type, const MultiSeg* segs, int num_segs, const void* act_buf, int T, int K, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     (void) ggml_type; (void) segs; (void) num_segs; (void) act_buf; (void) T; (void) K; (void) stream;
 #else
     if (segs == nullptr || num_segs <= 0 || num_segs > 3 || T <= 0 || K < 256 || (K % 256) != 0) return;
@@ -656,11 +656,11 @@ void gemm_kq_multi(int ggml_type, const MultiSeg* segs, int num_segs, const void
 #endif
 }
 
-}  // namespace strata::kernels::q8tc
+}  // namespace slender::kernels::q8tc
 
 #else
 
-#include "strata/core/emulate.hpp"
+#include "slender/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -669,7 +669,7 @@ void gemm_kq_multi(int ggml_type, const MultiSeg* segs, int num_segs, const void
 #include <cstdlib>
 #include <mutex>
 
-namespace strata::kernels::q8tc {
+namespace slender::kernels::q8tc {
 namespace {
 
 // 64x64 tile constants
@@ -710,7 +710,7 @@ static_assert(kQ8Smem128x64 == 55296, "128x64 Q8_0 double-stage dynamic SMEM = 5
 
 inline bool single_stage_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8TC_SINGLE_STAGE");
+        const char* v = std::getenv("SLENDER_Q8TC_SINGLE_STAGE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -718,9 +718,9 @@ inline bool single_stage_enabled() {
 
 inline bool splitk_enabled() {
     static const bool on = [] {
-        if (const char* d = std::getenv("STRATA_DETERMINISTIC"); d != nullptr && d[0] != '\0' && std::atoi(d) != 0)
+        if (const char* d = std::getenv("SLENDER_DETERMINISTIC"); d != nullptr && d[0] != '\0' && std::atoi(d) != 0)
             return false;
-        const char* v = std::getenv("STRATA_Q8TC_SPLITK");
+        const char* v = std::getenv("SLENDER_Q8TC_SPLITK");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -2854,7 +2854,7 @@ bool available(int dev) {
             const bool cc_ok =
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                (strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor)) >= 80;
+                (slender::cc_major_of(major) * 10 + slender::cc_minor_of(minor)) >= 80;
             cudaFuncAttributes attr{};
             const bool fn_ok = cc_ok &&
                                cudaFuncGetAttributes(&attr, q8_0_gemm_tc_kernel<true, false>) == cudaSuccess &&
@@ -2914,8 +2914,8 @@ void gemm_q8_0_multi(const MultiSeg* segs, int num_segs, const void* act_buf, in
     int soa_count = 0;
     for (int s = 0; s < num_segs; ++s) {
         if (segs[s].N <= 0) continue;
-        strata::kernels::Q8SoaView sv{};
-        const bool is_soa = strata::kernels::native_q8_0_soa_lookup(segs[s].W, sv) &&
+        slender::kernels::Q8SoaView sv{};
+        const bool is_soa = slender::kernels::native_q8_0_soa_lookup(segs[s].W, sv) &&
                             sv.n_in == K && sv.n_out == segs[s].N;
         if (is_soa) {
             p.w_q8[valid] = reinterpret_cast<const uint8_t*>(sv.qs);
@@ -2984,6 +2984,6 @@ void gemm_kq_multi(int ggml_type, const MultiSeg* segs, int num_segs, const void
     else launch_kq_args<14>(p, total_n, stream);
 }
 
-}  // namespace strata::kernels::q8tc
+}  // namespace slender::kernels::q8tc
 
 #endif  // defined(__HIPCC__)

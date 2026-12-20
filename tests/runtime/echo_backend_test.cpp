@@ -6,10 +6,10 @@
 //
 // It also drives the shared plain modes (runtime::run_plain) with a fake command line, so the driver's mode
 // detection and its prefill/pick/step/logits use are exercised without a model file.
-#include "strata/runtime/backend.hpp"
-#include "strata/runtime/driver.hpp"
-#include "strata/runtime/gguf_eos.hpp"
-#include "strata/runtime/registry.hpp"
+#include "slender/runtime/backend.hpp"
+#include "slender/runtime/driver.hpp"
+#include "slender/runtime/gguf_eos.hpp"
+#include "slender/runtime/registry.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,16 +32,16 @@ void check(bool ok, const char* what) {
 constexpr int kVocab = 8;
 
 /// The "model": the token after t is (t + 1) mod 8, so the argmax rule is checkable by hand.
-class EchoSession final : public strata::runtime::Session {
+class EchoSession final : public slender::runtime::Session {
 public:
     int slot() const override { return 0; }
     int64_t position() const override { return (int64_t) ids_.size(); }
 
-    bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
+    bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         for (int64_t i = 0; i < n; ++i) ids_.push_back(ids[i]);
         return sink.on_chunk(n);
     }
-    bool step(const strata::runtime::Row* rows, int n_rows) override {
+    bool step(const slender::runtime::Row* rows, int n_rows) override {
         if (n_rows != 1) return false;
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back(rows[0].tok[k]);
         return true;
@@ -58,20 +58,20 @@ private:
     std::vector<int32_t> ids_;
 };
 
-class EchoBackend final : public strata::runtime::ModelBackend {
+class EchoBackend final : public slender::runtime::ModelBackend {
 public:
-    const strata::runtime::BackendInfo& info() const override {
-        static const strata::runtime::BackendInfo i{"echo-test", "Echo (test backend)"};
+    const slender::runtime::BackendInfo& info() const override {
+        static const slender::runtime::BackendInfo i{"echo-test", "Echo (test backend)"};
         return i;
     }
-    strata::runtime::BackendCaps caps() const override {
-        strata::runtime::BackendCaps c;
+    slender::runtime::BackendCaps caps() const override {
+        slender::runtime::BackendCaps c;
         c.max_slots = 1;
         return c;
     }
     int64_t vocab() const override { return kVocab; }
     int slots() const override { return 1; }
-    strata::runtime::Session* session(int slot) override {
+    slender::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!s_) s_ = std::make_unique<EchoSession>();
         return s_.get();
@@ -87,14 +87,14 @@ private:
     std::vector<int32_t> default_eos_;
 };
 
-std::unique_ptr<strata::runtime::ModelBackend> echo_open(const strata::runtime::OpenRequest&, std::string&) {
+std::unique_ptr<slender::runtime::ModelBackend> echo_open(const slender::runtime::OpenRequest&, std::string&) {
     return std::make_unique<EchoBackend>();
 }
 
 }  // namespace
 
 int main() {
-    using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
+    using namespace slender::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
     // A third family: one registration, then the runtime finds it exactly like the two real ones.
     clear_backends();

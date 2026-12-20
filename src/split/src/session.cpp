@@ -150,7 +150,7 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     // Opt-in BF16 GDN recurrent state storage (defaults to false for full backward compatibility).
     if (env_raw("FNX_GDN_BF16") != nullptr) {
         gdn_bf16 = env_int("FNX_GDN_BF16", 0) != 0;
-    } else if (const char* gs = env_raw("STRATA_GDN_STATE"); gs != nullptr && std::strcmp(gs, "bf16") == 0) {
+    } else if (const char* gs = env_raw("SLENDER_GDN_STATE"); gs != nullptr && std::strcmp(gs, "bf16") == 0) {
         gdn_bf16 = true;
     } else {
         gdn_bf16 = false;

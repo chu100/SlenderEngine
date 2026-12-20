@@ -1,6 +1,6 @@
 // (asserts stay on in a Release build: the test is its own check)
 #undef NDEBUG
-#include "strata/core/serve_stop_bound.hpp"
+#include "slender/core/serve_stop_bound.hpp"
 #include <cassert>
 #include <iostream>
 #include <vector>
@@ -18,7 +18,7 @@ int main() {
                     reference.push_back(outputs[i]);
                     if (outputs[i] == -1) break;
                 }
-                const int kept = strata::core::serve_stop_bound(accepted, remaining, outputs.data(),
+                const int kept = slender::core::serve_stop_bound(accepted, remaining, outputs.data(),
                                                                [](int t) { return t == -1; });
                 assert(kept > 0 && kept <= accepted && kept <= remaining);
                 assert(std::vector<int>(outputs.begin(), outputs.begin() + kept) == reference);
@@ -26,6 +26,6 @@ int main() {
                 assert(kept == static_cast<int>(reference.size()));
                 ++cases;
             }
-    assert(strata::core::serve_stop_bound(4, 0, static_cast<const int*>(nullptr), [](int) { return false; }) == 0);
+    assert(slender::core::serve_stop_bound(4, 0, static_cast<const int*>(nullptr), [](int) { return false; }) == 0);
     std::cout << "SUMMARY stop_bound cases=" << cases << " passed\n";
 }

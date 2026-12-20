@@ -1,4 +1,4 @@
-// src/vision/vision_kernels.cuh - device kernels for the Strata CUDA vision encoder (Qwen4 + Gemma 4).
+// src/vision/vision_kernels.cuh - device kernels for the Slender CUDA vision encoder (Qwen4 + Gemma 4).
 //
 // Activations:
 //   x   : fp32 residual stream [n][E] (E = 1152)
@@ -14,7 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace strata::vision {
+namespace slender::vision {
 
 // ---- Shared / FlashAttention ----------------------------------------------------------------------------------------
 
@@ -113,4 +113,4 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k,
                         float eps, cudaStream_t s);
 
-}  // namespace strata::vision
+}  // namespace slender::vision

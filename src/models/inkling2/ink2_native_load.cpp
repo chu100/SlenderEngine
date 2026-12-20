@@ -27,17 +27,17 @@
 #include <unistd.h>
 #endif
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/artifact/native_ckpt.hpp"
+#include "slender/artifact/gguf_reader.hpp"
+#include "slender/artifact/native_ckpt.hpp"
 #include "models/inkling2/ink2_native_load_api.hpp"
 #include "models/inkling2/ink2_nvfp4.hpp"
 
-namespace strata::inkling2native {
+namespace slender::inkling2native {
 namespace {
 
-using namespace strata::ink2nvfp4;
+using namespace slender::ink2nvfp4;
 
-constexpr int kPhys = strata::kNativeInkPhys;
+constexpr int kPhys = slender::kNativeInkPhys;
 constexpr int64_t kEmb = 2304;
 constexpr int64_t kNFF = 1152;
 constexpr int64_t kExperts = 128;
@@ -139,27 +139,27 @@ void q8_0_block(const float* x, uint8_t* out) {
     }
 }
 
-void drop_tensor_pages(const strata::CkTensor& t) {
+void drop_tensor_pages(const slender::CkTensor& t) {
     if (!t.data || t.ne0 <= 0 || t.rows <= 0) return;
     const size_t bytes = (size_t) t.ne0 * (size_t) t.rows * (size_t) t.itemsize();
     NativeSource::drop_pages(t.data, bytes);
 }
 
-void meta_num(std::map<std::string, strata::MetaValue>& m, const char* key, double v, bool f32) {
-    strata::MetaValue mv;
+void meta_num(std::map<std::string, slender::MetaValue>& m, const char* key, double v, bool f32) {
+    slender::MetaValue mv;
     if (f32) {
-        mv.type = strata::MetaType::F32;
+        mv.type = slender::MetaType::F32;
         mv.f = v;
     } else {
-        mv.type = strata::MetaType::U32;
+        mv.type = slender::MetaType::U32;
         mv.u = (uint64_t) (int64_t) v;
     }
     m[key] = mv;
 }
 
-void meta_str(std::map<std::string, strata::MetaValue>& m, const char* key, const std::string& s) {
-    strata::MetaValue mv;
-    mv.type = strata::MetaType::STRING;
+void meta_str(std::map<std::string, slender::MetaValue>& m, const char* key, const std::string& s) {
+    slender::MetaValue mv;
+    mv.type = slender::MetaType::STRING;
     mv.s = s;
     m[key] = mv;
 }
@@ -175,7 +175,7 @@ enum class DescKind : uint8_t {
 
 struct TensorDesc {
     DescKind kind = DescKind::F32;
-    strata::TensorInfo info;
+    slender::TensorInfo info;
     size_t bytes = 0;
     std::string ckpt_name;
     int64_t vocab = 0;
@@ -191,9 +191,9 @@ struct TensorDesc {
 struct NativeSource::Impl {
     std::string dir;
     bool dense_bf16 = false;
-    std::unique_ptr<strata::NativeCheckpoint> ck;
-    std::map<std::string, strata::MetaValue> meta;
-    std::vector<strata::TensorInfo> tensors;
+    std::unique_ptr<slender::NativeCheckpoint> ck;
+    std::map<std::string, slender::MetaValue> meta;
+    std::vector<slender::TensorInfo> tensors;
     std::vector<TensorDesc> descs;
     std::unordered_map<std::string, size_t> index_by_name;
     std::string mx_layers;
@@ -226,14 +226,14 @@ struct NativeSource::Impl {
         }
         if (kind == "mxfp8") {
             const std::string p = "model.llm.layers." + std::to_string(phys) + ".mlp.experts.";
-            strata::CkTensor w13, s13, w2, s2;
+            slender::CkTensor w13, s13, w2, s2;
             if (!ck->find_ckpt(p + "w13_weight", w13) || !ck->find_ckpt(p + "w13_weight_scale", s13) ||
                 !ck->find_ckpt(p + "w2_weight", w2) || !ck->find_ckpt(p + "w2_weight_scale", s2)) {
                 err = "native: layer " + std::to_string(phys) + " has no MXFP8 expert tensors";
                 return false;
             }
-            if (w13.dtype != strata::StDtype::F8_E4M3 || w2.dtype != strata::StDtype::F8_E4M3 ||
-                s13.dtype != strata::StDtype::U8 || s2.dtype != strata::StDtype::U8) {
+            if (w13.dtype != slender::StDtype::F8_E4M3 || w2.dtype != slender::StDtype::F8_E4M3 ||
+                s13.dtype != slender::StDtype::U8 || s2.dtype != slender::StDtype::U8) {
                 err = "native: layer " + std::to_string(phys) + "'s MXFP8 tensors are not E4M3/U8";
                 return false;
             }
@@ -274,7 +274,7 @@ struct NativeSource::Impl {
         uint8_t* out_u8 = static_cast<uint8_t*>(dst);
         switch (d.kind) {
         case DescKind::Projection: {
-            strata::CkTensor t;
+            slender::CkTensor t;
             if (!ck->find_ckpt(d.ckpt_name, t)) {
                 err = "native: the checkpoint has no " + d.ckpt_name;
                 return false;
@@ -301,7 +301,7 @@ struct NativeSource::Impl {
             return true;
         }
         case DescKind::VocabTable: {
-            strata::CkTensor t;
+            slender::CkTensor t;
             if (!ck->find_ckpt(d.ckpt_name, t)) {
                 err = "native: the checkpoint has no " + d.ckpt_name;
                 return false;
@@ -328,7 +328,7 @@ struct NativeSource::Impl {
             return true;
         }
         case DescKind::F32: {
-            strata::CkTensor t;
+            slender::CkTensor t;
             if (!ck->find_ckpt(d.ckpt_name, t)) {
                 err = "native: the checkpoint has no " + d.ckpt_name;
                 return false;
@@ -336,7 +336,7 @@ struct NativeSource::Impl {
             const int64_t n = t.ne0 * t.rows;
             float* out = reinterpret_cast<float*>(out_u8);
             std::vector<float> src((size_t) n);
-            if (t.dtype == strata::StDtype::F32) {
+            if (t.dtype == slender::StDtype::F32) {
                 std::memcpy(src.data(), t.data, (size_t) n * 4);
             } else {
                 const uint16_t* s = (const uint16_t*) t.data;
@@ -366,7 +366,7 @@ struct NativeSource::Impl {
             return true;
         }
         case DescKind::ConvStatic: {
-            strata::CkTensor t;
+            slender::CkTensor t;
             if (!ck->find_ckpt(d.ckpt_name, t)) {
                 err = "native: the checkpoint has no " + d.ckpt_name + " (static conv)";
                 return false;
@@ -424,7 +424,7 @@ struct NativeSource::Impl {
         }
         const std::string& kind = ck->expert_kind(phys);
         if (kind == "nvfp4") {
-            strata::CkTensor w13, w2, s13, s2;
+            slender::CkTensor w13, w2, s13, s2;
             std::string why;
             if (!ck->expert_matrices(phys, w13, w2, s13, s2, why)) {
                 err = "native: " + why;
@@ -450,7 +450,7 @@ struct NativeSource::Impl {
         if (kind == "mxfp8") {
             if (!ensure_expert_scales(phys, err)) return false;
             const std::string p = "model.llm.layers." + std::to_string(phys) + ".mlp.experts.";
-            strata::CkTensor w13, s13;
+            slender::CkTensor w13, s13;
             if (!ck->find_ckpt(p + "w13_weight", w13) || !ck->find_ckpt(p + "w13_weight_scale", s13)) {
                 err = "native: layer " + std::to_string(phys) + " has no MXFP8 w13 tensors";
                 return false;
@@ -495,7 +495,7 @@ struct NativeSource::Impl {
         }
         const std::string& kind = ck->expert_kind(phys);
         if (kind == "nvfp4") {
-            strata::CkTensor w13, w2, s13, s2;
+            slender::CkTensor w13, w2, s13, s2;
             std::string why;
             if (!ck->expert_matrices(phys, w13, w2, s13, s2, why)) {
                 err = "native: " + why;
@@ -518,7 +518,7 @@ struct NativeSource::Impl {
         if (kind == "mxfp8") {
             if (!ensure_expert_scales(phys, err)) return false;
             const std::string p = "model.llm.layers." + std::to_string(phys) + ".mlp.experts.";
-            strata::CkTensor w2, s2;
+            slender::CkTensor w2, s2;
             if (!ck->find_ckpt(p + "w2_weight", w2) || !ck->find_ckpt(p + "w2_weight_scale", s2)) {
                 err = "native: layer " + std::to_string(phys) + " has no MXFP8 w2 tensors";
                 return false;
@@ -550,9 +550,9 @@ struct NativeSource::Impl {
     }
 
     void plan_projection(const std::string& engine, const std::string& ckpt_name, bool q8) {
-        strata::CkTensor t;
+        slender::CkTensor t;
         if (!ck->find_ckpt(ckpt_name, t)) throw std::runtime_error("native: the checkpoint has no " + ckpt_name);
-        if (t.dtype != strata::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
+        if (t.dtype != slender::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
         const int64_t n_in = t.ne0, n_out = t.rows;
         TensorDesc d;
         d.kind = DescKind::Projection;
@@ -573,9 +573,9 @@ struct NativeSource::Impl {
 
     void plan_f32(const std::string& engine, const std::string& ckpt_name, bool plus_one,
                   std::vector<uint64_t> shape) {
-        strata::CkTensor t;
+        slender::CkTensor t;
         if (!ck->find_ckpt(ckpt_name, t)) throw std::runtime_error("native: the checkpoint has no " + ckpt_name);
-        if (t.dtype != strata::StDtype::BF16 && t.dtype != strata::StDtype::F32)
+        if (t.dtype != slender::StDtype::BF16 && t.dtype != slender::StDtype::F32)
             throw std::runtime_error("native: " + ckpt_name + " is not a float");
         const int64_t n = t.ne0 * t.rows;
         int64_t want = 1;
@@ -605,10 +605,10 @@ struct NativeSource::Impl {
     }
 
     void plan_conv_static(const std::string& engine, const std::string& ckpt_name, bool expect_full_layout) {
-        strata::CkTensor t;
+        slender::CkTensor t;
         if (!ck->find_ckpt(ckpt_name, t))
             throw std::runtime_error("native: the checkpoint has no " + ckpt_name + " (static conv)");
-        if (t.dtype != strata::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
+        if (t.dtype != slender::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
         const int64_t k = 4;
         int64_t c = 0;
         if (t.ndim == 3) {
@@ -632,9 +632,9 @@ struct NativeSource::Impl {
     }
 
     void plan_vocab_table(const std::string& engine, const std::string& ckpt_name, int64_t vocab, bool q8) {
-        strata::CkTensor t;
+        slender::CkTensor t;
         if (!ck->find_ckpt(ckpt_name, t)) throw std::runtime_error("native: the checkpoint has no " + ckpt_name);
-        if (t.dtype != strata::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
+        if (t.dtype != slender::StDtype::BF16) throw std::runtime_error("native: " + ckpt_name + " is not BF16");
         const int64_t n_in = t.ne0;
         if (t.rows < vocab)
             throw std::runtime_error("native: " + ckpt_name + " has fewer rows than unpadded_vocab_size");
@@ -659,17 +659,17 @@ struct NativeSource::Impl {
     void plan_experts(int phys) {
         const std::string& kind = ck->expert_kind(phys);
         if (kind == "nvfp4") {
-            strata::CkTensor w13, w2, s13, s2;
+            slender::CkTensor w13, w2, s13, s2;
             std::string why;
             if (!ck->expert_matrices(phys, w13, w2, s13, s2, why)) throw std::runtime_error("native: " + why);
         } else if (kind == "mxfp8") {
             const std::string p = "model.llm.layers." + std::to_string(phys) + ".mlp.experts.";
-            strata::CkTensor w13, s13, w2, s2;
+            slender::CkTensor w13, s13, w2, s2;
             if (!ck->find_ckpt(p + "w13_weight", w13) || !ck->find_ckpt(p + "w13_weight_scale", s13) ||
                 !ck->find_ckpt(p + "w2_weight", w2) || !ck->find_ckpt(p + "w2_weight_scale", s2))
                 throw std::runtime_error("native: layer " + std::to_string(phys) + " has no MXFP8 expert tensors");
-            if (w13.dtype != strata::StDtype::F8_E4M3 || w2.dtype != strata::StDtype::F8_E4M3 ||
-                s13.dtype != strata::StDtype::U8 || s2.dtype != strata::StDtype::U8)
+            if (w13.dtype != slender::StDtype::F8_E4M3 || w2.dtype != slender::StDtype::F8_E4M3 ||
+                s13.dtype != slender::StDtype::U8 || s2.dtype != slender::StDtype::U8)
                 throw std::runtime_error("native: layer " + std::to_string(phys) + "'s MXFP8 tensors are not E4M3/U8");
             if (!mx_layers.empty()) mx_layers += ", ";
             mx_layers += std::to_string(phys);
@@ -732,18 +732,18 @@ struct NativeSource::Impl {
         s_gu.resize((size_t) kPhys);
         s_dn.resize((size_t) kPhys);
 
-        const strata::json::Value& tc = ck->text_config();
+        const slender::json::Value& tc = ck->text_config();
         auto jnum = [&](const char* k, int64_t dflt) {
-            const strata::json::Value* v = tc.get(k);
+            const slender::json::Value* v = tc.get(k);
             int64_t x = 0;
             return v && v->integer(x) ? x : dflt;
         };
         auto jf = [&](const char* k, float dflt) {
-            const strata::json::Value* v = tc.get(k);
+            const slender::json::Value* v = tc.get(k);
             return v && v->is_num() ? (float) v->number : dflt;
         };
 
-        const strata::json::Value* local = tc.get("local_layer_ids");
+        const slender::json::Value* local = tc.get("local_layer_ids");
         std::vector<bool> swa((size_t) kPhys, true);
         if (local && local->is_arr())
             for (int i = 0; i < kPhys; ++i) {
@@ -755,7 +755,7 @@ struct NativeSource::Impl {
                 swa[(size_t) i] = is_local;
             }
 
-        std::map<std::string, strata::MetaValue>& m = meta;
+        std::map<std::string, slender::MetaValue>& m = meta;
         meta_str(m, "general.architecture", "inkling2");
         meta_str(m, "general.name", "Inkling-2-Mini (native NVFP4)");
         meta_str(m, "general.type", "model");
@@ -788,17 +788,17 @@ struct NativeSource::Impl {
         meta_num(m, "inkling2.loop.core_end", 18, false);
         meta_num(m, "inkling2.loop.gate_rank", 64, false);
         {
-            strata::MetaValue nh, nkv, pat;
-            nh.type = nkv.type = pat.type = strata::MetaType::ARRAY;
-            nh.elem = nkv.elem = strata::MetaType::U32;
-            pat.elem = strata::MetaType::BOOL;
+            slender::MetaValue nh, nkv, pat;
+            nh.type = nkv.type = pat.type = slender::MetaType::ARRAY;
+            nh.elem = nkv.elem = slender::MetaType::U32;
+            pat.elem = slender::MetaType::BOOL;
             for (int i = 0; i < kPhys; ++i) {
-                strata::MetaValue a, k, w;
-                a.type = strata::MetaType::U32;
+                slender::MetaValue a, k, w;
+                a.type = slender::MetaType::U32;
                 a.u = (uint64_t) jnum("num_attention_heads", 24);
-                k.type = strata::MetaType::U32;
+                k.type = slender::MetaType::U32;
                 k.u = (uint64_t) jnum("num_key_value_heads", 8);
-                w.type = strata::MetaType::BOOL;
+                w.type = slender::MetaType::BOOL;
                 w.u = swa[(size_t) i] ? 1u : 0u;
                 nh.items.push_back(a);
                 nkv.items.push_back(k);
@@ -808,9 +808,9 @@ struct NativeSource::Impl {
             m["inkling2.attention.head_count"] = nh;
             m["inkling2.attention.head_count_kv"] = nkv;
             m["inkling2.attention.sliding_window_pattern"] = pat;
-            strata::MetaValue toks;
-            toks.type = strata::MetaType::ARRAY;
-            toks.elem = strata::MetaType::STRING;
+            slender::MetaValue toks;
+            toks.type = slender::MetaType::ARRAY;
+            toks.elem = slender::MetaType::STRING;
             toks.count = (uint64_t) kVocabUnpadded;
             m["tokenizer.ggml.tokens"] = toks;
         }
@@ -901,7 +901,7 @@ std::unique_ptr<NativeSource> NativeSource::open(const std::string& dir, bool de
         auto impl = std::make_unique<Impl>();
         impl->dir = dir;
         impl->dense_bf16 = dense_bf16;
-        impl->ck = std::make_unique<strata::NativeCheckpoint>(dir);
+        impl->ck = std::make_unique<slender::NativeCheckpoint>(dir);
         impl->ck->check_geometry(err);
         if (!err.empty()) return nullptr;
         impl->build_plan();
@@ -915,14 +915,14 @@ std::unique_ptr<NativeSource> NativeSource::open(const std::string& dir, bool de
 const std::string& NativeSource::dir() const { return impl_->dir; }
 bool NativeSource::dense_bf16() const { return impl_->dense_bf16; }
 const std::string& NativeSource::mx_layers() const { return impl_->mx_layers; }
-const std::vector<strata::TensorInfo>& NativeSource::tensors() const { return impl_->tensors; }
+const std::vector<slender::TensorInfo>& NativeSource::tensors() const { return impl_->tensors; }
 
-const strata::MetaValue* NativeSource::get_meta(const std::string& key) const {
+const slender::MetaValue* NativeSource::get_meta(const std::string& key) const {
     const auto it = impl_->meta.find(key);
     return it == impl_->meta.end() ? nullptr : &it->second;
 }
 
-const strata::TensorInfo* NativeSource::find(const std::string& name) const {
+const slender::TensorInfo* NativeSource::find(const std::string& name) const {
     const auto it = impl_->index_by_name.find(name);
     return it == impl_->index_by_name.end() ? nullptr : &impl_->tensors[it->second];
 }
@@ -933,7 +933,7 @@ size_t NativeSource::tensor_bytes(const std::string& name) const {
 }
 
 bool NativeSource::read_tensor_into(const std::string& name, void* dst, size_t dst_bytes,
-                                    strata::TensorInfo* out_info, std::string& err) const {
+                                    slender::TensorInfo* out_info, std::string& err) const {
     const auto it = impl_->index_by_name.find(name);
     if (it == impl_->index_by_name.end()) {
         err = "native: missing tensor " + name;
@@ -950,7 +950,7 @@ bool NativeSource::read_tensor_into(const std::string& name, void* dst, size_t d
 }
 
 bool NativeSource::read_tensor(const std::string& name, std::vector<uint8_t>& dst,
-                               strata::TensorInfo* out_info, std::string& err) const {
+                               slender::TensorInfo* out_info, std::string& err) const {
     const auto it = impl_->index_by_name.find(name);
     if (it == impl_->index_by_name.end()) {
         err = "native: missing tensor " + name;
@@ -1001,9 +1001,9 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
         }
         out.push_back(v);
     };
-    auto extract_eos_field = [&](const strata::json::Value& obj) {
+    auto extract_eos_field = [&](const slender::json::Value& obj) {
         if (!obj.is_obj()) return;
-        const strata::json::Value* v = obj.get("eos_token_id");
+        const slender::json::Value* v = obj.get("eos_token_id");
         if (!v) return;
         int64_t id = 0;
         if (v->integer(id)) {
@@ -1014,7 +1014,7 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
             }
         }
     };
-    auto read_json = [](const std::filesystem::path& f, strata::json::Value& doc) -> bool {
+    auto read_json = [](const std::filesystem::path& f, slender::json::Value& doc) -> bool {
         std::error_code ec;
         if (!std::filesystem::exists(f, ec)) return false;
         std::ifstream in(f, std::ios::binary);
@@ -1022,7 +1022,7 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         if (text.empty()) return false;
         try {
-            doc = strata::json::parse(text.data(), text.size(), f.string().c_str());
+            doc = slender::json::parse(text.data(), text.size(), f.string().c_str());
             return true;
         } catch (...) {
             return false;
@@ -1035,27 +1035,27 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
 
     // 1. config.json (root and text_config)
     {
-        strata::json::Value doc;
+        slender::json::Value doc;
         if (read_json(dir / "config.json", doc)) {
             extract_eos_field(doc);
-            if (const strata::json::Value* tc = doc.get("text_config")) extract_eos_field(*tc);
+            if (const slender::json::Value* tc = doc.get("text_config")) extract_eos_field(*tc);
         }
     }
     // 2. generation_config.json
     {
-        strata::json::Value doc;
+        slender::json::Value doc;
         if (read_json(dir / "generation_config.json", doc)) {
             extract_eos_field(doc);
         }
     }
     // 3. tokenizer_config.json (`added_tokens_decoder` maps id string -> {content: ...})
     {
-        strata::json::Value doc;
+        slender::json::Value doc;
         if (read_json(dir / "tokenizer_config.json", doc)) {
-            if (const strata::json::Value* dec = doc.get("added_tokens_decoder"); dec && dec->is_obj()) {
+            if (const slender::json::Value* dec = doc.get("added_tokens_decoder"); dec && dec->is_obj()) {
                 for (const auto& kv : dec->object) {
                     if (!kv.second.is_obj()) continue;
-                    const strata::json::Value* c = kv.second.get("content");
+                    const slender::json::Value* c = kv.second.get("content");
                     if (!c || !c->is_str()) continue;
                     if (c->string == "<|content_model_end_sampling|>" || c->string == "<|end_of_text|>") {
                         char* end = nullptr;
@@ -1083,9 +1083,9 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
                     if (obj_lo == std::string::npos || obj_hi == std::string::npos || obj_lo >= obj_hi) continue;
                     const std::string sub = head.substr(obj_lo, obj_hi - obj_lo + 1);
                     try {
-                        const strata::json::Value obj = strata::json::parse(sub.data(), sub.size(), "tokenizer.json");
+                        const slender::json::Value obj = slender::json::parse(sub.data(), sub.size(), "tokenizer.json");
                         int64_t id = 0;
-                        if (const strata::json::Value* iv = obj.get("id"); iv && iv->integer(id)) push_id(id);
+                        if (const slender::json::Value* iv = obj.get("id"); iv && iv->integer(id)) push_id(id);
                     } catch (...) {
                     }
                 }
@@ -1098,7 +1098,7 @@ std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab)
 }
 
 /// Legacy full in-memory conversion (for `--inkling-cpu` / `--inkling-replay` orals).
-std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense_bf16, std::string& err) {
+std::shared_ptr<const slender::GgufModel> open(const std::string& dir, bool dense_bf16, std::string& err) {
     try {
         auto src = NativeSource::open(dir, dense_bf16, err);
         if (!src) return nullptr;
@@ -1108,7 +1108,7 @@ std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense
                          "the same NVFP4 blocks as the rest (one expert path for every layer)\n",
                          src->mx_layers().c_str());
 
-        strata::GgufFile::Synth shard;
+        slender::GgufFile::Synth shard;
         shard.path = dir;
         for (const auto& t : src->tensors()) {
             // Re-copy metadata via get_meta? Easier: expose through NativeSource::open's tensors.
@@ -1157,7 +1157,7 @@ std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense
             "tokenizer.ggml.tokens",
         };
         for (const char* k : kMetaKeys) {
-            if (const strata::MetaValue* mv = src->get_meta(k)) shard.meta[k] = *mv;
+            if (const slender::MetaValue* mv = src->get_meta(k)) shard.meta[k] = *mv;
         }
         for (const auto& t : shard.tensors) {
             auto buf = std::make_shared<std::vector<uint8_t>>();
@@ -1165,22 +1165,22 @@ std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense
             shard.data.push_back(buf->data());
             keep.push_back(std::move(buf));
         }
-        std::vector<strata::GgufFile::Synth> shards;
+        std::vector<slender::GgufFile::Synth> shards;
         shards.push_back(std::move(shard));
         auto keep_sp = std::make_shared<std::vector<std::shared_ptr<std::vector<uint8_t>>>>(std::move(keep));
-        auto model = std::make_shared<strata::GgufModel>(std::move(shards));
+        auto model = std::make_shared<slender::GgufModel>(std::move(shards));
         struct Holder {
-            std::shared_ptr<const strata::GgufModel> model;
+            std::shared_ptr<const slender::GgufModel> model;
             std::shared_ptr<std::vector<std::shared_ptr<std::vector<uint8_t>>>> keep;
         };
         auto h = std::make_shared<Holder>();
         h->model = model;
         h->keep = keep_sp;
-        return std::shared_ptr<const strata::GgufModel>(h, model.get());
+        return std::shared_ptr<const slender::GgufModel>(h, model.get());
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;
     }
 }
 
-}  // namespace strata::inkling2native
+}  // namespace slender::inkling2native

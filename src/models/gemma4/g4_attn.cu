@@ -28,7 +28,7 @@
 
 #include "g4_kernels.hpp"
 
-namespace strata::models::gemma4::gpu {
+namespace slender::models::gemma4::gpu {
 
 #define G4ACK(x)                                                                                                       \
     do {                                                                                                               \
@@ -472,4 +472,4 @@ void attn_exact_dev(const G4KvLayer& kv, const float* q, float* out, int n_head,
     G4ACK(cudaGetLastError());
 }
 
-}  // namespace strata::models::gemma4::gpu
+}  // namespace slender::models::gemma4::gpu

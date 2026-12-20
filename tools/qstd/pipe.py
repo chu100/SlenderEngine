@@ -1,6 +1,6 @@
 """Q-STD: the engine's logits stream through a Windows named pipe instead of a file (no dump on disk).
 
-The engine opens STRATA_LOGITS_DUMP once (fopen "wb") and flushes each record {int32 magic, int32 T, int32 n_vocab,
+The engine opens SLENDER_LOGITS_DUMP once (fopen "wb") and flushes each record {int32 magic, int32 T, int32 n_vocab,
 int32 record, int64 position} + T*n_vocab FP32 rows. PipeReader is the pipe's server: its thread parses records as they
 arrive and hands each row to a callback, tagged with what the runner set before the request (case, phase). After a
 request's DONE line the runner calls drain(): every byte the engine wrote for that request is then processed.

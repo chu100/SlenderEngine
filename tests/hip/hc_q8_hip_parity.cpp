@@ -2,9 +2,9 @@
 // wave32 Q8_0 Hyper-Connections read (coalesced Q8_0 + sdot4/sudot4 + DPP + zero-atomic q8_1)
 // vs fused_gr.cu launch_q8 baseline across Qwen4 (2048/256) and Flash-Next (2560/320).
 
-#include "strata/kernels/fused_gr.hpp"
-#include "strata/kernels/hip_hc_q8.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "slender/kernels/fused_gr.hpp"
+#include "slender/kernels/hip_hc_q8.hpp"
+#include "slender/kernels/native_mmvq.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -145,7 +145,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     CHECK_HIP(hipMemset(dQ8Cnt, 0, static_cast<size_t>(N / 32) * sizeof(unsigned)));
 
     auto make_args = [&](OutBufs& o) {
-        std::vector<strata::kernels::FusedGrArgs> a(T);
+        std::vector<slender::kernels::FusedGrArgs> a(T);
         for (int k = 0; k < T; ++k) {
             a[k].R = dR + static_cast<size_t>(k) * D;
             a[k].R_out = o.Rout + static_cast<size_t>(k) * D;
@@ -174,12 +174,12 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
 
     // 1. Run baseline fused_gr.cu launch_q8 (with SLENDER_HIP_NATIVE_HC=0)
     set_env_var("SLENDER_HIP_NATIVE_HC", "0");
-    const bool ref_q8 = strata::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
+    const bool ref_q8 = slender::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
 
     // 2. Run native HIP Q8_0 HC kernel (with SLENDER_HIP_NATIVE_HC=1)
     set_env_var("SLENDER_HIP_NATIVE_HC", "1");
-    const bool hip_q8 = strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+    const bool hip_q8 = slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
 
     if (!hip_q8) {
@@ -227,7 +227,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
 
     // Benchmark 80 HC reads (1 full 40-layer verify window!) with GPU clock warmup
     for (int w = 0; w < 8; ++w) {
-        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+        slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipStreamSynchronize(stream));
     hipEvent_t e0, e1;
@@ -238,7 +238,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     set_env_var("SLENDER_HIP_NATIVE_HC", "0");
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
-        strata::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
+        slender::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
@@ -249,7 +249,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     set_env_var("SLENDER_HIP_HC_V2", "0");
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
-        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+        slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
@@ -260,8 +260,8 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     const size_t tmp_bytes = (std::max)(hQ8Down.size(), hQ8Up.size());
     void* dTmp = nullptr;
     CHECK_HIP(hipMalloc(&dTmp, tmp_bytes));
-    if (!strata::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Down, D, LR, dTmp, tmp_bytes, stream) ||
-        !strata::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Up, LR, D, dTmp, tmp_bytes, stream)) {
+    if (!slender::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Down, D, LR, dTmp, tmp_bytes, stream) ||
+        !slender::kernels::native_q8_0_soa_pack_in_place_gpu(dQ8Up, LR, D, dTmp, tmp_bytes, stream)) {
         std::fprintf(stderr, "FAIL: HC Q8S in-place repack failed!\n");
         return 1;
     }
@@ -271,7 +271,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     set_env_var("SLENDER_HIP_NATIVE_HC", "1");
     set_env_var("SLENDER_HIP_HC_V2", "1");
     CHECK_HIP(hipMemset(dQ8Cnt, 0, static_cast<size_t>(N / 32) * sizeof(unsigned)));
-    const bool v2_q8 = strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+    const bool v2_q8 = slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
     if (!v2_q8) {
         std::fprintf(stderr, "FAIL: hc_q8_hip v2 did not write fused q8_mixed!\n");
@@ -303,19 +303,19 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     const double v2_err_q8 = rel_l2(q8_deq, v2_mix);
 
     for (int w = 0; w < 8; ++w) {
-        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+        slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
-        strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
+        slender::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
     float v2_ms = 0.0f;
     CHECK_HIP(hipEventElapsedTime(&v2_ms, e0, e1));
 
-    strata::kernels::native_q8_0_packed_unregister(dQ8Down);
-    strata::kernels::native_q8_0_packed_unregister(dQ8Up);
+    slender::kernels::native_q8_0_packed_unregister(dQ8Down);
+    slender::kernels::native_q8_0_packed_unregister(dQ8Up);
 
     const double bytes_80 = static_cast<double>(kReads) * static_cast<double>(hQ8Down.size() + hQ8Up.size());
     const double base_gbps = bytes_80 / (base_ms * 1e6);
@@ -366,7 +366,7 @@ int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (%s)\n", prop.name, prop.gcnArchName);
-    if (!strata::kernels::hip_hc_q8_enabled()) {
+    if (!slender::kernels::hip_hc_q8_enabled()) {
         std::fprintf(stderr, "hip_hc_q8_enabled() is false on this device, skipping\n");
         return 77;
     }

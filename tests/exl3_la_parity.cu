@@ -7,9 +7,9 @@
 //   3. T=4 verify, FP16 reconstruction, fused prefill (`exl3_prefill_experts`), and safe async D2H unpack
 //      (`exl3_la_d2h_unpack_blobs_gpu`) bit-exact parity.
 //   4. Cache-slot batch in-place repack throughput (projected ms for 12 GiB) + DRAM-cold T=1 decode BW microbench.
-#include "strata/kernels/exl3_kernels.hpp"
-#include "strata/kernels/exl3_la.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "slender/kernels/exl3_kernels.hpp"
+#include "slender/kernels/exl3_la.hpp"
+#include "slender/kernels/iq_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -49,7 +49,7 @@ struct Rng {
 };
 
 std::vector<uint8_t> make_synthetic_blob(int n_embd, int n_ff, int bg, int bu, int bd, uint8_t cb_id, Rng& rng) {
-    using namespace strata::kernels;
+    using namespace slender::kernels;
     static constexpr uint16_t kScales[8] = {
         0x3C00u, 0xBC00u, 0x3800u, 0xB800u, 0x3400u, 0xB400u, 0x3E00u, 0xBE00u
     };
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     std::printf("Device %d: %s (SMs=%d, L2=%.1f MiB, exl3_la_enabled=%d)\n",
                 dev, prop.name, prop.multiProcessorCount,
                 static_cast<double>(prop.l2CacheSize) / (1024.0 * 1024.0),
-                strata::kernels::exl3_la_enabled() ? 1 : 0);
+                slender::kernels::exl3_la_enabled() ? 1 : 0);
 
     Rng rng;
 
@@ -131,17 +131,17 @@ int main(int argc, char** argv) {
         const int bpws[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16};
         const int K = 256, N = 256;
         for (int bpw : bpws) {
-            const size_t nbytes = strata::kernels::exl3_trellis_bytes(K, N, bpw);
+            const size_t nbytes = slender::kernels::exl3_trellis_bytes(K, N, bpw);
             std::vector<uint16_t> h_v8(nbytes / 2u);
             for (auto& v : h_v8) v = static_cast<uint16_t>(rng.next_u32() & 0xFFFFu);
 
             std::vector<uint16_t> h_la_cpu(nbytes / 2u, 0u);
             std::vector<uint16_t> h_rt_cpu(nbytes / 2u, 0u);
-            if (!strata::kernels::exl3_la_repack_matrix_cpu(h_v8.data(), h_la_cpu.data(), K, N, bpw)) {
+            if (!slender::kernels::exl3_la_repack_matrix_cpu(h_v8.data(), h_la_cpu.data(), K, N, bpw)) {
                 std::fprintf(stderr, "FAIL Test 1: CPU repack failed at bpw_x2=%d\n", bpw);
                 return 1;
             }
-            if (!strata::kernels::exl3_la_unpack_matrix_cpu(h_la_cpu.data(), h_rt_cpu.data(), K, N, bpw)) {
+            if (!slender::kernels::exl3_la_unpack_matrix_cpu(h_la_cpu.data(), h_rt_cpu.data(), K, N, bpw)) {
                 std::fprintf(stderr, "FAIL Test 1: CPU unpack failed at bpw_x2=%d\n", bpw);
                 return 1;
             }
@@ -158,8 +158,8 @@ int main(int argc, char** argv) {
                 for (int nt = 0; nt < n_nt; ++nt) {
                     const uint32_t* tile_u32 = v8_u32 + static_cast<size_t>(kt * n_nt + nt) * words;
                     for (int idx = 0; idx < 256; ++idx) {
-                        const uint16_t s_v8 = strata::kernels::exl3_extract_state(tile_u32, idx, bpw);
-                        const uint16_t s_la = strata::kernels::exl3_la_extract_state_cpu(la_u32, K, N, kt, nt, idx, bpw);
+                        const uint16_t s_v8 = slender::kernels::exl3_extract_state(tile_u32, idx, bpw);
+                        const uint16_t s_la = slender::kernels::exl3_la_extract_state_cpu(la_u32, K, N, kt, nt, idx, bpw);
                         if (s_v8 != s_la) {
                             std::fprintf(stderr, "FAIL Test 1: state mismatch bpw_x2=%d kt=%d nt=%d idx=%d: v8=0x%04x la=0x%04x\n",
                                          bpw, kt, nt, idx, s_v8, s_la);
@@ -175,11 +175,11 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMalloc(&d_la, nbytes));
             CUDA_CHECK(cudaMalloc(&d_rt, nbytes));
             CUDA_CHECK(cudaMemcpy(d_v8, h_v8.data(), nbytes, cudaMemcpyHostToDevice));
-            if (!strata::kernels::exl3_la_repack_matrix_gpu(d_v8, d_la, K, N, bpw, nullptr)) {
+            if (!slender::kernels::exl3_la_repack_matrix_gpu(d_v8, d_la, K, N, bpw, nullptr)) {
                 std::fprintf(stderr, "FAIL Test 1: GPU repack failed at bpw_x2=%d\n", bpw);
                 return 1;
             }
-            if (!strata::kernels::exl3_la_unpack_matrix_gpu(d_la, d_rt, K, N, bpw, nullptr)) {
+            if (!slender::kernels::exl3_la_unpack_matrix_gpu(d_la, d_rt, K, N, bpw, nullptr)) {
                 std::fprintf(stderr, "FAIL Test 1: GPU unpack failed at bpw_x2=%d\n", bpw);
                 return 1;
             }
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), static_cast<size_t>(n_embd) * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&d_out_v8, static_cast<size_t>(8 * n_embd) * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_out_la, static_cast<size_t>(8 * n_embd) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_scr, strata::kernels::native_expert_scratch_bytes(8, n_ff)));
+        CUDA_CHECK(cudaMalloc(&d_scr, slender::kernels::native_expert_scratch_bytes(8, n_ff)));
         CUDA_CHECK(cudaMalloc(&d_grp_ptr, 8 * sizeof(unsigned long long)));
         CUDA_CHECK(cudaMalloc(&d_grp_start, 9 * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_n_groups, sizeof(int32_t)));
@@ -252,11 +252,11 @@ int main(int argc, char** argv) {
         int checked = 0;
 
         for (int bpw : bpws) {
-            const int exl3_type = strata::kernels::exl3_type_from_bpw_x2(bpw);
+            const int exl3_type = slender::kernels::exl3_type_from_bpw_x2(bpw);
             for (uint8_t cb = 0; cb < 3; ++cb) {
                 std::vector<uint8_t> blob_v8 = make_synthetic_blob(n_embd, n_ff, bpw, bpw, bpw, cb, rng);
                 std::vector<uint8_t> blob_la_cpu(blob_v8.size());
-                if (!strata::kernels::exl3_la_repack_blob_cpu(blob_v8.data(), blob_la_cpu.data(), blob_v8.size())) {
+                if (!slender::kernels::exl3_la_repack_blob_cpu(blob_v8.data(), blob_la_cpu.data(), blob_v8.size())) {
                     std::fprintf(stderr, "FAIL Test 2: CPU blob repack failed bpw_x2=%d cb=%u\n", bpw, cb);
                     return 1;
                 }
@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMemcpy(d_blob_la, blob_v8.data(), blob_v8.size(), cudaMemcpyHostToDevice));
 
                 // In-place GPU repack of d_blob_la + verify GPU == CPU bit-for-bit
-                if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(d_blob_la, blob_v8.size(), nullptr)) {
+                if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(d_blob_la, blob_v8.size(), nullptr)) {
                     std::fprintf(stderr, "FAIL Test 2: GPU inplace blob repack failed bpw_x2=%d cb=%u\n", bpw, cb);
                     return 1;
                 }
@@ -285,11 +285,11 @@ int main(int argc, char** argv) {
 
                 // (A) Polymorphic (`BPW_X2 == 0`, used by live EXL3-10.5G & EXL3-16.5G!)
                 CUDA_CHECK(cudaMemcpy(d_grp_ptr, &p_v8, sizeof(p_v8), cudaMemcpyHostToDevice));
-                strata::kernels::exl3_expert_grouped_mixed(
+                slender::kernels::exl3_expert_grouped_mixed(
                     n_embd, n_ff, 0, 0, 0, 0, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                     1, 1, d_x, d_scr, d_out_v8, nullptr, 0);
                 CUDA_CHECK(cudaMemcpy(d_grp_ptr, &p_la, sizeof(p_la), cudaMemcpyHostToDevice));
-                strata::kernels::exl3_expert_grouped_mixed(
+                slender::kernels::exl3_expert_grouped_mixed(
                     n_embd, n_ff, 0, 0, 0, 0, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                     1, 1, d_x, d_scr, d_out_la, nullptr, 0);
                 CUDA_CHECK(cudaDeviceSynchronize());
@@ -304,13 +304,13 @@ int main(int argc, char** argv) {
 
                 // (B) Specialized (`BPW_X2 == bpw`, where valid type exists)
                 if (exl3_type >= 0) {
-                    const auto L = strata::kernels::native_expert_layout(exl3_type, exl3_type, exl3_type, n_embd, n_ff);
+                    const auto L = slender::kernels::native_expert_layout(exl3_type, exl3_type, exl3_type, n_embd, n_ff);
                     CUDA_CHECK(cudaMemcpy(d_grp_ptr, &p_v8, sizeof(p_v8), cudaMemcpyHostToDevice));
-                    strata::kernels::exl3_expert_grouped(
+                    slender::kernels::exl3_expert_grouped(
                         L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                         1, 1, d_x, d_scr, d_out_v8, nullptr, 0);
                     CUDA_CHECK(cudaMemcpy(d_grp_ptr, &p_la, sizeof(p_la), cudaMemcpyHostToDevice));
-                    strata::kernels::exl3_expert_grouped(
+                    slender::kernels::exl3_expert_grouped(
                         L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                         1, 1, d_x, d_scr, d_out_la, nullptr, 0);
                     CUDA_CHECK(cudaDeviceSynchronize());
@@ -336,13 +336,13 @@ int main(int argc, char** argv) {
         // -------------------------------------------------------------------
         std::printf("\n[Test 3] T=4 verify, FP16 reconstruct, fused prefill, & safe D2H unpack parity\n");
         {
-            std::vector<uint8_t> blob_v8 = make_synthetic_blob(n_embd, n_ff, 10, 6, 8, strata::kernels::kExl3CbMul1, rng);
+            std::vector<uint8_t> blob_v8 = make_synthetic_blob(n_embd, n_ff, 10, 6, 8, slender::kernels::kExl3CbMul1, rng);
             uint8_t *d_v8 = nullptr, *d_la = nullptr;
             CUDA_CHECK(cudaMalloc(&d_v8, blob_v8.size()));
             CUDA_CHECK(cudaMalloc(&d_la, blob_v8.size()));
             CUDA_CHECK(cudaMemcpy(d_v8, blob_v8.data(), blob_v8.size(), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_la, blob_v8.data(), blob_v8.size(), cudaMemcpyHostToDevice));
-            if (!strata::kernels::exl3_la_repack_blob_inplace_gpu(d_la, blob_v8.size(), nullptr)) {
+            if (!slender::kernels::exl3_la_repack_blob_inplace_gpu(d_la, blob_v8.size(), nullptr)) {
                 std::fprintf(stderr, "FAIL Test 3: GPU repack failed\n");
                 return 1;
             }
@@ -362,11 +362,11 @@ int main(int argc, char** argv) {
             const unsigned long long pv8 = reinterpret_cast<unsigned long long>(d_v8);
             const unsigned long long pla = reinterpret_cast<unsigned long long>(d_la);
             CUDA_CHECK(cudaMemcpy(d_grp_ptr, &pv8, sizeof(pv8), cudaMemcpyHostToDevice));
-            strata::kernels::exl3_expert_grouped_mixed(
+            slender::kernels::exl3_expert_grouped_mixed(
                 n_embd, n_ff, 0, 0, 0, 0, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                 1, 4, d_x4, d_scr, d_out_v8, nullptr, 0);
             CUDA_CHECK(cudaMemcpy(d_grp_ptr, &pla, sizeof(pla), cudaMemcpyHostToDevice));
-            strata::kernels::exl3_expert_grouped_mixed(
+            slender::kernels::exl3_expert_grouped_mixed(
                 n_embd, n_ff, 0, 0, 0, 0, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                 1, 4, d_x4, d_scr, d_out_la, nullptr, 0);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -387,10 +387,10 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMalloc(&d_gu_la, 2 * gu_elems * sizeof(uint16_t)));
             CUDA_CHECK(cudaMalloc(&d_dn_v8, gu_elems * sizeof(uint16_t)));
             CUDA_CHECK(cudaMalloc(&d_dn_la, gu_elems * sizeof(uint16_t)));
-            strata::kernels::exl3_reconstruct_gu_interleaved_f16(d_v8, n_embd, n_ff, d_gu_v8, nullptr);
-            strata::kernels::exl3_reconstruct_gu_interleaved_f16(d_la, n_embd, n_ff, d_gu_la, nullptr);
-            strata::kernels::exl3_reconstruct_down_f16(d_v8, n_embd, n_ff, d_dn_v8, nullptr);
-            strata::kernels::exl3_reconstruct_down_f16(d_la, n_embd, n_ff, d_dn_la, nullptr);
+            slender::kernels::exl3_reconstruct_gu_interleaved_f16(d_v8, n_embd, n_ff, d_gu_v8, nullptr);
+            slender::kernels::exl3_reconstruct_gu_interleaved_f16(d_la, n_embd, n_ff, d_gu_la, nullptr);
+            slender::kernels::exl3_reconstruct_down_f16(d_v8, n_embd, n_ff, d_dn_v8, nullptr);
+            slender::kernels::exl3_reconstruct_down_f16(d_la, n_embd, n_ff, d_dn_la, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
             std::vector<uint16_t> hgu_v8(2 * gu_elems), hgu_la(2 * gu_elems), hdn_v8(gu_elems), hdn_la(gu_elems);
             CUDA_CHECK(cudaMemcpy(hgu_v8.data(), d_gu_v8, hgu_v8.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
@@ -423,14 +423,14 @@ int main(int argc, char** argv) {
             const int32_t h_bnd[2] = {0, P};
             CUDA_CHECK(cudaMalloc(&d_bounds, sizeof(h_bnd)));
             CUDA_CHECK(cudaMemcpy(d_bounds, h_bnd, sizeof(h_bnd), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMalloc(&d_pf_grp, strata::kernels::exl3_prefill_group_bytes(P, 1)));
-            strata::kernels::exl3_prefill_group_bounds(d_bounds, 1, d_pf_grp, nullptr);
+            CUDA_CHECK(cudaMalloc(&d_pf_grp, slender::kernels::exl3_prefill_group_bytes(P, 1)));
+            slender::kernels::exl3_prefill_group_bounds(d_bounds, 1, d_pf_grp, nullptr);
 
-            strata::kernels::Exl3PrefillBatch b_v8{}, b_la{};
+            slender::kernels::Exl3PrefillBatch b_v8{}, b_la{};
             b_v8.e0 = 0; b_v8.e1 = 1; b_v8.blob[0] = d_v8;
             b_la.e0 = 0; b_la.e1 = 1; b_la.blob[0] = d_la;
-            strata::kernels::exl3_prefill_experts(b_v8, 1, P, n_embd, n_ff, 0, d_pf_grp, d_xh, nullptr, d_h16, d_dm_v8, nullptr);
-            strata::kernels::exl3_prefill_experts(b_la, 1, P, n_embd, n_ff, 0, d_pf_grp, d_xh, nullptr, d_h16, d_dm_la, nullptr);
+            slender::kernels::exl3_prefill_experts(b_v8, 1, P, n_embd, n_ff, 0, d_pf_grp, d_xh, nullptr, d_h16, d_dm_v8, nullptr);
+            slender::kernels::exl3_prefill_experts(b_la, 1, P, n_embd, n_ff, 0, d_pf_grp, d_xh, nullptr, d_h16, d_dm_la, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
             std::vector<float> hdm_v8(static_cast<size_t>(P) * n_embd), hdm_la(static_cast<size_t>(P) * n_embd);
             CUDA_CHECK(cudaMemcpy(hdm_v8.data(), d_dm_v8, hdm_v8.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
             void* dst_arr[1] = {h_d2h.data()};
             const void* src_arr[1] = {d_la};
             const size_t sz_arr[1] = {blob_v8.size()};
-            if (!strata::kernels::exl3_la_d2h_unpack_blobs_gpu(dst_arr, src_arr, sz_arr, 1, nullptr)) {
+            if (!slender::kernels::exl3_la_d2h_unpack_blobs_gpu(dst_arr, src_arr, sz_arr, 1, nullptr)) {
                 std::fprintf(stderr, "FAIL Test 3d [d2h unpack]: call failed\n");
                 return 1;
             }
@@ -461,9 +461,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "FAIL Test 3d [d2h unpack]: host bytes != original v8!\n");
                 return 1;
             }
-            strata::kernels::Exl3ExpertHeader h_check{};
+            slender::kernels::Exl3ExpertHeader h_check{};
             CUDA_CHECK(cudaMemcpy(&h_check, d_la, sizeof(h_check), cudaMemcpyDeviceToHost));
-            if ((h_check.flags & strata::kernels::kExl3FlagLaneAligned) == 0u) {
+            if ((h_check.flags & slender::kernels::kExl3FlagLaneAligned) == 0u) {
                 std::fprintf(stderr, "FAIL Test 3d [d2h unpack]: mutated VRAM source header!\n");
                 return 1;
             }
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok8, sizeof(h_tok8), cudaMemcpyHostToDevice));
 
             for (int bpw : bench_bpws) {
-                std::vector<uint8_t> blob = make_synthetic_blob(n_embd, n_ff, bpw, bpw, bpw, strata::kernels::kExl3CbMul1, rng);
+                std::vector<uint8_t> blob = make_synthetic_blob(n_embd, n_ff, bpw, bpw, bpw, slender::kernels::kExl3CbMul1, rng);
                 const size_t bb = blob.size();
                 uint8_t* d_pool = nullptr;
                 CUDA_CHECK(cudaMalloc(&d_pool, static_cast<size_t>(kPoolExp) * bb));
@@ -516,14 +516,14 @@ int main(int argc, char** argv) {
 
                 // Measure v8 in polymorphic kernel
                 for (int it = 0; it < kWarmup; ++it) {
-                    strata::kernels::exl3_expert_grouped_mixed(
+                    slender::kernels::exl3_expert_grouped_mixed(
                         n_embd, n_ff, 0, 0, 0, 0, d_ptr_sets + (it % kPoolSets) * kNumExp,
                         d_grp_start, d_n_groups, d_ent_dst, d_ent_tok, kNumExp, kNumExp,
                         d_x, d_scr, d_out_v8, nullptr, 0);
                 }
                 CUDA_CHECK(cudaEventRecord(ev0));
                 for (int it = 0; it < kIters; ++it) {
-                    strata::kernels::exl3_expert_grouped_mixed(
+                    slender::kernels::exl3_expert_grouped_mixed(
                         n_embd, n_ff, 0, 0, 0, 0, d_ptr_sets + (it % kPoolSets) * kNumExp,
                         d_grp_start, d_n_groups, d_ent_dst, d_ent_tok, kNumExp, kNumExp,
                         d_x, d_scr, d_out_v8, nullptr, 0);
@@ -535,7 +535,7 @@ int main(int argc, char** argv) {
 
                 // Measure in-place batch repack of all 64 blobs
                 CUDA_CHECK(cudaEventRecord(ev0));
-                const bool rep_ok = strata::kernels::exl3_la_repack_cache_slots_gpu(
+                const bool rep_ok = slender::kernels::exl3_la_repack_cache_slots_gpu(
                     d_pool, nullptr, static_cast<int64_t>(bb), kPoolExp, nullptr);
                 CUDA_CHECK(cudaEventRecord(ev1));
                 CUDA_CHECK(cudaEventSynchronize(ev1));
@@ -548,14 +548,14 @@ int main(int argc, char** argv) {
 
                 // Measure EXL3-LA in polymorphic kernel
                 for (int it = 0; it < kWarmup; ++it) {
-                    strata::kernels::exl3_expert_grouped_mixed(
+                    slender::kernels::exl3_expert_grouped_mixed(
                         n_embd, n_ff, 0, 0, 0, 0, d_ptr_sets + (it % kPoolSets) * kNumExp,
                         d_grp_start, d_n_groups, d_ent_dst, d_ent_tok, kNumExp, kNumExp,
                         d_x, d_scr, d_out_la, nullptr, 0);
                 }
                 CUDA_CHECK(cudaEventRecord(ev0));
                 for (int it = 0; it < kIters; ++it) {
-                    strata::kernels::exl3_expert_grouped_mixed(
+                    slender::kernels::exl3_expert_grouped_mixed(
                         n_embd, n_ff, 0, 0, 0, 0, d_ptr_sets + (it % kPoolSets) * kNumExp,
                         d_grp_start, d_n_groups, d_ent_dst, d_ent_tok, kNumExp, kNumExp,
                         d_x, d_scr, d_out_la, nullptr, 0);

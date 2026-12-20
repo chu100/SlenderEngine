@@ -1,10 +1,10 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - QSA prompt attention dispatch + HIP WMMA TU.
 #include "qsa_prompt_attn_common.cuh"
 
-namespace strata::kernels {
+namespace slender::kernels {
 namespace {
 #if defined(__HIPCC__)
-// ---- S6: the int8-KV prompt attention on RDNA4 matrix cores (opt-in: STRATA_HIP_WMMA=1, gfx12 only). The design of
+// ---- S6: the int8-KV prompt attention on RDNA4 matrix cores (opt-in: SLENDER_HIP_WMMA=1, gfx12 only). The design of
 // the v2 kernel above with gfx12's v_wmma_f32_16x16x16_f16 (wave32) in place of m16n8k16: wave w owns dims
 // [64w, 64w+64) (int8 scale group w) for q.k and p.v; q and p are split into FP16 hi + lo parts, the int8 codes enter
 // exactly as FP16, the scales are applied in FP32 and the four groups' q.k partials are added in a fixed order.
@@ -15,17 +15,17 @@ namespace {
 // row l % 16 (lanes 16..31 repeat lanes 0..15), B lane l all 16 k of column l % 16, and C/D lane l holds
 // D[2 * i + l / 16][l % 16]. PA_KL is the k values per lane (8 or 16), PA_KOFF(half) the first one, PA_ROW the C row.
 #if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_PA_WMMA 1
-#define STRATA_PA_GFX11 0
+#define SLENDER_PA_WMMA 1
+#define SLENDER_PA_GFX11 0
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
     defined(__gfx1151__)
-#define STRATA_PA_WMMA 1
-#define STRATA_PA_GFX11 1
+#define SLENDER_PA_WMMA 1
+#define SLENDER_PA_GFX11 1
 #else
-#define STRATA_PA_WMMA 0
-#define STRATA_PA_GFX11 0
+#define SLENDER_PA_WMMA 0
+#define SLENDER_PA_GFX11 0
 #endif
-#if STRATA_PA_GFX11
+#if SLENDER_PA_GFX11
 constexpr int PA_KL = 16;
 #define PA_KOFF(half) 0
 #define PA_ROW(i, half) (2 * (i) + (half))
@@ -38,7 +38,7 @@ typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)
 constexpr int WVS = 80;          // staged V row stride in bytes (64 codes, 16-byte aligned, banks spread)
-// TR (STRATA_PA_TRIM, experiment): rows = G (12) instead of 16 in part and p. The WMMA's rows 12..15 are zero queries whose scores
+// TR (SLENDER_PA_TRIM, experiment): rows = G (12) instead of 16 in part and p. The WMMA's rows 12..15 are zero queries whose scores
 // nothing reads; the kernel never stores or reads them then, and the 12 real rows see the same values in the same order.
 // Less LDS a block = more blocks resident (LDS, not VGPRs, limits the occupancy here: 5 waves a SIMD).
 template <int R, int VS = WVS>
@@ -56,9 +56,9 @@ struct alignas(16) SmemWT {
 using SmemW = SmemWT<16>;
 
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
-#if STRATA_PA_WMMA && STRATA_PA_GFX11
+#if SLENDER_PA_WMMA && SLENDER_PA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#elif STRATA_PA_WMMA
+#elif SLENDER_PA_WMMA
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #else
     __builtin_trap();
@@ -74,13 +74,13 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 }
 
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
-// STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
+// SLENDER_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
 // usual flash-attention kernels), quality-gated
-// GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue - o16[qi * ld16 + h * HD + d] =
+// GATE = true (SLENDER_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue - o16[qi * ld16 + h * HD + d] =
 // half(a * (1 / (1 + expf(-qf[qi * n_head * 2 * HD + h * 2 * HD + HD + d])))) with a the value `attn` would have held: the
 // expressions of the prefill's gate_attn_kernel, so the FP16 image is the same bits and `attn` is neither written nor read back.
-// RPF (STRATA_PA_RPF, experiment): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.  The kernel
-// body is shared by prompt_attn_wmma_kernel and the VGPR-capped copies prompt_attn_wmma_nv<N> (STRATA_PA_NV, experiment:
+// RPF (SLENDER_PA_RPF, experiment): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.  The kernel
+// body is shared by prompt_attn_wmma_kernel and the VGPR-capped copies prompt_attn_wmma_nv<N> (SLENDER_PA_NV, experiment:
 // amdgpu_num_vgpr(N) needs a literal, so one stamped kernel per cap).  They only move loads and registers around: the
 // arithmetic, its order and the output bits are the same.
 template <int G, bool SPLIT, bool GATE, bool RPF, int TR>
@@ -91,7 +91,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                                                                    float* __restrict__ attn, int cap,
                                                                    const float* __restrict__ qf,
                                                                    uint16_t* __restrict__ o16, int64_t ld16) {
-#if STRATA_PA_WMMA
+#if SLENDER_PA_WMMA
     __shared__ SmemWT<TR ? G : 16, TR >= 2 ? 72 : WVS> S;
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -184,7 +184,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 for (int i = 0; i < PA_KL / 4; ++i) d.kx[nt][kk][i] = 0;
                 if (rr >= 0) {
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q + rr * HD + dim0 + kk * 16 + PA_KOFF(half));
-#if STRATA_PA_GFX11
+#if SLENDER_PA_GFX11
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
                     d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y; d.kx[nt][kk][2] = v.z; d.kx[nt][kk][3] = v.w;
 #else
@@ -300,7 +300,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         // chunk's first barrier (which every wave reaches after its p.v)
     };
     // all of a chunk's reads are issued before its compute (they were interleaved with the q.k WMMAs and the V
-    // staging): 32K context, 2,048 queries, gfx1151, STRATA_PA_FAST=1: 12.49 -> 11.27 ms; the same bits
+    // staging): 32K context, 2,048 queries, gfx1151, SLENDER_PA_FAST=1: 12.49 -> 11.27 ms; the same bits
     if constexpr (RPF) {
         long long nrow = n_chunks > 0 ? row_of(0) : -1;
     #pragma unroll 1
@@ -355,15 +355,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
     prompt_attn_wmma_body<G, SPLIT, GATE, RPF, TR>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
 }
 
-// gfx12 (RDNA4): on by default on Linux (148-amd; STRATA_HIP_WMMA=0 turns it off; Windows: opt-in with =1 until tested there).  gfx11 (RDNA3 / RDNA3.5): only on request
-// (STRATA_HIP_WMMA=1).  STRATA_HIP_WMMA=auto (151-amd) takes the matrix-core kernel on a gfx12 card for a batch of
-// STRATA_HIP_WMMA_MIN_Q (64) or more queries and keeps the FP32 kernel for smaller calls.  The output differs from the
+// gfx12 (RDNA4): on by default on Linux (148-amd; SLENDER_HIP_WMMA=0 turns it off; Windows: opt-in with =1 until tested there).  gfx11 (RDNA3 / RDNA3.5): only on request
+// (SLENDER_HIP_WMMA=1).  SLENDER_HIP_WMMA=auto (151-amd) takes the matrix-core kernel on a gfx12 card for a batch of
+// SLENDER_HIP_WMMA_MIN_Q (64) or more queries and keeps the FP32 kernel for smaller calls.  The output differs from the
 // old kernel's in its last bits (FP32-level accuracy, another summation order): teacher-forced KL against the old kernel
 // 0.0003 (28 prompts) / 0.0014 (8 long documents) on an R9700.  A launch that fails switches the path off for the rest of
 // the process (the caller then runs the FP32 kernel) instead of ending it.
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
     static const int mode = [] {
-        const char* e = std::getenv("STRATA_HIP_WMMA");
+        const char* e = std::getenv("SLENDER_HIP_WMMA");
         if (e == nullptr || e[0] == '\0') return -1;
         if (e[0] == '1') return 1;
         if (!std::strcmp(e, "auto")) return 2;
@@ -380,19 +380,19 @@ int hip_wmma_arch(int dev) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return 3; }
         arch[dev] = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ? 2
-                    : strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ? 1 : 3;
+                    : slender::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ? 1 : 3;
         const int mode = hip_wmma_mode_env();
         static bool told = false;
         if (!told && (mode >= 1 || arch[dev] == 2)) {
             told = true;
-            const bool on = (arch[dev] == 2 && (mode >= 1 || strata::core::kGfx12PromptDefaultsOn)) || (arch[dev] == 1 && mode >= 1);
+            const bool on = (arch[dev] == 2 && (mode >= 1 || slender::core::kGfx12PromptDefaultsOn)) || (arch[dev] == 1 && mode >= 1);
             if (mode >= 1 || on)
-                std::fprintf(stderr, "slenderengine: %sthe prompt attention on matrix cores %s (%s)%s\n", mode >= 1 ? "STRATA_HIP_WMMA: " : "",
+                std::fprintf(stderr, "slenderengine: %sthe prompt attention on matrix cores %s (%s)%s\n", mode >= 1 ? "SLENDER_HIP_WMMA: " : "",
                              !on ? "unavailable" : (mode == 2 ? "chosen per call" : "on"), prop.gcnArchName,
-                             mode >= 1 ? "" : " by default; STRATA_HIP_WMMA=0 turns it off");
+                             mode >= 1 ? "" : " by default; SLENDER_HIP_WMMA=0 turns it off");
             else
                 std::fprintf(stderr, "slenderengine: the prompt attention on matrix cores is off by default on Windows (opt-in until tested on Windows); "
-                                     "STRATA_HIP_WMMA=1 turns it on (%s)\n", prop.gcnArchName);
+                                     "SLENDER_HIP_WMMA=1 turns it on (%s)\n", prop.gcnArchName);
         }
     }
     return arch[dev];
@@ -401,8 +401,8 @@ int hip_wmma_arch(int dev) {
 // it only when forced with =1.
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
     if (arch != 2) return false;
-    static const int64_t min_q = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
-    static const int64_t min_cap = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_CAP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+    static const int64_t min_q = [] { const char* e = std::getenv("SLENDER_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
+    static const int64_t min_cap = [] { const char* e = std::getenv("SLENDER_HIP_WMMA_MIN_CAP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return n_q >= min_q && cap >= min_cap;
 }
 bool hip_wmma_usable(int64_t n_q, int64_t cap) {
@@ -414,31 +414,31 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (arch == 3) return false;
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
-    return arch == 2 && strata::core::kGfx12PromptDefaultsOn;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
+    return arch == 2 && slender::core::kGfx12PromptDefaultsOn;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
 }
 
-// STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on):
+// SLENDER_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and SLENDER_PA_RPF (0/1; default on):
 // the kernel's LDS and load-order variants.  The same arithmetic in the same order: the output bits are the same (the
 // checksum of hip_prompt_attn_wmma is equal across them), only the blocks resident a WGP and the load timing change.
 constexpr int PA_TRIM_DEFAULT = 2;
 template <int G, bool SPLIT, bool GATE>
 void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
-    static const int trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
-    static const bool rpf = [] { const char* e = std::getenv("STRATA_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
-#define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<G, SPLIT, GATE, R, T><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
-    if (trim >= 2) { if (rpf) STRATA_PA_L(true, 2); else STRATA_PA_L(false, 2); }
-    else if (trim == 1) { if (rpf) STRATA_PA_L(true, 1); else STRATA_PA_L(false, 1); }
-    else { if (rpf) STRATA_PA_L(true, 0); else STRATA_PA_L(false, 0); }
-#undef STRATA_PA_L
+    static const int trim = [] { const char* e = std::getenv("SLENDER_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
+    static const bool rpf = [] { const char* e = std::getenv("SLENDER_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
+#define SLENDER_PA_L(R, T) prompt_attn_wmma_kernel<G, SPLIT, GATE, R, T><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+    if (trim >= 2) { if (rpf) SLENDER_PA_L(true, 2); else SLENDER_PA_L(false, 2); }
+    else if (trim == 1) { if (rpf) SLENDER_PA_L(true, 1); else SLENDER_PA_L(false, 1); }
+    else { if (rpf) SLENDER_PA_L(true, 0); else SLENDER_PA_L(false, 0); }
+#undef SLENDER_PA_L
 }
 
 template <int G>
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
-    {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap (the row-union attention's sharing factor)
-        static const bool stat_on = std::getenv("STRATA_QSA_STAT") != nullptr;
+    {   // SLENDER_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap (the row-union attention's sharing factor)
+        static const bool stat_on = std::getenv("SLENDER_QSA_STAT") != nullptr;
         static int stat_calls = 0;
         if (stat_on && n_q >= 2048 && stat_calls < 4) {
             ++stat_calls;
@@ -460,7 +460,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
                     const int64_t u = std::unique(all.begin(), all.end()) - all.begin();
                     mean_n += (double) sum_n / R; mean_u += (double) u; ++groups;
                 }
-                if (groups) std::fprintf(stderr, "strata qsa stat: call %d n_q %lld cap %lld rows/group %d: mean selection %.0f, mean union %.0f (x%.2f; K/V reads per row %.2fx lower)\n",
+                if (groups) std::fprintf(stderr, "slender qsa stat: call %d n_q %lld cap %lld rows/group %d: mean selection %.0f, mean union %.0f (x%.2f; K/V reads per row %.2fx lower)\n",
                                          stat_calls, (long long) n_q, (long long) cap, R, mean_n / groups, mean_u / groups, mean_u / mean_n, R * mean_n / mean_u);
             }
         }
@@ -468,13 +468,13 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        static const bool fast = [] { const char* e = std::getenv("STRATA_PA_FAST"); return e != nullptr && e[0] == '1'; }();
-        static const int64_t min_t = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+        static const bool fast = [] { const char* e = std::getenv("SLENDER_PA_FAST"); return e != nullptr && e[0] == '1'; }();
+        static const int64_t min_t = [] { const char* e = std::getenv("SLENDER_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
         const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
         const float* qq = q + q0 * s.n_head * HD;
         const int32_t* idq = ids + q0 * cap;
         const int32_t* stq = steps + q0 * kStepCount;
-        if (gate_qf != nullptr) {   // STRATA_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue (the same SPLIT choice)
+        if (gate_qf != nullptr) {   // SLENDER_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue (the same SPLIT choice)
             const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
             uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
             if (fast && n_q >= min_t)
@@ -496,7 +496,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 }
 #endif
 
-int g_pa_imma = -1;   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
+int g_pa_imma = -1;   // SLENDER_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
 
 
 #if !defined(__HIPCC__)
@@ -509,11 +509,11 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
     }
     if (pools.k_nvfp4 != nullptr) {   // NVFP4 K and V (--kv nvfp4): Phase 2 fast TC (sm_80+) or Phase 1 mode 5 fallback
         static const bool nvfp4_off = [] {
-            const char* v = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
+            const char* v = std::getenv("SLENDER_PROMPT_ATTN_NVFP4");
             return v != nullptr && v[0] == '0';
         }();
         if (nvfp4_off || volta || pools.v_nvfp4 == nullptr) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if !defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
         if (!turing && qsa_prompt_attn_nvfp4_fast(q, pools, ids, steps, cap, s, attn, n_q, st,
                                                   GATE ? qf : nullptr, GATE ? o16 : nullptr, ld16)) {
             return true;
@@ -523,11 +523,11 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
     }
     if (pools.k_q4 != nullptr) {
         static const bool q4_off = [] {
-            const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
+            const char* v = std::getenv("SLENDER_PROMPT_ATTN_Q4");
             return v != nullptr && v[0] == '0';
         }();
         static const bool q4_tc = [] {
-            const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4_TC");
+            const char* v = std::getenv("SLENDER_PROMPT_ATTN_Q4_TC");
             return v != nullptr && v[0] == '1';
         }();
         if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
@@ -542,25 +542,25 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
+        static const bool v1 = std::getenv("SLENDER_PROMPT_ATTN_V1") != nullptr;
         if constexpr (!GATE) {
             if (volta) return qsa_pa_detail::launch_v70_dispatch(G, 1, q, pools, ids, steps, cap, s, attn, n_q, st);
         }
         static const bool v2t = [] {
-            const char* e = std::getenv("STRATA_PA_V2T");
+            const char* e = std::getenv("SLENDER_PA_V2T");
             if (e != nullptr && e[0] != '\0') return e[0] != '0';
-            return strata::sm75_series();
+            return slender::sm75_series();
         }();
         if (v1 || volta || (turing && !v2t)) {
-            static const int pf_env = [] { const char* e = std::getenv("STRATA_PA_V1_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
-            const bool pf = (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series()));
+            static const int pf_env = [] { const char* e = std::getenv("SLENDER_PA_V1_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+            const bool pf = (pf_env == 1 || (pf_env < 0 && t75 && slender::sm75_series()));
             return qsa_pa_detail::launch_fp16_dispatch(G, 1, pf, GATE, q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
         }
         if (g_pa_imma < 0) {
-            const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
+            const char* v = std::getenv("SLENDER_PROMPT_ATTN_IMMA");
             g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);
         }
-        const bool use_imma = !turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())));
+        const bool use_imma = !turing && (g_pa_imma == 1 || (g_pa_imma == 2 && slender::prompt_attn_imma_default(false, 80, slender::qwen_defaults_026())));
         return qsa_pa_detail::launch_i8_dispatch(G, GATE, use_imma, q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
@@ -581,14 +581,14 @@ bool prompt_attn_cuda_cc(bool& volta, bool& turing, bool& t75) {
             cudaGetLastError();
             return false;
         }
-        const char* w = std::getenv("STRATA_QSA_WARP");
-        const int real_cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
+        const char* w = std::getenv("SLENDER_QSA_WARP");
+        const int real_cc = 10 * slender::cc_major_of(major) + slender::cc_minor_of(minor);
         int eff_cc = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
-        if (eff_cc >= 75 && strata::core::tc_disabled_by_env()) {
+        if (eff_cc >= 75 && slender::core::tc_disabled_by_env()) {
             eff_cc = 60;
         } else if (eff_cc == 75) {
             cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && strata::core::is_turing_non_tc_name(prop.name)) {
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && slender::core::is_turing_non_tc_name(prop.name)) {
                 eff_cc = 60;   // GTX 16xx / T400..T2000 lack Tensor Cores; fall back to portable FP32 attention
             } else {
                 (void) cudaGetLastError();
@@ -605,7 +605,7 @@ bool prompt_attn_cuda_cc(bool& volta, bool& turing, bool& t75) {
 #endif
 }  // namespace
 
-// STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): the decode attention through the
+// SLENDER_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): the decode attention through the
 // prompt path's int8 tensor-core kernel with each query's cells split among up to 20 blocks (one wave), merged with the
 // log-sum-exp rescale.  int8 KV on sm_80+ only (false otherwise: the caller keeps qsa_decode_attn_batch).  The
 // partials live in the decode scratch (n_q x splits x n_head x (HD + 2) floats, within qsa_decode_attn_scratch_floats).
@@ -629,7 +629,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-        cc[dev] = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
+        cc[dev] = 10 * slender::cc_major_of(major) + slender::cc_minor_of(minor);
     }
     if (cc[dev] < 80) return false;
     cudaStream_t st = (cudaStream_t) stream;
@@ -637,7 +637,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
 #endif
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma = on < 0 ? -1 : (on ? 1 : 0); }
-#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) || defined(SLENDER_HIP_GFX906)
 void qsa_prompt_attn_nvfp4_set_path(int) {}
 #endif
 bool qsa_prompt_attn_matrix_cores_requested() {
@@ -645,7 +645,7 @@ bool qsa_prompt_attn_matrix_cores_requested() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
     const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
-    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) && (mode >= 1 || (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
+    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) && (mode >= 1 || (arch == 2 && slender::core::kGfx12PromptDefaultsOn));
 #else
     return false;
 #endif
@@ -666,7 +666,7 @@ bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     const int g = prompt_attn_group_size(s);
     if (pools.k_nvfp4 != nullptr && pools.v_nvfp4 != nullptr && s.head_dim == HD && g != 0 &&
@@ -683,7 +683,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
             return g == 12 ? launch_wmma<12>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16)
                            : launch_wmma<8>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
     }
-#elif !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#elif !defined(__HIPCC__) && !defined(SLENDER_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     const int g = prompt_attn_group_size(s);
     if (s.head_dim != HD || g == 0 || cap <= 0 || !ids || !steps || !pools.page_table)
@@ -705,10 +705,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
     const int g = prompt_attn_group_size(s);
-#if defined(STRATA_HIP_GFX906)
+#if defined(SLENDER_HIP_GFX906)
     return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #elif defined(__HIPCC__)
-    // Native RDNA wave32 NVFP4-KV prompt FlashAttention (SLENDER_HIP_NATIVE_QSA=0 or STRATA_PROMPT_ATTN_NVFP4=0 opts out).
+    // Native RDNA wave32 NVFP4-KV prompt FlashAttention (SLENDER_HIP_NATIVE_QSA=0 or SLENDER_PROMPT_ATTN_NVFP4=0 opts out).
     if (pools.k_nvfp4 != nullptr && pools.v_nvfp4 != nullptr && s.head_dim == HD && g != 0 &&
         cap > 0 && ids && steps && pools.page_table) {
         if (hip_qsa_prompt_attn_nvfp4_launch(q, pools, ids, steps, cap, s, attn, n_q, stream))
@@ -737,4 +737,4 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #endif
 }
 
-}  // namespace strata::kernels
+}  // namespace slender::kernels

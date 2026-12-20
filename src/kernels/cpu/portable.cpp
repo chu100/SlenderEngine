@@ -7,15 +7,15 @@
 // canonical Q2_0 pack (its own blob layout) is refused: those kernels are AVX-512 only.  A native pack's Q2_0
 // rows are not routed here: q2_native_kernels() is false when cpu_avx2_ok() is, so they use ggml-cpu too.
 // Local port of the approach in https://github.com/Niko1221/Strata/pull/1077 onto main e8ca9af.
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/cpu/iq_avx2.hpp"
-#include "strata/kernels/cpu/iq_avx512.hpp"
-#include "strata/kernels/cpu/kq_avx1.hpp"
-#include "strata/kernels/cpu/kq_avx2.hpp"
-#include "strata/kernels/cpu/kq_avx512.hpp"
-#include "strata/kernels/cpu/iq_avx1.hpp"
-#include "strata/kernels/cpu/nvfp4_avx2.hpp"
-#include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "slender/kernels/cpu/expert.hpp"
+#include "slender/kernels/cpu/iq_avx2.hpp"
+#include "slender/kernels/cpu/iq_avx512.hpp"
+#include "slender/kernels/cpu/kq_avx1.hpp"
+#include "slender/kernels/cpu/kq_avx2.hpp"
+#include "slender/kernels/cpu/kq_avx512.hpp"
+#include "slender/kernels/cpu/iq_avx1.hpp"
+#include "slender/kernels/cpu/nvfp4_avx2.hpp"
+#include "slender/kernels/cpu/nvfp4_avx512.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -27,7 +27,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace strata::kernels::cpu {
+namespace slender::kernels::cpu {
 namespace {
 
 std::atomic<bool> oracle_q8_0{false};
@@ -215,4 +215,4 @@ void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, 
 void q8k_quant_avx1(const float* x, void* y, int64_t n) { cpu_kernel_unreachable("q8k_quant_avx1"); }
 // (the trellis rows are tq_cpu.cpp's: its scalar kernel runs here, as in the Metal build)
 
-}  // namespace strata::kernels::cpu
+}  // namespace slender::kernels::cpu

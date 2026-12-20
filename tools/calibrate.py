@@ -18,20 +18,20 @@ measured on (a Ryzen 5 7600 + RTX 5070 on PCIe 5):
                   magnitude between rigs (about 700 tokens on four GP100 dies, 5000 on two RTX 3090 Ti) and costs
                   when it is wrong (a fixed 1024 read 22-36% slower on two RTX 4090) - so it is measured here, once,
                   as the prompt read speed of fresh prompts, rather than guessed or learned while the PC serves.
-  STRATA_SH_STREAM (AMD only)
+  SLENDER_SH_STREAM (AMD only)
                   the shared expert on its own stream.  Off by default on HIP (#816: an RX 6800 on Windows and 4x R9700
                   decode 12-45% faster without it), but the same card family on another PC goes the other way (#1272:
                   2x RX 6900 XT on Linux, 6-11% faster with it), so it is measured here, per PC, and written into the
                   config's "env" only when it wins.  The output is identical either way (same token ids).
 
-The first two and the prompt chunks are measured through one engine (per-request `strata_tune` keys); the worker
+The first two and the prompt chunks are measured through one engine (per-request `slender_tune` keys); the worker
 count, the adaptive tier and the shared-expert stream need a restart per value.  Those are decode speed: the prompt
 path streams every expert whatever they say.
 
 A setting is kept only when it beats the default by more than MIN_GAIN in an interleaved re-measurement - the
 adaptive expert tier and the OS make single measurements noisy by a few percent.
 
-    python tools/calibrate.py strata-q2_0.json        # measure and print; setup.py --calibrate also saves it
+    python tools/calibrate.py slender-q2_0.json        # measure and print; setup.py --calibrate also saves it
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ SWEEP_ROUNDS = 3                   # how many times the sweep visits each value 
 # the adaptive tier's candidates (every, swaps, decay) against the engine's own (None): swapping more and remembering
 # longer, the rest of the set as the engine has it
 # HIP: the shared-expert stream fork, off (the HIP default) against on; an engine environment variable, not an argument
-SH_STREAM = "STRATA_SH_STREAM"
+SH_STREAM = "SLENDER_SH_STREAM"
 ADAPT_CANDIDATES = (None, ("1", "80", "0.97"), ("1", "160", "0.97"))
 ADAPT_FLAGS = ("--adapt-every", "--adapt-swaps", "--adapt-decay")
 MAX_NEW = 128
@@ -156,7 +156,7 @@ def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
         ms = toks = 0.0
         for n in PIPE_TOKENS:
             reads[0] += 1
-            sampling = {"temperature": 0, "strata_checkpoint": False, "strata_tune": {"prefill_pipe": v}}
+            sampling = {"temperature": 0, "slender_checkpoint": False, "slender_tune": {"prefill_pipe": v}}
             for _ in eng.generate(make(reads[0], n), 1, sampling, threading.Event()):
                 pass
             last = eng.last or {}
@@ -206,7 +206,7 @@ class Session:
             _check_cancel(self.cancel_event)
             sampling = {"temperature": 0}
             if tune:
-                sampling["strata_tune"] = tune
+                sampling["slender_tune"] = tune
             n = sum(1 for t in self.engine.generate(ids, max_new or MAX_NEW, sampling,
                                                    self.cancel_event or threading.Event())
                     if t is not None)
@@ -223,15 +223,15 @@ class Session:
 
 def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=None) -> dict:
     """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
-    `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests)."""
+    `start_engine(args)` returns a started engine (serve.server.SlenderEngine or a stand-in in tests)."""
     if start_engine is None:
-        from serve.server import StrataEngine, child_env
+        from serve.server import SlenderEngine, child_env
 
         def start_engine(args, env=None):
             e = child_env(cfg)
             e.update(env or {})
-            return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
-    import strata_tokenizer as ST
+            return SlenderEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
+    import slender_tokenizer as ST
     tpath = Path(cfg["tokenizer"])
     vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
     toks = [None] * len(vocab)
@@ -258,7 +258,7 @@ def engine_args(cfg: dict) -> list[str]:
 
 def engine_error(log: str | None, since: int = 0) -> str | None:
     """#447: the engine's own reason for a failed start - the last line of its log written after byte `since` that is
-    its own ("strata ..." or "ERR ..."), else the last line there; None without a log or a new line."""
+    its own ("slender ..." or "ERR ..."), else the last line there; None without a log or a new line."""
     if not log:
         return None
     try:
@@ -267,7 +267,7 @@ def engine_error(log: str | None, since: int = 0) -> str | None:
             lines = [x.strip() for x in f.read()[-16384:].decode("utf-8", "replace").splitlines() if x.strip()]
     except OSError:
         return None
-    return next((x for x in reversed(lines) if x.startswith(("slenderengine", "strata", "ERR"))), lines[-1] if lines else None)
+    return next((x for x in reversed(lines) if x.startswith(("slenderengine", "slender", "ERR"))), lines[-1] if lines else None)
 
 
 def sweep(s, values: list, base_tune: dict, key: str, label: str, say,
@@ -441,7 +441,7 @@ def first_line(exc: Exception) -> str:
     return str(exc).strip().splitlines()[0][:300] if str(exc).strip() else type(exc).__name__
 
 def fork_is_unsafe(args) -> bool:
-    """The shared-expert fork (STRATA_SH_STREAM) with KV streaming on Windows: the one combination that has made an engine fail on its first
+    """The shared-expert fork (SLENDER_SH_STREAM) with KV streaming on Windows: the one combination that has made an engine fail on its first
     request (#3895, an RX 6900 XT). Not measured there; a person can still set the variable."""
     return sys.platform == "win32" and arg_value(args, "--kv-resident") is not None
 
@@ -524,6 +524,6 @@ def apply_env(env: dict | None, calibrated: dict | None) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        sys.exit("usage: calibrate.py <strata-*.json>")
+        sys.exit("usage: calibrate.py <slender-*.json>")
     res = run(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig")))
     print(json.dumps(res, indent=1))

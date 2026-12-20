@@ -140,7 +140,7 @@ def test_preset_store_crud_and_argv(tmp_path: Path):
     pdir = root / "pack_q4"
     pdir.mkdir()
     (pdir / "native_experts.txt").write_text(
-        "# strata native experts v3: absolute offsets in Qwen4-UD-Q4_K_M-00001-of-00002.gguf\n0 23 13 0 1 2 3 4\n",
+        "# slender native experts v3: absolute offsets in Qwen4-UD-Q4_K_M-00001-of-00002.gguf\n0 23 13 0 1 2 3 4\n",
         encoding="utf-8",
     )
     argv_auto, _ = build_engine_argv({"model": str(mfile), "resident_experts": True})
@@ -290,7 +290,7 @@ def test_parse_args_tp_auto_weights_draft_vocab_batch_mtp():
 
 def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
     suf = ".exe" if os.name == "nt" else ""
-    # tp == 3 resolves slenderengine-split-3 first, then strata-split-3
+    # tp == 3 resolves slenderengine-split-3 first, then slenderengine-split-qwen4-3
     bin_a = tmp_path / "bin_a"
     bin_a.mkdir()
     se3 = bin_a / f"slenderengine-split-3{suf}"
@@ -308,7 +308,7 @@ def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
 
     bin_b = tmp_path / "bin_b"
     bin_b.mkdir()
-    st3 = bin_b / f"strata-split-3{suf}"
+    st3 = bin_b / f"slenderengine-split-qwen4-3{suf}"
     st3.write_bytes(b"")
     st3.chmod(0o755)
     argv3_st, backend3_st = build_engine_argv(

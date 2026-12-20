@@ -16,7 +16,7 @@ OUT = sys.argv[1]
 CASES = ["agent_code_513", "arithmetic_65", "code_4097", "en_prose_129", "ja_prose_129", "natural_4097", "python_code_513",
          "rust_code_257", "sql_code_1025", "structured_257", "zh_tech_257", "wiki2_r0", "wiki2_r1"]
 WANT = ["README.md", "compare.py", "vocab.json", "corpus/all-cases.json", "corpus/wiki2-scored-inputs.json", "reference/manifest.json",
-        "results/kl-xestrata-vs-bf16.json", "results/kl-cand-noise.json", "results/engine-crosscheck.json"] + [f"reference/{c}.f32" for c in CASES]
+        "results/kl-xeslender-vs-bf16.json", "results/kl-cand-noise.json", "results/engine-crosscheck.json"] + [f"reference/{c}.f32" for c in CASES]
 man = {f["path"]: f for f in json.load(open(os.path.join(OUT, "manifest.json")))["files"]}
 
 
