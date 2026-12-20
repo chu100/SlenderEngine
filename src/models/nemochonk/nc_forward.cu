@@ -1857,7 +1857,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         add((size_t) tc * (size_t) cfg.dsa_indexer_heads * f);                           // idx_wprime_tile
         add((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim * sizeof(uint16_t));
         add((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t));
-        add((size_t) 16 * 8u * 16u * 258u * f);  // sp_split_scratch (split_k=8)
+        add((size_t) 16 * 16u * 16u * 258u * f);  // sp_split_scratch (split_k=16)
         return tot + 4096u;
     };
 
@@ -1941,7 +1941,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
             d_u16((size_t) 16 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim, &a.idx_q_bf16_scratch) &&
             d_alloc((size_t) 16 * (size_t) cfg.dsa_topk * sizeof(int32_t),
                     reinterpret_cast<void**>(&a.idx_ids_tile)) &&
-            d_f32((size_t) 16 * 8u * 16u * 258u, &a.sp_split_scratch) &&
+            d_f32((size_t) 16 * 16u * 16u * 258u, &a.sp_split_scratch) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_rids)) &&
             h_pin((size_t) cap * TK * sizeof(float), reinterpret_cast<void**>(&a.h_rwts)) &&
             h_pin((size_t) cap * TK * sizeof(int32_t), reinterpret_cast<void**>(&a.h_flat_ids)) &&
@@ -2041,6 +2041,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     for (size_t bi = 0; bi < blocks.size() && ok; ++bi) {
         const BlockW& bw = blocks[bi];
         // MoE Sub-pass A: pre-mixer shortcut read -> router top-k + latent down-proj (strictly pre-mixer streams!).
+        bool moe_async_submitted = false;
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
             for (int t0 = 0; t0 < C && ok; t0 += tile_n) {
@@ -2057,6 +2058,63 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                      nc_linear_batched(c_h_sc, m.down, H, LH, tm, c_latent + (int64_t) t0 * LH, err, stream);
             }
             if (!ok) break;
+            // Phase 1c: Sort router assignments & launch non-blocking D: prefetch BEFORE the mixer runs,
+            // overlapping sequential NVMe reads completely with GDP / Sparse Attn GPU compute!
+            const size_t total_assign = (size_t) C * (size_t) TK;
+            if (cudaMemcpyAsync(a.h_rids, c_router_ids, total_assign * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaMemcpyAsync(a.h_rwts, c_router_weights, total_assign * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = "NEMOCHONK: chunk router D2H failed";
+                ok = false;
+                break;
+            }
+            std::fill(exp_counts.begin(), exp_counts.end(), 0);
+            for (size_t idx = 0; idx < total_assign; ++idx) {
+                const int32_t eid = a.h_rids[idx];
+                if (eid < 0 || eid >= E) {
+                    err = "NEMOCHONK: router expert id out of range in forward_chunk_batched";
+                    ok = false;
+                    break;
+                }
+                ++exp_counts[(size_t) eid];
+            }
+            if (!ok) break;
+            unique_experts.clear();
+            int running_off = 0;
+            for (int e = 0; e < E; ++e) {
+                exp_offsets[(size_t) e] = running_off;
+                exp_WritePos[(size_t) e] = running_off;
+                if (exp_counts[(size_t) e] > 0) {
+                    unique_experts.push_back(e);
+                    running_off += exp_counts[(size_t) e];
+                }
+            }
+            for (int t = 0; t < C; ++t) {
+                for (int k = 0; k < TK; ++k) {
+                    const int eid = a.h_rids[(size_t) t * TK + k];
+                    const float wt = a.h_rwts[(size_t) t * TK + k];
+                    const int pos_out = exp_WritePos[(size_t) eid]++;
+                    a.h_flat_ids[pos_out] = (int32_t) t;
+                    a.h_flat_wts[pos_out] = wt;
+                }
+            }
+            if (cudaMemcpyAsync(a.c_flat_ids, a.h_flat_ids, total_assign * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(a.c_flat_weights, a.h_flat_wts, total_assign * sizeof(float),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                err = "NEMOCHONK: flat routing metadata H2D failed";
+                ok = false;
+                break;
+            }
+            pager.begin_layer();
+            if (!pager.submit_prefetch_async(m.ordinal, unique_experts.data(), (int) unique_experts.size(), err,
+                                             stream)) {
+                ok = false;
+                break;
+            }
+            moe_async_submitted = true;
         }
 
         if (bw.mixer == MixerKind::Gdp) {
@@ -2131,15 +2189,26 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 const int m = std::min(tile_n, C - t0);
                 const int64_t h_off = (int64_t) t0 * H;
                 const auto _gg0 = prof_stamp();
+                uint16_t* h_mix_bf16 = reinterpret_cast<uint16_t*>(c_shared_out);
                 ok = nc_wide_read_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, H, m,
                                           bw.read_f[0], bw.read_f[1], bw.read_f[2], c_read, err, stream) &&
                      nc_rmsnorm_batched(c_read, bw.attn_norm, H, m, eps, c_h_mix, err, stream) &&
-                     lin_gdp(c_h_mix, w_wq, g.wq, g.wq_pal, H, g.q_dim, m, c_gmixed, g.conv_dim) &&
-                     lin_gdp(c_h_mix, w_wk, g.wk, g.wk_pal, H, g.k_dim, m, c_gmixed + g.q_dim, g.conv_dim) &&
-                     lin_gdp(c_h_mix, w_wv, g.wv, g.wv_pal, H, g.v_dim, m, c_gmixed + g.q_dim + g.k_dim, g.conv_dim) &&
-                     lin_gdp(c_h_mix, w_wog, g.wo_gate, g.wo_gate_pal, H, g.out_dim, m, c_ggate, g.out_dim) &&
-                     lin_gdp(c_h_mix, w_wd, g.w_decay, g.w_decay_pal, H, heads, m, c_gdecay, heads) &&
-                     lin_gdp(c_h_mix, w_wb, g.w_beta, g.w_beta_pal, H, heads * Hh, m, c_gbeta, heads * Hh);
+                     nc_f32_to_bf16(c_h_mix, h_mix_bf16, (int64_t) m * H, err, stream);
+                auto lin_gdp_bx = [&](const uint16_t* cw, const uint16_t* rw, const NcPal12Dev& pw,
+                                      int out_d, float* y, int ldy) -> bool {
+                    if (cached_pal || !pw.valid()) {
+                        return nc_linear_bf16x_bf16w(h_mix_bf16, cw, H, out_d, m, y, ldy, err, stream);
+                    }
+                    return gdp_linear_batched(c_h_mix, rw, pw, H, out_d, m, y, ldy, err);
+                };
+                if (ok) {
+                    ok = lin_gdp_bx(w_wq, g.wq, g.wq_pal, g.q_dim, c_gmixed, g.conv_dim) &&
+                         lin_gdp_bx(w_wk, g.wk, g.wk_pal, g.k_dim, c_gmixed + g.q_dim, g.conv_dim) &&
+                         lin_gdp_bx(w_wv, g.wv, g.wv_pal, g.v_dim, c_gmixed + g.q_dim + g.k_dim, g.conv_dim) &&
+                         lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
+                         lin_gdp_bx(w_wd, g.w_decay, g.w_decay_pal, heads, c_gdecay, heads) &&
+                         lin_gdp_bx(w_wb, g.w_beta, g.w_beta_pal, heads * Hh, c_gbeta, heads * Hh);
+                }
                 if (do_prof) prof_add(t_gdp_gemm, _gg0, prof_stamp());
                 if (!ok) break;
                 const auto _gr0 = prof_stamp();
@@ -2308,7 +2377,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                                                 a.idx_ids_tile, cfg.dsa_topk, tq, tile_base, cfg.dsa_topk,
                                                 cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale,
                                                 c_sattn + (int64_t) dt0 * sq_dim, err, stream,
-                                                a.sp_split_scratch, 8);
+                                                a.sp_split_scratch, 16);
                     if (do_prof) prof_add(t_attn_sp, _as0, prof_stamp());
                 }
                 if (ok) {
@@ -2345,70 +2414,82 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 if (do_prof) prof_add(t_dense, _pt0, prof_stamp());
             } else {
                 const MoeW& m = bw.moe;
-                const size_t total_assign = (size_t) C * (size_t) TK;
-                if (cudaMemcpyAsync(a.h_rids, c_router_ids, total_assign * sizeof(int32_t),
-                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-                    cudaMemcpyAsync(a.h_rwts, c_router_weights, total_assign * sizeof(float),
-                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-                    cudaStreamSynchronize(stream) != cudaSuccess) {
-                    err = "NEMOCHONK: chunk router D2H failed";
-                    ok = false;
-                    break;
-                }
-                // Zero-alloc CSR counting sort of [C, TK] assignments into one pinned flat table.
-                std::fill(exp_counts.begin(), exp_counts.end(), 0);
-                for (size_t idx = 0; idx < total_assign; ++idx) {
-                    const int32_t eid = a.h_rids[idx];
-                    if (eid < 0 || eid >= E) {
-                        err = "NEMOCHONK: router expert id out of range in forward_chunk_batched";
+                if (!moe_async_submitted) {
+                    const size_t total_assign = (size_t) C * (size_t) TK;
+                    if (cudaMemcpyAsync(a.h_rids, c_router_ids, total_assign * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                        cudaMemcpyAsync(a.h_rwts, c_router_weights, total_assign * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                        cudaStreamSynchronize(stream) != cudaSuccess) {
+                        err = "NEMOCHONK: chunk router D2H failed";
                         ok = false;
                         break;
                     }
-                    ++exp_counts[(size_t) eid];
-                }
-                if (!ok) break;
-                // Ascending expert_id order -> sequential QD4/QD8 reads on single-SSD D: (7.115 GB/s!).
-                unique_experts.clear();
-                int running_off = 0;
-                for (int e = 0; e < E; ++e) {
-                    exp_offsets[(size_t) e] = running_off;
-                    exp_WritePos[(size_t) e] = running_off;
-                    if (exp_counts[(size_t) e] > 0) {
-                        unique_experts.push_back(e);
-                        running_off += exp_counts[(size_t) e];
+                    std::fill(exp_counts.begin(), exp_counts.end(), 0);
+                    for (size_t idx = 0; idx < total_assign; ++idx) {
+                        const int32_t eid = a.h_rids[idx];
+                        if (eid < 0 || eid >= E) {
+                            err = "NEMOCHONK: router expert id out of range in forward_chunk_batched";
+                            ok = false;
+                            break;
+                        }
+                        ++exp_counts[(size_t) eid];
                     }
-                }
-                for (int t = 0; t < C; ++t) {
-                    for (int k = 0; k < TK; ++k) {
-                        const int eid = a.h_rids[(size_t) t * TK + k];
-                        const float wt = a.h_rwts[(size_t) t * TK + k];
-                        const int pos_out = exp_WritePos[(size_t) eid]++;
-                        a.h_flat_ids[pos_out] = (int32_t) t;
-                        a.h_flat_wts[pos_out] = wt;
+                    if (!ok) break;
+                    unique_experts.clear();
+                    int running_off = 0;
+                    for (int e = 0; e < E; ++e) {
+                        exp_offsets[(size_t) e] = running_off;
+                        exp_WritePos[(size_t) e] = running_off;
+                        if (exp_counts[(size_t) e] > 0) {
+                            unique_experts.push_back(e);
+                            running_off += exp_counts[(size_t) e];
+                        }
                     }
-                }
-
-                // ONE single async pinned H2D DMA for the entire layer's routing table!
-                if (cudaMemcpyAsync(a.c_flat_ids, a.h_flat_ids, total_assign * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                    cudaMemcpyAsync(a.c_flat_weights, a.h_flat_wts, total_assign * sizeof(float),
-                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                    err = "NEMOCHONK: flat routing metadata H2D failed";
-                    ok = false;
-                    break;
+                    for (int t = 0; t < C; ++t) {
+                        for (int k = 0; k < TK; ++k) {
+                            const int eid = a.h_rids[(size_t) t * TK + k];
+                            const float wt = a.h_rwts[(size_t) t * TK + k];
+                            const int pos_out = exp_WritePos[(size_t) eid]++;
+                            a.h_flat_ids[pos_out] = (int32_t) t;
+                            a.h_flat_wts[pos_out] = wt;
+                        }
+                    }
+                    if (cudaMemcpyAsync(a.c_flat_ids, a.h_flat_ids, total_assign * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                        cudaMemcpyAsync(a.c_flat_weights, a.h_flat_wts, total_assign * sizeof(float),
+                                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                        err = "NEMOCHONK: flat routing metadata H2D failed";
+                        ok = false;
+                        break;
+                    }
                 }
 
                 ok = nc_zero(c_routed_sum, C * LH, err, stream);
                 if (!ok) break;
 
-                // Single batched cold-expert prefetch for the entire chunk!
+                // Exposed wait for the background D: prefetch launched before the mixer.
                 const auto _mp0 = prof_stamp();
-                pager.begin_layer();
-                if (!pager.prefetch(m.ordinal, unique_experts.data(), (int) unique_experts.size(), err, stream)) {
-                    ok = false;
-                    break;
+                if (moe_async_submitted) {
+                    if (!pager.wait_prefetch_async(err)) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    pager.begin_layer();
+                    if (!pager.prefetch(m.ordinal, unique_experts.data(), (int) unique_experts.size(), err, stream)) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (do_prof) prof_add(t_moe_pref, _mp0, prof_stamp());
+
+                // Phase 1c: Dequant each expert w1/w2 ONCE per layer into idle gdp_layer_bf16 (0 extra VRAM).
+                const size_t exp_w_elems = (size_t) LH * (size_t) EH;
+                const bool can_cache_exp = (a.gdp_layer_bf16 != nullptr && a.cap_gdp_layer_bf16 >= 2u * exp_w_elems);
+                uint16_t* exp_w1_bf16 = can_cache_exp ? a.gdp_layer_bf16 : nullptr;
+                uint16_t* exp_w2_bf16 = can_cache_exp ? (a.gdp_layer_bf16 + exp_w_elems) : nullptr;
+
                 const auto _mc0 = prof_stamp();
                 for (int e : unique_experts) {
                     const uint8_t* rec = nullptr;
@@ -2425,22 +2506,53 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     const uint8_t* cs_w1 = rec;
                     const uint8_t* cs_w2 = rec + cs_w1_bytes;
                     const auto _mg0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    for (int b0 = 0; b0 < bcnt && ok; b0 += tile_n) {
-                        const int bm = std::min(tile_n, bcnt - b0);
-                        ok = nc_gather_rows(c_latent, d_bids + b0, LH, bm, c_bucket_x, err, stream) &&
-                             nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bm, EH,
-                                                                c_bucket_mid, err, stream) &&
-                             nc_clamped_relu2(c_bucket_mid, bm * EH, true, c_bucket_act, err, stream) &&
-                             nc_mxfp4_linear_codestrips_batched(cs_w2_desc, cs_w2_layout, cs_w2, c_bucket_act, bm, LH,
-                                                                c_bucket_y, err, stream) &&
-                             nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids + b0, d_bwts + b0, LH, bm, err,
-                                                 stream);
+                    if (can_cache_exp && bcnt > 8) {
+                        ok = nc_mxfp4_dequant_col4_to_bf16(cs_w1_layout, cs_w1, exp_w1_bf16, err, stream) &&
+                             nc_mxfp4_dequant_col4_to_bf16(cs_w2_layout, cs_w2, exp_w2_bf16, err, stream);
+                        for (int b0 = 0; b0 < bcnt && ok; b0 += tile_n) {
+                            const int bm = std::min(tile_n, bcnt - b0);
+                            ok = nc_mxfp4_expert_mlp_gathered_bf16(exp_w1_bf16, exp_w2_bf16, c_latent, d_bids + b0,
+                                                                   bm, LH, EH, c_bucket_y, err, stream) &&
+                                 nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids + b0, d_bwts + b0, LH, bm, err,
+                                                     stream);
+                        }
+                    } else {
+                        for (int b0 = 0; b0 < bcnt && ok; b0 += tile_n) {
+                            const int bm = std::min(tile_n, bcnt - b0);
+                            ok = nc_gather_rows(c_latent, d_bids + b0, LH, bm, c_bucket_x, err, stream) &&
+                                 nc_mxfp4_linear_codestrips_batched(cs_w1_desc, cs_w1_layout, cs_w1, c_bucket_x, bm, EH,
+                                                                    c_bucket_mid, err, stream) &&
+                                 nc_clamped_relu2(c_bucket_mid, bm * EH, true, c_bucket_act, err, stream) &&
+                                 nc_mxfp4_linear_codestrips_batched(cs_w2_desc, cs_w2_layout, cs_w2, c_bucket_act, bm, LH,
+                                                                    c_bucket_y, err, stream) &&
+                                 nc_scatter_add_rows(c_routed_sum, c_bucket_y, d_bids + b0, d_bwts + b0, LH, bm, err,
+                                                     stream);
+                        }
                     }
                     if (do_prof) prof_add(t_moe_gemm, _mg0, std::chrono::steady_clock::now());
                     if (!ok) break;
                 }
                 if (!ok) break;
+                // Cache shared_w1/w2 MXFP8->BF16 once per layer in idle gdp_layer_bf16 (0 extra VRAM, 64x less dequant).
                 const auto _ms0 = prof_stamp();
+                const uint16_t* sh_w1_bf = m.shared_w1.mxfp8 ? nullptr : m.shared_w1.w;
+                const uint16_t* sh_w2_bf = m.shared_w2.mxfp8 ? nullptr : m.shared_w2.w;
+                if (a.gdp_layer_bf16 != nullptr && m.shared_w1.mxfp8 && m.shared_w2.mxfp8) {
+                    const size_t n1 = (size_t) m.shared_w1.in * (size_t) m.shared_w1.out;
+                    const size_t n2 = (size_t) m.shared_w2.in * (size_t) m.shared_w2.out;
+                    if (n1 + n2 <= a.cap_gdp_layer_bf16) {
+                        uint16_t* p1 = a.gdp_layer_bf16;
+                        uint16_t* p2 = a.gdp_layer_bf16 + n1;
+                        ok = nc_mxfp8_dequant_to_bf16(m.shared_w1.wq, m.shared_w1.ws, m.shared_w1.in, m.shared_w1.out,
+                                                      p1, err, stream) &&
+                             nc_mxfp8_dequant_to_bf16(m.shared_w2.wq, m.shared_w2.ws, m.shared_w2.in, m.shared_w2.out,
+                                                      p2, err, stream);
+                        if (ok) {
+                            sh_w1_bf = p1;
+                            sh_w2_bf = p2;
+                        }
+                    }
+                }
                 for (int m0 = 0; m0 < C && ok; m0 += tile_n) {
                     const int mm = std::min(tile_n, C - m0);
                     const int64_t h_off = (int64_t) m0 * H;
@@ -2451,9 +2563,15 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                          nc_rmsnorm_batched(c_routed_sum + (int64_t) m0 * LH, m.routed_norm, LH, mm, eps,
                                             c_routed_normed, err, stream) &&
                          nc_linear_batched(c_routed_normed, m.up, LH, H, mm, c_routed_out, err, stream) &&
-                         linear_apply_batched_n(m.shared_w1, c_h_ffn, mm, c_shared_mid) &&
+                         (sh_w1_bf != nullptr
+                              ? nc_linear_batched(c_h_ffn, sh_w1_bf, m.shared_w1.in, m.shared_w1.out, mm, c_shared_mid,
+                                                  err, stream)
+                              : linear_apply_batched_n(m.shared_w1, c_h_ffn, mm, c_shared_mid)) &&
                          nc_clamped_relu2(c_shared_mid, mm * EH, false, c_shared_act, err, stream) &&
-                         linear_apply_batched_n(m.shared_w2, c_shared_act, mm, c_shared_out) &&
+                         (sh_w2_bf != nullptr
+                              ? nc_linear_batched(c_shared_act, sh_w2_bf, m.shared_w2.in, m.shared_w2.out, mm,
+                                                  c_shared_out, err, stream)
+                              : linear_apply_batched_n(m.shared_w2, c_shared_act, mm, c_shared_out)) &&
                          nc_copy(c_routed_out, mm * H, c_update, err, stream) &&
                          nc_scale_add(c_update, c_shared_out, 1.0f, mm * H, err, stream) &&
                          nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_update, H, mm,

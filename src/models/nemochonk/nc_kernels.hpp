@@ -195,4 +195,20 @@ bool nc_mxfp4_linear_codestrips_batched(const slender::kernels::IntGroups& desc,
                                         const uint8_t* d_buf, const float* d_x, int m, int out, float* d_y,
                                         std::string& err, void* stream = nullptr);
 
+// Phase 1c: Lossless BF16-path helpers (dequant-once per expert / layer, zero redundant F32<->BF16 conversions).
+bool nc_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, std::string& err, void* stream = nullptr);
+bool nc_linear_bf16x_bf16w(const uint16_t* x_bf16, const uint16_t* W_bf16, int in, int out, int m,
+                           float* y, int ldy, std::string& err, void* stream = nullptr);
+bool nc_mxfp8_dequant_to_bf16(const uint8_t* Wq, const uint8_t* Ws, int in, int out,
+                              uint16_t* out_bf16, std::string& err, void* stream = nullptr);
+bool nc_mxfp4_dequant_col4_to_bf16(const slender::kernels::StripLayout& layout, const uint8_t* d_buf,
+                                   uint16_t* out_bf16, std::string& err, void* stream = nullptr);
+bool nc_mxfp4_expert_mlp_bf16(const uint16_t* w1_bf16, const uint16_t* w2_bf16,
+                              const float* d_x, int m, int lh, int eh, float* d_y,
+                              std::string& err, void* stream = nullptr);
+bool nc_mxfp4_expert_mlp_gathered_bf16(const uint16_t* w1_bf16, const uint16_t* w2_bf16,
+                                       const float* c_latent, const int32_t* d_bids,
+                                       int m, int lh, int eh, float* d_y,
+                                       std::string& err, void* stream = nullptr);
+
 }  // namespace slender::nemochonk
