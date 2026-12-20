@@ -622,7 +622,8 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
     target_sources(slender_kernels PRIVATE
       src/kernels/cuda/vhead_bitplane.cu
       src/kernels/cuda/dense_i8_tc.cu
-      src/kernels/cuda/qsa_wht_indexer.cu)
+      src/kernels/cuda/qsa_wht_indexer.cu
+      src/kernels/cuda/code_strips_cuda.cu)
   endif()
   if(SLENDER_ENABLE_HIP)
     target_sources(slender_kernels PRIVATE
@@ -2044,6 +2045,13 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   target_link_libraries(s_gemv_parity PRIVATE slender_kernels ${_slender_gpu_runtime_target})
   add_test(NAME s_gemv_parity COMMAND s_gemv_parity --selftest)
 
+  if(SLENDER_ENABLE_CUDA AND NOT SLENDER_HIP_GFX906)
+    add_executable(code_strips_cuda_parity src/kernels/code_strips_cuda_parity.cpp)
+    target_include_directories(code_strips_cuda_parity PRIVATE ${_slender_gpu_include_directories})
+    target_link_libraries(code_strips_cuda_parity PRIVATE slender_kernels slender_kernels_cpu ${_slender_gpu_runtime_target})
+    add_test(NAME code_strips_cuda_parity COMMAND code_strips_cuda_parity)
+  endif()
+
   add_executable(elementwise_parity src/kernels/elementwise_parity.cpp)
   target_include_directories(elementwise_parity PRIVATE ${_slender_gpu_include_directories})
   target_link_libraries(elementwise_parity PRIVATE slender_kernels ${_slender_gpu_runtime_target})
@@ -2506,6 +2514,7 @@ else()
               src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
 endif()
 target_include_directories(slender_kernels_cpu PUBLIC include)
+target_sources(slender_kernels_cpu PRIVATE src/kernels/cpu/code_strips.cpp)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 if(MSVC)
@@ -3328,6 +3337,10 @@ if(SLENDER_BUILD_TESTS)
   target_link_libraries(expert_multi_test PRIVATE slender_kernels_cpu)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
   set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # no AVX-512: skipped
+
+  add_executable(code_strips_test src/kernels/cpu/code_strips_test.cpp)
+  target_link_libraries(code_strips_test PRIVATE slender_kernels_cpu slender_artifact)
+  add_test(NAME code_strips_test COMMAND code_strips_test)
 
   # PR #706: the opt-in AVX-2 Q2_0 bit-plane kernel (SLENDER_Q2_BITPLANE=1) against the legacy one, bitwise alone/window
   if(SLENDER_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|X86")
