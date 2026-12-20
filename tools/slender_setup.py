@@ -9,15 +9,21 @@ Blackwell sm_120, and AMD ROCm/HIP), checks CUDA toolkit compatibility, builds
   - `server-<model>.json` + `run-<model>-web.sh/.bat`  (Web UI & OpenAI/Anthropic/Codex API on http://127.0.0.1:8080)
 
 Model families (`--model`, or pick from the interactive menu):
-  - `qwen4`      Qwen4-35B-A3B: packs the native expert metadata with `tools/iq_pack.py`
-                 (optional DFlash2 drafter via `tools/dflash2_pack.py`), optional dual-SSD stripe.
-  - `flashnext`  Qwen3.8-Flash-Next: same pack + DFlash2 + dual-SSD flow, default pack `pack/full`.
-  - `nemochonk`  NemoChonk-Nano-95B-A7B: builds `nc_pack_bank`, packs the 44.625 GiB (47,915,728,896 B)
-                 expert bank from the snapshot directory, optionally mirrors the bank to a second SSD,
-                 and generates launchers that pass `--ssd` / `--ssd2`.
+  - `qwen4`      Qwen4-35B-A3B: direct GGUF load by default. The full pack (`tools/iq_pack.py` /
+                 `experts.bin`) is opt-in for SSD offload (`--ssd`/`--ssd2`), `--pack`/`--pack-dir`,
+                 or DFlash2 (optional `tools/dflash2_pack.py`).
+  - `flashnext`  Qwen3.8-Flash-Next: same opt-in pack + DFlash2 + dual-SSD flow, default pack `pack/full`.
+  - `nemochonk`  NemoChonk-Nano-95B-A7B: builds `nc_pack_bank`, packs the required 44.625 GiB
+                 (47,915,728,896 B) expert bank from the snapshot directory for 4K-aligned NVMe
+                 streaming on 12 GB-class cards, optionally mirrors the bank to a second SSD, and
+                 generates launchers that pass `--ssd` / `--ssd2`.
   - `inkling2`, `minicpm5`, `gemma4`: no packing step - they run directly from the GGUF or native
                  checkpoint, so setup only writes the preset and launchers.
   - `build-only`: build `slender` + `nc_pack_bank` and stop.
+
+Setup UX: `--tui` opens the Textual wizard, `--plain` forces the numbered-prompt fallback,
+`--check` prints hardware/build and the five-family fit readout, and `--no-install` never offers
+tool installs. START.bat / start.sh create a repo-local .venv and launch this entrypoint.
 
 Dual-SSD notes:
   - Qwen4 / Flash-Next (`--ssd <dir1> --ssd2 <dir2>`): the engine's `--ssd-stripe <dir1>,<dir2>` requires the
@@ -48,6 +54,19 @@ import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+# New setup_core modules are shared with the Textual TUI and the tests.  This script is
+# also copied alone into an isolated temp root by an existing test, so the import is
+# optional there; the legacy interactive/--model flow still works without it.
+try:
+    from setup_core import builder as core_builder
+    from setup_core import estimator as core_estimator
+    from setup_core import probe as core_probe
+    from setup_core import scanner as core_scanner
+    from setup_core import storage as core_storage
+    from setup_core import toolchain as core_toolchain
+except ImportError:  # pragma: no cover - only when the script is copied without tools/setup_core
+    core_builder = core_estimator = core_probe = core_scanner = core_storage = core_toolchain = None
+
 ROOT = Path(__file__).resolve().parent.parent
 IS_WIN = platform.system() == "Windows"
 DEFAULT_WEB_PORT = 8080
@@ -71,10 +90,10 @@ DEFAULT_FLASHNEXT_PACK = "pack/full"
 # Copies (dual-SSD payload / bank mirror) are done in 64 MiB chunks with a percent progress line.
 STRIPE_CHUNK_BYTES = 64 * 1024 * 1024
 
-# Flat `config-<slug>.json` keys the engine's `--config` parser takes for NemoChonk.  `src/runtime/cli.cpp`
-# kConfigFlags accepts `model` (and `max-context`/`ctx`) but NOT `ssd`, `ssd2`, `bank`, `bank2`, `ram-cache-gib`,
-# `ram`, `host-embed`, `no-host-embed` or `vram-slots`: those are refused by `--config`, so setup passes them as
-# real CLI arguments on the launchers and keeps them in the server preset instead.
+# The engine's `--config` parser now accepts `ssd`, `ssd2`, `bank`, `bank2`, `ram-cache-gib`, `ram`, `host-embed`,
+# `no-host-embed` and `vram-slots` too (src/runtime/cli.cpp kConfigFlags).  Setup still keeps NemoChonk's bank paths
+# out of `config-nemochonk.json` and passes them as real CLI arguments on the launchers: that is the launcher contract
+# this script and its tests already promise, and it keeps the generated server preset first-class as well.
 NEMOCHONK_CONFIG_ALLOWED = frozenset({"model", "max-context", "ctx"})
 
 
@@ -1146,6 +1165,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip building: slenderengine (slender), and nc_pack_bank for NemoChonk / build-only",
     )
     ap.add_argument(
+        "--pack",
+        action="store_true",
+        help=(
+            "Opt in to the full Qwen4 / Flash-Next expert pack (iq_pack) for SSD streaming; implied by --ssd/--ssd2 "
+            "and DFlash2.  Direct GGUF load is the default when the model fits in VRAM+RAM."
+        ),
+    )
+    ap.add_argument(
         "--no-pack",
         action="store_true",
         help=(
@@ -1158,12 +1185,146 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the planned commands, configs and launcher text without building, packing, copying or writing files",
     )
+    ap.add_argument("--tui", action="store_true", help="Launch the full-screen Textual wizard (falls back to --plain)")
+    ap.add_argument("--plain", action="store_true", help="Force the numbered-prompt fallback (no Textual TUI)")
+    ap.add_argument("--check", action="store_true", help="Print GPU/VRAM/RAM/disk/build and the five-model fit readout, then exit")
+    ap.add_argument("--no-install", action="store_true", help="Never offer to install missing tools (confirm-first only)")
     return ap
+
+
+def run_check(args: argparse.Namespace) -> int:
+    """Print hardware, build status and the five-family fit readout without writing anything."""
+    if core_probe is None or core_estimator is None or core_scanner is None:
+        print("setup_core is not available next to tools/slender_setup.py; cannot run --check.")
+        return 1
+    pr = core_probe.collect_probe(ROOT)
+    gpus = pr.get("gpus") or []
+    gpu = gpus[0] if gpus else None
+    vram_gib = float(gpu.get("vram_gib", 0) or 0) if gpu else 0.0
+    free_vram_gib = float(gpu.get("free_gib", 0) or 0) if gpu else 0.0
+    ram = pr.get("ram", {})
+    ram_gib = float(ram.get("total_gib", 0) or 0)
+    avail_ram_gib = float(ram.get("available_gib", 0) or 0)
+    print("=" * 68)
+    print("  SlenderEngine check")
+    print("=" * 68)
+    if gpu:
+        print(f"  GPU:     {gpu.get('name')}  {vram_gib:.1f} GiB VRAM ({free_vram_gib:.1f} GiB free), "
+              f"sm_{int(round(float(gpu.get('compute_cap', 0)) * 10))}")
+    else:
+        print("  GPU:     none detected (nvidia-smi / rocm-smi did not answer)")
+    print(f"  RAM:     {ram_gib:.1f} GiB total, {avail_ram_gib:.1f} GiB available")
+    free_disk = core_storage.free_space_bytes(ROOT / "models") if core_storage else 0
+    print(f"  Disk:    {human_gib(free_disk)} free under {ROOT / 'models'}")
+    print(f"  OS:      {pr.get('os')} {pr.get('release')} ({pr.get('machine')})")
+    print("")
+    print("Built engine:")
+    build_root = os.environ.get("SLENDER_BUILD_DIR")
+    build_dirs: list[Path] = []
+    if build_root:
+        build_dirs = [Path(build_root)]
+    else:
+        if (ROOT / "build").is_dir():
+            build_dirs = sorted(p for p in (ROOT / "build").iterdir() if p.is_dir())
+    shown = 0
+    for bdir in build_dirs:
+        exe = core_builder.target_path(bdir, "slender") if core_builder else None
+        info = core_builder.read_build_info(bdir) if core_builder else {}
+        if exe is None and not info:
+            continue
+        stale = core_builder.stale_build(ROOT, bdir) if core_builder else {}
+        print(f"  {bdir}: {'engine ' + exe.name if exe else 'no engine binary'}"
+              f"{' | git ' + str(info.get('git_head', ''))[:12] if info else ''}"
+              f"{' | STALE (repo HEAD ' + str(stale.get('repo_head', ''))[:12] + ')' if stale.get('stale') else ''}")
+        shown += 1
+    if not shown:
+        print("  No build/<preset>/ engine found and no SLENDER_BUILD_DIR with one. The wizard will build one.")
+    print("")
+    print("Detected models:")
+    models = core_scanner.scan_models(repo_root=ROOT)
+    if models:
+        for m in models:
+            status = "OK" if m.get("complete", True) else "INCOMPLETE: " + "; ".join(m.get("problems") or [])
+            print(f"  {m.get('name')}  [{m.get('setup_key') or m.get('family')}]  {status}  {m.get('path')}")
+    else:
+        print("  None in ./models or the Hugging Face cache.")
+    print("")
+    print("Five-family fit readout (today, at each family's default context):")
+    # Prefer one detected model per family; if none is on disk use documented fallbacks.
+    chosen: dict[str, dict] = {}
+    for m in models:
+        fam = core_estimator.FAMILY_ALIASES.get(str(m.get("family", "")).lower(), str(m.get("family", "")).lower())
+        if fam in core_estimator.FAMILY_CARDS and fam not in chosen:
+            chosen[fam] = m
+    estimates: list[dict] = []
+    for fam in ("qwen4exp", "nemochonk", "inkling2", "minicpm5_moe", "gemma4"):
+        model = chosen.get(fam)
+        ctx = int(core_estimator.DEFAULT_CONTEXT.get(fam, 4096))
+        try:
+            est = core_estimator.estimate_model(
+                (model or {}).get("path"),
+                family=fam,
+                ctx=ctx,
+                vram_gib=vram_gib,
+                free_vram_gib=free_vram_gib,
+                ram_gib=ram_gib,
+                available_ram_gib=avail_ram_gib,
+                sparse_kv=True,
+            )
+            estimates.append(est)
+        except Exception as exc:
+            print(f"  {core_estimator.FAMILY_TITLES.get(fam, fam)}: estimate unavailable ({exc})")
+    for line in core_estimator.plain_fit_readout(estimates):
+        print("  " + line)
+    warnings = list(pr.get("warnings") or [])
+    if gpu and core_toolchain is not None:
+        # A cheap CUDA-vs-Blackwell check from the toolkit on PATH.
+        try:
+            tc = core_toolchain.detect_toolchain(ROOT)
+            warnings.extend(tc.get("warnings") or [])
+        except Exception:
+            pass
+    if warnings:
+        print("")
+        print("Notes:")
+        for w in warnings[:8]:
+            print("  - " + w)
+    print("")
+    print("Use START.bat (Windows) or ./start.sh (Linux/macOS), or the manual commands in README.md.")
+    return 0
+
+
+def run_tui_if_requested(args: argparse.Namespace) -> int | None:
+    """Launch the Textual wizard.  Returns None when the caller should use --plain."""
+    if args.plain or not args.tui:
+        return None
+    try:
+        import slender_tui  # noqa: PLC0415 (optional UI dependency)
+    except Exception as exc:
+        print(f"\nTextual wizard unavailable ({exc}); using the numbered-prompt fallback.")
+        return None
+    interactive = stdin_is_interactive()
+    if not interactive:
+        print("\nNo interactive terminal detected; using the non-interactive --plain flow.")
+        return None
+    rc = slender_tui.run(repo_root=ROOT, args=args)
+    if rc == 2:
+        print("\nTextual is not installed (tools/requirements-setup.txt); using the numbered-prompt fallback.")
+        return None
+    if rc == 3:
+        print("\nTerminal is smaller than 80x24 or lacks a VT100-capable console; using the numbered-prompt fallback.")
+        return None
+    return rc
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if args.check:
+        return run_check(args)
+    tui_rc = run_tui_if_requested(args)
+    if tui_rc is not None:
+        return tui_rc
 
     vendor, gpu_name, vram_gib, cc, gpu_count = detect_gpus()
     cuda_ver = detect_cuda_version() if vendor == "nvidia" else None
@@ -1272,9 +1433,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         mpath = prompt_model_path(default_gguf, "Qwen4-35B-A3B GGUF (shard 1)", args.model_path, interactive)
         default_pack = "pack/qwen4-4gb-mixed" if args.cold_gguf else ("pack/qwen4-iq2s" if low_vram else "pack/qwen4-ud-q4km")
-        pack_dir = prompt_model_path(default_pack, "Qwen4 pack output directory", args.pack_dir, interactive)
+        # Direct GGUF load is the default.  The full disk pack is opt-in: --pack, --pack-dir,
+        # --ssd/--ssd2 (SSD offload), --cold-gguf, or a DFlash2 source/pack all opt in.
+        explicit_pack = bool(args.pack or args.pack_dir is not None or args.cold_gguf)
+        want_pack = bool(args.ssd or args.ssd2 or args.dflash2_src or args.dflash2_pack or explicit_pack)
+        if want_pack:
+            pack_dir = prompt_model_path(default_pack, "Qwen4 pack output directory", args.pack_dir, interactive)
+        else:
+            pack_dir = args.pack_dir or default_pack
+            print(
+                "\nDirect load (no pack): Qwen4 runs from the GGUF. Pass --ssd / --ssd2 (SSD offload), "
+                "--pack, --pack-dir, or a DFlash2 source to opt in to the full qwen4 pack."
+            )
         cold_gguf = args.cold_gguf
-        if low_vram and not cold_gguf and interactive:
+        if want_pack and low_vram and not cold_gguf and interactive:
             cold_gguf = prompt_optional(
                 "Optional cold IQ2_S GGUF for 40% Hot Q4_K_M + 60% Cold IQ2_S mixed pack",
                 None,
@@ -1285,21 +1457,25 @@ def main(argv: list[str] | None = None) -> int:
             args.ple_gguf,
             interactive,
         )
-        rc = ensure_iq_pack(
-            "Qwen4",
-            mpath,
-            pack_dir,
-            cold_gguf=cold_gguf,
-            hot_profile=args.hot_profile,
-            hot_frac=args.hot_frac,
-            no_pack=args.no_pack,
-            dry_run=args.dry_run,
-        )
-        if rc != 0:
-            return rc
-        df2_pack = prepare_dflash2(args, interactive, pack_dir)
-        stripe, ssd_err = setup_dual_ssd_for_packed(args, interactive, pack_dir, mpath)
-        had_error = had_error or ssd_err
+        if want_pack:
+            rc = ensure_iq_pack(
+                "Qwen4",
+                mpath,
+                pack_dir,
+                cold_gguf=cold_gguf,
+                hot_profile=args.hot_profile,
+                hot_frac=args.hot_frac,
+                no_pack=args.no_pack,
+                dry_run=args.dry_run,
+            )
+            if rc != 0:
+                return rc
+            df2_pack = prepare_dflash2(args, interactive, pack_dir)
+            stripe, ssd_err = setup_dual_ssd_for_packed(args, interactive, pack_dir, mpath)
+            had_error = had_error or ssd_err
+        else:
+            df2_pack = None
+            stripe, ssd_err = None, False
 
         gpu_arg = args.gpu
         if not gpu_arg and gpu_count >= 2 and interactive:
@@ -1321,7 +1497,6 @@ def main(argv: list[str] | None = None) -> int:
             ctx, kv_res = 131072, 32768
 
         cfg: dict = {
-            "pack": pack_dir,
             "native": mpath,
             "expert-cache": "auto",
             "expert-profile": "data/expert-profile-qwen4-40x256.bin",
@@ -1356,12 +1531,16 @@ def main(argv: list[str] | None = None) -> int:
             cfg["gdn-state"] = "auto"
         if kv_res > 0:
             cfg["kv-resident"] = kv_res
+        if want_pack:
+            cfg["pack"] = pack_dir
         if stripe:
             cfg["ssd-stripe"] = stripe
-        tok_dir = f"{pack_dir}/tokenizer"
+        tok_dir = f"{pack_dir}/tokenizer" if want_pack else ""
         _, _, cli_l, web_l = write_configs_and_launchers(
             "qwen4", "Qwen4-35B-A3B", "qwen4exp", "qwen4-35b-a3b", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )
+        if not want_pack:
+            final_notes.append("Direct GGUF load (no pack); pass --ssd/--ssd2 or --pack to opt in to SSD packing")
         if stripe:
             final_notes.append(f"Dual-SSD stripe: --ssd-stripe {stripe} (experts.bin / matching GGUF shards in both directories)")
         if multi_gpu:
@@ -1445,29 +1624,44 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif choice == "flashnext":
         mpath = prompt_model_path(DEFAULT_FLASHNEXT_GGUF, "Qwen3.8-Flash-Next GGUF (shard 1)", args.model_path, interactive)
-        pack_dir = prompt_model_path(DEFAULT_FLASHNEXT_PACK, "Qwen3.8-Flash-Next pack output directory", args.pack_dir, interactive)
-        rc = ensure_iq_pack(
-            "Qwen3.8-Flash-Next",
-            mpath,
-            pack_dir,
-            cold_gguf=None,
-            hot_profile=args.hot_profile,
-            hot_frac=args.hot_frac,
-            no_pack=args.no_pack,
-            dry_run=args.dry_run,
-        )
-        if rc != 0:
-            return rc
-        df2_pack = prepare_dflash2(args, interactive, pack_dir)
-        stripe, ssd_err = setup_dual_ssd_for_packed(args, interactive, pack_dir, mpath)
-        had_error = had_error or ssd_err
+        default_pack = DEFAULT_FLASHNEXT_PACK
+        explicit_pack = bool(args.pack or args.pack_dir is not None or args.cold_gguf)
+        want_pack = bool(args.ssd or args.ssd2 or args.dflash2_src or args.dflash2_pack or explicit_pack)
+        if want_pack:
+            pack_dir = prompt_model_path(default_pack, "Qwen3.8-Flash-Next pack output directory", args.pack_dir, interactive)
+        else:
+            pack_dir = args.pack_dir or default_pack
+            print(
+                "\nDirect load (no pack): Flash-Next runs directly from the GGUF. Pass --ssd / --ssd2 (SSD offload), "
+                "--pack, --pack-dir, or a DFlash2 source to opt in to the full pack."
+            )
+        if want_pack:
+            rc = ensure_iq_pack(
+                "Qwen3.8-Flash-Next",
+                mpath,
+                pack_dir,
+                cold_gguf=None,
+                hot_profile=args.hot_profile,
+                hot_frac=args.hot_frac,
+                no_pack=args.no_pack,
+                dry_run=args.dry_run,
+            )
+            if rc != 0:
+                return rc
+            df2_pack = prepare_dflash2(args, interactive, pack_dir)
+            stripe, ssd_err = setup_dual_ssd_for_packed(args, interactive, pack_dir, mpath)
+            had_error = had_error or ssd_err
+        else:
+            df2_pack = None
+            stripe, ssd_err = None, False
         cfg = {
-            "pack": pack_dir,
             "native": mpath,
             "max-context": 262144,
             "kv": "int8",
             "gpu": args.gpu or "0",
         }
+        if want_pack:
+            cfg["pack"] = pack_dir
         if df2_pack:
             cfg["draft"] = "dflash2"
             cfg["draft-pack"] = df2_pack
@@ -1476,10 +1670,12 @@ def main(argv: list[str] | None = None) -> int:
             cfg["draft-conf"] = 0.5
         if stripe:
             cfg["ssd-stripe"] = stripe
-        tok_dir = f"{pack_dir}/tokenizer"
+        tok_dir = f"{pack_dir}/tokenizer" if want_pack else ""
         _, _, cli_l, web_l = write_configs_and_launchers(
             "flashnext", "Qwen3.8-Flash-Next", "qwen4exp", "qwen3.8-flash-next", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )
+        if not want_pack:
+            final_notes.append("Direct GGUF load (no pack); pass --ssd/--ssd2 or --pack to opt in to SSD packing")
         if stripe:
             final_notes.append(f"Dual-SSD stripe: --ssd-stripe {stripe} (experts.bin / matching GGUF shards in both directories)")
     elif choice == "nemochonk":

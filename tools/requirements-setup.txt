@@ -1,0 +1,6 @@
+# Optional setup UI / downloader dependencies.  The plain `--plain` flow and the
+# setup_core tests run with the Python standard library alone; START.bat / start.sh
+# install these into the repo-local .venv when the network is available.
+textual>=8.2
+huggingface_hub>=1.0
+psutil>=5.9

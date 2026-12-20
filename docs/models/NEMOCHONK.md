@@ -16,6 +16,28 @@ speculative decode) and greedy argmax is the only sampling on this path. Expect 
 numbers below are a verified baseline, not a speed target. Everything in this page was run on the PC above unless
 marked otherwise.
 
+## Quick start
+
+### Do I need a pack?
+
+| Model family | Pack required? | What it means |
+|---|---|---|
+| **Inkling 2 Mini**, **MiniCPM5-15B-A2.5B**, **Gemma 4 26B-A4B** | **No** | Runs directly from the GGUF or native checkpoint directory. |
+| **Qwen4-35B-A3B / Qwen3.8-Flash-Next** | **Opt-in** | Direct GGUF load by default; enable the `iq_pack` / `experts.bin` pack for SSD streaming or DFlash2. |
+| **NemoChonk-Nano-95B-A7B** | **Required** | `nc_experts.bank` (exactly `47,915,728,896` B = 44.625 GiB for the real 95B) is required for 4K-aligned NVMe streaming on 12 GB-class cards. |
+
+- **Windows:** double-click [`START.bat`](../../START.bat).
+- **Linux / macOS:** run [`./start.sh`](../../start.sh).
+- **Check first:** `python tools/slender_setup.py --check` prints GPU/VRAM, RAM, free disk, the built binary status,
+  and which of the five models fit right now.
+- **Short manual path:** pack the bank with
+  `build/<preset>/nc_pack_bank "<snapshot_dir>" "<bank_path>/nc_experts.bank"`, launch the server with
+  `python -m server -m "<snapshot_dir>" --ssd "<bank_path>/nc_experts.bank" --port 8080`, or drive the engine
+  directly with `slenderengine --model "<snapshot_dir>" --ssd "<bank_path>/nc_experts.bank"`.
+
+The full-screen wizard uses Textual when available and falls back to numbered prompts (`--plain`) when it is not;
+missing tools are offered only with confirmation. The bank stays required for this model; it is not an opt-in pack.
+
 ## What you need
 
 - The Hugging Face snapshot directory, containing `params.json`, `consolidated.safetensors.index.json`, the four
@@ -28,8 +50,9 @@ marked otherwise.
 - Python 3 for the tokenizer/chat tools; the Tekken v15 path is standard library only (the web server needs its
   usual Python packages).
 
-**Easiest path:** `python tools/slender_setup.py --model nemochonk` does the build, the pack and the launcher for
-you (section 1). The manual steps follow it.
+**Easiest path:** `START.bat` (Windows) or `./start.sh` (Linux/macOS) opens the setup wizard; for a scripted run,
+`python tools/slender_setup.py --model nemochonk` does the build, the required bank pack and the launcher for you
+(section 1). The manual steps follow it.
 
 ## 1. Build and pack the bank
 
@@ -42,11 +65,14 @@ python tools/slender_setup.py --model nemochonk
 It builds `slender` and `nc_pack_bank` with the preset for your GPU, prompts for the snapshot directory and a bank
 path, checks for ~45 GiB free, runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size,
 optionally copies the bank to a second SSD with `--ssd2`, and writes the preset + launchers (`run-nemochonk-web` /
-`run-nemochonk-cli`). The wizard prompts only when stdin is a real terminal; in a script or CI it uses the flags (or
-its defaults). Pass `--model-path "<snapshot_dir>"` and `--ssd "<bank_path>"` to skip the prompts; `--ssd`/`--ssd2`
-accept a bank file path or an existing directory (the wizard appends `nc_experts.bank`). `--no-pack` skips packing
-and the mirror copy and prints the manual commands, `--no-build` skips the build, and `--dry-run` prints the planned
-commands, configs and launcher text without building, packing, copying or writing files.
+`run-nemochonk-cli`). The bank is required for 4K-aligned NVMe streaming on 12 GB-class cards. The wizard prompts
+only when stdin is a real terminal; in a script or CI it uses the flags (or its defaults). Pass
+`--model-path "<snapshot_dir>"` and `--ssd "<bank_path>"` to skip the prompts; `--ssd`/`--ssd2` accept a bank file
+path or an existing directory (the wizard appends `nc_experts.bank`). `--no-pack` skips packing and the mirror copy
+and prints the manual commands, `--no-build` skips the build, and `--dry-run` prints the planned commands, configs
+and launcher text without building, packing, copying or writing files. `python tools/slender_setup.py --check`
+prints the fit readout without touching anything; `--tui` / `--plain` choose the full-screen wizard or the
+numbered-prompt fallback.
 
 ### Manual build
 
@@ -73,7 +99,7 @@ pack check, the dual-SSD copy and the launchers without rebuilding.
 ### Pack the routed-expert bank once
 
 The engine does not read the ~44.6 GiB of routed-expert tensors from the shards at open. Pack them once with
-`nc_pack_bank` (`tests/models/nc_pack_bank.cpp`), writing the bank **outside** the snapshot:
+`nc_pack_bank` (`tools/nc_pack_bank.cpp`), writing the bank **outside** the snapshot:
 
 ```
 build\<preset>\nc_pack_bank.exe "<snapshot_dir>" "<bank_path>\nc_experts.bank"

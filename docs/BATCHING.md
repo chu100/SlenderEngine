@@ -16,7 +16,7 @@ When serving with `--batch > 1` through `python -m server`, concurrent text prom
 - **`SLENDER_COALESCE_PREFILL`** (default **`4`**): Maximum number of concurrent text prompts coalesced into one `BCO`/`BCOK` prefill pass when `batch_slots > 1`. Set `SLENDER_COALESCE_PREFILL=0` or `1` to disable coalescing and prefill one prompt at a time.
 
 **Qwen3.6-35B-A3B** has the same option on its own engine path (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same
-engine protocol and the same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
+engine protocol and the same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](archive/QWEN36.md).
 
 ## Turning it on
 

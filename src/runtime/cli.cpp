@@ -61,6 +61,10 @@ const ConfigFlag kConfigFlags[] = {
     {"ple-inflight", true}, {"mtp-draft-vocab", true}, {"expert-cache", true}, {"resident-experts", false},
     {"resident-cpu-experts", false}, {"resident-budget-gib", true}, {"mmap-experts", false}, {"ram-keep-gib", true},
     {"layer-split", true},  {"split-device", true}, {"batch-groups", true}, {"trim-stage-weights", false},
+    // NemoChonk's bank / RAM-cache / placement flags are accepted in a flat --config file too.
+    {"ssd", true},          {"ssd2", true},        {"bank", true},          {"bank2", true},
+    {"ram-cache-gib", true}, {"ram", true},        {"host-embed", false},   {"no-host-embed", false},
+    {"vram-slots", true},
     {"pipeline-windows", true}, {"peer-device", true}, {"vram-reserve-mib", true}, {"adapt-every", true},
     {"adapt-swaps", true},  {"adapt-async", true},  {"pcie-frac", true},    {"prompt-cache", true},
     {"conversation-cache-mib", true}, {"eos-ids", true}, {"stop-eos", false}, {"ignore-eos", false},

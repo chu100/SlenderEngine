@@ -313,6 +313,26 @@ int main() {
         check(joined.find("--tp 2") != std::string::npos, "config expands numeric --tp 2");
         check(joined.find("--tp-weights auto") != std::string::npos, "config expands --tp-weights auto");
     }
+    {
+        // NemoChonk bank / RAM-cache / placement flags are accepted in a flat --config file (kConfigFlags).
+        const std::string cfg = write_temp(
+            "slender_nemochonk_cfg.json",
+            R"({"model":"snap","ssd":"D:/bank/nc_experts.bank","ssd2":"E:/bank/nc_experts.bank","bank":"B","bank2":"B2","ram-cache-gib":8,"ram":6,"host-embed":true,"no-host-embed":false,"vram-slots":32})");
+        std::vector<std::string> args;
+        std::string err;
+        check(slender::runtime::load_config(cfg, args, err), "config accepts NemoChonk bank/RAM/placement flags");
+        std::string joined;
+        for (const auto& s : args) joined += s + " ";
+        check(joined.find("--ssd D:/bank/nc_experts.bank") != std::string::npos, "config expands --ssd");
+        check(joined.find("--ssd2 E:/bank/nc_experts.bank") != std::string::npos, "config expands --ssd2");
+        check(joined.find("--bank B") != std::string::npos && joined.find("--bank2 B2") != std::string::npos,
+              "config expands --bank/--bank2 aliases");
+        check(joined.find("--ram-cache-gib 8") != std::string::npos && joined.find("--ram 6") != std::string::npos,
+              "config expands --ram-cache-gib/--ram");
+        check(joined.find("--host-embed") != std::string::npos, "config expands --host-embed");
+        check(joined.find("--no-host-embed") == std::string::npos, "false switch is not emitted");
+        check(joined.find("--vram-slots 32") != std::string::npos, "config expands --vram-slots");
+    }
 
     std::fprintf(stderr, "runtime cli: %d checks passed\n", checks);
     return 0;

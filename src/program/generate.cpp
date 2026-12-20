@@ -1261,11 +1261,41 @@ struct Options {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
 };
 
+// Concise everyday help: fits on about one terminal screen.  `--help-all` prints the full
+// flag reference below.  Keep the short list to the flags a new user actually needs.
 void usage() {
     std::fprintf(stderr,
-                 "slenderengine --model PATH [options]    (auto-detects Qwen4, Gemma 4, Qwen3.6, Inkling-2, MiniCPM-5, Flash-Next)\n"
+                 "slenderengine --model PATH [options]\n"
+                 "  Auto-detects Qwen4 / Flash-Next, NemoChonk, Inkling 2, MiniCPM5 and Gemma 4.\n"
+                 "  For the browser Web UI + HTTP API: python -m server -m <model> --port 8080\n"
+                 "\n"
+                 "Core options:\n"
+                 "  -m, --model PATH      GGUF (shard 1), native checkpoint dir, or NemoChonk snapshot dir\n"
+                 "  -c, --ctx N           context length (alias --max-context; 262k-style sizes accepted)\n"
+                 "  --kv SPEC             KV precision (q8_0, nvfp4, fp8, q4_0, fp16 or f32 by family)\n"
+                 "  --ram N               NemoChonk pinned RAM expert cache (alias --ram-cache-gib)\n"
+                 "  --vram-budget GIB|auto  expert VRAM budget (Inkling 2 / MiniCPM5)\n"
+                 "  --ssd PATH / --bank PATH   NemoChonk bank; Qwen4 / Flash-Next primary expert dir\n"
+                 "  --ssd2 PATH / --bank2 PATH second bank / expert dir (dual-SSD)\n"
+                 "  --host-embed          keep NemoChonk's 1.5 GiB embedding in host RAM\n"
+                 "  --no-host-embed       keep that embedding in VRAM instead\n"
+                 "  --vram-slots N        NemoChonk VRAM expert staging slots (default 32)\n"
+                 "  --gpu LIST / --tp N|auto   GPU indices; tensor parallel Qwen4 / Flash-Next only\n"
+                 "  --pack DIR            Qwen4 / Flash-Next pack dir (iq_pack; optional for direct GGUF)\n"
+                 "  --draft SPEC          draft source (mtp, dflash2, auto, or a DFlash2 pack path)\n"
+                 "  --tokens LIST         prompt as comma-separated token IDs\n"
+                 "  --config FILE.json    flat JSON of flags without leading '--' (CLI wins)\n"
+                 "  --serve               headless stdin/stdout worker used by python -m server\n"
+                 "  --families            print compiled model families and exit\n"
+                 "  --help-env / --help-all   canonical SLENDER_* env vars; full flag reference\n"
+                 "  --version, -V         print engine version and exit\n");
+}
+
+void usage_all() {
+    std::fprintf(stderr,
+                 "slenderengine --model PATH [options]    (auto-detects Qwen4 / Flash-Next, NemoChonk, Inkling 2, MiniCPM5, Gemma 4)\n"
                  "slenderengine --config FILE.json [CLI overrides...]\n"
-                 "slenderengine --families | --version | --help | --help-env\n"
+                 "slenderengine --families | --version | --help | --help-all | --help-env\n"
                  "\n"
                  "  Note: --serve starts the headless stdin/stdout engine worker (READY / GEN protocol).\n"
                  "        For the browser Web UI & OpenAI/Anthropic HTTP API (default port 8080), run:\n"
@@ -1292,8 +1322,6 @@ void usage() {
                  "  --help-env           print canonical SLENDER_* environment variables and exit\n"
                  "  --verbose            print detailed architecture tuning switches and internal diagnostics\n"
                  "                       (also SLENDER_VERBOSE=1)\n"
-                 "  --kv-ram             page Qwen3.6 8-bit KV cache in pinned host RAM for 262K on 12 GB GPUs\n"
-                 "                       (also SLENDER_Q36_KV_RAM=1)\n"
                  "  --ple-gguf PATH      separate PLE/engram GGUF shard (e.g. Unsloth Qwen4 engram/*.gguf_file);\n"
                  "                       optional if shard 2 is beside shard 1\n"
                  "  --resident-experts   pin non-GPU experts in host RAM (avoids SSD spill; respects --ram-keep-gib)\n"
@@ -3818,6 +3846,14 @@ int main(int argc, char** argv) {
             slender::print_public_env_vars(stdout);
             return 0;
         }
+        if (std::strcmp(argv[i], "--help-all") == 0) {
+            usage_all();
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            usage();
+            return 0;
+        }
         // `slender --families`: the GGUF architectures this build runs (setup asks before it installs one).  `qwen4exp`
         // is the legacy Qwen4 path, always in `slender`; the registry families are printed only when this build links
         // the manifest and that family (SLENDER_HAVE_BACKENDS + the per-family macros from CMakeLists.txt).
@@ -3909,7 +3945,8 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0 ||
                 std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0 ||
-                std::strcmp(argv[i], "--families") == 0 || std::strcmp(argv[i], "--help-env") == 0) {
+                std::strcmp(argv[i], "--families") == 0 || std::strcmp(argv[i], "--help-env") == 0 ||
+                std::strcmp(argv[i], "--help-all") == 0) {
                 early_help = true;
             } else if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
                 gpu_arg = argv[++i];
@@ -4860,6 +4897,7 @@ int main(int argc, char** argv) {
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
+        else if (a == "--help-all") { usage_all(); return 0; }
         else if (a == "--help-env") { slender::print_public_env_vars(stdout); return 0; }
         else if (a == "--gpu") { o.gpu_list = next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");

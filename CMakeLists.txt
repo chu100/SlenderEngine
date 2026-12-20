@@ -1413,7 +1413,7 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   # Standalone Phase 2b.1 routed-expert bank packer: a normal build target, so a preset build with tests OFF still
   # produces nc_pack_bank beside slenderengine (the NemoChonk pack step needs it).  Links slender_nemochonk +
   # slender_native_ckpt only, no runtime.
-  add_executable(nc_pack_bank tests/models/nc_pack_bank.cpp)
+  add_executable(nc_pack_bank tools/nc_pack_bank.cpp)
   target_include_directories(nc_pack_bank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(nc_pack_bank PRIVATE slender_nemochonk slender_native_ckpt slender_warnings ${_slender_gpu_runtime_target})

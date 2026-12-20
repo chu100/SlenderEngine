@@ -26,6 +26,8 @@ __pycache__/
 td.log
 
 # created by setup.py on the user's machine
+/slender_setup_state.json
+/setup-diagnostics.log
 /.venv/
 /build/
 /third_party/llama.cpp

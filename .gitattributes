@@ -2,6 +2,8 @@
 bench/prompts/** -text
 
 # launchers keep their platform line endings wherever the repository is cloned
+# CMakeLists.txt is stored with CRLF; the EOL CR is not a trailing-whitespace bug in diff --check.
+CMakeLists.txt whitespace=cr-at-eol
 *.sh text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf

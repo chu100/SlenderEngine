@@ -44,32 +44,59 @@ See [docs/MODELS_QUICKREF.md](docs/MODELS_QUICKREF.md) for the full per-family f
 
 ## Quick Start
 
-### One-command setup (recommended)
+### Do I need a pack?
 
-The easiest path from clone to chat: the setup wizard runs the whole first run for you. It detects your GPU, VRAM and RAM, picks the matching CMake preset, builds `slenderengine` (and `nc_pack_bank` for NemoChonk), packs the experts (`iq_pack` for Qwen4 / Flash-Next, `nc_pack_bank` for NemoChonk), optionally copies the expert pack/bank to a second SSD, and writes a preset + config + launchers (`run-<model>-web` / `run-<model>-cli`).
+| Model family | Pack required? | What it means |
+|---|---|---|
+| **Inkling 2 Mini**, **MiniCPM5-15B-A2.5B**, **Gemma 4 26B-A4B** (`inkling2`, `minicpm5`, `gemma4`) | **No** | Runs directly from the GGUF or native checkpoint directory. No `iq_pack` or `nc_pack_bank` step. |
+| **Qwen4-35B-A3B / Qwen3.8-Flash-Next** (`qwen4`, `flashnext`) | **Opt-in** | Direct GGUF load is the default when the model fits in VRAM + RAM. Enable the full pack (`iq_pack` / `experts.bin`) for SSD streaming (`--ssd` / `--ssd2`) or when using DFlash2. |
+| **NemoChonk-Nano-95B-A7B** (`nemochonk`) | **Required** | `nc_experts.bank` (exactly `47,915,728,896` B = 44.625 GiB for the real 95B) is required for 4K-aligned NVMe streaming on 12 GB-class cards. Setup checks free space and runs `nc_pack_bank` automatically when it is missing. |
 
-Requirements: CMake 3.24+, Ninja, an NVIDIA CUDA Toolkit matching your GPU (see Supported GPUs), Python 3, and a fast drive with room for the model and pack.
+### Quick start (recommended)
+
+- **Windows:** double-click [`START.bat`](START.bat).
+- **Linux / macOS:** run `./start.sh`.
+- **Check your PC first (any OS):** `python tools/slender_setup.py --check` prints GPU/VRAM, RAM, free disk, the built binary status, and which of the five models fit right now.
+
+The bootstrapper reuses a repo-local `.venv`, installs the small setup UI dependencies from `tools/requirements-setup.txt` when needed, and opens the full-screen Textual wizard. If Textual is unavailable or the terminal is not a real one, it uses the numbered-prompt `--plain` fallback. Missing tools are installed only after you confirm; nothing is silent. Wizard progress is saved in `slender_setup_state.json` (git-ignored) so closing mid-run can resume cleanly.
 
 ```bash
-# 1. Clone and run the setup wizard (pick your model from the menu, or pass --model <name>)
+# 1. Clone and run the check or the wizard (pick your model from the menu, or pass --model <name>)
 git clone https://github.com/rafid-dev/SlenderEngine.git && cd SlenderEngine
-python tools/slender_setup.py
+python tools/slender_setup.py --check
+python tools/slender_setup.py              # numbered menu; add --tui for the full-screen wizard
 
 # 2. Launch the browser Web UI + OpenAI / Anthropic / Codex API (http://127.0.0.1:8080), or a direct CLI benchmark
 ./run-qwen4-web.sh     # Web UI (web/) + /v1/chat/completions, /v1/messages, /v1/responses
 ./run-qwen4-cli.sh     # Direct CLI / benchmark launcher
 ```
 
+Requirements: CMake 3.24+, Ninja, an NVIDIA CUDA Toolkit matching your GPU (see Supported GPUs), Python 3, and a fast drive with room for the model and any pack you opt into.
+
+Short manual equivalents if you prefer not to use a launcher:
+
+```bash
+# HTTP server + Web UI (the engine binary is auto-discovered under build/<preset>/)
+python -m server -m <model.gguf> --port 8080
+
+# NemoChonk bank (required for NVMe streaming): build once, then launch
+build/<preset>/nc_pack_bank "<snapshot_dir>" "<bank_path>/nc_experts.bank"
+python -m server -m "<snapshot_dir>" --ssd "<bank_path>/nc_experts.bank" --port 8080
+
+# Direct engine CLI / benchmark
+slenderengine --model <model.gguf> --ctx 65536 --bench-pp 512 --bench-tg 128
+```
+
 > **Windows (MSVC + CUDA, single-GPU & multi-GPU TP):** Open **"x64 Native Tools Command Prompt for VS 2022"** first, then run `python tools\slender_setup.py` from the `SlenderEngine` folder. Setup builds with the preset for your GPU (`win-msvc-cuda-sm75` for RTX 20 / GTX 16xx, `win-msvc-cuda-sm89` for RTX 40, `win-msvc-cuda-native` otherwise; RTX 30 / RTX 50 use `cuda-sm86` / `cuda-sm120`); the launchers are `.bat` files (`run-qwen4-web.bat`, `run-qwen4-cli.bat`, ...). Multi-GPU TP (`--tp 2`, `--tp 4`, `--tp auto`, **Qwen4 / Flash-Next only**) is **built directly into `slenderengine.exe`** by default on CUDA (`SLENDER_BUILD_SPLIT=ON`, `SLENDER_BUILD_SPLIT_EMBEDDED=ON`) with zero separate `-split-*` binaries needed. For mismatched GPUs (e.g., **RTX 5060 Ti 16 GB + RTX 3060 12 GB**), configure with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSLENDER_SPLIT_ARCHS="86;120"`.
 
-**What setup does, per family** (`--model` skips the menu; `--no-build` skips the build; `--no-pack` skips automatic packing — including the NemoChonk mirror copy — and prints the manual commands; `--dry-run` prints the plan and writes nothing). Prompts appear only in an interactive terminal; in a script or CI the wizard uses the flags you pass or its defaults:
+**What setup does, per family** (`--model` skips the menu; `--no-build` skips the build; `--no-pack` skips automatic packing — including the NemoChonk mirror copy — and prints the manual commands; `--dry-run` prints the plan and writes nothing; `--check` prints the fit readout and exits; `--tui` / `--plain` choose the wizard or fallback; `--no-install` never offers tool installs). Prompts appear only in an interactive terminal; in a script or CI the wizard uses the flags you pass or its defaults:
 
-- **NemoChonk (`--model nemochonk`):** builds `slender` + `nc_pack_bank`; prompts for the snapshot directory and a bank path; checks for ~45 GiB free; runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size; optionally copies the bank to a second SSD (`--ssd2`) and wires `--ssd`/`--ssd2`; writes the preset + launchers.
-- **Qwen4 / Flash-Next (`--model qwen4` / `--model flashnext`):** builds `slender`; runs `tools/iq_pack.py` (and `tools/dflash2_pack.py` when a DFlash2 source is given) if the pack is missing; can copy the pack/expert files to a second SSD for `--ssd`/`--ssd2` striping; writes the preset + launchers.
+- **NemoChonk (`--model nemochonk`):** builds `slender` + `nc_pack_bank`; prompts for the snapshot directory and a bank path; checks for ~45 GiB free; runs `nc_pack_bank` if the bank is missing or not the exact 47,915,728,896-byte size; optionally copies the bank to a second SSD (`--ssd2`) and wires `--ssd`/`--ssd2`; writes the preset + launchers. The bank is required for 4K-aligned NVMe streaming on 12 GB-class cards.
+- **Qwen4 / Flash-Next (`--model qwen4` / `--model flashnext`):** builds `slender` and loads directly from the GGUF by default. The full pack is opt-in: `--ssd`/`--ssd2` (SSD offload), `--pack`, `--pack-dir`, `--cold-gguf`, or a DFlash2 source/pack. When opted in it runs `tools/iq_pack.py` (and `tools/dflash2_pack.py` for a DFlash2 source) if the pack is missing, can copy the pack/expert files to a second SSD for striping, and writes the preset + launchers.
 - **Inkling 2 Mini / MiniCPM5-15B-A2.5B / Gemma 4 (`--model inkling2` / `minicpm5` / `gemma4`):** no pack step needed; writes the preset + launchers (with the family's VRAM/RAM budget flags where they apply).
 - **Build only (`--model build-only`):** builds `slender` + `nc_pack_bank` and stops.
 
-> **Launchers and config files:** setup writes `config-<model>.json`, `server-<model>.json`, `run-<model>-cli` and `run-<model>-web`. For NemoChonk the generated `config-nemochonk.json` holds only the model (`model`/`ctx`/`max-context` are the keys the engine's `--config` allowlist accepts; the bank flags are not in it) and the launcher passes `--ssd "<bank>"` (and `--ssd2 "<bank2>"` when given) on the command line; `python -m server` and saved presets forward those directly.
+> **Launchers and config files:** setup writes `config-<model>.json`, `server-<model>.json`, `run-<model>-cli` and `run-<model>-web`. For NemoChonk the generated `config-nemochonk.json` holds only the model (`model`/`ctx`/`max-context`) and the launcher passes `--ssd "<bank>"` (and `--ssd2 "<bank2>"` when given) as real CLI arguments; the engine's `--config` parser also accepts the bank/RAM/placement flags now, and `python -m server` plus saved presets forward the NemoChonk flags directly.
 
 > **Fast-build defaults:** `SLENDER_BUILD_TESTS=OFF` (pass `-DSLENDER_BUILD_TESTS=ON` for `ctest`) and `SLENDER_FAST_BUILD=ON` (auto-wires `sccache`/`ccache`, `nvcc --threads=0`, and `mold`/`lld` on Linux) keep builds fast out of the box. `nc_pack_bank` is a standard target, so it does not need tests enabled. See [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md) for all CUDA and AMD HIP build commands.
 
@@ -90,14 +117,16 @@ cmake --build --preset cuda-native --target slender nc_pack_bank
 build/cuda-native/nc_pack_bank "<snapshot_dir>" "<bank_path>/nc_experts.bank"
 # Windows: build\win-msvc-cuda-native\nc_pack_bank.exe "<snapshot_dir>" "<bank_path>\nc_experts.bank"
 
-# Pack Qwen4 / Flash-Next experts from the GGUF shards (pass shard 1; --compat-bf16 keeps zero-copy GGUF streaming)
+# Qwen4 / Flash-Next run directly from the GGUF by default. Opt in to the full pack only for SSD
+# streaming or DFlash2 (pass shard 1; --compat-bf16 keeps zero-copy GGUF streaming):
 python tools/iq_pack.py --gguf <shard1.gguf> --out pack/qwen4 --compat-bf16
 # Optional DFlash2 drafter (~380 MiB VRAM): python tools/dflash2_pack.py <dflash2 dir> pack/qwen4-dflash2-q4_0.pack --q4_0 --q4_0-selector
 
 # Launch the HTTP server + Web UI (default port 8080). The server auto-discovers build/<preset>/slenderengine;
 # pass --bin-dir build/<preset> only if you built somewhere else.
 python -m server -m "<snapshot_dir>" --ssd "<bank_path>/nc_experts.bank" --port 8080                 # NemoChonk
-python -m server -m <shard1.gguf> --pack pack/qwen4 --ssd D:\ssd1 --ssd2 E:\ssd2 --port 8080        # Qwen4 / Flash-Next
+python -m server -m <shard1.gguf> --port 8080                                                      # Qwen4 / Flash-Next (direct)
+python -m server -m <shard1.gguf> --pack pack/qwen4 --ssd D:\ssd1 --ssd2 E:\ssd2 --port 8080        # Qwen4 / Flash-Next (SSD pack)
 # For Qwen4 / Flash-Next two-drive striping, D:\ssd1 and E:\ssd2 must each hold the same expert payload
 # (experts.bin, or the matching GGUF shard files); the wizard copies it for you.
 ```
@@ -365,7 +394,7 @@ slenderengine --help-env
 - **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` `Q4_K_M`, `Q5_K_M`, `Q6_K`, and `IQ3_M` GGUFs (including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) work out of the box on both single-GPU (`tools/iq_pack.py --compat-bf16`, 100% zero-copy GGUF streaming) and multi-GPU TP.
 - **In-process Vision (`libslender_vision`, 0 MiB VRAM at rest):** Works everywhere on CUDA (and opt-in on HIP via `-DSLENDER_HIP_VISION=ON`) — auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`) and runs in-process over `GENI`/`BGENI` under `python -m server` with no separate `slender-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
 
-Save engine flags in a flat JSON file (keys are CLI flags without `--`; keys starting with `//` or `_` are comments). **Any CLI flag passed after `--config` overrides the JSON file across all 5 model families.** A `--config` file may carry only flags the engine accepts: for NemoChonk that means the allowlisted keys such as `model` and `ctx`/`max-context`, while the bank and RAM/embedding flags (`--ssd`, `--ssd2`, `--ram-cache-gib`, `--host-embed`/`--no-host-embed`, `--vram-slots`) go on the command line — the setup-generated NemoChonk launcher already does this for you.
+Save engine flags in a flat JSON file (keys are CLI flags without `--`; keys starting with `//` or `_` are comments). **Any CLI flag passed after `--config` overrides the JSON file across all 5 model families.** A `--config` file may carry only flags the engine accepts; the engine's parser now accepts NemoChonk's bank/RAM/placement flags (`ssd`, `ssd2`, `bank`, `bank2`, `ram-cache-gib`, `ram`, `host-embed`, `no-host-embed`, `vram-slots`) too, while the setup-generated NemoChonk launcher still passes its `--ssd`/`--ssd2` values as real CLI arguments.
 
 ```bash
 # Direct CLI benchmark using an example preset (override paths on the CLI)

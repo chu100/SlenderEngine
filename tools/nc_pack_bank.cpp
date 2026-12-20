@@ -1,4 +1,4 @@
-// tests/models/nc_pack_bank.cpp - standalone packer for the NemoChonk 4K-aligned routed-expert bank.
+// tools/nc_pack_bank.cpp - standalone packer for the NemoChonk 4K-aligned routed-expert bank.
 //
 // Usage: nc_pack_bank <model_dir> <out_bank_path> [--force]
 //

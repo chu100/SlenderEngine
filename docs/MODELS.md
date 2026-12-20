@@ -1,4 +1,4 @@
-﻿# Which Model? (Legacy Upstream Slender Catalog Reference)
+# Which Model? (Legacy Upstream Slender Catalog Reference)
 
 > [!IMPORTANT]
 > **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config setup (`python3 tools/slender_setup.py`), async Web UI / API serving (`python -m server -m <model.gguf> --port 8080`), unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows), native **`--kv nvfp4`** (`-45%` KV VRAM vs `int8`), and in-process `libslender_vision` (0 MiB VRAM at rest).
@@ -249,7 +249,7 @@ the CPU.
 | Radeon AI PRO R9700 (32 GB) | 117.8 tokens/s |
 | RTX 3060 (12 GB), most experts on the CPU | 59.7 tokens/s |
 
-Pictures, parallel requests, full measurements and limits: [QWEN36.md](QWEN36.md).
+Pictures, parallel requests, full measurements and limits: [QWEN36.md](archive/QWEN36.md).
 
 ```sh
 python -m server -m models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --max-context 262144 --kv q8_0 --extra-arg "--kv-ram" --mtp 2 --port 8080

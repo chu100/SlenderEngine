@@ -96,7 +96,7 @@ class Gfx906CMake(unittest.TestCase):
     def test_nc_pack_bank_builds_with_tests_off(self):
         # NemoChonk's bank packer is a normal target beside the engine: its add_executable and link lines come before the
         # tests block, so a preset build with SLENDER_BUILD_TESTS=OFF still produces nc_pack_bank.
-        pack = TEXT.index("add_executable(nc_pack_bank tests/models/nc_pack_bank.cpp)")
+        pack = TEXT.index("add_executable(nc_pack_bank tools/nc_pack_bank.cpp)")
         link = TEXT.index("target_link_libraries(nc_pack_bank PRIVATE")
         tests_at = TEXT.index("if(SLENDER_BUILD_TESTS)\n    add_executable(nemochonk_unit_test")
         self.assertLess(pack, link)

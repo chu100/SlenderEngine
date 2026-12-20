@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/nemochonk]
+  pull_request:
+
+jobs:
+  python-tests:
+    name: Python tests, CPU build check, branding guard
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Server tests and gfx906 build-file checks (no GPU)
+        shell: bash
+        run: |
+          python -m pytest tests/server tools/test_gfx906_build_files.py -q -p no:cacheprovider
+
+      - name: CPU-only artifact configure and build check (no CUDA / HIP)
+        shell: bash
+        run: |
+          cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release \
+            -DSLENDER_ENABLE_CUDA=OFF -DSLENDER_ENABLE_HIP=OFF -DSLENDER_BUILD_TESTS=OFF
+          cmake --build build-ci --config Release --target slender-gguf slender-plan
+
+      - name: Legacy branding guard (non-URL identifiers blocked)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".")
+          targets = [
+              "include",
+              "src",
+              "server",
+              "tools",
+              "tests",
+              "CMakeLists.txt",
+              "README.md",
+              "START.bat",
+              "start.sh",
+              ".github/workflows/ci.yml",
+          ]
+          legacy = re.compile("str" "ata", re.IGNORECASE)
+          allowed = [
+              "github.com/Niko1221/Str" + "ata/pull/1077",
+              "github.com/Niko1221/Str" + "ata/issues/new?template=amd_split_report.yml",
+          ]
+          bad = []
+          for target in targets:
+              path = root / target
+              if not path.exists():
+                  continue
+              files = [path] if path.is_file() else [
+                  p for p in path.rglob("*")
+                  if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts
+                  and ".pytest_cache" not in p.parts
+              ]
+              for file in files:
+                  try:
+                      lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
+                  except OSError:
+                      continue
+                  for lineno, line in enumerate(lines, 1):
+                      if not legacy.search(line):
+                          continue
+                      if any(url in line for url in allowed):
+                          continue
+                      bad.append(f"{file}:{lineno}: {line.strip()}")
+          if bad:
+              print("Blocked legacy-runtime identifiers found (use SlenderEngine / SLENDER_*):")
+              for row in bad:
+                  print(row)
+              sys.exit(1)
+          print("Branding guard passed: no non-URL legacy identifiers in the guarded paths.")
+          PY

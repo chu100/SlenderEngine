@@ -14,7 +14,7 @@ python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft p
 slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
 ```
 
-- **One-command setup:** `python tools/slender_setup.py` builds for your GPU, packs the experts (`iq_pack` for Qwen4 / Flash-Next, `nc_pack_bank` for NemoChonk), optionally copies the pack/bank to a second SSD, and writes the preset, config and launchers (`run-<model>-web` / `run-<model>-cli`).
+- **Setup-first UX:** `START.bat` (Windows) / `./start.sh` (Linux/macOS) open the Textual wizard (or the numbered-prompt `--plain` fallback), and `python tools/slender_setup.py --check` prints GPU/VRAM/RAM/disk, build status and the five-family fit readout. Qwen4 / Flash-Next load directly from the GGUF by default; `iq_pack` / `experts.bin` is opt-in for SSD streaming or DFlash2. Inkling 2 Mini, MiniCPM5 and Gemma 4 need no pack. NemoChonk's required `nc_experts.bank` (`47,915,728,896` B = 44.625 GiB on the real 95B) is still checked and built with `nc_pack_bank` when missing. Setup writes the preset, config and launchers (`run-<model>-web` / `run-<model>-cli`).
 - **Always-visible 1-line startup summary:** Every run prints `slenderengine: auto: ctx=... kv=... kv_res=... spec=... prefill=... experts=... cache=... adapt_fetch=... [exact|approx: ...]` showing the exact resolved configuration at a glance. Pass `--verbose` (or `SLENDER_VERBOSE=1`) for detailed per-kernel diagnostics.
 - **LoRA adapters (`--lora`):** Pass `--lora <file.gguf>[:scale]` (or `--lora-scaled <file.gguf> <scale>`, repeatable) to stack canonical GGUF LoRAs across both **2D dense projections** and **3D MoE routed experts** — with **0.00 ms overhead when unused**.
 - **In-process Vision (`libslender_vision`):** **0 MiB VRAM at rest** via pinned host RAM streaming. Works everywhere on CUDA — auto-discovers sibling `*mmproj*.gguf` files (or pass `--mmproj <path>` / opt out with `--no-mmproj`) and runs in-process under `python -m server` over `GENI`/`BGENI` with no external `slender-vision` binary or 2 GiB VRAM reserve. See [VISION.md](VISION.md).
@@ -35,7 +35,7 @@ slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dr
 
 - [Quality Standard (Q-STD)](models/QUALITY.md) — numerical accuracy gates and parity checks
 - [Paged Experts](PAGED_EXPERTS.md) — PCIe overlap, lookahead pre-copy, and SLRU cache design
-- ~~[Qwen3.6-35B-A3B on 12 GB VRAM](models/QWEN36-12GB.md)~~ — retired in UX Pass 1 (the Qwen3.6-35B-A3B engine path was removed; the page is kept for history only).
+- ~~[Qwen3.6-35B-A3B on 12 GB VRAM](archive/QWEN36-12GB.md)~~ and ~~[Qwen3.6 tuning notes](archive/QWEN36.md)~~ — retired in UX Pass 1 (the Qwen3.6-35B-A3B engine path was removed; both pages are [historical snapshots](archive/README.md)).
 - [NemoChonk-Nano-95B-A7B Day-0 on 12 GB VRAM](models/NEMOCHONK.md) — expert-bank pack, CLI flags and OOM-safe auto defaults, dual-SSD, Tekken v15 tokenizer/chat, and first live numbers
 - [Laptop RTX 4060 Notes](models/LAPTOP-RTX4060.md) — 8 GB mobile GPU tuning
 - [Prompt Room Lending](models/PROMPT-ROOM.md) — DFlash2 & expert-cache temporary prompt room sharing

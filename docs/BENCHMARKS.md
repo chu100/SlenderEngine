@@ -262,7 +262,7 @@ Verdicts: **`PASS-EXACT`** (byte-identical logits) · **`PASS-NUMERICAL`** (with
 
 ## 4. Reference Baselines
 
-All numbers below are **real hardware measurements** matching the verified figures in [README.md](../README.md), [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md), [QWEN36-12GB.md](models/QWEN36-12GB.md), [PERFORMANCE.md](models/PERFORMANCE.md), and [LAPTOP-RTX4060.md](models/LAPTOP-RTX4060.md).
+All numbers below are **real hardware measurements** matching the verified figures in [README.md](../README.md), [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md), [QWEN36-12GB.md](archive/QWEN36-12GB.md), [PERFORMANCE.md](models/PERFORMANCE.md), and [LAPTOP-RTX4060.md](models/LAPTOP-RTX4060.md).
 
 ### 4.1 Qwen4-35B-A3B Across Hardware Tiers (`--kv int8`)
 
@@ -347,7 +347,7 @@ Runs `UD-Q4_K_M` with `q8_0` conversation memory, fast batched prompt reading, a
 
 ## <img src="media/models/qwen.svg" width="18" height="18" align="absmiddle" alt=""> Qwen3.6-35B-A3B (262K Context)
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinking on and 262K context (`q8_0` RAM-resident memory). Full details in [Qwen3.6 12 GB Tuning](models/QWEN36-12GB.md):
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with thinking on and 262K context (`q8_0` RAM-resident memory). Full details in [Qwen3.6 12 GB Tuning](archive/QWEN36-12GB.md):
 
 | Task | SlenderEngine (Draft On) | SlenderEngine (Normal) | llama.cpp (131K, same PC) |
 |---|---:|---:|---:|
