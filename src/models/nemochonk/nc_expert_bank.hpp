@@ -74,6 +74,13 @@ private:
     bool open_ = false;
 };
 
+/// Opt-in thin-pack helper: reads one routed expert's 4 MXFP4 tensors directly from the HF safetensors shards into
+/// `dst` laid out as `[w1 codes][w1 scales][w2 codes][w2 scales]`.  Works for both the full 95B record (3,342,336 B)
+/// and smaller synthetic configs.  Keeps `nc_experts.bank` as the fast NVMe / dual-SSD path.
+bool read_expert_from_safetensors(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg,
+                                  int moe_block_ordinal, int expert, uint8_t* dst, uint64_t dst_bytes,
+                                  std::string& err);
+
 /// Packs MoE blocks [first_moe_block, first_moe_block + moe_block_count) from the safetensors index/shards into a
 /// 4K-aligned bank file. The tensor shapes/dtypes are checked before each record is written. If `on_block` is set, it
 /// is called after each MoE block has been written as `on_block(moe_block_ordinal, completed_blocks)`.

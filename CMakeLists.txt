@@ -1410,7 +1410,7 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
                                       src/models/nemochonk/nc_backend.cpp)
   target_include_directories(slender_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_slender_gpu_include_directories})
-  target_link_libraries(slender_nemochonk PUBLIC slender_artifact slender_native_ckpt slender_warnings ${_slender_gpu_runtime_target})
+  target_link_libraries(slender_nemochonk PUBLIC slender_artifact slender_native_ckpt slender_kernels slender_warnings ${_slender_gpu_runtime_target})
   # Standalone Phase 2b.1 routed-expert bank packer: a normal build target, so a preset build with tests OFF still
   # produces nc_pack_bank beside slenderengine (the NemoChonk pack step needs it).  Links slender_nemochonk +
   # slender_native_ckpt only, no runtime.
@@ -1432,6 +1432,13 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nc_test_parity PRIVATE slender_nemochonk slender_runtime slender_warnings ${_slender_gpu_runtime_target})
   endif()
+  add_library(slender_muse_glimmer STATIC src/models/muse_glimmer/mg_config.cpp
+                                          src/models/muse_glimmer/mg_weights.cpp
+                                          src/models/muse_glimmer/mg_kernels.cu
+                                          src/models/muse_glimmer/mg_model.cpp)
+  target_include_directories(slender_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_slender_gpu_include_directories})
+  target_link_libraries(slender_muse_glimmer PUBLIC slender_runtime slender_artifact slender_native_ckpt slender_kernels slender_warnings ${_slender_gpu_runtime_target})
   # UX Pass 1: the family manifest (src/models/backends.cpp) is its own library.  It names the factory each family
   # exports, so it links the family modules with the same HIP opt-in / non-HIP logic the old engine library used.
   add_library(slender_backends STATIC src/models/backends.cpp)
@@ -2515,6 +2522,12 @@ else()
 endif()
 target_include_directories(slender_kernels_cpu PUBLIC include)
 target_sources(slender_kernels_cpu PRIVATE src/kernels/cpu/code_strips.cpp)
+if(TARGET slender_nemochonk)
+  target_link_libraries(slender_nemochonk PUBLIC slender_kernels_cpu)
+endif()
+if(TARGET slender_muse_glimmer)
+  target_link_libraries(slender_muse_glimmer PUBLIC slender_kernels_cpu)
+endif()
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 if(MSVC)

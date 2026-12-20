@@ -1,6 +1,7 @@
 // src/models/nemochonk/nc_expert_bank.cpp - aligned routed-expert bank reader and packer.
 #include "nc_expert_bank.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -111,6 +112,73 @@ bool ExpertBank::read_record(uint64_t record, uint8_t* dst, std::string& err) {
         return false;
     }
     return read_at(record * kExpertRecordBytes, kExpertRecordBytes, dst, err);
+}
+
+bool read_expert_from_safetensors(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg,
+                                  int moe_block_ordinal, int expert, uint8_t* dst, uint64_t dst_bytes,
+                                  std::string& err) {
+    if (dst == nullptr) {
+        err = "expert thin-pack: null destination buffer";
+        return false;
+    }
+    if (expert < 0 || expert >= cfg.num_experts) {
+        err = "expert thin-pack: expert index out of range";
+        return false;
+    }
+    if (cfg.expert_hidden_dim <= 0 || cfg.expert_latent_dim <= 0 ||
+        (cfg.expert_hidden_dim % 32) != 0 || (cfg.expert_latent_dim % 32) != 0) {
+        err = "expert thin-pack: invalid expert dimensions in config";
+        return false;
+    }
+    const uint64_t w1_codes = (uint64_t) cfg.expert_hidden_dim * (uint64_t) cfg.expert_latent_dim / 2;
+    const uint64_t w1_scales = (uint64_t) cfg.expert_hidden_dim * (uint64_t) (cfg.expert_latent_dim / 32);
+    const uint64_t w2_codes = (uint64_t) cfg.expert_latent_dim * (uint64_t) cfg.expert_hidden_dim / 2;
+    const uint64_t w2_scales = (uint64_t) cfg.expert_latent_dim * (uint64_t) (cfg.expert_hidden_dim / 32);
+    const uint64_t total = w1_codes + w1_scales + w2_codes + w2_scales;
+    if (dst_bytes < total) {
+        err = "expert thin-pack: destination buffer too small (need " + std::to_string(total) + " bytes, got " +
+              std::to_string(dst_bytes) + ")";
+        return false;
+    }
+    int mixer_sublayer = -1;
+    int ordinal = -1;
+    for (const BlockDesc& block : cfg.blocks) {
+        if (!block.is_moe()) continue;
+        ++ordinal;
+        if (ordinal == moe_block_ordinal) {
+            mixer_sublayer = block.mixer_sublayer;
+            break;
+        }
+    }
+    if (mixer_sublayer < 0) {
+        err = "expert thin-pack: MoE block ordinal out of range";
+        return false;
+    }
+    struct Part {
+        const char* suffix;
+        uint64_t bytes;
+    };
+    const Part parts[] = {
+        {"w1.weight", w1_codes},
+        {"w1.weight_scale", w1_scales},
+        {"w2.weight", w2_codes},
+        {"w2.weight_scale", w2_scales},
+    };
+    const std::string base = "layers." + std::to_string(mixer_sublayer) + ".experts." + std::to_string(expert) + ".";
+    uint64_t offset = 0;
+    for (const Part& part : parts) {
+        const std::string name = base + part.suffix;
+        const StTensor* tensor = nullptr;
+        const uint8_t* data = checkpoint.tensor_bytes(name, &tensor, err);
+        if (data == nullptr) return false;
+        if (tensor->dtype != StDtype::U8 || tensor->bytes != part.bytes) {
+            err = "expert thin-pack: unexpected dtype/shape for " + name;
+            return false;
+        }
+        std::memcpy(dst + offset, data, (size_t) part.bytes);
+        offset += part.bytes;
+    }
+    return true;
 }
 
 bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,

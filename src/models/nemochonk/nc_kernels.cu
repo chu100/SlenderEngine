@@ -10,8 +10,13 @@
 
 #include <cuda_runtime.h>
 
+#include "slender/kernels/code_strips.hpp"
+#include "slender/kernels/code_strips_cuda.hpp"
+
 namespace slender::nemochonk {
 namespace {
+
+inline cudaStream_t to_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
 bool check_cuda(const char* what, std::string& err) {
     const cudaError_t e = cudaGetLastError();
@@ -516,139 +521,170 @@ __global__ void k_mxfp4_linear(const float* x, const uint8_t* codes, const uint8
     y[o] = alpha * sum;
 }
 
+__global__ void k_scale_inplace(float* dst, float alpha, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] *= alpha;
+}
+
 }  // namespace
 
-bool nc_copy(const float* src, int n, float* dst, std::string& err) {
+bool nc_copy(const float* src, int n, float* dst, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_copy<<<(n + 255) / 256, 256>>>(src, n, dst);
+    k_copy<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(src, n, dst);
     return check_cuda("copy", err);
 }
-bool nc_zero(float* dst, int n, std::string& err) {
+bool nc_zero(float* dst, int n, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_zero<<<(n + 255) / 256, 256>>>(dst, n);
+    k_zero<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(dst, n);
     return check_cuda("zero", err);
 }
-bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err) {
+bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_scale_add<<<(n + 255) / 256, 256>>>(dst, src, alpha, n);
+    k_scale_add<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(dst, src, alpha, n);
     return check_cuda("scale_add", err);
 }
-bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err) {
-    k_embed<<<1, 256>>>(table, hidden, tok, out);
+bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream) {
+    k_embed<<<1, 256, 0, to_stream(stream)>>>(table, hidden, tok, out);
     return check_cuda("embed", err);
 }
-bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err) {
-    k_rmsnorm<<<1, 256>>>(x, weight, n, eps, out);
+bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err, void* stream) {
+    k_rmsnorm<<<1, 256, 0, to_stream(stream)>>>(x, weight, n, eps, out);
     return check_cuda("rmsnorm", err);
 }
 bool nc_layernorm(const float* x, const uint16_t* weight, const uint16_t* bias, int n, float eps, float* out,
-                  std::string& err) {
-    k_layernorm<<<1, 256>>>(x, weight, bias, n, eps, out);
+                  std::string& err, void* stream) {
+    k_layernorm<<<1, 256, 0, to_stream(stream)>>>(x, weight, bias, n, eps, out);
     return check_cuda("layernorm", err);
 }
-bool nc_silu(const float* x, int n, float* out, std::string& err) {
+bool nc_silu(const float* x, int n, float* out, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_silu<<<(n + 255) / 256, 256>>>(x, n, out);
+    k_silu<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(x, n, out);
     return check_cuda("silu", err);
 }
-bool nc_clamped_relu2(const float* x, int n, bool bf16_clamp, float* out, std::string& err) {
+bool nc_clamped_relu2(const float* x, int n, bool bf16_clamp, float* out, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_clamped_relu2<<<(n + 255) / 256, 256>>>(x, n, bf16_clamp ? 1 : 0, out);
+    k_clamped_relu2<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(x, n, bf16_clamp ? 1 : 0, out);
     return check_cuda("clamped_relu2", err);
 }
 bool nc_wide_read(const float* s0, const float* s1, const float* s2, int n, float f0, float f1, float f2,
-                  float* out, std::string& err) {
+                  float* out, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_wide_read<<<(n + 255) / 256, 256>>>(s0, s1, s2, n, f0, f1, f2, out);
+    k_wide_read<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(s0, s1, s2, n, f0, f1, f2, out);
     return check_cuda("wide_read", err);
 }
 bool nc_wide_write(float* s0, float* s1, float* s2, const float* update, int n, float ret0, float ret1, float ret2,
-                   float w0, float w1, float w2, std::string& err) {
+                   float w0, float w1, float w2, std::string& err, void* stream) {
     if (n <= 0) return true;
-    k_wide_write<<<(n + 255) / 256, 256>>>(s0, s1, s2, update, n, ret0, ret1, ret2, w0, w1, w2);
+    k_wide_write<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(s0, s1, s2, update, n, ret0, ret1, ret2, w0, w1, w2);
     return check_cuda("wide_write", err);
 }
-bool nc_linear(const float* x, const uint16_t* W, int in, int out, float* y, std::string& err) {
+bool nc_linear(const float* x, const uint16_t* W, int in, int out, float* y, std::string& err, void* stream) {
     if (out <= 0) return true;
-    k_linear<<<(out + 127) / 128, 128>>>(x, W, in, out, y);
+    k_linear<<<(out + 127) / 128, 128, 0, to_stream(stream)>>>(x, W, in, out, y);
     return check_cuda("linear", err);
 }
-bool nc_mxfp8_quant_act(const float* x, int n, uint8_t* qbytes, uint8_t* scales, std::string& err) {
+bool nc_mxfp8_quant_act(const float* x, int n, uint8_t* qbytes, uint8_t* scales, std::string& err, void* stream) {
     const int nb = n / 32;
     if (nb <= 0) return true;
-    k_mxfp8_quant_act<<<(nb + 127) / 128, 128>>>(x, n, qbytes, scales);
+    k_mxfp8_quant_act<<<(nb + 127) / 128, 128, 0, to_stream(stream)>>>(x, n, qbytes, scales);
     return check_cuda("mxfp8_quant_act", err);
 }
 bool nc_linear_mxfp8(const uint8_t* xq, const uint8_t* xs, const uint8_t* Wq, const uint8_t* Ws, int in, int out,
-                     float* y, std::string& err) {
+                     float* y, std::string& err, void* stream) {
     if (out <= 0) return true;
-    k_linear_mxfp8<<<(out + 127) / 128, 128>>>(xq, xs, Wq, Ws, in, out, y);
+    k_linear_mxfp8<<<(out + 127) / 128, 128, 0, to_stream(stream)>>>(xq, xs, Wq, Ws, in, out, y);
     return check_cuda("linear_mxfp8", err);
 }
 bool nc_causal_conv_silu(const float* x, const uint16_t* w, float* state, int conv_dim, int K, float* out,
-                         std::string& err) {
+                         std::string& err, void* stream) {
     if (conv_dim <= 0) return true;
-    k_causal_conv_silu<<<(conv_dim + 127) / 128, 128>>>(x, w, state, conv_dim, K, out);
+    k_causal_conv_silu<<<(conv_dim + 127) / 128, 128, 0, to_stream(stream)>>>(x, w, state, conv_dim, K, out);
     return check_cuda("causal_conv_silu", err);
 }
-bool nc_l2norm_rows(const float* x, int rows, int dim, float eps, float scale, float* out, std::string& err) {
+bool nc_l2norm_rows(const float* x, int rows, int dim, float eps, float scale, float* out, std::string& err,
+                    void* stream) {
     if (rows <= 0) return true;
-    k_l2norm_rows<<<(rows + 255) / 256, 256>>>(x, rows, dim, eps, scale, out);
+    k_l2norm_rows<<<(rows + 255) / 256, 256, 0, to_stream(stream)>>>(x, rows, dim, eps, scale, out);
     return check_cuda("l2norm_rows", err);
 }
 bool nc_gdp_gates(const float* decay, const float* beta_logits, const uint16_t* dt_bias, const uint16_t* A_log,
-                  int heads, int H, float* g, float* beta, std::string& err) {
+                  int heads, int H, float* g, float* beta, std::string& err, void* stream) {
     const int total = heads + heads * H;
-    k_gdp_gates<<<(total + 127) / 128, 128>>>(decay, beta_logits, dt_bias, A_log, heads, H, g, beta);
+    k_gdp_gates<<<(total + 127) / 128, 128, 0, to_stream(stream)>>>(decay, beta_logits, dt_bias, A_log, heads, H, g,
+                                                                    beta);
     return check_cuda("gdp_gates", err);
 }
 bool nc_gdp_recurrence(const float* qn, const float* kn, const float* v, const float* g, const float* beta,
-                       float* state, int heads, int H, int qk, int vdim, float* out, std::string& err) {
-    k_gdp_recurrence<<<heads, vdim>>>(qn, kn, v, g, beta, state, heads, H, qk, vdim, out);
+                       float* state, int heads, int H, int qk, int vdim, float* out, std::string& err, void* stream) {
+    k_gdp_recurrence<<<heads, vdim, 0, to_stream(stream)>>>(qn, kn, v, g, beta, state, heads, H, qk, vdim, out);
     return check_cuda("gdp_recurrence", err);
 }
 bool nc_rmsnorm_gated(const float* y, const float* gate, const uint16_t* weight, int heads, int vdim, float eps,
-                      float* out, std::string& err) {
-    k_rmsnorm_gated<<<heads, vdim, (size_t) vdim * sizeof(float)>>>(y, gate, weight, heads, vdim, eps, out);
+                      float* out, std::string& err, void* stream) {
+    k_rmsnorm_gated<<<heads, vdim, (size_t) vdim * sizeof(float), to_stream(stream)>>>(y, gate, weight, heads, vdim,
+                                                                                        eps, out);
     return check_cuda("rmsnorm_gated", err);
 }
 bool nc_kv_quant_store(const float* kvec, const float* vvec, int head_dim, int kv_block, int pos, uint8_t* k_cache,
-                       float* k_scales, uint8_t* v_cache, float* v_scales, std::string& err) {
+                       float* k_scales, uint8_t* v_cache, float* v_scales, std::string& err, void* stream) {
     const int nblocks = head_dim / kv_block;
-    k_kv_quant_store<<<2 * nblocks, 1>>>(kvec, vvec, head_dim, kv_block, pos, k_cache, k_scales, v_cache, v_scales,
-                                         nblocks);
+    k_kv_quant_store<<<2 * nblocks, 1, 0, to_stream(stream)>>>(kvec, vvec, head_dim, kv_block, pos, k_cache, k_scales,
+                                                               v_cache, v_scales, nblocks);
     return check_cuda("kv_quant_store", err);
 }
 bool nc_indexer_k_store(const float* kraw, const uint16_t* ln_w, const uint16_t* ln_b, int idx_dim, float ln_eps,
-                        int pos, uint8_t* cache, float* scales, std::string& err) {
-    k_indexer_k_store<<<1, 1>>>(kraw, ln_w, ln_b, idx_dim, ln_eps, pos, cache, scales);
+                        int pos, uint8_t* cache, float* scales, std::string& err, void* stream) {
+    k_indexer_k_store<<<1, 1, 0, to_stream(stream)>>>(kraw, ln_w, ln_b, idx_dim, ln_eps, pos, cache, scales);
     return check_cuda("indexer_k_store", err);
 }
 bool nc_indexer_q_quant(const float* qraw, const float* weights, float wscale, int heads, int idx_dim,
-                        uint8_t* qbytes, float* wprime, std::string& err) {
-    k_indexer_q_quant<<<(heads + 31) / 32, 32>>>(qraw, weights, wscale, heads, idx_dim, qbytes, wprime);
+                        uint8_t* qbytes, float* wprime, std::string& err, void* stream) {
+    k_indexer_q_quant<<<(heads + 31) / 32, 32, 0, to_stream(stream)>>>(qraw, weights, wscale, heads, idx_dim, qbytes,
+                                                                       wprime);
     return check_cuda("indexer_q_quant", err);
 }
 bool nc_indexer_scores(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim, const uint8_t* kcache,
-                       const float* kscales, int n_positions, float* scores, std::string& err) {
-    k_indexer_scores<<<(n_positions + 127) / 128, 128>>>(qbytes, wprime, heads, idx_dim, kcache, kscales, n_positions,
-                                                         scores);
+                       const float* kscales, int n_positions, float* scores, std::string& err, void* stream) {
+    k_indexer_scores<<<(n_positions + 127) / 128, 128, 0, to_stream(stream)>>>(qbytes, wprime, heads, idx_dim, kcache,
+                                                                               kscales, n_positions, scores);
     return check_cuda("indexer_scores", err);
 }
 bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales, const uint8_t* vcache,
                     const float* vscales, const int32_t* selected, int sel_count, int n_heads, int head_dim,
-                    int kv_block, float scale, float* out, std::string& err) {
+                    int kv_block, float scale, float* out, std::string& err, void* stream) {
     const int nblocks = head_dim / kv_block;
     const size_t bytes = ((size_t) sel_count + 256) * sizeof(float);
-    k_sparse_attn<<<n_heads, 256, bytes>>>(q, kcache, kscales, vcache, vscales, selected, sel_count, n_heads,
-                                           head_dim, kv_block, scale, nblocks, out);
+    k_sparse_attn<<<n_heads, 256, bytes, to_stream(stream)>>>(q, kcache, kscales, vcache, vscales, selected, sel_count,
+                                                              n_heads, head_dim, kv_block, scale, nblocks, out);
     return check_cuda("sparse_attn", err);
 }
 bool nc_mxfp4_linear(const float* x, const uint8_t* codes, const uint8_t* scales, int in, int out, float alpha,
-                     float* y, std::string& err) {
+                     float* y, std::string& err, void* stream) {
     if (out <= 0) return true;
-    k_mxfp4_linear<<<(out + 127) / 128, 128>>>(x, codes, scales, in, out, alpha, y);
+    k_mxfp4_linear<<<(out + 127) / 128, 128, 0, to_stream(stream)>>>(x, codes, scales, in, out, alpha, y);
     return check_cuda("mxfp4_linear", err);
+}
+
+bool nc_mxfp4_pack_codestrips(const uint8_t* codes, const uint8_t* scales_e8m0, int rows, int cols,
+                              slender::kernels::IntGroups& out_desc, slender::kernels::StripLayout& out_layout,
+                              std::vector<uint8_t>& out_buf, std::string& err) {
+    return slender::kernels::cs_from_mxfp4(codes, scales_e8m0, rows, cols,
+                                           slender::kernels::CodeOrder::Col4Interleaved, out_desc, out_layout, out_buf,
+                                           err);
+}
+
+bool nc_mxfp4_linear_codestrips(const slender::kernels::IntGroups& desc, const slender::kernels::StripLayout& layout,
+                                const uint8_t* d_buf, const float* d_x, int out, float alpha, float* d_y,
+                                std::string& err, void* stream) {
+    if (out <= 0) return true;
+    if (!slender::kernels::cs_cuda_gemm_4bit_w4a16(desc, layout, d_buf, d_x, /*m=*/1, d_y, stream, err)) {
+        return false;
+    }
+    if (alpha != 1.0f) {
+        k_scale_inplace<<<(out + 255) / 256, 256, 0, to_stream(stream)>>>(d_y, alpha, out);
+        return check_cuda("mxfp4_codestrips_scale", err);
+    }
+    return true;
 }
 
 }  // namespace slender::nemochonk

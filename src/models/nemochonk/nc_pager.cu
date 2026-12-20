@@ -80,6 +80,7 @@ struct NcExpertPager::Impl {
     uint64_t nvme_reads = 0;
     uint64_t ram_hits = 0;
     uint64_t records_fetched = 0;
+    const uint8_t* last_host_src = nullptr;
     bool open = false;
 
     /// Reads `record` into `dst`, choosing the drive from `expert`: even expert ids -> first bank (drive 0), odd
@@ -129,6 +130,7 @@ struct NcExpertPager::Impl {
         evict_cursor = 0;
         vram_slots = 0;
         vram_counter = 0;
+        last_host_src = nullptr;
         open = false;
         dual = false;
         file.close();
@@ -247,7 +249,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
     return true;
 }
 
-bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err) {
+bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream) {
     if (!impl_ || !impl_->open) {
         err = "NEMOCHONK pager: not open";
         return false;
@@ -263,7 +265,9 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
     uint8_t* dev = m.vram_base + (size_t) (m.vram_counter % (uint64_t) m.vram_slots) * rec_bytes;
     ++m.vram_counter;
 
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const uint8_t* host_src = nullptr;
+    bool sync_before_reuse = false;
     if (m.ram_slots > 0) {
         auto it = m.key_slot.find(key);
         if (it != m.key_slot.end()) {
@@ -277,6 +281,14 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
                 slot = m.evict_cursor;
                 m.evict_cursor = (m.evict_cursor + 1) % m.ram_slots;
                 m.key_slot.erase(m.slot_key[(size_t) slot]);
+                sync_before_reuse = true;
+            }
+            if (sync_before_reuse && s != nullptr) {
+                const cudaError_t se = cudaStreamSynchronize(s);
+                if (se != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
             }
             m.slot_key[(size_t) slot] = key;
             m.key_slot[key] = slot;
@@ -285,18 +297,28 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
             host_src = dst;
         }
     } else {
+        if (s != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(s);
+            if (se != cudaSuccess) {
+                err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+        }
         if (!m.read_record(record, expert, static_cast<uint8_t*>(m.staging_base), err)) return false;
         host_src = static_cast<const uint8_t*>(m.staging_base);
     }
-    const cudaError_t ce = cudaMemcpy(dev, host_src, rec_bytes, cudaMemcpyHostToDevice);
+    const cudaError_t ce = cudaMemcpyAsync(dev, host_src, rec_bytes, cudaMemcpyHostToDevice, s);
     if (ce != cudaSuccess) {
-        err = std::string("NEMOCHONK pager: cudaMemcpy failed: ") + cudaGetErrorString(ce);
+        err = std::string("NEMOCHONK pager: cudaMemcpyAsync failed: ") + cudaGetErrorString(ce);
         return false;
     }
+    m.last_host_src = host_src;
     ++m.records_fetched;
     *device_record = dev;
     return true;
 }
+
+const uint8_t* NcExpertPager::last_host_record() const { return impl_ ? impl_->last_host_src : nullptr; }
 
 void NcExpertPager::close() {
     if (impl_) {

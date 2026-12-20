@@ -316,6 +316,8 @@ struct NcEngine::Impl {
     NemochonkConfig cfg;
     bool bf16_trunk = false;
     bool host_embed = false;
+    bool use_codestrips_mxfp4 = false;
+    cudaStream_t stream = nullptr;
     std::vector<void*> allocs;   // every device allocation (weights + state + scratch)
 
     // globals
@@ -397,6 +399,12 @@ struct NcEngine::Impl {
     float* shared_out = nullptr;
     uint8_t* quant_qbytes = nullptr;
     uint8_t* quant_scales = nullptr;
+    uint8_t* cs_w1_dev = nullptr;
+    uint8_t* cs_w2_dev = nullptr;
+    size_t cs_w1_bytes = 0;
+    size_t cs_w2_bytes = 0;
+    std::vector<uint8_t> cs_w1_host;
+    std::vector<uint8_t> cs_w2_host;
     float* logits_dev = nullptr;
 
     NcTensorDump dump;
@@ -404,6 +412,10 @@ struct NcEngine::Impl {
     ~Impl() {
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        if (stream != nullptr) {
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
     }
 
     bool alloc_f32(size_t n, float** out, std::string& err) {
@@ -716,10 +728,10 @@ struct NcEngine::Impl {
 
     bool linear_apply(const LinearW& L, const float* x, float* y, std::string& err) const {
         if (L.mxfp8) {
-            if (!nc_mxfp8_quant_act(x, L.in, quant_qbytes, quant_scales, err)) return false;
-            return nc_linear_mxfp8(quant_qbytes, quant_scales, L.wq, L.ws, L.in, L.out, y, err);
+            if (!nc_mxfp8_quant_act(x, L.in, quant_qbytes, quant_scales, err, stream)) return false;
+            return nc_linear_mxfp8(quant_qbytes, quant_scales, L.wq, L.ws, L.in, L.out, y, err, stream);
         }
-        return nc_linear(x, L.w, L.in, L.out, y, err);
+        return nc_linear(x, L.w, L.in, L.out, y, err, stream);
     }
 
     bool alloc_state(int max_context_opt, std::string& err) {
@@ -834,6 +846,17 @@ struct NcEngine::Impl {
             return false;
         if (!alloc_u8((size_t) max_quant_k, &quant_qbytes, err)) return false;
         if (!alloc_u8((size_t) max_quant_k / 32, &quant_scales, err)) return false;
+        if (use_codestrips_mxfp4 && cfg.n_moe_blocks > 0) {
+            const slender::kernels::IntGroups desc = slender::kernels::make_mxfp4_desc();
+            slender::kernels::StripLayout l1, l2;
+            if (!slender::kernels::compute_strip_layout(desc, cfg.expert_hidden_dim, cfg.expert_latent_dim, l1, err) ||
+                !slender::kernels::compute_strip_layout(desc, cfg.expert_latent_dim, cfg.expert_hidden_dim, l2, err)) {
+                return false;
+            }
+            cs_w1_bytes = (size_t) l1.total_bytes;
+            cs_w2_bytes = (size_t) l2.total_bytes;
+            if (!alloc_u8(cs_w1_bytes, &cs_w1_dev, err) || !alloc_u8(cs_w2_bytes, &cs_w2_dev, err)) return false;
+        }
         if (!alloc_f32((size_t) cfg.vocab_size, &logits_dev, err)) return false;
         logits_host.assign((size_t) cfg.vocab_size, 0.0f);
         prev_argmax = 0;
@@ -847,28 +870,37 @@ struct NcEngine::Impl {
             if (bw.mixer == MixerKind::Gdp) {
                 const size_t conv_n = (size_t) bw.gdp.conv_dim * (size_t) (cfg.gdp_conv_kernel - 1);
                 const size_t st_n = (size_t) cfg.gdp_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
-                if (cudaMemset(conv_state[b], 0, conv_n * sizeof(float)) != cudaSuccess ||
-                    cudaMemset(gdp_state[b], 0, st_n * sizeof(float)) != cudaSuccess) {
+                if (cudaMemsetAsync(conv_state[b], 0, conv_n * sizeof(float), stream) != cudaSuccess ||
+                    cudaMemsetAsync(gdp_state[b], 0, st_n * sizeof(float), stream) != cudaSuccess) {
                     err = "NEMOCHONK: state memset failed";
                     return false;
                 }
             } else {
-                if (cudaMemset(k_cache[b], 0, (size_t) capacity_val * cfg.head_dim) != cudaSuccess ||
-                    cudaMemset(v_cache[b], 0, (size_t) capacity_val * cfg.head_dim) != cudaSuccess ||
-                    cudaMemset(k_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float)) !=
-                        cudaSuccess ||
-                    cudaMemset(v_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float)) !=
-                        cudaSuccess) {
+                if (cudaMemsetAsync(k_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
+                    cudaMemsetAsync(v_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
+                    cudaMemsetAsync(k_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
+                                    stream) != cudaSuccess ||
+                    cudaMemsetAsync(v_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
+                                    stream) != cudaSuccess) {
                     err = "NEMOCHONK: KV cache memset failed";
                     return false;
                 }
                 if (bw.has_indexer) {
-                    if (cudaMemset(idx_k_cache[b], 0, (size_t) capacity_val * cfg.dsa_head_dim) != cudaSuccess ||
-                        cudaMemset(idx_k_scales[b], 0, (size_t) capacity_val * sizeof(float)) != cudaSuccess) {
+                    if (cudaMemsetAsync(idx_k_cache[b], 0, (size_t) capacity_val * cfg.dsa_head_dim, stream) !=
+                            cudaSuccess ||
+                        cudaMemsetAsync(idx_k_scales[b], 0, (size_t) capacity_val * sizeof(float), stream) !=
+                            cudaSuccess) {
                         err = "NEMOCHONK: indexer cache memset failed";
                         return false;
                     }
                 }
+            }
+        }
+        if (stream != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(stream);
+            if (se != cudaSuccess) {
+                err = std::string("NEMOCHONK: state zero sync failed: ") + cudaGetErrorString(se);
+                return false;
             }
         }
         return true;
@@ -920,18 +952,19 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
 
     if (host_embed) {
         const uint16_t* row = embed_host.data() + (size_t) tok * (size_t) H;
-        const cudaError_t ce = cudaMemcpy(embed_row, row, (size_t) H * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        const cudaError_t ce =
+            cudaMemcpyAsync(embed_row, row, (size_t) H * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
         if (ce != cudaSuccess) {
             err = std::string("NEMOCHONK: embedding row upload failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        TRY_K(nc_embed(embed_row, H, 0, h0, err));
+        TRY_K(nc_embed(embed_row, H, 0, h0, err, stream));
     } else {
-        TRY_K(nc_embed(embed, H, tok, h0, err));
+        TRY_K(nc_embed(embed, H, tok, h0, err, stream));
     }
-    TRY_K(nc_copy(h0, H, S0, err));
-    TRY_K(nc_copy(h0, H, S1, err));
-    TRY_K(nc_copy(h0, H, S2, err));
+    TRY_K(nc_copy(h0, H, S0, err, stream));
+    TRY_K(nc_copy(h0, H, S1, err, stream));
+    TRY_K(nc_copy(h0, H, S2, err, stream));
     if (dumping) dump.add_device(dname(-1, "embed"), h0, (size_t) H);
 
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
@@ -941,35 +974,35 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
             TRY_K(nc_wide_read(S0, S1, S2, H, m.shortcut_read_f[0], m.shortcut_read_f[1],
-                               m.shortcut_read_f[2], read_tmp, err));
-            TRY_K(nc_rmsnorm(read_tmp, m.shortcut_norm, H, eps, h_sc, err));
+                               m.shortcut_read_f[2], read_tmp, err, stream));
+            TRY_K(nc_rmsnorm(read_tmp, m.shortcut_norm, H, eps, h_sc, err, stream));
             if (dumping) dump.add_device(dname(b, "h_sc"), h_sc, (size_t) H);
         }
         // Mixer input: wide read + RMSNorm.
-        TRY_K(nc_wide_read(S0, S1, S2, H, bw.read_f[0], bw.read_f[1], bw.read_f[2], read_tmp, err));
-        TRY_K(nc_rmsnorm(read_tmp, bw.attn_norm, H, eps, h_mix, err));
+        TRY_K(nc_wide_read(S0, S1, S2, H, bw.read_f[0], bw.read_f[1], bw.read_f[2], read_tmp, err, stream));
+        TRY_K(nc_rmsnorm(read_tmp, bw.attn_norm, H, eps, h_mix, err, stream));
         if (dumping) dump.add_device(dname(b, "h_mix"), h_mix, (size_t) H);
 
         if (bw.mixer == MixerKind::Gdp) {
             const GdpW& g = bw.gdp;
-            TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err));
-            TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err));
-            TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err));
-            TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err));
-            TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err));
-            TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err));
+            TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err, stream));
+            TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err, stream));
+            TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err, stream));
+            TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err, stream));
+            TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err, stream));
+            TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err, stream));
             TRY_K(nc_causal_conv_silu(gmixed, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv,
-                                      err));
+                                      err, stream));
             const float* qc = gconv;
             const float* kc = gconv + g.q_dim;
             const float* vc = gconv + g.q_dim + g.k_dim;
             const float qscale = 1.0f / std::sqrt((float) qk);
-            TRY_K(nc_l2norm_rows(qc, heads, qk, 1e-6f, qscale, gqn, err));
-            TRY_K(nc_l2norm_rows(kc, heads * Hh, qk, 1e-6f, 1.0f, gkn, err));
-            TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err));
-            TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err));
-            TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err));
-            TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err));
+            TRY_K(nc_l2norm_rows(qc, heads, qk, 1e-6f, qscale, gqn, err, stream));
+            TRY_K(nc_l2norm_rows(kc, heads * Hh, qk, 1e-6f, 1.0f, gkn, err, stream));
+            TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream));
+            TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err, stream));
+            TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err, stream));
+            TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err, stream));
         } else {
             const SparseW& sp = bw.sparse;
             TRY_K(linear_apply(sp.wq, h_mix, sq, err));
@@ -977,23 +1010,27 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
             TRY_K(linear_apply(sp.wv, h_mix, sv, err));
             int sel_count = 0;
             if (sp.has_indexer) {
-                TRY_K(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err));
+                TRY_K(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream));
                 TRY_K(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
                 TRY_K(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
                 TRY_K(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
                 const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
                                      (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
                 TRY_K(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                         idx_qbytes, idx_wprime, err));
+                                         idx_qbytes, idx_wprime, err, stream));
                 TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
-                                         idx_k_cache[bi], idx_k_scales[bi], err));
+                                         idx_k_cache[bi], idx_k_scales[bi], err, stream));
                 TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                        idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err));
+                                        idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
                 std::vector<float> host_scores((size_t) (POS + 1));
-                const cudaError_t ce = cudaMemcpy(host_scores.data(), scores, host_scores.size() * sizeof(float),
-                                                  cudaMemcpyDeviceToHost);
+                const cudaError_t ce = cudaMemcpyAsync(host_scores.data(), scores, host_scores.size() * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream);
                 if (ce != cudaSuccess) {
                     err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: score sync failed";
                     return false;
                 }
                 const int kk = std::min(cfg.dsa_topk, POS + 1);
@@ -1005,56 +1042,69 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
                     dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
                 }
-                const cudaError_t ce2 = cudaMemcpy(selected, sel.data(), sel.size() * sizeof(int32_t),
-                                                   cudaMemcpyHostToDevice);
+                const cudaError_t ce2 = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
+                                                        cudaMemcpyHostToDevice, stream);
                 if (ce2 != cudaSuccess) {
                     err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce2);
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: selected ids sync failed";
                     return false;
                 }
                 sel_count = kk;
             } else {
                 std::vector<int32_t> sel((size_t) (POS + 1));
                 for (int i = 0; i <= POS; ++i) sel[(size_t) i] = i;
-                const cudaError_t ce = cudaMemcpy(selected, sel.data(), sel.size() * sizeof(int32_t),
-                                                  cudaMemcpyHostToDevice);
+                const cudaError_t ce = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
+                                                       cudaMemcpyHostToDevice, stream);
                 if (ce != cudaSuccess) {
                     err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: selected ids sync failed";
                     return false;
                 }
                 sel_count = POS + 1;
             }
             const int kv_block = cfg.kv_block_size();
             TRY_K(nc_kv_quant_store(sk, sv, cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
-                                    v_scales[bi], err));
+                                    v_scales[bi], err, stream));
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
             TRY_K(nc_sparse_attn(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected, sel_count,
-                                 cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err));
+                                 cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err, stream));
             TRY_K(linear_apply(sp.wo, s_attn, mixer_out, err));
         }
         TRY_K(nc_wide_write(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
-                            bw.write_f[1], bw.write_f[2], err));
+                            bw.write_f[1], bw.write_f[2], err, stream));
         if (dumping) {
             dump.add_device(dname(b, "mixer_out"), mixer_out, (size_t) H);
             dump.add_device(dname(b, "streams_post_mixer"), S0, (size_t) 3 * H);
         }
 
         if (bw.ffn != FfnKind::None) {
-            TRY_K(nc_wide_read(S0, S1, S2, H, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2], read_tmp, err));
-            TRY_K(nc_rmsnorm(read_tmp, bw.ffn_norm, H, eps, h_ffn, err));
+            TRY_K(nc_wide_read(S0, S1, S2, H, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2], read_tmp, err,
+                               stream));
+            TRY_K(nc_rmsnorm(read_tmp, bw.ffn_norm, H, eps, h_ffn, err, stream));
             if (dumping) dump.add_device(dname(b, "h_ffn"), h_ffn, (size_t) H);
             if (bw.ffn == FfnKind::Dense) {
                 const DenseW& d = bw.dense;
                 TRY_K(linear_apply(d.w1, h_ffn, ffn_mid, err));
-                TRY_K(nc_clamped_relu2(ffn_mid, cfg.dense_ffn_dim, false, act_buf, err));
+                TRY_K(nc_clamped_relu2(ffn_mid, cfg.dense_ffn_dim, false, act_buf, err, stream));
                 TRY_K(linear_apply(d.w2, act_buf, update, err));
             } else {
                 const MoeW& m = bw.moe;
-                TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err));
+                TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
                 std::vector<float> logits((size_t) cfg.num_experts);
-                const cudaError_t ce = cudaMemcpy(logits.data(), router_logits, logits.size() * sizeof(float),
-                                                  cudaMemcpyDeviceToHost);
+                const cudaError_t ce = cudaMemcpyAsync(logits.data(), router_logits, logits.size() * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream);
                 if (ce != cudaSuccess) {
                     err = std::string("NEMOCHONK: router copy failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    err = "NEMOCHONK: router sync failed";
                     return false;
                 }
                 std::vector<float> scores_h((size_t) cfg.num_experts);
@@ -1078,45 +1128,84 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 }
                 TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
                                     err));
-                TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err));
+                TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
                 for (size_t k = 0; k < ids.size(); ++k) {
                     const uint8_t* rec = nullptr;
-                    if (!pager.fetch(m.ordinal, ids[k], &rec, err)) return false;
+                    if (!pager.fetch(m.ordinal, ids[k], &rec, err, stream)) return false;
                     const uint8_t* w1c = rec;
                     const uint8_t* w1s = rec + expert_layout.w1_codes_bytes;
                     const uint8_t* w2c = rec + expert_layout.w1_codes_bytes + expert_layout.w1_scales_bytes;
                     const uint8_t* w2s = w2c + expert_layout.w2_codes_bytes;
-                    TRY_K(nc_mxfp4_linear(latent, w1c, w1s, cfg.expert_latent_dim, cfg.expert_hidden_dim, 1.0f,
-                                          expert_mid, err));
-                    TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err));
-                    TRY_K(nc_mxfp4_linear(expert_act, w2c, w2s, cfg.expert_hidden_dim, cfg.expert_latent_dim,
-                                          weights[k], expert_out, err));
-                    TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err));
+                    if (use_codestrips_mxfp4) {
+                        const uint8_t* hrec = pager.last_host_record();
+                        if (hrec == nullptr) {
+                            err = "NEMOCHONK: CodeStrips path missing host expert record";
+                            return false;
+                        }
+                        const uint8_t* hw1c = hrec;
+                        const uint8_t* hw1s = hrec + expert_layout.w1_codes_bytes;
+                        const uint8_t* hw2c = hrec + expert_layout.w1_codes_bytes + expert_layout.w1_scales_bytes;
+                        const uint8_t* hw2s = hw2c + expert_layout.w2_codes_bytes;
+                        slender::kernels::IntGroups d1, d2;
+                        slender::kernels::StripLayout l1, l2;
+                        TRY_K(nc_mxfp4_pack_codestrips(hw1c, hw1s, cfg.expert_hidden_dim, cfg.expert_latent_dim, d1,
+                                                       l1, cs_w1_host, err));
+                        TRY_K(nc_mxfp4_pack_codestrips(hw2c, hw2s, cfg.expert_latent_dim, cfg.expert_hidden_dim, d2,
+                                                       l2, cs_w2_host, err));
+                        if (cudaMemcpyAsync(cs_w1_dev, cs_w1_host.data(), cs_w1_host.size(), cudaMemcpyHostToDevice,
+                                            stream) != cudaSuccess ||
+                            cudaMemcpyAsync(cs_w2_dev, cs_w2_host.data(), cs_w2_host.size(), cudaMemcpyHostToDevice,
+                                            stream) != cudaSuccess) {
+                            err = "NEMOCHONK: CodeStrips expert upload failed";
+                            return false;
+                        }
+                        TRY_K(nc_mxfp4_linear_codestrips(d1, l1, cs_w1_dev, latent, cfg.expert_hidden_dim, 1.0f,
+                                                         expert_mid, err, stream));
+                        TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
+                        TRY_K(nc_mxfp4_linear_codestrips(d2, l2, cs_w2_dev, expert_act, cfg.expert_latent_dim,
+                                                         weights[k], expert_out, err, stream));
+                        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                            err = "NEMOCHONK: CodeStrips expert sync failed";
+                            return false;
+                        }
+                    } else {
+                        TRY_K(nc_mxfp4_linear(latent, w1c, w1s, cfg.expert_latent_dim, cfg.expert_hidden_dim, 1.0f,
+                                              expert_mid, err, stream));
+                        TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
+                        TRY_K(nc_mxfp4_linear(expert_act, w2c, w2s, cfg.expert_hidden_dim, cfg.expert_latent_dim,
+                                              weights[k], expert_out, err, stream));
+                    }
+                    TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err, stream));
                 }
-                TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err));
+                TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
                 TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
                                     routed_out, err));
                 TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
-                TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err));
+                TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
                 TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
-                TRY_K(nc_copy(routed_out, H, update, err));
-                TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err));
+                TRY_K(nc_copy(routed_out, H, update, err, stream));
+                TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
             }
             if (dumping) dump.add_device(dname(b, "ffn_out"), update, (size_t) H);
             TRY_K(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
-                                bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err));
+                                bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream));
             if (dumping) dump.add_device(dname(b, "streams_post_ffn"), S0, (size_t) 3 * H);
         }
     }
-    TRY_K(nc_wide_read(S0, S1, S2, H, readout_f[0], readout_f[1], readout_f[2], read_tmp, err));
-    TRY_K(nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err));
+    TRY_K(nc_wide_read(S0, S1, S2, H, readout_f[0], readout_f[1], readout_f[2], read_tmp, err, stream));
+    TRY_K(nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err, stream));
     if (dumping) dump.add_device(dname(-1, "final_norm"), h0, (size_t) H);
-    TRY_K(nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err));
+    TRY_K(nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err, stream));
     {
-        const cudaError_t ce = cudaMemcpy(logits_host.data(), logits_dev,
-                                          (size_t) cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost);
+        const cudaError_t ce = cudaMemcpyAsync(logits_host.data(), logits_dev,
+                                               (size_t) cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost,
+                                               stream);
         if (ce != cudaSuccess) {
             err = std::string("NEMOCHONK: logits copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "NEMOCHONK: logits sync failed";
             return false;
         }
     }
@@ -1153,6 +1242,15 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     if (!load_nemochonk_params(opts.model_dir + "/params.json", impl->cfg, err)) return nullptr;
     const char* bf = std::getenv("SLENDER_NC_BF16_TRUNK");
     impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
+    const char* cs_env = std::getenv("SLENDER_NC_CODESTRIPS_MXFP4");
+    impl->use_codestrips_mxfp4 = (cs_env != nullptr && cs_env[0] == '1');
+    {
+        const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
+        if (se != cudaSuccess) {
+            err = std::string("NEMOCHONK: cudaStreamCreateWithFlags failed: ") + cudaGetErrorString(se);
+            return nullptr;
+        }
+    }
     // OOM-safe auto default resolved BEFORE load_weights (before `tok_embeddings` is uploaded): explicit
     // --host-embed/--no-host-embed, else explicit SLENDER_NC_HOST_EMBED, else free VRAM < 10.5 GiB -> host RAM.
     // It only changes where the BF16 embedding table lives; the forward math and outputs are identical either way.

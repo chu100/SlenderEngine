@@ -54,7 +54,9 @@ public:
         return open(bank_path, std::string(), layout, num_moe_blocks, ram_cache_bytes, vram_slots, err);
     }
     /// Loads record (moe_block, expert) into the next VRAM staging slot and returns its device pointer.
-    bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err);
+    bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream = nullptr);
+    /// Host pointer corresponding to the most recent fetch() (valid until the next fetch()).
+    const uint8_t* last_host_record() const;
     void close();
     bool is_open() const;
     const NcExpertLayout& layout() const;
