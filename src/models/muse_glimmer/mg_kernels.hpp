@@ -15,10 +15,13 @@ namespace slender::muse_glimmer {
 bool mg_embed_lookup_q4(const uint8_t* d_packed, const uint16_t* d_scales_f16, const uint16_t* d_offsets_f16,
                         int hidden, int32_t token_id, float* d_out, void* stream, std::string& err);
 
-/// Weighted RMSNorm over `n` FP32 elements using BF16 `weight`.
+/// RMSNorm over `n` FP32 elements using optional BF16 `weight`.
+/// - `d_weight_bf16 == nullptr`: weightless RMSNorm (embedding norm).
+/// - `weight_offset == 1.0f`: Gemma-style centered RMSNorm `x * inv_rms * (1 + w)` (4 per-layer sandwich norms).
+/// - `weight_offset == 0.0f`: raw RMSNorm `x * inv_rms * w` (final norm).
 /// Supports both `rms_norm_eps` (1e-5) and `post_norm_eps` (1e-8).
 bool mg_rmsnorm(const float* d_x, const uint16_t* d_weight_bf16, int n, float eps, float* d_out,
-                void* stream, std::string& err);
+                void* stream, std::string& err, float weight_offset = 0.0f);
 
 /// Parameter-free RMSNorm per head scaled by `qk_scale_factor` (3.87). Operates in-place when d_out == d_x.
 bool mg_qk_norm_scaled(const float* d_x, int n_heads, int head_dim, float eps, float scale_factor,

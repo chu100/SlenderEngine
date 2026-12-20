@@ -59,9 +59,8 @@ bool parse_ram_gib(const char* flag, const char* value, double& out, std::string
 bool parse_vram_slots(const char* flag, const char* value, int& out, std::string& err) {
     char* end = nullptr;
     const long long parsed = std::strtoll(value, &end, 10);
-    // The env path clamps to 1024; the CLI rejects anything outside 1..1024 instead of silently changing it.
-    if (end == value || end == nullptr || *end != '\0' || parsed < 1 || parsed > 1024) {
-        err = std::string("nemochonk: invalid ") + flag + " value '" + value + "' (expected an integer in 1..1024)";
+    if (end == value || end == nullptr || *end != '\0' || parsed < 1 || parsed > 14336) {
+        err = std::string("nemochonk: invalid ") + flag + " value '" + value + "' (expected an integer in 1..14336)";
         return false;
     }
     out = (int) parsed;
@@ -140,6 +139,19 @@ bool nc_parse_args(int argc, char** argv, NcOpenOptions& opts, std::string& err)
         } else if ((flag = match("--vram-slots")) != nullptr) {
             if (!take_value(flag, "a positive integer", value)) return false;
             if (!parse_vram_slots(flag, value, opts.vram_slots, err)) return false;
+        } else if ((flag = match("--vram-cache-gib")) != nullptr) {
+            if (!take_value(flag, "a non-negative number of GiB", value)) return false;
+            if (!parse_ram_gib(flag, value, opts.vram_cache_gib, err)) return false;
+        } else if ((flag = match("--bank-layout")) != nullptr) {
+            if (!take_value(flag, "raw or col4", value)) return false;
+            if (std::strcmp(value, "raw") == 0) {
+                opts.bank_layout = 0;
+            } else if (std::strcmp(value, "col4") == 0) {
+                opts.bank_layout = 1;
+            } else {
+                err = std::string("nemochonk: invalid --bank-layout value '") + value + "' (expected raw or col4)";
+                return false;
+            }
         }
         // Any other flag is ignored on purpose: the serve loop forwards many flags that are not NemoChonk options.
     }
@@ -165,8 +177,10 @@ public:
     bool prefill(const int32_t* ids, int64_t n, slender::runtime::ChunkSink& sink) override {
         if (engine_ == nullptr) return false;
         std::string err;
-        for (int64_t i = 0; i < n; ++i) {
-            if (!engine_->forward_token(ids[i], err)) {
+        constexpr int64_t kChunkSize = 64;
+        for (int64_t off = 0; off < n; off += kChunkSize) {
+            const int take = (int) std::min<int64_t>(kChunkSize, n - off);
+            if (!engine_->forward_chunk(ids + off, take, err)) {
                 std::fprintf(stderr, "nemochonk: prefill failed: %s\n", err.c_str());
                 return false;
             }
@@ -254,11 +268,11 @@ public:
     void report(std::FILE* f) override {
         if (engine_ == nullptr || f == nullptr) return;
         std::fprintf(f,
-                     "nemochonk: experts fetched %llu (nvme reads %llu, ram hits %llu), ram slots %zu, vram slots %d, "
-                     "bf16_trunk=%d\n",
-                     (unsigned long long) engine_->records_fetched(), (unsigned long long) engine_->nvme_reads(),
-                     (unsigned long long) engine_->ram_hits(), engine_->ram_slots(), engine_->vram_slots(),
-                     engine_->bf16_trunk() ? 1 : 0);
+                     "nemochonk: experts fetched %llu (vram hits %llu, ram hits %llu, nvme reads %llu), "
+                     "ram slots %zu, vram slots %d, bf16_trunk=%d\n",
+                     (unsigned long long) engine_->records_fetched(), (unsigned long long) engine_->vram_hits(),
+                     (unsigned long long) engine_->ram_hits(), (unsigned long long) engine_->nvme_reads(),
+                     engine_->ram_slots(), engine_->vram_slots(), engine_->bf16_trunk() ? 1 : 0);
     }
     void print_profile() override { report(stderr); }
 

@@ -53,9 +53,16 @@ public:
               int vram_slots, std::string& err) {
         return open(bank_path, std::string(), layout, num_moe_blocks, ram_cache_bytes, vram_slots, err);
     }
-    /// Loads record (moe_block, expert) into the next VRAM staging slot and returns its device pointer.
+    /// Marks the start of a new MoE layer so experts fetched during this layer are protected from evicting each other.
+    void begin_layer();
+    /// Issues batched async DirectFile reads for all experts in `experts[0..count-1]` that miss both VRAM and RAM,
+    /// waiting once for all completions so the subsequent fetch() loop hits RAM without serial NVMe stalls.
+    /// Single-drive (`D:`) benefits from NVMe queue depth; dual-SSD splits reads by `expert_id & 1`.
+    bool prefetch(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);
+    /// Loads record (moe_block, expert) into a VRAM cache slot and returns its device pointer.
+    /// On a VRAM cache hit, returns immediately with zero H2D copy and zero SSD read.
     bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream = nullptr);
-    /// Host pointer corresponding to the most recent fetch() (valid until the next fetch()).
+    /// Host pointer corresponding to the most recent fetch() that missed VRAM (nullptr on a VRAM hit).
     const uint8_t* last_host_record() const;
     void close();
     bool is_open() const;
@@ -64,6 +71,7 @@ public:
     size_t ram_slots() const;
     uint64_t nvme_reads() const;
     uint64_t ram_hits() const;
+    uint64_t vram_hits() const;
     uint64_t records_fetched() const;
 
 private:

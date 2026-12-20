@@ -62,7 +62,7 @@ __global__ void k_embed_lookup_q4(const uint8_t* __restrict__ packed,
 }
 
 __global__ void k_rmsnorm(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
-                          int n, float eps, float* __restrict__ out) {
+                          int n, float eps, float weight_offset, float* __restrict__ out) {
     __shared__ float s_sum[32];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -87,8 +87,14 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const uint16_t* __restric
     __syncthreads();
 
     const float inv_rms = s_sum[0];
-    for (int i = tid; i < n; i += blockDim.x) {
-        out[i] = x[i] * inv_rms * bf16_bits_to_f32(w_bf16[i]);
+    if (w_bf16 == nullptr) {
+        for (int i = tid; i < n; i += blockDim.x) {
+            out[i] = x[i] * inv_rms;
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            out[i] = x[i] * inv_rms * (weight_offset + bf16_bits_to_f32(w_bf16[i]));
+        }
     }
 }
 
@@ -266,9 +272,9 @@ bool mg_embed_lookup_q4(const uint8_t* d_packed, const uint16_t* d_scales_f16, c
 }
 
 bool mg_rmsnorm(const float* d_x, const uint16_t* d_weight_bf16, int n, float eps, float* d_out,
-                void* stream, std::string& err) {
+                void* stream, std::string& err, float weight_offset) {
     const int threads = 256;
-    k_rmsnorm<<<1, threads, 0, to_stream(stream)>>>(d_x, d_weight_bf16, n, eps, d_out);
+    k_rmsnorm<<<1, threads, 0, to_stream(stream)>>>(d_x, d_weight_bf16, n, eps, weight_offset, d_out);
     return check_launch("mg_rmsnorm", err);
 }
 

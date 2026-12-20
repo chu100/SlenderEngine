@@ -395,7 +395,7 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     void* s = impl.stream;
 
-    // 1. Embedding lookup (GPU or host-side fallback for 12 GB GPUs)
+    // 1. Embedding lookup + weightless RMSNorm (MuseGlimmerTextNormedEmbedding, eps=rms_norm_eps)
     if (impl.plan.embed_on_gpu) {
         if (!mg_embed_lookup_q4(impl.d_embed_packed, impl.d_embed_scales, impl.d_embed_offsets,
                                 H, token_id, impl.d_x, s, err)) return false;
@@ -406,6 +406,7 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
                                      static_cast<size_t>(H) * sizeof(float),
                                      cudaMemcpyHostToDevice, impl.stream), "embed H2D", err)) return false;
     }
+    if (!mg_rmsnorm(impl.d_x, nullptr, H, cfg.rms_norm_eps, impl.d_x, s, err)) return false;
 
     // 2. Decoder layers 0..N-1
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
@@ -417,8 +418,8 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
             dl = &impl.stage_layer;
         }
 
-        // Pre-attention RMSNorm
-        if (!mg_rmsnorm(impl.d_x, dl->input_ln, H, cfg.rms_norm_eps, impl.d_h, s, err)) return false;
+        // Pre-attention centered RMSNorm (1 + w)
+        if (!mg_rmsnorm(impl.d_x, dl->input_ln, H, cfg.rms_norm_eps, impl.d_h, s, err, 1.0f)) return false;
 
         // Q, K, V, Attention-Gate projections (W4A16)
         if (!mg_linear_w4a16(hw.q_proj.desc, hw.q_proj.layout, dl->q_proj, impl.d_h, 1, impl.d_q, s, err))
@@ -430,11 +431,11 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
         if (!mg_linear_w4a16(hw.gate_proj.desc, hw.gate_proj.layout, dl->gate_proj, impl.d_h, 1,
                              impl.d_attn_gate, s, err)) return false;
 
-        // Parameter-free qk_norm scaled by qk_scale_factor (3.87)
+        // Parameter-free qk_norm: Q scaled by qk_scale_factor (3.87), K unscaled (1.0).
         if (!mg_qk_norm_scaled(impl.d_q, cfg.num_attention_heads, cfg.head_dim,
                                cfg.rms_norm_eps, cfg.qk_scale_factor, impl.d_q, s, err)) return false;
         if (!mg_qk_norm_scaled(impl.d_k, cfg.num_key_value_heads, cfg.head_dim,
-                               cfg.rms_norm_eps, cfg.qk_scale_factor, impl.d_k, s, err)) return false;
+                               cfg.rms_norm_eps, 1.0f, impl.d_k, s, err)) return false;
 
         // HF half-split RoPE on SWA layers only; global layers are NoPE.
         if (hw.is_sliding) {
@@ -458,14 +459,14 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
         // Attention gating: sigmoid(gate) * attn_out
         if (!mg_sigmoid_gate_mul(impl.d_attn_gate, impl.d_attn_out, Q, impl.d_attn_out, s, err)) return false;
 
-        // o_proj + post_attention_layernorm (post_norm_eps = 1e-8) + residual add
+        // o_proj + centered post_attention_layernorm (1 + w, post_norm_eps = 1e-8) + residual add
         if (!mg_linear_w4a16(hw.o_proj.desc, hw.o_proj.layout, dl->o_proj, impl.d_attn_out, 1, impl.d_o, s, err))
             return false;
-        if (!mg_rmsnorm(impl.d_o, dl->post_attn_ln, H, cfg.post_norm_eps, impl.d_o, s, err)) return false;
+        if (!mg_rmsnorm(impl.d_o, dl->post_attn_ln, H, cfg.post_norm_eps, impl.d_o, s, err, 1.0f)) return false;
         if (!mg_add_inplace(impl.d_x, impl.d_o, H, s, err)) return false;
 
-        // Pre-feedforward RMSNorm + SwiGLU MLP + post_feedforward_layernorm + residual add
-        if (!mg_rmsnorm(impl.d_x, dl->pre_ffn_ln, H, cfg.rms_norm_eps, impl.d_h, s, err)) return false;
+        // Pre-feedforward centered RMSNorm (1 + w) + SwiGLU MLP + centered post_feedforward_layernorm (1 + w) + residual add
+        if (!mg_rmsnorm(impl.d_x, dl->pre_ffn_ln, H, cfg.rms_norm_eps, impl.d_h, s, err, 1.0f)) return false;
         if (!mg_linear_w4a16(hw.mlp_gate_proj.desc, hw.mlp_gate_proj.layout, dl->mlp_gate_proj,
                              impl.d_h, 1, impl.d_mlp_gate, s, err)) return false;
         if (!mg_linear_w4a16(hw.mlp_up_proj.desc, hw.mlp_up_proj.layout, dl->mlp_up_proj,
@@ -473,7 +474,7 @@ bool MuseGlimmerModel::forward(int32_t token_id, int pos, std::string& err) {
         if (!mg_swiglu(impl.d_mlp_gate, impl.d_mlp_up, I, impl.d_mlp_mid, s, err)) return false;
         if (!mg_linear_w4a16(hw.mlp_down_proj.desc, hw.mlp_down_proj.layout, dl->mlp_down_proj,
                              impl.d_mlp_mid, 1, impl.d_mlp_down, s, err)) return false;
-        if (!mg_rmsnorm(impl.d_mlp_down, dl->post_ffn_ln, H, cfg.post_norm_eps, impl.d_mlp_down, s, err))
+        if (!mg_rmsnorm(impl.d_mlp_down, dl->post_ffn_ln, H, cfg.post_norm_eps, impl.d_mlp_down, s, err, 1.0f))
             return false;
         if (!mg_add_inplace(impl.d_x, impl.d_mlp_down, H, s, err)) return false;
     }

@@ -102,12 +102,13 @@ __device__ __forceinline__ uint8_t e8m0_from_amax(float amax, float floor_value)
     return (uint8_t) e;
 }
 
-// Power-of-two dequant scale for KV/indexer rows: ((bits(amax/448) + 0x7FFFFF) & 0x7F800000), 0 -> 1.0.
+// Power-of-two dequant scale for KV/indexer rows: ((bits(amax/448) + 0x7FFFFF) & 0x7F800000), 0 -> 0.0.
 __device__ __forceinline__ float pow2_ceil_scale(float amax) {
+    if (amax <= 0.0f) return 0.0f;
     const float v = amax / 448.0f;
     const uint32_t bits = __float_as_uint(v);
     const uint32_t sb = (bits + 0x7FFFFFu) & 0x7F800000u;
-    if (sb == 0u) return 1.0f;
+    if (sb == 0u) return 0.0f;
     return __uint_as_float(sb);
 }
 
@@ -359,12 +360,13 @@ __global__ void k_kv_quant_store(const float* kvec, const float* vvec, int head_
     float amax = 0.0f;
     for (int j = 0; j < kv_block; ++j) amax = fmaxf(amax, fabsf(src[j]));
     const float scale = pow2_ceil_scale(amax);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
     uint8_t* cache = is_v ? v_cache : k_cache;
     float* scales = is_v ? v_scales : k_scales;
     scales[(size_t) pos * nblocks + b] = scale;
     uint8_t* row = cache + (size_t) pos * head_dim + b * kv_block;
     for (int j = 0; j < kv_block; ++j) {
-        float q = src[j] / scale;
+        float q = src[j] * inv_scale;
         if (q > 448.0f) q = 448.0f;
         if (q < -448.0f) q = -448.0f;
         row[j] = f32_to_e4m3(q);
@@ -386,15 +388,18 @@ __global__ void k_indexer_k_store(const float* kraw, const uint16_t* ln_w, const
     const float rstd = rsqrtf(var + ln_eps);
     float amax = 0.0f;
     for (int d = 0; d < idx_dim; ++d) {
-        const float nv = (kraw[d] - mean) * rstd * bf16_bits_to_f32(ln_w[d]) + bf16_bits_to_f32(ln_b[d]);
+        const float nv =
+            bf16_round((kraw[d] - mean) * rstd * bf16_bits_to_f32(ln_w[d]) + bf16_bits_to_f32(ln_b[d]));
         amax = fmaxf(amax, fabsf(nv));
     }
-    const float scale = pow2_ceil_scale(fmaxf(amax, 1e-10f));
+    const float scale = pow2_ceil_scale(amax);
     scales[pos] = scale;
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
     uint8_t* row = cache + (size_t) pos * idx_dim;
     for (int d = 0; d < idx_dim; ++d) {
-        const float nv = (kraw[d] - mean) * rstd * bf16_bits_to_f32(ln_w[d]) + bf16_bits_to_f32(ln_b[d]);
-        float q = nv / scale;
+        const float nv =
+            bf16_round((kraw[d] - mean) * rstd * bf16_bits_to_f32(ln_w[d]) + bf16_bits_to_f32(ln_b[d]));
+        float q = nv * inv_scale;
         if (q > 448.0f) q = 448.0f;
         if (q < -448.0f) q = -448.0f;
         row[d] = f32_to_e4m3(q);
@@ -408,11 +413,12 @@ __global__ void k_indexer_q_quant(const float* qraw, const float* weights, float
     const float* qr = qraw + (size_t) h * idx_dim;
     float amax = 0.0f;
     for (int d = 0; d < idx_dim; ++d) amax = fmaxf(amax, fabsf(qr[d]));
-    const float scale = pow2_ceil_scale(fmaxf(amax, 1e-10f));
+    const float scale = pow2_ceil_scale(amax);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
     wprime[h] = weights[h] * scale * wscale;
     uint8_t* qb = qbytes + (size_t) h * idx_dim;
     for (int d = 0; d < idx_dim; ++d) {
-        float q = qr[d] / scale;
+        float q = qr[d] * inv_scale;
         if (q > 448.0f) q = 448.0f;
         if (q < -448.0f) q = -448.0f;
         qb[d] = f32_to_e4m3(q);
@@ -658,6 +664,70 @@ bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales,
                                                               n_heads, head_dim, kv_block, scale, nblocks, out);
     return check_cuda("sparse_attn", err);
 }
+__global__ void k_moe_router_topk(const float* __restrict__ logits, const float* __restrict__ biases,
+                                  int num_experts, int top_k, float routed_scale,
+                                  int32_t* __restrict__ out_ids, float* __restrict__ out_weights) {
+    // Dynamic shared memory: [num_experts] scores, [num_experts] keys, [num_experts] used flags (as int32_t).
+    extern __shared__ float smem[];
+    float* s_scores = smem;
+    float* s_keys = smem + num_experts;
+    int32_t* s_used = reinterpret_cast<int32_t*>(s_keys + num_experts);
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < num_experts; i += blockDim.x) {
+        const float sc = 1.0f / (1.0f + expf(-logits[i]));
+        s_scores[i] = sc;
+        s_keys[i] = sc + biases[i];
+        s_used[i] = 0;
+    }
+    __syncthreads();
+
+    // Deterministic serial top-k on thread 0 matching CPU select_topk strict '>' tie-breaking (lowest index wins).
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int j = 0; j < top_k; ++j) {
+            int best = -1;
+            float bestv = 0.0f;
+            for (int i = 0; i < num_experts; ++i) {
+                if (s_used[i]) continue;
+                const float v = s_keys[i];
+                if (best < 0 || v > bestv) {
+                    best = i;
+                    bestv = v;
+                }
+            }
+            s_used[best] = 1;
+            out_ids[j] = (int32_t) best;
+            wsum += s_scores[best];
+        }
+        const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+        for (int j = 0; j < top_k; ++j) {
+            out_weights[j] = s_scores[out_ids[j]] * inv;
+        }
+    }
+}
+
+bool nc_moe_router_topk(const float* logits, const float* biases, int num_experts, int top_k, float routed_scale,
+                        int32_t* out_ids, float* out_weights, std::string& err, void* stream) {
+    if (num_experts <= 0 || top_k <= 0) return true;
+    const size_t smem_bytes = (size_t) num_experts * (2 * sizeof(float) + sizeof(int32_t));
+    const int threads = (num_experts >= 256) ? 256 : 128;
+    k_moe_router_topk<<<1, threads, smem_bytes, to_stream(stream)>>>(
+        logits, biases, num_experts, top_k, routed_scale, out_ids, out_weights);
+    return check_cuda("moe_router_topk", err);
+}
+
+__global__ void k_iota_i32(int32_t* dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = (int32_t) i;
+}
+
+bool nc_iota_i32(int32_t* dst, int n, std::string& err, void* stream) {
+    if (n <= 0) return true;
+    k_iota_i32<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(dst, n);
+    return check_cuda("iota_i32", err);
+}
+
 bool nc_mxfp4_linear(const float* x, const uint8_t* codes, const uint8_t* scales, int in, int out, float alpha,
                      float* y, std::string& err, void* stream) {
     if (out <= 0) return true;

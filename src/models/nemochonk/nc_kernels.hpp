@@ -16,6 +16,9 @@ namespace slender::nemochonk {
 
 bool nc_copy(const float* src, int n, float* dst, std::string& err, void* stream = nullptr);
 bool nc_zero(float* dst, int n, std::string& err, void* stream = nullptr);
+bool nc_iota_i32(int32_t* dst, int n, std::string& err, void* stream = nullptr);
+bool nc_moe_router_topk(const float* logits, const float* biases, int num_experts, int top_k, float routed_scale,
+                        int32_t* out_ids, float* out_weights, std::string& err, void* stream = nullptr);
 bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream = nullptr);
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream = nullptr);
 bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err,

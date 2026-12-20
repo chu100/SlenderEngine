@@ -284,6 +284,7 @@ struct MoeW {
     int ordinal = -1;
     uint16_t* gate = nullptr;
     std::vector<float> biases_host;
+    float* biases_dev = nullptr;
     uint16_t* down = nullptr;
     uint16_t* up = nullptr;
     uint16_t* routed_norm = nullptr;
@@ -317,6 +318,14 @@ struct NcEngine::Impl {
     bool bf16_trunk = false;
     bool host_embed = false;
     bool use_codestrips_mxfp4 = false;
+    bool bank_is_col4 = false;
+    bool use_cuda_graphs = true;
+    std::vector<cudaGraphExec_t> gdp_graphs;
+    std::vector<cudaGraphExec_t> ffn_graphs;
+    slender::kernels::IntGroups cs_w1_desc;
+    slender::kernels::IntGroups cs_w2_desc;
+    slender::kernels::StripLayout cs_w1_layout;
+    slender::kernels::StripLayout cs_w2_layout;
     cudaStream_t stream = nullptr;
     std::vector<void*> allocs;   // every device allocation (weights + state + scratch)
 
@@ -388,6 +397,8 @@ struct NcEngine::Impl {
     int32_t* selected = nullptr;
     uint8_t* idx_qbytes = nullptr;
     float* router_logits = nullptr;
+    int32_t* router_ids_dev = nullptr;
+    float* router_weights_dev = nullptr;
     float* latent = nullptr;
     float* expert_mid = nullptr;
     float* expert_act = nullptr;
@@ -410,6 +421,14 @@ struct NcEngine::Impl {
     NcTensorDump dump;
 
     ~Impl() {
+        for (cudaGraphExec_t g : gdp_graphs) {
+            if (g != nullptr) cudaGraphExecDestroy(g);
+        }
+        gdp_graphs.clear();
+        for (cudaGraphExec_t g : ffn_graphs) {
+            if (g != nullptr) cudaGraphExecDestroy(g);
+        }
+        ffn_graphs.clear();
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         if (stream != nullptr) {
@@ -700,6 +719,12 @@ struct NcEngine::Impl {
                     if (!read_upload_bf16(ck, fpre + "gate.weight", {cfg.num_experts, H}, &m.gate, err))
                         return false;
                     if (!read_host_f32(ck, fpre + "router_biases", {cfg.num_experts}, m.biases_host, err)) return false;
+                    if (!alloc_f32((size_t) cfg.num_experts, &m.biases_dev, err)) return false;
+                    if (cudaMemcpy(m.biases_dev, m.biases_host.data(),
+                                   (size_t) cfg.num_experts * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "NEMOCHONK: router_biases upload failed";
+                        return false;
+                    }
                     if (!read_upload_bf16(ck, fpre + "routed_expert_down_proj.weight",
                                           {cfg.expert_latent_dim, H}, &m.down, err))
                         return false;
@@ -835,8 +860,18 @@ struct NcEngine::Impl {
             allocs.push_back(p);
             selected = static_cast<int32_t*>(p);
         }
+        if (cfg.top_k > 0) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, (size_t) cfg.top_k * sizeof(int32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMalloc failed for router_ids_dev";
+                return false;
+            }
+            allocs.push_back(p);
+            router_ids_dev = static_cast<int32_t*>(p);
+        }
         if (!alloc_u8(idx_qraw_n, &idx_qbytes, err)) return false;
-        if (!alloc_f32(cfg.num_experts, &router_logits, err) || !alloc_f32(cfg.expert_latent_dim, &latent, err) ||
+        if (!alloc_f32(cfg.num_experts, &router_logits, err) ||
+            !alloc_f32(cfg.top_k, &router_weights_dev, err) || !alloc_f32(cfg.expert_latent_dim, &latent, err) ||
             !alloc_f32(cfg.expert_hidden_dim, &expert_mid, err) ||
             !alloc_f32(cfg.expert_hidden_dim, &expert_act, err) ||
             !alloc_f32(cfg.expert_latent_dim, &expert_out, err) ||
@@ -846,16 +881,20 @@ struct NcEngine::Impl {
             return false;
         if (!alloc_u8((size_t) max_quant_k, &quant_qbytes, err)) return false;
         if (!alloc_u8((size_t) max_quant_k / 32, &quant_scales, err)) return false;
-        if (use_codestrips_mxfp4 && cfg.n_moe_blocks > 0) {
-            const slender::kernels::IntGroups desc = slender::kernels::make_mxfp4_desc();
-            slender::kernels::StripLayout l1, l2;
-            if (!slender::kernels::compute_strip_layout(desc, cfg.expert_hidden_dim, cfg.expert_latent_dim, l1, err) ||
-                !slender::kernels::compute_strip_layout(desc, cfg.expert_latent_dim, cfg.expert_hidden_dim, l2, err)) {
+        if (cfg.n_moe_blocks > 0) {
+            cs_w1_desc = slender::kernels::make_mxfp4_desc();
+            cs_w2_desc = cs_w1_desc;
+            if (!slender::kernels::compute_strip_layout(cs_w1_desc, cfg.expert_hidden_dim, cfg.expert_latent_dim,
+                                                        cs_w1_layout, err) ||
+                !slender::kernels::compute_strip_layout(cs_w2_desc, cfg.expert_latent_dim, cfg.expert_hidden_dim,
+                                                        cs_w2_layout, err)) {
                 return false;
             }
-            cs_w1_bytes = (size_t) l1.total_bytes;
-            cs_w2_bytes = (size_t) l2.total_bytes;
-            if (!alloc_u8(cs_w1_bytes, &cs_w1_dev, err) || !alloc_u8(cs_w2_bytes, &cs_w2_dev, err)) return false;
+            cs_w1_bytes = (size_t) cs_w1_layout.total_bytes;
+            cs_w2_bytes = (size_t) cs_w2_layout.total_bytes;
+            if (use_codestrips_mxfp4 && !bank_is_col4) {
+                if (!alloc_u8(cs_w1_bytes, &cs_w1_dev, err) || !alloc_u8(cs_w2_bytes, &cs_w2_dev, err)) return false;
+            }
         }
         if (!alloc_f32((size_t) cfg.vocab_size, &logits_dev, err)) return false;
         logits_host.assign((size_t) cfg.vocab_size, 0.0f);
@@ -985,24 +1024,52 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
 
         if (bw.mixer == MixerKind::Gdp) {
             const GdpW& g = bw.gdp;
-            TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err, stream));
-            TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err, stream));
-            TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err, stream));
-            TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err, stream));
-            TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err, stream));
-            TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err, stream));
-            TRY_K(nc_causal_conv_silu(gmixed, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv,
-                                      err, stream));
-            const float* qc = gconv;
-            const float* kc = gconv + g.q_dim;
-            const float* vc = gconv + g.q_dim + g.k_dim;
-            const float qscale = 1.0f / std::sqrt((float) qk);
-            TRY_K(nc_l2norm_rows(qc, heads, qk, 1e-6f, qscale, gqn, err, stream));
-            TRY_K(nc_l2norm_rows(kc, heads * Hh, qk, 1e-6f, 1.0f, gkn, err, stream));
-            TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream));
-            TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err, stream));
-            TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err, stream));
-            TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err, stream));
+            auto run_gdp = [&]() -> bool {
+                TRY_K(nc_linear(h_mix, g.wq, H, g.q_dim, gmixed, err, stream));
+                TRY_K(nc_linear(h_mix, g.wk, H, g.k_dim, gmixed + g.q_dim, err, stream));
+                TRY_K(nc_linear(h_mix, g.wv, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err, stream));
+                TRY_K(nc_linear(h_mix, g.wo_gate, H, g.out_dim, ggate, err, stream));
+                TRY_K(nc_linear(h_mix, g.w_decay, H, heads, gdecay, err, stream));
+                TRY_K(nc_linear(h_mix, g.w_beta, H, heads * Hh, gbeta, err, stream));
+                TRY_K(nc_causal_conv_silu(gmixed, g.conv, conv_state[bi], g.conv_dim, cfg.gdp_conv_kernel, gconv,
+                                          err, stream));
+                const float* qc = gconv;
+                const float* kc = gconv + g.q_dim;
+                const float* vc = gconv + g.q_dim + g.k_dim;
+                const float qscale = 1.0f / std::sqrt((float) qk);
+                TRY_K(nc_l2norm_rows(qc, heads, qk, 1e-6f, qscale, gqn, err, stream));
+                TRY_K(nc_l2norm_rows(kc, heads * Hh, qk, 1e-6f, 1.0f, gkn, err, stream));
+                TRY_K(nc_gdp_gates(gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, gg, gbeta_s, err, stream));
+                TRY_K(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[bi], heads, Hh, qk, vd, gdpo, err, stream));
+                TRY_K(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err, stream));
+                TRY_K(nc_linear(gdpnorm, g.wo, g.out_dim, H, mixer_out, err, stream));
+                return true;
+            };
+            if (use_cuda_graphs && !dumping && bi < gdp_graphs.size()) {
+                if (gdp_graphs[bi] == nullptr) {
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        const bool ok = run_gdp();
+                        cudaGraph_t graph = nullptr;
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && ok && graph != nullptr) {
+                            cudaGraphInstantiate(&gdp_graphs[bi], graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        } else {
+                            if (graph != nullptr) cudaGraphDestroy(graph);
+                            if (!ok) return false;
+                        }
+                    } else {
+                        if (!run_gdp()) return false;
+                    }
+                }
+                if (gdp_graphs[bi] != nullptr) {
+                    if (cudaGraphLaunch(gdp_graphs[bi], stream) != cudaSuccess) {
+                        err = "NEMOCHONK: GDP cudaGraphLaunch failed";
+                        return false;
+                    }
+                }
+            } else {
+                if (!run_gdp()) return false;
+            }
         } else {
             const SparseW& sp = bw.sparse;
             TRY_K(linear_apply(sp.wq, h_mix, sq, err));
@@ -1020,52 +1087,49 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                                          idx_qbytes, idx_wprime, err, stream));
                 TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
                                          idx_k_cache[bi], idx_k_scales[bi], err, stream));
-                TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                        idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
-                std::vector<float> host_scores((size_t) (POS + 1));
-                const cudaError_t ce = cudaMemcpyAsync(host_scores.data(), scores, host_scores.size() * sizeof(float),
-                                                       cudaMemcpyDeviceToHost, stream);
-                if (ce != cudaSuccess) {
-                    err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
-                    return false;
+                if (!dumping && (POS + 1) <= cfg.dsa_topk) {
+                    // Fast path for the first dsa_topk tokens (0..2047 on real 95B): every position is selected,
+                    // so skip indexer score compute and both host syncs while keeping idx_k_cache populated.
+                    TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
+                    sel_count = POS + 1;
+                } else {
+                    TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                            idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
+                    std::vector<float> host_scores((size_t) (POS + 1));
+                    const cudaError_t ce = cudaMemcpyAsync(host_scores.data(), scores,
+                                                           host_scores.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                                           stream);
+                    if (ce != cudaSuccess) {
+                        err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        err = "NEMOCHONK: score sync failed";
+                        return false;
+                    }
+                    const int kk = std::min(cfg.dsa_topk, POS + 1);
+                    std::vector<int> rank = select_topk(host_scores.data(), POS + 1, kk);
+                    std::vector<int32_t> sel(rank.begin(), rank.end());
+                    std::sort(sel.begin(), sel.end());
+                    if (dumping) {
+                        std::vector<float> ids_f((size_t) cfg.dsa_topk, -1.0f);
+                        for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
+                        dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
+                    }
+                    const cudaError_t ce2 = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
+                                                            cudaMemcpyHostToDevice, stream);
+                    if (ce2 != cudaSuccess) {
+                        err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce2);
+                        return false;
+                    }
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        err = "NEMOCHONK: selected ids sync failed";
+                        return false;
+                    }
+                    sel_count = kk;
                 }
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    err = "NEMOCHONK: score sync failed";
-                    return false;
-                }
-                const int kk = std::min(cfg.dsa_topk, POS + 1);
-                std::vector<int> rank = select_topk(host_scores.data(), POS + 1, kk);
-                std::vector<int32_t> sel(rank.begin(), rank.end());
-                std::sort(sel.begin(), sel.end());
-                if (dumping) {
-                    std::vector<float> ids_f((size_t) cfg.dsa_topk, -1.0f);
-                    for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
-                    dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
-                }
-                const cudaError_t ce2 = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
-                                                        cudaMemcpyHostToDevice, stream);
-                if (ce2 != cudaSuccess) {
-                    err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce2);
-                    return false;
-                }
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    err = "NEMOCHONK: selected ids sync failed";
-                    return false;
-                }
-                sel_count = kk;
             } else {
-                std::vector<int32_t> sel((size_t) (POS + 1));
-                for (int i = 0; i <= POS; ++i) sel[(size_t) i] = i;
-                const cudaError_t ce = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
-                                                       cudaMemcpyHostToDevice, stream);
-                if (ce != cudaSuccess) {
-                    err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce);
-                    return false;
-                }
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    err = "NEMOCHONK: selected ids sync failed";
-                    return false;
-                }
+                TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
                 sel_count = POS + 1;
             }
             const int kv_block = cfg.kv_block_size();
@@ -1096,30 +1160,25 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
             } else {
                 const MoeW& m = bw.moe;
                 TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
-                std::vector<float> logits((size_t) cfg.num_experts);
-                const cudaError_t ce = cudaMemcpyAsync(logits.data(), router_logits, logits.size() * sizeof(float),
-                                                       cudaMemcpyDeviceToHost, stream);
-                if (ce != cudaSuccess) {
-                    err = std::string("NEMOCHONK: router copy failed: ") + cudaGetErrorString(ce);
+                TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
+                                         router_ids_dev, router_weights_dev, err, stream));
+                std::vector<int32_t> ids_i32((size_t) cfg.top_k);
+                std::vector<float> weights((size_t) cfg.top_k);
+                const cudaError_t ce_id = cudaMemcpyAsync(ids_i32.data(), router_ids_dev,
+                                                          ids_i32.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                                          stream);
+                const cudaError_t ce_w = cudaMemcpyAsync(weights.data(), router_weights_dev,
+                                                         weights.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                                         stream);
+                if (ce_id != cudaSuccess || ce_w != cudaSuccess) {
+                    err = "NEMOCHONK: router top-k copy failed";
                     return false;
                 }
                 if (cudaStreamSynchronize(stream) != cudaSuccess) {
                     err = "NEMOCHONK: router sync failed";
                     return false;
                 }
-                std::vector<float> scores_h((size_t) cfg.num_experts);
-                std::vector<float> keys_h((size_t) cfg.num_experts);
-                for (int i = 0; i < cfg.num_experts; ++i) {
-                    scores_h[(size_t) i] = host_sigmoid(logits[(size_t) i]);
-                    keys_h[(size_t) i] = scores_h[(size_t) i] + m.biases_host[(size_t) i];
-                }
-                std::vector<int> ids = select_topk(keys_h.data(), cfg.num_experts, cfg.top_k);
-                std::vector<float> weights(ids.size());
-                float wsum = 0.0f;
-                for (int id : ids) wsum += scores_h[(size_t) id];
-                for (size_t k = 0; k < ids.size(); ++k) {
-                    weights[k] = (scores_h[(size_t) ids[k]] / wsum) * cfg.routed_scale;
-                }
+                std::vector<int> ids(ids_i32.begin(), ids_i32.end());
                 if (dumping) {
                     std::vector<float> ids_f(ids.size());
                     for (size_t k = 0; k < ids.size(); ++k) ids_f[k] = (float) ids[k];
@@ -1129,6 +1188,8 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
                                     err));
                 TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
+                pager.begin_layer();
+                if (!pager.prefetch(m.ordinal, ids.data(), (int) ids.size(), err, stream)) return false;
                 for (size_t k = 0; k < ids.size(); ++k) {
                     const uint8_t* rec = nullptr;
                     if (!pager.fetch(m.ordinal, ids[k], &rec, err, stream)) return false;
@@ -1136,7 +1197,17 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     const uint8_t* w1s = rec + expert_layout.w1_codes_bytes;
                     const uint8_t* w2c = rec + expert_layout.w1_codes_bytes + expert_layout.w1_scales_bytes;
                     const uint8_t* w2s = w2c + expert_layout.w2_codes_bytes;
-                    if (use_codestrips_mxfp4) {
+                    if (bank_is_col4) {
+                        // Zero-copy CodeStrips dispatch directly from the VRAM cache slot:
+                        // no CPU repack, no duplicate H2D upload, no per-expert sync.
+                        const uint8_t* cs_w1 = rec;
+                        const uint8_t* cs_w2 = rec + cs_w1_bytes;
+                        TRY_K(nc_mxfp4_linear_codestrips(cs_w1_desc, cs_w1_layout, cs_w1, latent, cfg.expert_hidden_dim,
+                                                         1.0f, expert_mid, err, stream));
+                        TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
+                        TRY_K(nc_mxfp4_linear_codestrips(cs_w2_desc, cs_w2_layout, cs_w2, expert_act,
+                                                         cfg.expert_latent_dim, weights[k], expert_out, err, stream));
+                    } else if (use_codestrips_mxfp4) {
                         const uint8_t* hrec = pager.last_host_record();
                         if (hrec == nullptr) {
                             err = "NEMOCHONK: CodeStrips path missing host expert record";
@@ -1177,14 +1248,42 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     }
                     TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err, stream));
                 }
-                TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
-                TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
-                                    routed_out, err));
-                TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
-                TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
-                TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
-                TRY_K(nc_copy(routed_out, H, update, err, stream));
-                TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
+                auto run_moe_tail = [&]() -> bool {
+                    TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
+                    TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
+                                        routed_out, err));
+                    TRY_K(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
+                    TRY_K(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
+                    TRY_K(linear_apply(m.shared_w2, act_buf, shared_out, err));
+                    TRY_K(nc_copy(routed_out, H, update, err, stream));
+                    TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
+                    return true;
+                };
+                if (use_cuda_graphs && !dumping && bi < ffn_graphs.size()) {
+                    if (ffn_graphs[bi] == nullptr) {
+                        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            const bool ok = run_moe_tail();
+                            cudaGraph_t graph = nullptr;
+                            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && ok && graph != nullptr) {
+                                cudaGraphInstantiate(&ffn_graphs[bi], graph, nullptr, nullptr, 0);
+                                cudaGraphDestroy(graph);
+                            } else {
+                                if (graph != nullptr) cudaGraphDestroy(graph);
+                                if (!ok) return false;
+                            }
+                        } else {
+                            if (!run_moe_tail()) return false;
+                        }
+                    }
+                    if (ffn_graphs[bi] != nullptr) {
+                        if (cudaGraphLaunch(ffn_graphs[bi], stream) != cudaSuccess) {
+                            err = "NEMOCHONK: MoE tail cudaGraphLaunch failed";
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!run_moe_tail()) return false;
+                }
             }
             if (dumping) dump.add_device(dname(b, "ffn_out"), update, (size_t) H);
             TRY_K(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
@@ -1244,6 +1343,8 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
     const char* cs_env = std::getenv("SLENDER_NC_CODESTRIPS_MXFP4");
     impl->use_codestrips_mxfp4 = (cs_env != nullptr && cs_env[0] == '1');
+    const char* cg_env = std::getenv("SLENDER_NC_CUDA_GRAPHS");
+    impl->use_cuda_graphs = !(cg_env != nullptr && cg_env[0] == '0');
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
@@ -1258,6 +1359,10 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
     // upload + host-embed copy finish — before the pager allocates the RAM cache and before inference begins.
     if (!impl->load_weights(opts.model_dir, err)) return nullptr;
+
+    if (!impl->alloc_state(opts.max_context, err)) return nullptr;
+    impl->gdp_graphs.assign(impl->blocks.size(), nullptr);
+    impl->ffn_graphs.assign(impl->blocks.size(), nullptr);
 
     if (impl->cfg.n_moe_blocks > 0) {
         impl->expert_layout = make_expert_layout(impl->cfg);
@@ -1274,6 +1379,24 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             const char* env_bank2 = std::getenv("SLENDER_NC_BANK2");
             if (env_bank2 != nullptr && env_bank2[0] != '\0') bank2 = env_bank2;
         }
+        // Bank layout: explicit --bank-layout raw|col4, else SLENDER_NC_BANK_LAYOUT, else <bank>.meta sidecar, else raw.
+        if (opts.bank_layout == 1) {
+            impl->bank_is_col4 = true;
+        } else if (opts.bank_layout == 0) {
+            impl->bank_is_col4 = false;
+        } else {
+            const char* env_layout = std::getenv("SLENDER_NC_BANK_LAYOUT");
+            if (env_layout != nullptr && std::strcmp(env_layout, "col4") == 0) {
+                impl->bank_is_col4 = true;
+            } else if (env_layout != nullptr && std::strcmp(env_layout, "raw") == 0) {
+                impl->bank_is_col4 = false;
+            } else {
+                ExpertBankLayout meta_layout = ExpertBankLayout::Raw;
+                if (read_expert_bank_meta_layout(bank, meta_layout)) {
+                    impl->bank_is_col4 = (meta_layout == ExpertBankLayout::Col4);
+                }
+            }
+        }
         // RAM cache budget: explicit --ram-cache-gib/--ram, else SLENDER_NC_RAM_CACHE_GIB, else auto-sized from
         // available host RAM (see resolve_ram_cache_gib).  Never overrides an explicit flag or env value.
         double gib = 0.0;
@@ -1282,22 +1405,40 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         const size_t ram_bytes = bytes >= (double) std::numeric_limits<size_t>::max()
                                      ? std::numeric_limits<size_t>::max()
                                      : (size_t) bytes;
-        // VRAM staging slots: explicit --vram-slots, else SLENDER_NC_VRAM_SLOTS (clamped to 1..1024), else 32.
+        // VRAM cache slots: explicit --vram-slots (1..14336), else --vram-cache-gib / SLENDER_NC_VRAM_CACHE_GIB
+        // (0 = auto from post-alloc_state free VRAM minus 1.5 GiB reserve), else SLENDER_NC_VRAM_SLOTS (1..14336),
+        // else 32.
+        const int max_slots = std::max(1, impl->cfg.n_moe_blocks * impl->cfg.num_experts);
         int vram_slots = 32;
+        double vram_cache_gib = opts.vram_cache_gib;
+        if (vram_cache_gib < 0.0) {
+            const char* env_vg = std::getenv("SLENDER_NC_VRAM_CACHE_GIB");
+            if (env_vg != nullptr && env_vg[0] != '\0') {
+                if (!parse_env_double("SLENDER_NC_VRAM_CACHE_GIB", -1.0, vram_cache_gib, err)) return nullptr;
+            }
+        }
         if (opts.vram_slots > 0) {
-            vram_slots = std::min(1024, std::max(1, opts.vram_slots));
+            vram_slots = std::min(max_slots, std::max(1, opts.vram_slots));
+        } else if (vram_cache_gib >= 0.0) {
+            size_t budget_bytes = 0;
+            if (vram_cache_gib == 0.0) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    const size_t reserve = (size_t) (1.5 * 1024.0 * 1024.0 * 1024.0);
+                    budget_bytes = (free_b > reserve) ? (free_b - reserve) : 0;
+                }
+            } else {
+                budget_bytes = (size_t) (vram_cache_gib * 1024.0 * 1024.0 * 1024.0);
+            }
+            const size_t rec_b = (size_t) impl->expert_layout.record_bytes;
+            const size_t auto_slots = (rec_b > 0) ? (budget_bytes / rec_b) : 0;
+            vram_slots = std::max(1, (int) std::min<size_t>((size_t) max_slots, auto_slots > 0 ? auto_slots : 32));
         } else {
             double slots_d = 32.0;
             if (!parse_env_double("SLENDER_NC_VRAM_SLOTS", 32.0, slots_d, err)) return nullptr;
-            vram_slots = std::max(1, (int) std::min(1024.0, slots_d));
+            vram_slots = std::max(1, (int) std::min((double) max_slots, slots_d));
         }
         if (!impl->pager.open(bank, bank2, impl->expert_layout, impl->cfg.n_moe_blocks, ram_bytes, vram_slots, err)) {
-            // Missing or wrong-size primary bank: append the copy-pasteable packer command and both ways to point at
-            // an existing bank, while keeping the pager/DirectFile path + reason in the error.  Those are exactly the
-            // pager's "primary bank open failed: ..." (DirectFile reason kept) and the original "bank size mismatch
-            // for <path> ..." errors.  Second-bank errors start with "cannot open second bank" / "second bank size
-            // mismatch" and already name --ssd2 / SLENDER_NC_BANK2, the exact path2 and expected bytes, so they get no
-            // packer hint.
             if (err.rfind("NEMOCHONK pager: primary bank open failed", 0) == 0 ||
                 err.rfind("NEMOCHONK pager: bank size mismatch", 0) == 0) {
                 const std::string out_bank = opts.model_dir + "/nc_experts.bank";
@@ -1312,15 +1453,15 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             return nullptr;
         }
         if (bank2.empty()) {
-            std::fprintf(stderr, "nemochonk: expert bank: %s (single drive)\n", bank.c_str());
+            std::fprintf(stderr, "nemochonk: expert bank: %s (single drive, layout=%s)\n", bank.c_str(),
+                         impl->bank_is_col4 ? "col4" : "raw");
         } else {
             std::fprintf(stderr,
-                         "nemochonk: expert banks: drive 0 %s (even expert ids), drive 1 %s (odd expert ids); reads "
-                         "split by expert_id & 1\n",
-                         bank.c_str(), bank2.c_str());
+                         "nemochonk: expert banks: drive 0 %s (even expert ids), drive 1 %s (odd expert ids); "
+                         "layout=%s; reads split by expert_id & 1\n",
+                         bank.c_str(), bank2.c_str(), impl->bank_is_col4 ? "col4" : "raw");
         }
     }
-    if (!impl->alloc_state(opts.max_context, err)) return nullptr;
     impl->dump.open_from_env();
     if (impl->dump.fail_if(err)) return nullptr;
 
@@ -1345,6 +1486,21 @@ bool NcEngine::forward_token(int32_t tok, std::string& err) {
     }
     return impl_->forward(tok, err);
 }
+bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
+    if (!impl_) {
+        err = "NEMOCHONK: engine not open";
+        return false;
+    }
+    if (n <= 0) return true;
+    if (toks == nullptr) {
+        err = "NEMOCHONK: forward_chunk received null token pointer";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!impl_->forward(toks[i], err)) return false;
+    }
+    return true;
+}
 bool NcEngine::reset(std::string& err) {
     if (!impl_) {
         err = "NEMOCHONK: engine not open";
@@ -1358,6 +1514,7 @@ bool NcEngine::reset(std::string& err) {
 }
 uint64_t NcEngine::nvme_reads() const { return impl_ ? impl_->pager.nvme_reads() : 0; }
 uint64_t NcEngine::ram_hits() const { return impl_ ? impl_->pager.ram_hits() : 0; }
+uint64_t NcEngine::vram_hits() const { return impl_ ? impl_->pager.vram_hits() : 0; }
 uint64_t NcEngine::records_fetched() const { return impl_ ? impl_->pager.records_fetched() : 0; }
 size_t NcEngine::ram_slots() const { return impl_ ? impl_->pager.ram_slots() : 0; }
 int NcEngine::vram_slots() const { return impl_ ? impl_->pager.vram_slots() : 0; }

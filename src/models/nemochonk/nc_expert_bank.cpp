@@ -5,8 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <vector>
+
+#include "slender/kernels/code_strips.hpp"
 
 namespace slender::nemochonk {
 
@@ -181,8 +185,61 @@ bool read_expert_from_safetensors(const NemochonkCheckpoint& checkpoint, const N
     return true;
 }
 
+bool write_expert_bank_meta(const std::string& bank_path, ExpertBankLayout layout, int num_moe_blocks,
+                            int experts_per_block, std::string& err) {
+    const std::string meta_path = bank_path + ".meta";
+    std::ofstream out(meta_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        err = "expert bank meta: cannot create " + meta_path;
+        return false;
+    }
+    const char* layout_str = (layout == ExpertBankLayout::Col4) ? "col4" : "raw";
+    out << "{\n"
+        << "  \"format\": \"nc_expert_bank\",\n"
+        << "  \"version\": 1,\n"
+        << "  \"layout\": \"" << layout_str << "\",\n"
+        << "  \"record_bytes\": " << kExpertRecordBytes << ",\n"
+        << "  \"blocks\": " << num_moe_blocks << ",\n"
+        << "  \"experts_per_block\": " << experts_per_block << "\n"
+        << "}\n";
+    out.close();
+    if (!out) {
+        err = "expert bank meta: failed to close " + meta_path;
+        return false;
+    }
+    return true;
+}
+
+bool read_expert_bank_meta_layout(const std::string& bank_path, ExpertBankLayout& out_layout) {
+    out_layout = ExpertBankLayout::Raw;
+    const std::string meta_path = bank_path + ".meta";
+    std::ifstream in(meta_path, std::ios::binary);
+    if (!in) return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    const size_t pos = text.find("\"layout\"");
+    if (pos == std::string::npos) return false;
+    const size_t colon = text.find(':', pos);
+    if (colon == std::string::npos) return false;
+    const size_t q1 = text.find('"', colon + 1);
+    if (q1 == std::string::npos) return false;
+    const size_t q2 = text.find('"', q1 + 1);
+    if (q2 == std::string::npos) return false;
+    const std::string val = text.substr(q1 + 1, q2 - q1 - 1);
+    if (val == "col4") {
+        out_layout = ExpertBankLayout::Col4;
+        return true;
+    }
+    if (val == "raw") {
+        out_layout = ExpertBankLayout::Raw;
+        return true;
+    }
+    return false;
+}
+
 bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
-                      int first_moe_block, int moe_block_count, std::string& err,
+                      int first_moe_block, int moe_block_count, ExpertBankLayout layout, std::string& err,
                       const std::function<void(int, int)>& on_block) {
     if (first_moe_block < 0 || moe_block_count < 0 || first_moe_block + moe_block_count > kNumMoEBlocks) {
         err = "expert bank packer: block range out of range";
@@ -203,6 +260,8 @@ bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConf
         {"w2.weight", kExpertW2CodesBytes},
         {"w2.weight_scale", kExpertW2ScalesBytes},
     };
+    std::vector<uint8_t> cs_w1_buf;
+    std::vector<uint8_t> cs_w2_buf;
     int ordinal = -1;
     for (const BlockDesc& block : cfg.blocks) {
         if (!block.is_moe()) continue;
@@ -211,18 +270,57 @@ bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConf
         const std::string prefix = "layers." + std::to_string(block.mixer_sublayer) + ".experts.";
         for (int expert = 0; expert < kExpertsPerBlock; ++expert) {
             const std::string base = prefix + std::to_string(expert) + ".";
-            for (const Part& part : kParts) {
-                const std::string name = base + part.suffix;
-                const StTensor* tensor = nullptr;
-                const uint8_t* data = checkpoint.tensor_bytes(name, &tensor, err);
-                if (data == nullptr) return false;
-                if (tensor->dtype != StDtype::U8 || tensor->bytes != part.bytes) {
-                    err = "expert bank packer: unexpected dtype/shape for " + name;
+            if (layout == ExpertBankLayout::Raw) {
+                for (const Part& part : kParts) {
+                    const std::string name = base + part.suffix;
+                    const StTensor* tensor = nullptr;
+                    const uint8_t* data = checkpoint.tensor_bytes(name, &tensor, err);
+                    if (data == nullptr) return false;
+                    if (tensor->dtype != StDtype::U8 || tensor->bytes != part.bytes) {
+                        err = "expert bank packer: unexpected dtype/shape for " + name;
+                        return false;
+                    }
+                    out.write(reinterpret_cast<const char*>(data), (std::streamsize) part.bytes);
+                    if (!out) {
+                        err = "expert bank packer: write failed for " + name;
+                        return false;
+                    }
+                }
+            } else {
+                const uint8_t* ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (int p = 0; p < 4; ++p) {
+                    const std::string name = base + kParts[p].suffix;
+                    const StTensor* tensor = nullptr;
+                    const uint8_t* data = checkpoint.tensor_bytes(name, &tensor, err);
+                    if (data == nullptr) return false;
+                    if (tensor->dtype != StDtype::U8 || tensor->bytes != kParts[p].bytes) {
+                        err = "expert bank packer: unexpected dtype/shape for " + name;
+                        return false;
+                    }
+                    ptrs[p] = data;
+                }
+                slender::kernels::IntGroups d1, d2;
+                slender::kernels::StripLayout l1, l2;
+                if (!slender::kernels::cs_from_mxfp4(ptrs[0], ptrs[1], 4096, 768,
+                                                     slender::kernels::CodeOrder::Col4Interleaved, d1, l1, cs_w1_buf,
+                                                     err)) {
                     return false;
                 }
-                out.write(reinterpret_cast<const char*>(data), (std::streamsize) part.bytes);
+                if (!slender::kernels::cs_from_mxfp4(ptrs[2], ptrs[3], 768, 4096,
+                                                     slender::kernels::CodeOrder::Col4Interleaved, d2, l2, cs_w2_buf,
+                                                     err)) {
+                    return false;
+                }
+                const uint64_t expected_w1 = kExpertW1CodesBytes + kExpertW1ScalesBytes;
+                const uint64_t expected_w2 = kExpertW2CodesBytes + kExpertW2ScalesBytes;
+                if (cs_w1_buf.size() != expected_w1 || cs_w2_buf.size() != expected_w2) {
+                    err = "expert bank packer: Col4Interleaved record size mismatch";
+                    return false;
+                }
+                out.write(reinterpret_cast<const char*>(cs_w1_buf.data()), (std::streamsize) cs_w1_buf.size());
+                out.write(reinterpret_cast<const char*>(cs_w2_buf.data()), (std::streamsize) cs_w2_buf.size());
                 if (!out) {
-                    err = "expert bank packer: write failed for " + name;
+                    err = "expert bank packer: write failed for col4 expert " + std::to_string(expert);
                     return false;
                 }
             }
@@ -235,6 +333,13 @@ bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConf
         return false;
     }
     return true;
+}
+
+bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
+                      int first_moe_block, int moe_block_count, std::string& err,
+                      const std::function<void(int, int)>& on_block) {
+    return pack_expert_bank(checkpoint, cfg, out_path, first_moe_block, moe_block_count, ExpertBankLayout::Raw, err,
+                            on_block);
 }
 
 bool pack_expert_bank(const std::string& checkpoint_dir, const std::string& out_path, std::string& err) {

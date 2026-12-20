@@ -81,9 +81,27 @@ bool read_expert_from_safetensors(const NemochonkCheckpoint& checkpoint, const N
                                   int moe_block_ordinal, int expert, uint8_t* dst, uint64_t dst_bytes,
                                   std::string& err);
 
+enum class ExpertBankLayout {
+    Raw,   ///< Legacy row-major interleaved MXFP4 `[w1 codes][w1 scales][w2 codes][w2 scales]`.
+    Col4,  ///< CodeStrips Col4Interleaved `[w1 col4][w2 col4]` (same exact 3,342,336 B record size).
+};
+
+/// Writes `<bank_path>.meta` sidecar JSON identifying layout without adding a header inside 4K records.
+bool write_expert_bank_meta(const std::string& bank_path, ExpertBankLayout layout, int num_moe_blocks,
+                            int experts_per_block, std::string& err);
+
+/// Reads `<bank_path>.meta` if present; returns true and sets `out_layout` if a valid sidecar was parsed,
+/// otherwise leaves `out_layout = ExpertBankLayout::Raw` and returns false.
+bool read_expert_bank_meta_layout(const std::string& bank_path, ExpertBankLayout& out_layout);
+
 /// Packs MoE blocks [first_moe_block, first_moe_block + moe_block_count) from the safetensors index/shards into a
-/// 4K-aligned bank file. The tensor shapes/dtypes are checked before each record is written. If `on_block` is set, it
-/// is called after each MoE block has been written as `on_block(moe_block_ordinal, completed_blocks)`.
+/// 4K-aligned bank file with the requested layout. The tensor shapes/dtypes are checked before each record is written.
+/// If `on_block` is set, it is called after each MoE block has been written as `on_block(moe_block_ordinal, completed_blocks)`.
+bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
+                      int first_moe_block, int moe_block_count, ExpertBankLayout layout, std::string& err,
+                      const std::function<void(int, int)>& on_block = {});
+
+/// Packs MoE blocks [first_moe_block, first_moe_block + moe_block_count) using the default Raw layout.
 bool pack_expert_bank(const NemochonkCheckpoint& checkpoint, const NemochonkConfig& cfg, const std::string& out_path,
                       int first_moe_block, int moe_block_count, std::string& err,
                       const std::function<void(int, int)>& on_block = {});

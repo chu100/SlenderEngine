@@ -35,7 +35,7 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: nc_pack_bank <model_dir> <out_bank_path> [--force]\n");
+    std::fprintf(stderr, "usage: nc_pack_bank <model_dir> <out_bank_path> [--force] [--layout raw|col4]\n");
     return 2;
 }
 
@@ -46,10 +46,21 @@ int main(int argc, char** argv) {
     const std::string model_dir = argv[1];
     const std::string out_path = argv[2];
     bool force = false;
+    slender::nemochonk::ExpertBankLayout layout = slender::nemochonk::ExpertBankLayout::Raw;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--force") {
             force = true;
+        } else if (arg == "--layout" && i + 1 < argc) {
+            const std::string lv = argv[++i];
+            if (lv == "raw") {
+                layout = slender::nemochonk::ExpertBankLayout::Raw;
+            } else if (lv == "col4") {
+                layout = slender::nemochonk::ExpertBankLayout::Col4;
+            } else {
+                std::fprintf(stderr, "nc_pack_bank: invalid --layout '%s' (expected raw or col4)\n", lv.c_str());
+                return usage();
+            }
         } else {
             std::fprintf(stderr, "nc_pack_bank: unknown argument: %s\n", arg.c_str());
             return usage();
@@ -141,7 +152,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("nc_pack_bank: packing 28 MoE blocks (streaming shard-backed tensors -> %s)...\n", out_path.c_str());
+    std::printf("nc_pack_bank: packing 28 MoE blocks (layout=%s, streaming shard-backed tensors -> %s)...\n",
+                (layout == slender::nemochonk::ExpertBankLayout::Col4) ? "col4" : "raw", out_path.c_str());
     std::fflush(stdout);
     const auto on_block = [&](int ordinal, int completed) {
         const double sec = seconds_since(t0);
@@ -154,12 +166,19 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     };
 
-    if (!slender::nemochonk::pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, err, on_block)) {
+    if (!slender::nemochonk::pack_expert_bank(checkpoint, cfg, out_path, 0, kNumMoEBlocks, layout, err, on_block)) {
         std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
         std::error_code rm_ec;
         std::filesystem::remove(out_path, rm_ec);
         if (!rm_ec) std::fprintf(stderr, "nc_pack_bank: removed partial output %s\n", out_path.c_str());
         return 1;
+    }
+    if (layout == slender::nemochonk::ExpertBankLayout::Col4) {
+        if (!slender::nemochonk::write_expert_bank_meta(out_path, layout, kNumMoEBlocks, kExpertsPerBlock, err)) {
+            std::fprintf(stderr, "nc_pack_bank: FAIL: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("nc_pack_bank: OK: wrote sidecar %s.meta (layout=col4)\n", out_path.c_str());
     }
     const double pack_sec = seconds_since(t0);
 

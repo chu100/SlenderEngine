@@ -19,7 +19,9 @@ struct NcOpenOptions {
     int max_context = 0;          ///< 0: min(max_position_embeddings, 8192) (--ctx / --max-context / -c)
     double ram_cache_gib = -1.0;  ///< < 0: unset (SLENDER_NC_RAM_CACHE_GIB, then auto-sized); 0 = pure SSD streaming
     int host_embed = -1;          ///< -1: unset (SLENDER_NC_HOST_EMBED, then auto by free VRAM); 0 = off; 1 = on
-    int vram_slots = 0;           ///< 1..1024: explicit staging slots; <= 0: unset (SLENDER_NC_VRAM_SLOTS, then 32)
+    int vram_slots = 0;           ///< 1..14336: explicit VRAM cache slots; <= 0: unset (SLENDER_NC_VRAM_SLOTS, then auto/32)
+    double vram_cache_gib = -1.0; ///< < 0: unset; 0: auto from free VRAM - 1.5 GiB reserve; > 0: explicit GiB budget
+    int bank_layout = -1;         ///< -1: auto (.meta sidecar -> raw); 0: raw; 1: col4 (CodeStrips Col4Interleaved)
 };
 
 /// Parses the NemoChonk backend CLI into `opts` (updating only the fields whose flags are present; last wins on
@@ -30,7 +32,9 @@ struct NcOpenOptions {
 ///   --bank2 <path> / --ssd2 <path>                 -> bank_path2
 ///   --ram-cache-gib <N> / --ram <N>                -> ram_cache_gib (non-negative; 0 = pure SSD streaming)
 ///   --host-embed / --no-host-embed                 -> host_embed (1 / 0)
-///   --vram-slots <N>                               -> vram_slots (integer 1..1024)
+///   --vram-slots <N>                               -> vram_slots (integer 1..14336)
+///   --vram-cache-gib <N>                           -> vram_cache_gib (non-negative; 0 = auto from free VRAM)
+///   --bank-layout <raw|col4>                       -> bank_layout (0 = raw, 1 = col4)
 /// Long flags also accept the `--flag=value` form.  Unknown flags are ignored (the serve loop forwards many flags
 /// that are not NemoChonk options).  Returns false and sets a "nemochonk: ..." error in `err` on a missing value or
 /// an invalid value.  CPU-only: makes no CUDA calls, so the unit test can exercise it without a GPU.
@@ -49,6 +53,8 @@ public:
     /// Runs one token through the full text trunk, appends it to the KV caches at the current position and leaves
     /// the last-position logits in last_logits() (host FP32, length vocab()).
     bool forward_token(int32_t tok, std::string& err);
+    /// Runs a chunk of tokens through the full text trunk (seam for Phase 4b batched/deduplicated prefill).
+    bool forward_chunk(const int32_t* toks, int n, std::string& err);
     /// Fresh sequence: zero the conv/GDP state, position 0, last logits cleared.
     bool reset(std::string& err);
     int32_t last_argmax() const;
@@ -58,6 +64,7 @@ public:
     // Pager statistics (for the parity report).
     uint64_t nvme_reads() const;
     uint64_t ram_hits() const;
+    uint64_t vram_hits() const;
     uint64_t records_fetched() const;
     size_t ram_slots() const;
     int vram_slots() const;

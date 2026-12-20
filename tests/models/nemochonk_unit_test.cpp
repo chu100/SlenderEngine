@@ -541,10 +541,14 @@ void test_parse_args() {
     {
         NcOpenOptions opts;
         std::string err;
-        check(parse_cli({"nemochonk", "--vram-slots", "1024", "--ram-cache-gib", "0.0", "--ctx", "1"}, opts, err),
-              "nc_parse_args accepts boundary values (--vram-slots 1024, RAM 0.0, --ctx 1)");
-        check(opts.vram_slots == 1024 && opts.ram_cache_gib == 0.0 && opts.max_context == 1,
+        check(parse_cli({"nemochonk", "--vram-slots", "14336", "--ram-cache-gib", "0.0", "--ctx", "1"}, opts, err),
+              "nc_parse_args accepts boundary values (--vram-slots 14336, RAM 0.0, --ctx 1)");
+        check(opts.vram_slots == 14336 && opts.ram_cache_gib == 0.0 && opts.max_context == 1,
               "boundary values map exactly");
+        check(parse_cli({"nemochonk", "--vram-cache-gib", "0.0", "--bank-layout", "col4"}, opts, err),
+              "nc_parse_args accepts --vram-cache-gib 0.0 and --bank-layout col4");
+        check(opts.vram_cache_gib == 0.0 && opts.bank_layout == 1,
+              "vram_cache_gib and bank_layout map exactly");
     }
     // Invalid values: each must fail with a "nemochonk: ..." error naming the flag that was used.
     auto parse_fails = [](std::initializer_list<const char*> extra, const char* what, const char* must_contain) {
@@ -586,7 +590,9 @@ void test_parse_args() {
     parse_fails({"--vram-slots", "-1"}, "negative --vram-slots is rejected", "--vram-slots");
     parse_fails({"--vram-slots", "abc"}, "non-numeric --vram-slots is rejected", "--vram-slots");
     parse_fails({"--vram-slots", "1.5"}, "fractional --vram-slots is rejected", "--vram-slots");
-    parse_fails({"--vram-slots", "1025"}, "over-large --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--vram-slots", "14337"}, "over-large --vram-slots is rejected", "--vram-slots");
+    parse_fails({"--bank-layout", "bogus"}, "invalid --bank-layout is rejected", "--bank-layout");
+    parse_fails({"--vram-cache-gib", "-1"}, "negative --vram-cache-gib is rejected", "--vram-cache-gib");
     parse_fails({"--vram-slots", "999999999999999999999"}, "overflowing --vram-slots is rejected", "--vram-slots");
     parse_fails({"--host-embed=1"}, "--host-embed does not take an inline value", "--host-embed");
     parse_fails({"--no-host-embed=0"}, "--no-host-embed does not take an inline value", "--no-host-embed");
@@ -705,7 +711,25 @@ void test_dual_ssd_pager(const std::filesystem::path& work) {
               "dual-SSD RAM-cache fetches succeed");
         check(bytes_equal(even, bank1_data, 0, 0) && bytes_equal(odd, bank2_data, 0, 1) && even_again == even,
               "dual-SSD RAM cache: even expert from drive 0, odd from drive 1, repeat is a bitwise-identical RAM hit");
-        check(pager.nvme_reads() == 2 && pager.ram_hits() == 1 && pager.records_fetched() == 3,
+        check(pager.nvme_reads() == 2 && pager.vram_hits() == 1 && pager.ram_hits() == 0 &&
+                  pager.records_fetched() == 3,
+              "dual-SSD VRAM cache: 2 NVMe reads + 1 VRAM hit for 3 fetches");
+        pager.close();
+    }
+
+    // 3b) Same routing with vram_slots=1 so the repeat fetch misses VRAM and hits the RAM cache.
+    {
+        NcExpertPager pager;
+        std::string e;
+        check(pager.open(bank1.string(), bank2.string(), layout, num_blocks, (size_t) expected, 1, e),
+              "pager opens two distinct banks with 1 VRAM slot and RAM cache sized to both records");
+        std::vector<uint8_t> even, odd, even_again;
+        check(fetch_bytes(pager, 0, 0, even) && fetch_bytes(pager, 0, 1, odd) && fetch_bytes(pager, 0, 0, even_again),
+              "dual-SSD RAM-cache (vram_slots=1) fetches succeed");
+        check(bytes_equal(even, bank1_data, 0, 0) && bytes_equal(odd, bank2_data, 0, 1) && even_again == even,
+              "dual-SSD RAM cache: repeat after VRAM eviction is a bitwise-identical RAM hit");
+        check(pager.nvme_reads() == 2 && pager.vram_hits() == 0 && pager.ram_hits() == 1 &&
+                  pager.records_fetched() == 3,
               "dual-SSD RAM cache: 2 NVMe reads + 1 RAM hit for 3 fetches");
         pager.close();
     }
