@@ -18,6 +18,9 @@
 #ifdef SLENDER_HAVE_NEMOCHONK
 #include "slender/models/nemochonk.hpp"
 #endif
+#ifdef SLENDER_HAVE_MUSE_GLIMMER
+#include "models/muse_glimmer/mg_model.hpp"
+#endif
 #ifdef SLENDER_HAVE_MINICPM5
 #include "slender/models/minicpm5.hpp"
 #endif
@@ -42,6 +45,9 @@ void register_backends() {
 #endif
 #ifdef SLENDER_HAVE_NEMOCHONK
     slender::runtime::register_backend({{"nemochonk", "NemoChonk-Nano-95B-A7B-Preview"}, &nemochonk_open});
+#endif
+#ifdef SLENDER_HAVE_MUSE_GLIMMER
+    slender::runtime::register_backend({{"muse_glimmer", "Muse Glimmer 1.5 30B"}, &muse_glimmer_open});
 #endif
     // The next families: one line here plus their module (and the pair in kFamilyManifest, which a CPU-only test reads).
 }

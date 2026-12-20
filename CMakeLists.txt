@@ -1442,7 +1442,8 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   # UX Pass 1: the family manifest (src/models/backends.cpp) is its own library.  It names the factory each family
   # exports, so it links the family modules with the same HIP opt-in / non-HIP logic the old engine library used.
   add_library(slender_backends STATIC src/models/backends.cpp)
-  target_include_directories(slender_backends PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(slender_backends PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(slender_backends PRIVATE slender_runtime slender_warnings ${_slender_gpu_runtime_target})
   # The manifest is the one place naming families and the one place linking each family module.  PUBLIC so its
   # consumer (`slender`) gets each selected family exactly once, together with the matching SLENDER_HAVE_* macros
@@ -1460,9 +1461,9 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
     target_compile_definitions(slender_backends PUBLIC SLENDER_HAVE_MINICPM5=1)
   endif()
   if(NOT SLENDER_ENABLE_HIP)
-    target_link_libraries(slender_backends PUBLIC slender_inkling2 slender_minicpm5 slender_gemma4 slender_nemochonk)
+    target_link_libraries(slender_backends PUBLIC slender_inkling2 slender_minicpm5 slender_gemma4 slender_nemochonk slender_muse_glimmer)
     target_compile_definitions(slender_backends PUBLIC SLENDER_HAVE_INKLING2=1)
-    target_compile_definitions(slender_backends PUBLIC SLENDER_HAVE_MINICPM5=1 SLENDER_HAVE_GEMMA4=1 SLENDER_HAVE_NEMOCHONK=1)
+    target_compile_definitions(slender_backends PUBLIC SLENDER_HAVE_MINICPM5=1 SLENDER_HAVE_GEMMA4=1 SLENDER_HAVE_NEMOCHONK=1 SLENDER_HAVE_MUSE_GLIMMER=1)
   endif()
   # `slender` dispatches through the runtime and the manifest; the manifest's PUBLIC interface links each selected
   # family module once and carries its SLENDER_HAVE_* macro to generate.cpp, so no duplicate family links live here.

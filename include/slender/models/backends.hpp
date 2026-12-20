@@ -16,7 +16,8 @@ inline constexpr const char* kFamilyManifest =
     "inkling2\0Inkling 2 Mini\0"
     "minicpm5_moe\0MiniCPM5-15B-A2.5B\0"
     "gemma4\0Gemma 4 26B-A4B\0"
-    "nemochonk\0NemoChonk-Nano-95B-A7B-Preview\0";
+    "nemochonk\0NemoChonk-Nano-95B-A7B-Preview\0"
+    "muse_glimmer\0Muse Glimmer 1.5 30B\0";
 
 /// Registers every backend this build links.  Idempotent; safe to call from any entry point.
 void register_backends();
