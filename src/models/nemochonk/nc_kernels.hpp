@@ -161,6 +161,12 @@ bool nc_indexer_scores_tc_batched(const uint8_t* qbytes_tile, const float* wprim
                                   int tq, int base_pos, int ld_scores, float* scores_tile,
                                   uint16_t* q_bf16_scratch, float* dots_scratch,
                                   std::string& err, void* stream = nullptr);
+// Wave 1d-3: Direct E4M3 mma.sync.m16n8k32 indexer scoring (sm_89+, zero BF16 cache, zero dots_scratch).
+bool nc_indexer_scores_e4m3_sm89(const uint8_t* qbytes_tile, const float* wprime_tile,
+                                 int heads, int idx_dim,
+                                 const uint8_t* kcache, const float* kscales,
+                                 int tq, int base_pos, int ld_scores, float* scores_tile,
+                                 std::string& err, void* stream = nullptr);
 bool nc_sparse_attn_batched(const float* q_tile, const uint8_t* kcache, const float* kscales,
                             const uint8_t* vcache, const float* vscales,
                             const int32_t* selected_tile, int ld_sel,
@@ -257,6 +263,11 @@ struct NcMoeGroupMeta {
     int64_t w1_groups = 0;
     int64_t w2_chunks = 0;
     int64_t w2_groups = 0;
+    // Wave 1d-3: Optional L2-tiled token-range bin permutation for grouped w2 atomicAdd locality.
+    const int32_t* d_tile_order = nullptr;
+    int32_t num_bins = 1;
+    int32_t bin_off[16] = {};
+    int32_t bin_cnt[16] = {};
 };
 bool nc_moe_grouped_mlp_sm89(const NcMoeGroupMeta& meta,
                              const float* c_latent, float* c_routed_sum,

@@ -2251,10 +2251,16 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                                  (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
             const int need_ld = base_pos + C;
-            // Strictly cap dots_scratch at 64 MiB so TQ adapts safely even at ctx=150K.
+            // Wave 1d-3: Direct E4M3 m16n8k32 indexer scoring on sm_89+ (heads=4, dim=128)
+            // eliminates idx_k_bf16_cache and dots_scratch so tq_step stays 16 even at ctx=150K.
+            const bool use_e4m3_idx = nc_native_mxfp8_prefill_enabled() &&
+                                      sp.has_indexer &&
+                                      cfg.dsa_indexer_heads == 4 &&
+                                      cfg.dsa_head_dim == 128;
+            // Strictly cap dots_scratch at 64 MiB for BF16 fallback path.
             constexpr size_t k_dots_cap_f32 = 16u * 1024u * 1024u;
             const size_t dots_per_tok = (size_t) std::max(1, cfg.dsa_indexer_heads) * (size_t) std::max(1, need_ld);
-            const int tq_step = (sp.has_indexer && need_ld > cfg.dsa_topk)
+            const int tq_step = (!use_e4m3_idx && sp.has_indexer && need_ld > cfg.dsa_topk)
                                     ? std::max(1, std::min(16, (int) (k_dots_cap_f32 / dots_per_tok)))
                                     : 16;
             if (sp.has_indexer && need_ld > cfg.dsa_topk) {
@@ -2277,7 +2283,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                         a.cap_scores_ld = need_ld;
                     }
                 }
-                if (ok && need_ld > a.cap_k_bf16_ld) {
+                if (!use_e4m3_idx && ok && need_ld > a.cap_k_bf16_ld) {
                     if (a.idx_k_bf16_cache != nullptr) {
                         auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(),
                                             static_cast<void*>(a.idx_k_bf16_cache));
@@ -2298,7 +2304,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     }
                 }
                 const size_t need_dots_f32 = (size_t) tq_step * dots_per_tok;
-                if (ok && need_dots_f32 > a.cap_dots_f32) {
+                if (!use_e4m3_idx && ok && need_dots_f32 > a.cap_dots_f32) {
                     if (a.idx_dots_scratch != nullptr) {
                         auto it = std::find(a.dev_ptrs.begin(), a.dev_ptrs.end(),
                                             static_cast<void*>(a.idx_dots_scratch));
@@ -2318,8 +2324,8 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     }
                 }
             }
-            // Pre-convert already-cached indexer keys [0..base_pos) from E4M3 -> BF16 once per sparse layer.
-            if (ok && sp.has_indexer && need_ld > cfg.dsa_topk && base_pos > 0) {
+            // Pre-convert already-cached indexer keys [0..base_pos) from E4M3 -> BF16 (BF16 fallback only).
+            if (!use_e4m3_idx && ok && sp.has_indexer && need_ld > cfg.dsa_topk && base_pos > 0) {
                 const auto _ai0 = prof_stamp();
                 ok = nc_e4m3_to_bf16_u16(idx_k_cache[bi], a.idx_k_bf16_cache,
                                          (int64_t) base_pos * (int64_t) cfg.dsa_head_dim, err, stream);
@@ -2352,7 +2358,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     ok = nc_kv_quant_store_batched(c_sk, c_sv, cfg.head_dim, kv_block, sp_base, sm,
                                                    k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], err, stream);
                 }
-                if (ok && sp.has_indexer && need_ld > cfg.dsa_topk) {
+                if (!use_e4m3_idx && ok && sp.has_indexer && need_ld > cfg.dsa_topk) {
                     const int64_t new_off = (int64_t) sp_base * (int64_t) cfg.dsa_head_dim;
                     const int64_t new_n = (int64_t) sm * (int64_t) cfg.dsa_head_dim;
                     ok = nc_e4m3_to_bf16_u16(idx_k_cache[bi] + new_off, a.idx_k_bf16_cache + new_off, new_n, err,
@@ -2369,10 +2375,17 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                         const uint8_t* qb = a.idx_qbytes_tile +
                                             (size_t) dt0 * (size_t) cfg.dsa_indexer_heads * (size_t) cfg.dsa_head_dim;
                         const float* wp = a.idx_wprime_tile + (size_t) dt0 * (size_t) cfg.dsa_indexer_heads;
-                        ok = nc_indexer_scores_tc_batched(qb, wp, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                                          a.idx_k_bf16_cache, idx_k_scales[bi],
-                                                          tq, tile_base, a.cap_scores_ld, a.scores_tile,
-                                                          a.idx_q_bf16_scratch, a.idx_dots_scratch, err, stream);
+                        if (use_e4m3_idx) {
+                            ok = nc_indexer_scores_e4m3_sm89(qb, wp, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                             idx_k_cache[bi], idx_k_scales[bi],
+                                                             tq, tile_base, a.cap_scores_ld, a.scores_tile,
+                                                             err, stream);
+                        } else {
+                            ok = nc_indexer_scores_tc_batched(qb, wp, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                              a.idx_k_bf16_cache, idx_k_scales[bi],
+                                                              tq, tile_base, a.cap_scores_ld, a.scores_tile,
+                                                              a.idx_q_bf16_scratch, a.idx_dots_scratch, err, stream);
+                        }
                         if (do_prof) prof_add(t_attn_idx, _ai1, prof_stamp());
                         if (!ok) break;
                         const auto _at0 = prof_stamp();
@@ -2577,6 +2590,8 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                         int32_t* d_row_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b);
                         int32_t* d_row_cnt = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + i32_b);
                         int32_t* d_tile_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + 2 * i32_b);
+                        int32_t* d_tile_order = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + 3 * i32_b);
+                        const int max_tile_order = (int) ((meta_reserve - (4 * ptr_b + 3 * i32_b)) / sizeof(int32_t));
                         if (xq_b + xs_b + mq_b + ms_b > data_bytes) {
                             ok = false;
                             err = "NEMOCHONK: grouped MoE scratch overflow";
@@ -2658,6 +2673,52 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                             gm.w1_groups = cs_w1_layout.groups;
                             gm.w2_chunks = cs_w2_layout.chunks;
                             gm.w2_groups = cs_w2_layout.groups;
+                            // Wave 1d-3: L2-tiled token-range bin permutation for grouped w2 atomicAdd locality.
+                            // c_routed_sum is 96 MiB at C=32,768 (2x 48 MiB L2); 8,192-tok slices = 24 MiB (50% L2).
+                            std::vector<int32_t> h_tile_order;
+                            const int n_bins = (C > 8192) ? std::min(16, (C + 8191) / 8192) : 1;
+                            if (n_bins > 1 && grp_tiles <= max_tile_order) {
+                                int32_t counts[16] = {};
+                                std::vector<int32_t> tile_bin((size_t) grp_tiles, 0);
+                                int tidx = 0;
+                                for (int32_t ei = 0; ei < ne; ++ei) {
+                                    const int cnt = h_row_cnt[ei];
+                                    const int s_base = h_src_off[g0 + (size_t) ei];
+                                    const int nt = (cnt + 127) / 128;
+                                    for (int ti = 0; ti < nt; ++ti) {
+                                        const int r_lo = ti * 128;
+                                        const int r_hi = std::min(cnt - 1, r_lo + 127);
+                                        const int tok_mid = (a.h_flat_ids[s_base + r_lo] +
+                                                             a.h_flat_ids[s_base + r_hi]) >> 1;
+                                        int b = tok_mid / 8192;
+                                        if (b < 0) b = 0;
+                                        if (b >= n_bins) b = n_bins - 1;
+                                        tile_bin[(size_t) tidx++] = b;
+                                        ++counts[b];
+                                    }
+                                }
+                                int32_t curs[16] = {};
+                                int32_t running = 0;
+                                for (int b = 0; b < n_bins; ++b) {
+                                    gm.bin_off[b] = running;
+                                    gm.bin_cnt[b] = counts[b];
+                                    curs[b] = running;
+                                    running += counts[b];
+                                }
+                                h_tile_order.resize((size_t) grp_tiles);
+                                for (int ti = 0; ti < grp_tiles; ++ti) {
+                                    h_tile_order[(size_t) curs[tile_bin[(size_t) ti]]++] = ti;
+                                }
+                                if (cudaMemcpyAsync(d_tile_order, h_tile_order.data(),
+                                                    (size_t) grp_tiles * sizeof(int32_t),
+                                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                    err = "NEMOCHONK: grouped MoE tile_order H2D failed";
+                                    ok = false;
+                                    break;
+                                }
+                                gm.d_tile_order = d_tile_order;
+                                gm.num_bins = n_bins;
+                            }
                             ok = nc_moe_grouped_mlp_sm89(gm, c_latent, c_routed_sum, LH, EH,
                                                          g_xq, g_xs, g_mq, g_ms, err, stream);
                             g0 = g1;
