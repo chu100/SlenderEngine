@@ -19,6 +19,11 @@ bool nc_zero(float* dst, int n, std::string& err, void* stream = nullptr);
 bool nc_iota_i32(int32_t* dst, int n, std::string& err, void* stream = nullptr);
 bool nc_moe_router_topk(const float* logits, const float* biases, int num_experts, int top_k, float routed_scale,
                         int32_t* out_ids, float* out_weights, std::string& err, void* stream = nullptr);
+// NC-3: Same deterministic router top-k, also writing results + release-fenced sequence counter to mapped pinned host RAM.
+bool nc_moe_router_topk_mapped(const float* logits, const float* biases, int num_experts, int top_k, float routed_scale,
+                               int32_t* out_ids, float* out_weights,
+                               int32_t* mapped_ids, float* mapped_weights, uint32_t* mapped_seq, uint32_t seq_val,
+                               std::string& err, void* stream = nullptr);
 bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream = nullptr);
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream = nullptr);
 bool nc_bf16_to_f32(const uint16_t* src, float* dst, int64_t n, std::string& err, void* stream = nullptr);
@@ -32,6 +37,9 @@ bool nc_layernorm(const float* x, const uint16_t* weight, const uint16_t* bias, 
                   std::string& err, void* stream = nullptr);
 bool nc_silu(const float* x, int n, float* out, std::string& err, void* stream = nullptr);
 bool nc_clamped_relu2(const float* x, int n, bool bf16_clamp, float* out, std::string& err, void* stream = nullptr);
+// NC-3: Fused clamped_relu2 + dynamic per-32 MXFP8 activation quantization (saves 1 launch per dense/shared FFN).
+bool nc_clamped_relu2_mxfp8_quant(const float* x, int n, bool bf16_clamp, uint8_t* qbytes, uint8_t* scales,
+                                  std::string& err, void* stream = nullptr);
 bool nc_wide_read(const float* s0, const float* s1, const float* s2, int n, float f0, float f1, float f2,
                   float* out, std::string& err, void* stream = nullptr);
 bool nc_wide_write(float* s0, float* s1, float* s2, const float* update, int n, float ret0, float ret1, float ret2,
@@ -52,6 +60,12 @@ bool nc_l2norm_rows(const float* x, int rows, int dim, float eps, float scale, f
                     void* stream = nullptr);
 bool nc_gdp_gates(const float* decay, const float* beta_logits, const uint16_t* dt_bias, const uint16_t* A_log,
                   int heads, int H, float* g, float* beta, std::string& err, void* stream = nullptr);
+// NC-3: Fused L2-norm(q) + L2-norm(k) + GDP decay/beta gates in one warp-per-row launch (3 -> 1).
+bool nc_gdp_l2norm_gates(const float* qc, const float* kc, const float* decay, const float* beta_logits,
+                         const uint16_t* dt_bias, const uint16_t* A_log,
+                         int heads, int H, int qk, float qscale, float eps,
+                         float* gqn_out, float* gkn_out, float* gg_out, float* gbeta_out,
+                         std::string& err, void* stream = nullptr);
 bool nc_gdp_recurrence(const float* qn, const float* kn, const float* v, const float* g, const float* beta,
                        float* state, int heads, int H, int qk, int vdim, float* out, std::string& err,
                        void* stream = nullptr);
@@ -71,7 +85,8 @@ bool nc_indexer_scores(const uint8_t* qbytes, const float* wprime, int heads, in
 bool nc_dsa_topk_gpu(const float* scores, int n, int k, int32_t* out_ids, std::string& err, void* stream = nullptr);
 bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales, const uint8_t* vcache,
                     const float* vscales, const int32_t* selected, int sel_count, int n_heads, int head_dim,
-                    int kv_block, float scale, float* out, std::string& err, void* stream = nullptr);
+                    int kv_block, float scale, float* out, std::string& err, void* stream = nullptr,
+                    float* split_scratch = nullptr, int split_k = 1);
 
 // MXFP4 routed expert linear (scalar oracle): codes are adjacent nibbles (low = even K), scales E8M0 per 32;
 // y = alpha * (x @ W^T).
@@ -114,6 +129,38 @@ struct NcPal12Dev {
 bool nc_pal12_pack(const uint16_t* w_bf16, int in, int out, NcPal12Host& dst, std::string& err);
 bool nc_linear_pal12(const float* x, const NcPal12Dev& W, float* y, std::string& err, void* stream = nullptr);
 bool nc_pal12_unpack_to_bf16(const NcPal12Dev& W, uint16_t* out_bf16, std::string& err, void* stream = nullptr);
+
+// NC-3: Fused 6-way M=1 pal12 GDP input projection (shares h_mix in SMEM, 6 launches -> 1).
+struct NcPal12Proj6 {
+    NcPal12Dev w[6];
+    float* y[6] = {};
+    int in_dim = 0;
+};
+bool nc_linear_pal12_fused6(const float* x, const NcPal12Proj6& p, std::string& err, void* stream = nullptr);
+
+// NC-3: Grouped M=1 Col4Interleaved MXFP4 MoE (1 launch w1+relu2 + 1 launch w2+deterministic reduce = 51 -> 2 launches).
+static constexpr int kNcMoeM1MaxK = 16;
+struct NcMoeM1Batch {
+    const uint8_t* rec[kNcMoeM1MaxK] = {};
+    float wt[kNcMoeM1MaxK] = {};
+    int top_k = 0;
+    int latent_dim = 0;
+    int hidden_dim = 0;
+    int64_t w1_low_off = 0;
+    int64_t w1_sc_off = 0;
+    int64_t w1_chunks = 0;
+    int64_t w1_groups = 0;
+    int64_t w1_strips = 0;
+    int64_t w2_base_off = 0;
+    int64_t w2_low_off = 0;
+    int64_t w2_sc_off = 0;
+    int64_t w2_chunks = 0;
+    int64_t w2_groups = 0;
+    int64_t w2_strips = 0;
+};
+bool nc_moe_grouped_m1(const NcMoeM1Batch& b, const float* latent,
+                       float* expert_act_buf, float* expert_out_buf, int32_t* done_cnt,
+                       float* routed_sum, std::string& err, void* stream = nullptr);
 
 // NC-2b: Batched GDP sequence prefill (eliminates 6*C serial kernel launches; keeps state[qk] in registers).
 bool nc_causal_conv_silu_batched(const float* x, int ld_x, const uint16_t* w, float* state, int conv_dim, int K,
