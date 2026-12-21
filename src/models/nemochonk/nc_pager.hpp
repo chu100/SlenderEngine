@@ -76,6 +76,13 @@ public:
     /// without waiting for completion; returns immediately. Call wait_prefetch_async() before using records.
     bool submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);
     bool wait_prefetch_async(std::string& err);
+    /// Wave 1d-5: Dedicated non-blocking H2D copy stream + events for overlapping RAM->VRAM promotions
+    /// with grouped MoE GPU compute (zero WDDM stall, zero extra VRAM).
+    void* copy_stream();
+    bool copy_wait_compute(void* compute_stream, std::string& err);
+    bool record_copy_event(int idx, std::string& err);
+    bool wait_copy_event(int idx, void* compute_stream, std::string& err);
+    bool record_compute_done(void* compute_stream, std::string& err);
     void close();
     bool is_open() const;
     const NcExpertLayout& layout() const;

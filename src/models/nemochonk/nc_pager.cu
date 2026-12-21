@@ -246,6 +246,9 @@ struct NcExpertPager::Impl {
     // NC-4: Non-blocking background prefetch tracking (drained before reuse or fetch).
     size_t pending_async0 = 0;
     size_t pending_async1 = 0;
+    cudaStream_t copy_st = nullptr;
+    cudaEvent_t ev_comp_done = nullptr;
+    std::vector<cudaEvent_t> ev_grp;
 
     bool drain_file(slender::platform::DirectFile& src, size_t n_expected, std::string& err) {
         if (n_expected == 0) return true;
@@ -337,6 +340,19 @@ struct NcExpertPager::Impl {
         vram_borrowed = false;
         pending_async0 = 0;
         pending_async1 = 0;
+        for (cudaEvent_t ev : ev_grp) {
+            if (ev != nullptr) cudaEventDestroy(ev);
+        }
+        ev_grp.clear();
+        if (ev_comp_done != nullptr) {
+            cudaEventDestroy(ev_comp_done);
+            ev_comp_done = nullptr;
+        }
+        if (copy_st != nullptr) {
+            cudaStreamSynchronize(copy_st);
+            cudaStreamDestroy(copy_st);
+            copy_st = nullptr;
+        }
         vram_cache.clear();
         layer_epoch = 1;
         last_host_src = nullptr;
@@ -773,11 +789,20 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
         }
         bool ram_reused = false;
         const int rslot = m.ram_cache.acquire(key, m.layer_epoch + 1, ram_reused);
-        if (ram_reused && !synced_for_reuse && s != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(s);
-            if (se != cudaSuccess) {
-                err = std::string("NEMOCHONK pager: async prefetch sync failed: ") + cudaGetErrorString(se);
-                return false;
+        if (ram_reused && !synced_for_reuse) {
+            if (m.copy_st != nullptr) {
+                const cudaError_t cse = cudaStreamSynchronize(m.copy_st);
+                if (cse != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: copy_stream sync failed: ") + cudaGetErrorString(cse);
+                    return false;
+                }
+            }
+            if (s != nullptr) {
+                const cudaError_t se = cudaStreamSynchronize(s);
+                if (se != cudaSuccess) {
+                    err = std::string("NEMOCHONK pager: async prefetch sync failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
             }
             synced_for_reuse = true;
         }
@@ -795,6 +820,82 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
 bool NcExpertPager::wait_prefetch_async(std::string& err) {
     if (!impl_ || !impl_->open) return true;
     return impl_->drain_async(err);
+}
+
+void* NcExpertPager::copy_stream() {
+    if (!impl_ || !impl_->open) return nullptr;
+    if (impl_->copy_st == nullptr) {
+        if (cudaStreamCreateWithFlags(&impl_->copy_st, cudaStreamNonBlocking) != cudaSuccess) {
+            impl_->copy_st = nullptr;
+        }
+    }
+    return impl_->copy_st;
+}
+
+bool NcExpertPager::copy_wait_compute(void* compute_stream, std::string& err) {
+    if (!impl_ || !impl_->open || impl_->copy_st == nullptr) return true;
+    if (impl_->ev_comp_done == nullptr) {
+        if (cudaEventCreateWithFlags(&impl_->ev_comp_done, cudaEventDisableTiming) != cudaSuccess) {
+            err = "NEMOCHONK pager: cudaEventCreate(ev_comp_done) failed";
+            return false;
+        }
+    }
+    const cudaError_t r = cudaEventRecord(impl_->ev_comp_done, static_cast<cudaStream_t>(compute_stream));
+    if (r != cudaSuccess) {
+        err = std::string("NEMOCHONK pager: ev_comp_done record failed: ") + cudaGetErrorString(r);
+        return false;
+    }
+    const cudaError_t w = cudaStreamWaitEvent(impl_->copy_st, impl_->ev_comp_done, 0);
+    if (w != cudaSuccess) {
+        err = std::string("NEMOCHONK pager: copy_stream wait failed: ") + cudaGetErrorString(w);
+        return false;
+    }
+    return true;
+}
+
+bool NcExpertPager::record_copy_event(int idx, std::string& err) {
+    if (!impl_ || !impl_->open || impl_->copy_st == nullptr || idx < 0) return true;
+    while ((int) impl_->ev_grp.size() <= idx) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "NEMOCHONK pager: cudaEventCreate(ev_grp) failed";
+            return false;
+        }
+        impl_->ev_grp.push_back(ev);
+    }
+    const cudaError_t r = cudaEventRecord(impl_->ev_grp[(size_t) idx], impl_->copy_st);
+    if (r != cudaSuccess) {
+        err = std::string("NEMOCHONK pager: ev_grp record failed: ") + cudaGetErrorString(r);
+        return false;
+    }
+    return true;
+}
+
+bool NcExpertPager::wait_copy_event(int idx, void* compute_stream, std::string& err) {
+    if (!impl_ || !impl_->open || idx < 0 || idx >= (int) impl_->ev_grp.size()) return true;
+    const cudaError_t w =
+        cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream), impl_->ev_grp[(size_t) idx], 0);
+    if (w != cudaSuccess) {
+        err = std::string("NEMOCHONK pager: compute_stream wait(ev_grp) failed: ") + cudaGetErrorString(w);
+        return false;
+    }
+    return true;
+}
+
+bool NcExpertPager::record_compute_done(void* compute_stream, std::string& err) {
+    if (!impl_ || !impl_->open) return true;
+    if (impl_->ev_comp_done == nullptr) {
+        if (cudaEventCreateWithFlags(&impl_->ev_comp_done, cudaEventDisableTiming) != cudaSuccess) {
+            err = "NEMOCHONK pager: cudaEventCreate(ev_comp_done) failed";
+            return false;
+        }
+    }
+    const cudaError_t r = cudaEventRecord(impl_->ev_comp_done, static_cast<cudaStream_t>(compute_stream));
+    if (r != cudaSuccess) {
+        err = std::string("NEMOCHONK pager: ev_comp_done record failed: ") + cudaGetErrorString(r);
+        return false;
+    }
+    return true;
 }
 
 void NcExpertPager::close() {
