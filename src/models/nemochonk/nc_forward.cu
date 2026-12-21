@@ -2214,9 +2214,29 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                              lin_gdp_bx(w_wv, g.wv, g.wv_pal, g.v_dim, c_gmixed + g.q_dim + g.k_dim, g.conv_dim);
                     }
                     if (ok) {
-                        ok = lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
-                             lin_gdp_bx(w_wd, g.w_decay, g.w_decay_pal, heads, c_gdecay, heads) &&
-                             lin_gdp_bx(w_wb, g.w_beta, g.w_beta_pal, heads * Hh, c_gbeta, heads * Hh);
+                        if (cached_pal && g.w_decay_pal.valid() && g.w_beta_pal.valid() &&
+                            w_wb == w_wd + (size_t) heads * (size_t) H) {
+                            // Fuse contiguous [w_decay; w_beta] (96 x 3072) into 1 GEMM (saves 2,048 launches).
+                            const int db_out = heads + heads * Hh;
+                            ok = lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
+                                 nc_linear_bf16x_bf16w(h_mix_bf16, w_wd, H, db_out, m, a.c_work_b, db_out, err, stream);
+                            if (ok) {
+                                // Unpack [m, db_out] -> c_gdecay[m, heads] and c_gbeta[m, heads*Hh] via 2D async copies.
+                                ok = (cudaMemcpy2DAsync(c_gdecay, (size_t) heads * sizeof(float),
+                                                        a.c_work_b, (size_t) db_out * sizeof(float),
+                                                        (size_t) heads * sizeof(float), (size_t) m,
+                                                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess) &&
+                                     (cudaMemcpy2DAsync(c_gbeta, (size_t) (heads * Hh) * sizeof(float),
+                                                        a.c_work_b + heads, (size_t) db_out * sizeof(float),
+                                                        (size_t) (heads * Hh) * sizeof(float), (size_t) m,
+                                                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess);
+                                if (!ok) err = "NEMOCHONK: fused decay/beta unpack failed";
+                            }
+                        } else {
+                            ok = lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
+                                 lin_gdp_bx(w_wd, g.w_decay, g.w_decay_pal, heads, c_gdecay, heads) &&
+                                 lin_gdp_bx(w_wb, g.w_beta, g.w_beta_pal, heads * Hh, c_gbeta, heads * Hh);
+                        }
                     }
                 }
                 if (do_prof) prof_add(t_gdp_gemm, _gg0, prof_stamp());
@@ -2237,10 +2257,17 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 if (do_prof) prof_add(t_gdp_rec, _gr0, prof_stamp());
                 if (!ok) break;
                 const auto _gg1 = prof_stamp();
-                ok = lin_gdp(c_gdpnorm, w_wo, g.wo, g.wo_pal, g.out_dim, H, m, c_mixer_out, H) &&
-                     nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_mixer_out, H, m,
-                                           bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
-                                           bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
+                if (cached_pal || !g.wo_pal.valid()) {
+                    ok = nc_f32_to_bf16(c_gdpnorm, h_mix_bf16, (int64_t) m * g.out_dim, err, stream) &&
+                         nc_linear_bf16x_bf16w(h_mix_bf16, w_wo, g.out_dim, H, m, c_mixer_out, H, err, stream);
+                } else {
+                    ok = lin_gdp(c_gdpnorm, w_wo, g.wo, g.wo_pal, g.out_dim, H, m, c_mixer_out, H);
+                }
+                if (ok) {
+                    ok = nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_mixer_out, H, m,
+                                               bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
+                                               bw.write_f[0], bw.write_f[1], bw.write_f[2], err, stream);
+                }
                 if (do_prof) prof_add(t_gdp_gemm, _gg1, prof_stamp());
             }
             if (do_prof) prof_add(t_gdp, _pt0, prof_stamp());
@@ -2590,8 +2617,6 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                         int32_t* d_row_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b);
                         int32_t* d_row_cnt = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + i32_b);
                         int32_t* d_tile_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + 2 * i32_b);
-                        int32_t* d_tile_order = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + 3 * i32_b);
-                        const int max_tile_order = (int) ((meta_reserve - (4 * ptr_b + 3 * i32_b)) / sizeof(int32_t));
                         if (xq_b + xs_b + mq_b + ms_b > data_bytes) {
                             ok = false;
                             err = "NEMOCHONK: grouped MoE scratch overflow";
@@ -2619,19 +2644,56 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                                 ++g1;
                             }
                             if (g1 == g0) {
-                                // Single oversized expert fallback (> max_grp_rows): use Wave 1d-1 single-expert path.
-                                const int e = unique_experts[g0];
-                                const uint8_t* rec = h_w1_low[g0] - cs_w1_layout.low_codes_off;
-                                const int off = exp_offsets[(size_t) e];
-                                const int bcnt = exp_counts[(size_t) e];
-                                for (int b0 = 0; b0 < bcnt && ok; b0 += exp_tile_n) {
-                                    const int bm = std::min(exp_tile_n, bcnt - b0);
-                                    ok = nc_mxfp4_expert_mlp_gathered_sm89(
-                                             cs_w1_layout, rec, cs_w2_layout, rec + cs_w1_bytes,
-                                             c_latent, a.c_flat_ids + off + b0, bm, LH, EH,
-                                             sm89_xq, sm89_xs, sm89_mq, sm89_ms, sm89_y, err, stream) &&
-                                         nc_scatter_add_rows(c_routed_sum, sm89_y, a.c_flat_ids + off + b0,
-                                                             a.c_flat_weights + off + b0, LH, bm, err, stream);
+                                // Wave 1d-4: Split oversized expert (cnt > max_grp_rows) into <= max_grp_rows
+                                // grouped slices so it stays on the fused grouped kernel (zero y_f32 / scatter_add).
+                                const int total_cnt = h_row_cnt[g0];
+                                const int total_src = h_src_off[g0];
+                                int done = 0;
+                                while (done < total_cnt && ok) {
+                                    const int take = std::min(max_grp_rows, total_cnt - done);
+                                    const int nt = (take + 127) / 128;
+                                    h_row_off[0] = 0;
+                                    h_row_cnt[0] = take;
+                                    h_tile_off[0] = 0;
+                                    h_tile_off[1] = nt;
+                                    if (cudaMemcpyAsync(d_w1_low, h_w1_low.data() + g0, sizeof(uint8_t*),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_w1_sc, h_w1_sc.data() + g0, sizeof(uint8_t*),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_w2_low, h_w2_low.data() + g0, sizeof(uint8_t*),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_w2_sc, h_w2_sc.data() + g0, sizeof(uint8_t*),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_row_off, h_row_off.data(), sizeof(int32_t),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_row_cnt, h_row_cnt.data(), sizeof(int32_t),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                        cudaMemcpyAsync(d_tile_off, h_tile_off.data(), 2 * sizeof(int32_t),
+                                                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                        err = "NEMOCHONK: oversized grouped MoE metadata H2D failed";
+                                        ok = false;
+                                        break;
+                                    }
+                                    NcMoeGroupMeta gm;
+                                    gm.num_experts = 1;
+                                    gm.total_rows = take;
+                                    gm.total_m_tiles = nt;
+                                    gm.d_w1_low = d_w1_low;
+                                    gm.d_w1_sc = d_w1_sc;
+                                    gm.d_w2_low = d_w2_low;
+                                    gm.d_w2_sc = d_w2_sc;
+                                    gm.d_row_off = d_row_off;
+                                    gm.d_row_cnt = d_row_cnt;
+                                    gm.d_tile_off = d_tile_off;
+                                    gm.d_src_ids = a.c_flat_ids + total_src + done;
+                                    gm.d_src_wts = a.c_flat_weights + total_src + done;
+                                    gm.w1_chunks = cs_w1_layout.chunks;
+                                    gm.w1_groups = cs_w1_layout.groups;
+                                    gm.w2_chunks = cs_w2_layout.chunks;
+                                    gm.w2_groups = cs_w2_layout.groups;
+                                    ok = nc_moe_grouped_mlp_sm89(gm, c_latent, c_routed_sum, LH, EH,
+                                                                 g_xq, g_xs, g_mq, g_ms, err, stream);
+                                    done += take;
                                 }
                                 ++g0;
                                 continue;
@@ -2673,52 +2735,6 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                             gm.w1_groups = cs_w1_layout.groups;
                             gm.w2_chunks = cs_w2_layout.chunks;
                             gm.w2_groups = cs_w2_layout.groups;
-                            // Wave 1d-3: L2-tiled token-range bin permutation for grouped w2 atomicAdd locality.
-                            // c_routed_sum is 96 MiB at C=32,768 (2x 48 MiB L2); 8,192-tok slices = 24 MiB (50% L2).
-                            std::vector<int32_t> h_tile_order;
-                            const int n_bins = (C > 8192) ? std::min(16, (C + 8191) / 8192) : 1;
-                            if (n_bins > 1 && grp_tiles <= max_tile_order) {
-                                int32_t counts[16] = {};
-                                std::vector<int32_t> tile_bin((size_t) grp_tiles, 0);
-                                int tidx = 0;
-                                for (int32_t ei = 0; ei < ne; ++ei) {
-                                    const int cnt = h_row_cnt[ei];
-                                    const int s_base = h_src_off[g0 + (size_t) ei];
-                                    const int nt = (cnt + 127) / 128;
-                                    for (int ti = 0; ti < nt; ++ti) {
-                                        const int r_lo = ti * 128;
-                                        const int r_hi = std::min(cnt - 1, r_lo + 127);
-                                        const int tok_mid = (a.h_flat_ids[s_base + r_lo] +
-                                                             a.h_flat_ids[s_base + r_hi]) >> 1;
-                                        int b = tok_mid / 8192;
-                                        if (b < 0) b = 0;
-                                        if (b >= n_bins) b = n_bins - 1;
-                                        tile_bin[(size_t) tidx++] = b;
-                                        ++counts[b];
-                                    }
-                                }
-                                int32_t curs[16] = {};
-                                int32_t running = 0;
-                                for (int b = 0; b < n_bins; ++b) {
-                                    gm.bin_off[b] = running;
-                                    gm.bin_cnt[b] = counts[b];
-                                    curs[b] = running;
-                                    running += counts[b];
-                                }
-                                h_tile_order.resize((size_t) grp_tiles);
-                                for (int ti = 0; ti < grp_tiles; ++ti) {
-                                    h_tile_order[(size_t) curs[tile_bin[(size_t) ti]]++] = ti;
-                                }
-                                if (cudaMemcpyAsync(d_tile_order, h_tile_order.data(),
-                                                    (size_t) grp_tiles * sizeof(int32_t),
-                                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                                    err = "NEMOCHONK: grouped MoE tile_order H2D failed";
-                                    ok = false;
-                                    break;
-                                }
-                                gm.d_tile_order = d_tile_order;
-                                gm.num_bins = n_bins;
-                            }
                             ok = nc_moe_grouped_mlp_sm89(gm, c_latent, c_routed_sum, LH, EH,
                                                          g_xq, g_xs, g_mq, g_ms, err, stream);
                             g0 = g1;
