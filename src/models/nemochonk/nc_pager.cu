@@ -912,6 +912,45 @@ const NcExpertLayout& NcExpertPager::layout() const {
 }
 int NcExpertPager::vram_slots() const { return impl_ ? impl_->vram_slots : 0; }
 size_t NcExpertPager::ram_slots() const { return impl_ ? (size_t) impl_->ram_slots : 0; }
+bool NcExpertPager::all_vram_resident() const {
+    return impl_ && impl_->open && !impl_->vram_borrowed &&
+           (uint64_t) impl_->vram_slots >= impl_->total_records && impl_->total_records > 0;
+}
+uint8_t* NcExpertPager::vram_base_ptr() const {
+    return (impl_ && impl_->open) ? impl_->vram_base : nullptr;
+}
+bool NcExpertPager::preload_all_to_vram(std::string& err, void* stream) {
+    if (!all_vram_resident()) return true;
+    Impl& m = *impl_;
+    if (!m.drain_async(err)) return false;
+    const size_t rec_b = (size_t) m.layout.record_bytes;
+    uint8_t* hbuf = static_cast<uint8_t*>(m.staging_base != nullptr ? m.staging_base : m.ram_base);
+    if (hbuf == nullptr) {
+        err = "NEMOCHONK pager: preload_all_to_vram missing staging buffer";
+        return false;
+    }
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    // Deterministic slot mapping: slot == record index (moe_block * num_experts + expert).
+    m.vram_cache.reset(m.vram_slots, (size_t) m.total_records);
+    for (int mb = 0; mb < m.num_moe_blocks; ++mb) {
+        for (int e = 0; e < m.layout.num_experts; ++e) {
+            const uint64_t rec = (uint64_t) mb * (uint64_t) m.layout.num_experts + (uint64_t) e;
+            if (!m.read_record(rec, e, hbuf, err)) return false;
+            const cudaError_t ce = cudaMemcpyAsync(m.vram_base + rec * rec_b, hbuf, rec_b,
+                                                   cudaMemcpyHostToDevice, s);
+            if (ce != cudaSuccess) {
+                err = std::string("NEMOCHONK pager: preload_all_to_vram H2D failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                err = "NEMOCHONK pager: preload_all_to_vram sync failed";
+                return false;
+            }
+            m.vram_cache.key_to_slot[(size_t) rec] = (int32_t) rec;
+        }
+    }
+    return true;
+}
 uint64_t NcExpertPager::nvme_reads() const { return impl_ ? impl_->nvme_reads : 0; }
 uint64_t NcExpertPager::ram_hits() const { return impl_ ? impl_->ram_hits : 0; }
 uint64_t NcExpertPager::vram_hits() const { return impl_ ? impl_->vram_hits : 0; }

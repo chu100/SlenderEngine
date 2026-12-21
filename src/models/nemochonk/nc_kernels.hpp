@@ -161,6 +161,16 @@ struct NcMoeM1Batch {
 bool nc_moe_grouped_m1(const NcMoeM1Batch& b, const float* latent,
                        float* expert_act_buf, float* expert_out_buf, int32_t* done_cnt,
                        float* routed_sum, std::string& err, void* stream = nullptr);
+// Phase 3A.5: Zero-sync GPU-indexed variant for 100%-VRAM-resident mode (slot == moe_block*num_experts + ids[k]).
+bool nc_moe_grouped_m1_indexed(const uint8_t* vram_base, int64_t rec_bytes,
+                               int moe_block, int num_experts,
+                               const int32_t* d_ids, const float* d_wts, int top_k,
+                               int latent_dim, int hidden_dim,
+                               int64_t w1_low_off, int64_t w1_sc_off, int64_t w1_chunks, int64_t w1_groups, int64_t w1_strips,
+                               int64_t w2_base_off, int64_t w2_low_off, int64_t w2_sc_off, int64_t w2_chunks, int64_t w2_groups, int64_t w2_strips,
+                               const float* latent, float* expert_act_buf, float* expert_out_buf,
+                               int32_t* done_cnt, float* routed_sum,
+                               std::string& err, void* stream = nullptr);
 
 // NC-2b: Batched GDP sequence prefill (eliminates 6*C serial kernel launches; keeps state[qk] in registers).
 bool nc_causal_conv_silu_batched(const float* x, int ld_x, const uint16_t* w, float* state, int conv_dim, int K,

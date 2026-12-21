@@ -88,6 +88,12 @@ public:
     const NcExpertLayout& layout() const;
     int vram_slots() const;
     size_t ram_slots() const;
+    /// True when the full expert bank fits in VRAM simultaneously (zero eviction, fixed slot == record index).
+    bool all_vram_resident() const;
+    /// Device base pointer of the VRAM expert cache (for zero-sync indexed GPU lookup when all_vram_resident()).
+    uint8_t* vram_base_ptr() const;
+    /// Preloads all records into deterministic VRAM slots (slot == moe_block * num_experts + expert).
+    bool preload_all_to_vram(std::string& err, void* stream = nullptr);
     uint64_t nvme_reads() const;
     uint64_t ram_hits() const;
     uint64_t vram_hits() const;

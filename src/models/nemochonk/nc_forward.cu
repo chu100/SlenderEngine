@@ -465,6 +465,7 @@ struct NcEngine::Impl {
     uint32_t router_seq_counter = 0;
     cudaEvent_t ev_router = nullptr;
     bool use_mapped_router = true;
+    bool all_vram_preloaded = false;
     float* latent = nullptr;
     float* expert_mid = nullptr;
     float* expert_act = nullptr;
@@ -1453,7 +1454,17 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
             if (dumping) dump.add_device(dname(b, "h_sc"), h_sc, (size_t) H);
             if (!dumping && cfg.top_k <= 64) {
                 TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
-                if (use_mapped_router && cfg.top_k <= kNcMoeM1MaxK && h_mapped_rseq != nullptr && ev_router != nullptr) {
+                if (all_vram_preloaded && bank_is_col4 && cfg.top_k <= kNcMoeM1MaxK) {
+                    // Phase 3A.5: 100%-VRAM-resident zero-sync/zero-poll path (A100 80GB / G4 96GB).
+                    TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
+                                             router_ids_dev, router_weights_dev, err, stream));
+                    dp_k(2);
+                    TRY_K(linear_apply(LinearW{false, H, cfg.expert_latent_dim, m.down, nullptr, nullptr}, h_sc, latent,
+                                        err));
+                    dp_k(1);
+                    dp_end(sp_r);
+                    moe_hoisted = true;
+                } else if (use_mapped_router && cfg.top_k <= kNcMoeM1MaxK && h_mapped_rseq != nullptr && ev_router != nullptr) {
                     // NC-3 zero-sync path: write router results to non-WC mapped pinned RAM, flush WDDM with
                     // cudaEventQuery, and launch m.down + mixer + shared_expert BEFORE polling on CPU.
                     router_cur_seq = ++router_seq_counter;
@@ -1860,7 +1871,22 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 const bool can_grouped_m1 = (bank_is_col4 && !dumping && cfg.top_k <= kNcMoeM1MaxK &&
                                              m1_expert_act != nullptr && m1_expert_out != nullptr &&
                                              m1_done_cnt != nullptr && pager.vram_slots() >= cfg.top_k);
-                if (can_grouped_m1) {
+                if (all_vram_preloaded && bank_is_col4 && !dumping && cfg.top_k <= kNcMoeM1MaxK &&
+                    m1_expert_act != nullptr && m1_expert_out != nullptr && m1_done_cnt != nullptr) {
+                    const int sp_ex = dp_begin(DP_MOE_EXPERT_GPU);
+                    TRY_K(nc_moe_grouped_m1_indexed(
+                        pager.vram_base_ptr(), (int64_t) expert_layout.record_bytes,
+                        m.ordinal, cfg.num_experts,
+                        router_ids_dev, router_weights_dev, cfg.top_k,
+                        cfg.expert_latent_dim, cfg.expert_hidden_dim,
+                        cs_w1_layout.low_codes_off, cs_w1_layout.scales_off, cs_w1_layout.chunks,
+                        cs_w1_layout.groups, cs_w1_layout.strips,
+                        (int64_t) cs_w1_bytes, cs_w2_layout.low_codes_off, cs_w2_layout.scales_off,
+                        cs_w2_layout.chunks, cs_w2_layout.groups, cs_w2_layout.strips,
+                        latent, m1_expert_act, m1_expert_out, m1_done_cnt, routed_sum, err, stream));
+                    dp_k(2);
+                    dp_end(sp_ex);
+                } else if (can_grouped_m1) {
                     NcMoeM1Batch batch;
                     batch.top_k = cfg.top_k;
                     batch.latent_dim = cfg.expert_latent_dim;
@@ -2202,6 +2228,12 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                        "SLENDER_NC_BANK2=<path> with a full copy of the bank";
             }
             return nullptr;
+        }
+        if (impl->bank_is_col4 && impl->pager.all_vram_resident() && impl->cfg.top_k <= kNcMoeM1MaxK) {
+            if (!impl->pager.preload_all_to_vram(err, impl->stream)) return nullptr;
+            impl->all_vram_preloaded = true;
+            std::fprintf(stderr, "nemochonk: full-VRAM zero-sync expert mode ON (%d slots, fixed slot==record)\n",
+                         impl->pager.vram_slots());
         }
         if (bank2.empty()) {
             std::fprintf(stderr, "nemochonk: expert bank: %s (single drive, layout=%s)\n", bank.c_str(),
