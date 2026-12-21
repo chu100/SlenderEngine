@@ -338,4 +338,32 @@ bool nc_add_wide_write_batched(float* s0, float* s1, float* s2,
                                float w0, float w1, float w2,
                                std::string& err, void* stream = nullptr);
 
+// Phase 3A.6: Runtime SM count, sm_80 branchless E4M3->FP16 bit-trick test, and device-pointer decode helpers
+// for full-token single CUDA Graph capture (all_vram_resident() mode).
+int nc_sm_count();
+bool nc_test_e4m3_sm8_trick(int& tested, int& mismatches, std::string& err);
+bool nc_linear_mxfp8_sm8_trick(const uint8_t* xq, const uint8_t* xs, const uint8_t* Wq, const uint8_t* Ws,
+                               int in, int out, float* y, std::string& err, void* stream = nullptr);
+
+bool nc_embed_dev(const uint16_t* table, int hidden, const int32_t* d_tok, float* out, std::string& err,
+                  void* stream = nullptr);
+bool nc_iota_i32_dev(int32_t* dst, const int32_t* d_pos, int max_n, std::string& err, void* stream = nullptr);
+bool nc_kv_quant_store_dev(const float* kvec, const float* vvec, int head_dim, int kv_block, const int32_t* d_pos,
+                           uint8_t* k_cache, float* k_scales, uint8_t* v_cache, float* v_scales,
+                           std::string& err, void* stream = nullptr);
+bool nc_indexer_k_store_dev(const float* kraw, const uint16_t* ln_w, const uint16_t* ln_b, int idx_dim, float ln_eps,
+                            const int32_t* d_pos, uint8_t* cache, float* scales,
+                            std::string& err, void* stream = nullptr);
+bool nc_indexer_scores_dev(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim,
+                           const uint8_t* kcache, const float* kscales, const int32_t* d_pos, int max_n,
+                           float* scores, std::string& err, void* stream = nullptr);
+bool nc_dsa_topk_gpu_dev(const float* scores, const int32_t* d_pos, int max_k, int32_t* out_ids,
+                         std::string& err, void* stream = nullptr);
+bool nc_sparse_attn_dev(const float* q, const uint8_t* kcache, const float* kscales,
+                        const uint8_t* vcache, const float* vscales, const int32_t* selected,
+                        const int32_t* d_pos, int max_sel, int n_heads, int head_dim,
+                        int kv_block, float scale, float* out, std::string& err, void* stream = nullptr,
+                        float* split_scratch = nullptr, int split_k = 1);
+bool nc_argmax_f32(const float* logits, int n, int32_t* d_argmax, std::string& err, void* stream = nullptr);
+
 }  // namespace slender::nemochonk

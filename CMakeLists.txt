@@ -1432,6 +1432,10 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
     target_include_directories(nc_test_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(nc_test_parity PRIVATE slender_nemochonk slender_runtime slender_warnings ${_slender_gpu_runtime_target})
+    add_executable(bench_gpu_ceilings tests/models/bench_gpu_ceilings.cu)
+    target_include_directories(bench_gpu_ceilings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src ${_slender_gpu_include_directories})
+    target_link_libraries(bench_gpu_ceilings PRIVATE slender_nemochonk slender_kernels slender_warnings ${_slender_gpu_runtime_target})
   endif()
   add_library(slender_muse_glimmer STATIC src/models/muse_glimmer/mg_config.cpp
                                           src/models/muse_glimmer/mg_weights.cpp

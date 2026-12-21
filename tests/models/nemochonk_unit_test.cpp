@@ -6,6 +6,7 @@
 #include "models/nemochonk/nc_config.hpp"
 #include "models/nemochonk/nc_expert_bank.hpp"
 #include "models/nemochonk/nc_forward.hpp"
+#include "models/nemochonk/nc_kernels.hpp"
 #include "models/nemochonk/nc_pager.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 #include "slender/artifact/native_probe.hpp"
@@ -976,6 +977,14 @@ int main(int argc, char** argv) {
     test_direct_file_errors(work);
     test_probe(work);
     test_registry_and_stub();
+    {
+        int tested = 0, mismatches = 0;
+        std::string terr;
+        check(slender::nemochonk::nc_test_e4m3_sm8_trick(tested, mismatches, terr),
+              "nc_test_e4m3_sm8_trick ran cleanly");
+        check(tested == 254 && mismatches == 0,
+              "e4m3x4_to_half2_sm8 matches all 254 finite E4M3 codes (0 mismatches)");
+    }
     std::printf("nemochonk unit: %d checks passed\n", checks);
     return 0;
 }

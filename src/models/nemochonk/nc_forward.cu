@@ -466,6 +466,17 @@ struct NcEngine::Impl {
     cudaEvent_t ev_router = nullptr;
     bool use_mapped_router = true;
     bool all_vram_preloaded = false;
+    bool use_full_graph = true;
+    int m1_sp_split_k = 32;
+    struct FullTokGraphEntry {
+        int key = 0;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<FullTokGraphEntry> full_tok_graphs;
+    int32_t* d_tok_pos = nullptr;
+    int32_t* d_argmax = nullptr;
+    int32_t* h_tok_pos = nullptr;
+    int32_t* h_argmax = nullptr;
     float* latent = nullptr;
     float* expert_mid = nullptr;
     float* expert_act = nullptr;
@@ -645,6 +656,12 @@ struct NcEngine::Impl {
         if (h_mapped_rids) { cudaFreeHost(h_mapped_rids); h_mapped_rids = nullptr; d_mapped_rids = nullptr; }
         if (h_mapped_rwts) { cudaFreeHost(h_mapped_rwts); h_mapped_rwts = nullptr; d_mapped_rwts = nullptr; }
         if (h_mapped_rseq) { cudaFreeHost(h_mapped_rseq); h_mapped_rseq = nullptr; d_mapped_rseq = nullptr; }
+        if (h_tok_pos) { cudaFreeHost(h_tok_pos); h_tok_pos = nullptr; }
+        if (h_argmax) { cudaFreeHost(h_argmax); h_argmax = nullptr; }
+        for (FullTokGraphEntry& fe : full_tok_graphs) {
+            if (fe.exec != nullptr) cudaGraphExecDestroy(fe.exec);
+        }
+        full_tok_graphs.clear();
         prefill_arena.release();
         for (cudaGraphExec_t g : gdp_graphs) {
             if (g != nullptr) cudaGraphExecDestroy(g);
@@ -1281,7 +1298,29 @@ struct NcEngine::Impl {
             }
         }
         if (cfg.num_q_heads == 16 && cfg.head_dim == 256) {
-            if (!alloc_f32((size_t) 16 * 32 * 260, &m1_sp_split_scratch, err)) return false;
+            m1_sp_split_k = (nc_sm_count() >= 96) ? 64 : 32;
+            if (!alloc_f32((size_t) 16 * (size_t) m1_sp_split_k * 260, &m1_sp_split_scratch, err)) return false;
+        }
+        {
+            void* ptp = nullptr;
+            void* par = nullptr;
+            if (cudaMalloc(&ptp, 2 * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&par, sizeof(int32_t)) != cudaSuccess) {
+                if (ptp) cudaFree(ptp);
+                if (par) cudaFree(par);
+                err = "NEMOCHONK: cudaMalloc failed (full-graph tok/pos/argmax)";
+                return false;
+            }
+            allocs.push_back(ptp);
+            allocs.push_back(par);
+            d_tok_pos = static_cast<int32_t*>(ptp);
+            d_argmax = static_cast<int32_t*>(par);
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_tok_pos), 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                h_tok_pos = nullptr;
+            }
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_argmax), sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                h_argmax = nullptr;
+            }
         }
         if (!alloc_f32((size_t) cfg.vocab_size, &logits_dev, err)) return false;
         logits_host.assign((size_t) cfg.vocab_size, 0.0f);
@@ -1339,6 +1378,7 @@ struct NcEngine::Impl {
     }
 
     bool forward_chunk_batched(const int32_t* toks, int C, std::string& err);
+    bool forward_body(int32_t tok, bool use_dev_pos, int graph_max_n_pos, std::string& err);
     bool forward(int32_t tok, std::string& err);
 };
 
@@ -1355,7 +1395,114 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         err = "NEMOCHONK: token id out of vocabulary";
         return false;
     }
+    const bool dumping = dump.enabled();
+    const bool can_full_graph =
+        all_vram_preloaded && !host_embed && !dumping && use_cuda_graphs && use_full_graph &&
+        bank_is_col4 && cfg.top_k <= kNcMoeM1MaxK &&
+        m1_expert_act != nullptr && m1_expert_out != nullptr && m1_done_cnt != nullptr &&
+        m1_sp_split_scratch != nullptr && cfg.num_q_heads == 16 && cfg.head_dim == 256 &&
+        (cfg.kv_block_size() % 4) == 0 &&
+        d_tok_pos != nullptr && d_argmax != nullptr && h_tok_pos != nullptr && h_argmax != nullptr;
+    if (can_full_graph) {
+        const int POS = (int) position_val;
+        int graph_key = 0;
+        int graph_max_n_pos = std::min((int) capacity_val, cfg.dsa_topk);
+        if ((POS + 1) > cfg.dsa_topk) {
+            int bucket = std::max(1, cfg.dsa_topk * 2);
+            while (bucket < (POS + 1) && bucket < (int) capacity_val) bucket <<= 1;
+            if (bucket > (int) capacity_val) bucket = (int) capacity_val;
+            graph_key = bucket;
+            graph_max_n_pos = bucket;
+        }
+        cudaGraphExec_t exec = nullptr;
+        for (const FullTokGraphEntry& fe : full_tok_graphs) {
+            if (fe.key == graph_key) { exec = fe.exec; break; }
+        }
+        const bool dp_on = decode_profile;
+        std::chrono::steady_clock::time_point dp_t0;
+        if (dp_on) {
+            dp_t0 = std::chrono::steady_clock::now();
+            if (!dp_tok_ev0) cudaEventCreate(&dp_tok_ev0);
+            if (!dp_tok_ev1) cudaEventCreate(&dp_tok_ev1);
+            cudaEventRecord(dp_tok_ev0, stream);
+        }
+        h_tok_pos[0] = tok;
+        h_tok_pos[1] = POS;
+        if (cudaMemcpyAsync(d_tok_pos, h_tok_pos, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "NEMOCHONK: full-graph tok/pos H2D failed";
+            return false;
+        }
+        if (exec == nullptr) {
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                err = "NEMOCHONK: full-graph BeginCapture failed";
+                return false;
+            }
+            const bool ok = forward_body(tok, /*use_dev_pos=*/true, graph_max_n_pos, err);
+            if (ok) {
+                if (cudaMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(stream, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                    err = "NEMOCHONK: full-graph argmax D2H failed";
+                    return false;
+                }
+            }
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
+            if (!ok || ec != cudaSuccess || graph == nullptr) {
+                if (graph) cudaGraphDestroy(graph);
+                if (ok) err = std::string("NEMOCHONK: full-graph EndCapture failed: ") + cudaGetErrorString(ec);
+                return false;
+            }
+            const cudaError_t ei = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            if (ei != cudaSuccess || exec == nullptr) {
+                err = std::string("NEMOCHONK: full-graph Instantiate failed: ") + cudaGetErrorString(ei);
+                return false;
+            }
+            full_tok_graphs.push_back(FullTokGraphEntry{graph_key, exec});
+        }
+        if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+            err = "NEMOCHONK: full-graph Launch failed";
+            return false;
+        }
+        if (dp_on) {
+            cudaEventRecord(dp_tok_ev1, stream);
+            ++dp_launches;
+            ++dp_graph_launches;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "NEMOCHONK: full-graph sync failed";
+            return false;
+        }
+        if (dp_on) {
+            ++dp_syncs;
+            float tok_ms = 0.0f;
+            if (cudaEventElapsedTime(&tok_ms, dp_tok_ev0, dp_tok_ev1) == cudaSuccess) {
+                dp_span_ms += (double) tok_ms;
+            }
+            dp_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dp_t0).count();
+            ++dp_tokens;
+        }
+        prev_argmax = h_argmax[0];
+        ++position_val;
+        return true;
+    }
+    return forward_body(tok, /*use_dev_pos=*/false, 0, err);
+}
+
+bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n_pos, std::string& err) {
+    if (position_val >= capacity_val) {
+        err = "NEMOCHONK: context capacity exceeded";
+        return false;
+    }
+    if (tok < 0 || tok >= cfg.vocab_size) {
+        err = "NEMOCHONK: token id out of vocabulary";
+        return false;
+    }
     const int POS = (int) position_val;
+    const int32_t* d_tok_ptr = d_tok_pos;
+    const int32_t* d_pos_ptr = d_tok_pos ? (d_tok_pos + 1) : nullptr;
     const int H = cfg.hidden_size;
     const int heads = cfg.gdp_heads;
     const int qk = cfg.gdp_qk_head_dim;
@@ -1373,7 +1520,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         return std::string(buf);
     };
     const bool dumping = dump.enabled();
-    const bool dp_on = decode_profile && !dumping;
+    const bool dp_on = decode_profile && !dumping && !use_dev_pos;
     std::chrono::steady_clock::time_point dp_t0;
     if (dp_on) {
         dp_t0 = std::chrono::steady_clock::now();
@@ -1424,6 +1571,8 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 return false;
             }
             TRY_K(nc_embed(embed_row, H, 0, h0, err, stream));
+        } else if (use_dev_pos) {
+            TRY_K(nc_embed_dev(embed, H, d_tok_ptr, h0, err, stream));
         } else {
             TRY_K(nc_embed(embed, H, tok, h0, err, stream));
         }
@@ -1576,7 +1725,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 if (dp_on) { dp_end(sp_go); dp_k(1); }
                 return true;
             };
-            if (use_cuda_graphs && !dumping && !dp_on && bi < gdp_graphs.size()) {
+            if (use_cuda_graphs && !dumping && !dp_on && !use_dev_pos && bi < gdp_graphs.size()) {
                 if (gdp_graphs[bi] == nullptr) {
                     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                         const bool ok = run_gdp();
@@ -1634,10 +1783,26 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                                      (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
                 TRY_K(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                          idx_qbytes, idx_wprime, err, stream));
-                TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
-                                         idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                if (use_dev_pos) {
+                    TRY_K(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps,
+                                                 d_pos_ptr, idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                } else {
+                    TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                             idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                }
                 dp_k(2);
-                if (!dumping && (POS + 1) <= cfg.dsa_topk) {
+                if (use_dev_pos) {
+                    if ((POS + 1) <= cfg.dsa_topk) {
+                        TRY_K(nc_iota_i32_dev(selected, d_pos_ptr, graph_max_n_pos, err, stream));
+                        sel_count = cfg.dsa_topk;
+                    } else {
+                        TRY_K(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                    idx_k_cache[bi], idx_k_scales[bi], d_pos_ptr, graph_max_n_pos,
+                                                    scores, err, stream));
+                        TRY_K(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, selected, err, stream));
+                        sel_count = cfg.dsa_topk;
+                    }
+                } else if (!dumping && (POS + 1) <= cfg.dsa_topk) {
                     TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
                     dp_k(1);
                     sel_count = POS + 1;
@@ -1687,22 +1852,36 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                 dp_end(sp_ai);
             } else {
                 const int sp_ai = dp_begin(DP_ATTN_IDX_TOPK);
-                TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
+                if (use_dev_pos) {
+                    TRY_K(nc_iota_i32_dev(selected, d_pos_ptr, graph_max_n_pos, err, stream));
+                    sel_count = graph_max_n_pos;
+                } else {
+                    TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
+                    sel_count = POS + 1;
+                }
                 dp_k(1);
                 dp_end(sp_ai);
-                sel_count = POS + 1;
             }
             const int kv_block = cfg.kv_block_size();
             const int sp_as = dp_begin(DP_ATTN_SP);
-            TRY_K(nc_kv_quant_store(sk, sv, cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
-                                    v_scales[bi], err, stream));
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
-            const bool use_sp_split = (m1_sp_split_scratch != nullptr && sel_count >= 128 &&
-                                       cfg.num_q_heads == 16 && cfg.head_dim == 256);
-            TRY_K(nc_sparse_attn(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected, sel_count,
-                                 cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err, stream,
-                                 use_sp_split ? m1_sp_split_scratch : nullptr, use_sp_split ? 32 : 1));
-            dp_k(use_sp_split ? 3 : 2);
+            if (use_dev_pos) {
+                TRY_K(nc_kv_quant_store_dev(sk, sv, cfg.head_dim, kv_block, d_pos_ptr, k_cache[bi], k_scales[bi],
+                                            v_cache[bi], v_scales[bi], err, stream));
+                TRY_K(nc_sparse_attn_dev(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected,
+                                         d_pos_ptr, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale,
+                                         s_attn, err, stream, m1_sp_split_scratch, m1_sp_split_k));
+            } else {
+                TRY_K(nc_kv_quant_store(sk, sv, cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
+                                        v_scales[bi], err, stream));
+                const bool use_sp_split = (m1_sp_split_scratch != nullptr && sel_count >= 128 &&
+                                           cfg.num_q_heads == 16 && cfg.head_dim == 256);
+                TRY_K(nc_sparse_attn(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected, sel_count,
+                                     cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err, stream,
+                                     use_sp_split ? m1_sp_split_scratch : nullptr,
+                                     use_sp_split ? m1_sp_split_k : 1));
+                dp_k(use_sp_split ? 3 : 2);
+            }
             dp_end(sp_as);
             const int sp_ao = dp_begin(DP_ATTN_PROJ);
             TRY_K(linear_apply(sp.wo, s_attn, mixer_out, err));
@@ -2000,7 +2179,7 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     return true;
                 };
                 const int sp_mt = dp_begin(DP_MOE_TAIL);
-                if (use_cuda_graphs && !dumping && bi < ffn_graphs.size()) {
+                if (use_cuda_graphs && !dumping && !use_dev_pos && bi < ffn_graphs.size()) {
                     if (ffn_graphs[bi] == nullptr) {
                         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                             const bool ok = run_moe_tail();
@@ -2046,6 +2225,10 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         TRY_K(nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err, stream));
         if (dumping) dump.add_device(dname(-1, "final_norm"), h0, (size_t) H);
         TRY_K(nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err, stream));
+        if (use_dev_pos) {
+            TRY_K(nc_argmax_f32(logits_dev, cfg.vocab_size, d_argmax, err, stream));
+            return true;
+        }
         dp_k(3);
         const cudaError_t ce = cudaMemcpyAsync(logits_host.data(), logits_dev,
                                                (size_t) cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost,
@@ -2122,6 +2305,8 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->decode_profile = (dp_env != nullptr && dp_env[0] == '1');
     const char* mr_env = std::getenv("SLENDER_NC_MAPPED_ROUTER");
     impl->use_mapped_router = !(mr_env != nullptr && mr_env[0] == '0');
+    const char* fg_env = std::getenv("SLENDER_NC_FULL_GRAPH");
+    impl->use_full_graph = !(fg_env != nullptr && fg_env[0] == '0');
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
