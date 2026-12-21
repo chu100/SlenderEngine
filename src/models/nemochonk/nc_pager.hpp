@@ -62,6 +62,17 @@ public:
     /// Loads record (moe_block, expert) into a VRAM cache slot and returns its device pointer.
     /// On a VRAM cache hit, returns immediately with zero H2D copy and zero SSD read.
     bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream = nullptr);
+    /// NC-4: read-only residency check (no cache touch, no stats, no async drain).
+    bool is_vram_resident(int moe_block, int expert) const;
+    /// NC-4: zero-copy VRAM hit.  Counts a vram hit and returns the device record pointer without draining any
+    /// in-flight async lookahead prefetch, so hot GPU work can launch while speculative NVMe reads complete.
+    /// Returns false when the expert is not VRAM-resident (leave `err` untouched).
+    bool fetch_vram_hit(int moe_block, int expert, const uint8_t** device_record, std::string& err);
+    /// NC-4 lossless CPU-expert path: returns a HOST pointer to the record without ever allocating a VRAM slot or
+    /// issuing an H2D copy.  A RAM hit is returned directly; a cold expert is read into a RAM slot.  Counters match
+    /// fetch(): ram_hits + records_fetched for every returned record, nvme_reads for a cold read.  Requires
+    /// ram_slots > 0 and an expert that is not VRAM-resident.
+    bool fetch_host(int moe_block, int expert, const uint8_t** host_record, std::string& err, void* stream = nullptr);
     /// Host pointer corresponding to the most recent fetch() that missed VRAM (nullptr on a VRAM hit).
     const uint8_t* last_host_record() const;
     /// NC-2: Temporarily borrows `min_bytes` from the tail of the VRAM expert cache for wide-chunk prefill
@@ -76,6 +87,13 @@ public:
     /// without waiting for completion; returns immediately. Call wait_prefetch_async() before using records.
     bool submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);
     bool wait_prefetch_async(std::string& err);
+    /// NC-4: non-blocking speculative lookahead prefetch.  Starts NVMe reads without ever calling
+    /// cudaStreamSynchronize: uses a free pinned RAM slot, or evicts a slot that is not pinned by the current layer
+    /// (older-epoch records have no in-flight consumer on the CPU-expert path); if every slot is pinned by the
+    /// current layer, the remaining speculative experts are skipped.  All speculative records are pinned at the
+    /// current layer epoch, so the next layer's exact prefetch re-pins the ones it uses.  Experts already VRAM/RAM
+    /// resident are skipped/touched.  A no-op (true) while another async batch is pending.
+    bool submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err);
     /// Wave 1d-5: Dedicated non-blocking H2D copy stream + events for overlapping RAM->VRAM promotions
     /// with grouped MoE GPU compute (zero WDDM stall, zero extra VRAM).
     void* copy_stream();

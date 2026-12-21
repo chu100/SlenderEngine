@@ -47,6 +47,11 @@ bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string&
 // Phase 3A.7: fused copy + scale_add (one launch; bitwise-exact to nc_copy(src0->dst) + nc_scale_add(dst, src1, alpha)).
 bool nc_copy_scale_add(float* dst, const float* src0, const float* src1, float alpha, int n, std::string& err,
                        void* stream = nullptr);
+// NC-4: join the CPU-expert partial routed sum into routed_sum.  `mapped` is the device alias of a NON-WRITE-COMBINED
+// mapped pinned host buffer [n] written by the P-core vpdpwssd pool (Mode A1, zero H2D copy of weights).  With
+// had_gpu=true routed_sum already holds the hot-VRAM experts' sum (add); false -> copy the CPU partial (no hot expert).
+bool nc_cpu_partial_join(const float* mapped, float* routed_sum, int n, bool had_gpu, std::string& err,
+                         void* stream = nullptr);
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream = nullptr);
 // Phase 3A.7: fused embed + 3 stream copies (one launch; writes h0 and S0/S1/S2 with the embedding row).
 bool nc_embed_wide(const uint16_t* table, int hidden, int tok, float* h0, float* s0, float* s1, float* s2,

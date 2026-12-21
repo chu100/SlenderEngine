@@ -1412,6 +1412,15 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
   target_include_directories(slender_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_slender_gpu_include_directories})
   target_link_libraries(slender_nemochonk PUBLIC slender_artifact slender_native_ckpt slender_kernels slender_warnings ${_slender_gpu_runtime_target} ${_slender_gpu_blas_target})
+  # NC-4: the P-core CPU expert pool (vpdpwssd int16 x int8) and the lookahead router dot use AVX2/FMA intrinsics,
+  # with a runtime CPUID selection between AVX-VNNI and an exact AVX2 fallback.  MSVC accepts the VNNI intrinsics
+  # under /arch:AVX2 and emits VEX-encoded vpdpwssd; GCC/Clang get the feature flags on this TU only.
+  if(MSVC)
+    set_source_files_properties(src/models/nemochonk/nc_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/models/nemochonk/nc_cpu_expert.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+  endif()
   # Standalone Phase 2b.1 routed-expert bank packer: a normal build target, so a preset build with tests OFF still
   # produces nc_pack_bank beside slenderengine (the NemoChonk pack step needs it).  Links slender_nemochonk +
   # slender_native_ckpt only, no runtime.

@@ -149,9 +149,11 @@ struct SlruCache {
         }
     }
 
-    // Allocates a free slot or evicts an LRU victim (preferring probation, skipping slots pinned at `pin_epoch`).
-    // Returns -1 only if all slots are pinned in the current layer. Sets `reused=true` when evicting an occupied slot.
-    int acquire(int64_t key, uint64_t pin_epoch, bool& reused, int64_t* evicted_key = nullptr) {
+    // Allocates a free slot or evicts an LRU victim (preferring probation, skipping slots pinned at `pin_epoch` or
+    // at `pin_epoch_keep` when given).  Speculative lookahead pins its slots at the NEXT layer epoch while the
+    // current layer's slots stay pinned at the current epoch, so both epochs must be protected from eviction.
+    int acquire(int64_t key, uint64_t pin_epoch, bool& reused, int64_t* evicted_key = nullptr,
+                uint64_t pin_epoch_keep = ~0ull) {
         if (free_cursor < capacity) {
             const int slot = free_cursor++;
             Node& n = nodes[(size_t) slot];
@@ -166,7 +168,8 @@ struct SlruCache {
         }
         auto pick_from = [&](List& l) -> int {
             for (int idx = l.tail; idx != -1; idx = nodes[(size_t) idx].prev) {
-                if (nodes[(size_t) idx].pin_epoch != pin_epoch) return idx;
+                const uint64_t pe = nodes[(size_t) idx].pin_epoch;
+                if (pe != pin_epoch && pe != pin_epoch_keep) return idx;
             }
             return -1;
         };
@@ -715,6 +718,80 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
     return true;
 }
 
+bool NcExpertPager::is_vram_resident(int moe_block, int expert) const {
+    if (!impl_ || !impl_->open) return false;
+    if (moe_block < 0 || moe_block >= impl_->num_moe_blocks || expert < 0 || expert >= impl_->layout.num_experts)
+        return false;
+    const int64_t key = (int64_t) moe_block * impl_->layout.num_experts + expert;
+    return impl_->vram_cache.find(key) >= 0;
+}
+
+bool NcExpertPager::fetch_vram_hit(int moe_block, int expert, const uint8_t** device_record, std::string& err) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (moe_block < 0 || moe_block >= m.num_moe_blocks || expert < 0 || expert >= m.layout.num_experts) {
+        err = "NEMOCHONK pager: expert index out of range";
+        return false;
+    }
+    const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+    const int vhit = m.vram_cache.find(key);
+    if (vhit < 0) return false;
+    m.vram_cache.touch(vhit, m.layer_epoch);
+    ++m.vram_hits;
+    ++m.records_fetched;
+    *device_record = m.vram_base + (size_t) vhit * (size_t) m.layout.record_bytes;
+    return true;
+}
+
+bool NcExpertPager::fetch_host(int moe_block, int expert, const uint8_t** host_record, std::string& err, void* stream) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (moe_block < 0 || moe_block >= m.num_moe_blocks || expert < 0 || expert >= m.layout.num_experts) {
+        err = "NEMOCHONK pager: expert index out of range";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+    const int rhit = m.ram_cache.find(key);
+    if (rhit >= 0) {
+        m.ram_cache.touch(rhit, m.layer_epoch);
+        ++m.ram_hits;
+        ++m.records_fetched;
+        *host_record = m.ram_buf_ptr(rhit);
+        return true;
+    }
+    if (m.ram_slots <= 0) {
+        err = "NEMOCHONK pager: fetch_host requires a pinned RAM cache (--ram-cache-gib > 0)";
+        return false;
+    }
+    if (m.vram_cache.find(key) >= 0) {
+        err = "NEMOCHONK pager: fetch_host called for a VRAM-resident expert (exclusive cache has no RAM copy)";
+        return false;
+    }
+    bool ram_reused = false;
+    const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (ram_reused && s != nullptr) {
+        const cudaError_t se = cudaStreamSynchronize(s);
+        if (se != cudaSuccess) {
+            err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    uint8_t* dst = m.ram_buf_ptr(rslot);
+    if (!m.read_record((uint64_t) key, expert, dst, err)) return false;
+    ++m.ram_hits;
+    ++m.records_fetched;
+    *host_record = dst;
+    return true;
+}
+
 const uint8_t* NcExpertPager::last_host_record() const { return impl_ ? impl_->last_host_src : nullptr; }
 
 bool NcExpertPager::borrow_tail_vram(size_t min_bytes, uint8_t** out_ptr, size_t* out_bytes, std::string& err,
@@ -820,6 +897,58 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
 bool NcExpertPager::wait_prefetch_async(std::string& err) {
     if (!impl_ || !impl_->open) return true;
     return impl_->drain_async(err);
+}
+
+bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (moe_block < 0 || moe_block >= m.num_moe_blocks) {
+        err = "NEMOCHONK pager: lookahead prefetch block out of range";
+        return false;
+    }
+    // One async batch at a time: skipping is always safe (the next layer's exact prefetch reads whatever is missing).
+    if (m.pending_async0 > 0 || m.pending_async1 > 0) return true;
+    if (m.ram_slots <= 0 || experts == nullptr || count <= 0) return true;
+    for (int i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (expert < 0 || expert >= m.layout.num_experts) continue;
+        const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+        if (m.vram_cache.find(key) >= 0) continue;
+        const int rhit = m.ram_cache.find(key);
+        if (rhit >= 0) {
+            m.ram_cache.touch(rhit, m.layer_epoch + 1);
+            continue;
+        }
+        // Speculative fill: never wait/sync.  Use a free slot, or evict a slot that is NOT pinned by the current
+        // layer (older epochs are already consumed by the host CPU path and have no in-flight GPU consumer here).
+        // If every slot is pinned by the current layer, skip this expert (and the rest) instead of stealing work.
+        if (m.ram_cache.free_cursor >= m.ram_cache.capacity) {
+            bool has_victim = false;
+            for (const SlruCache::Node& n : m.ram_cache.nodes) {
+                if (n.seg >= 0 && n.pin_epoch != m.layer_epoch && n.pin_epoch != m.layer_epoch + 1) {
+                    has_victim = true;
+                    break;
+                }
+            }
+            if (!has_victim) break;
+        }
+        bool ram_reused = false;
+        // Pin the speculative record at the TARGET layer epoch, keeping the current layer's slots protected too, so the
+        // next layer's exact prefetch finds (and re-pins) the predicted experts before any eviction can touch them.
+        const int rslot = m.ram_cache.acquire(key, m.layer_epoch + 1, ram_reused, nullptr, m.layer_epoch);
+        (void) ram_reused;
+        uint8_t* dst = m.ram_buf_ptr(rslot);
+        slender::platform::DirectFile& src = (m.dual && (expert & 1) != 0) ? m.file2 : m.file;
+        const uint64_t offset = (uint64_t) key * m.layout.record_bytes;
+        const uint64_t tag = (uint64_t) (i + 1);
+        if (!src.submit(offset, dst, (uint32_t) m.layout.record_bytes, tag, err)) return false;
+        if (m.dual && (expert & 1) != 0) ++m.pending_async1;
+        else ++m.pending_async0;
+    }
+    return true;
 }
 
 void* NcExpertPager::copy_stream() {

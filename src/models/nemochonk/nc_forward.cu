@@ -15,6 +15,7 @@
 #include "nc_forward.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #endif
 
 #include "nc_config.hpp"
+#include "nc_cpu_expert.hpp"
 #include "nc_dump.hpp"
 #include "nc_expert_bank.hpp"
 #include "nc_kernels.hpp"
@@ -352,6 +354,7 @@ struct NcEngine::Impl {
         DP_MOE_EXPERT_GPU,
         DP_MOE_TAIL,
         DP_MOE_PAGER_H2D,
+        DP_CPU_EXPERT_WAIT,   // NC-4: GPU-visible wait for the P-core CPU-expert layer (hot GPU work runs first)
         DP_LMHEAD,
         DP_MISC,
         DP_COUNT
@@ -362,6 +365,7 @@ struct NcEngine::Impl {
     double dp_wall_ms = 0.0;
     double dp_pager_cpu_ms = 0.0;
     double dp_router_cpu_ms = 0.0;
+    double dp_cpu_wall_ms = 0.0;   // NC-4: host wall ms spent inside the P-core CPU-expert layer (incl. join launch)
     uint64_t dp_tokens = 0;
     uint64_t dp_launches = 0;
     uint64_t dp_graph_launches = 0;
@@ -471,6 +475,26 @@ struct NcEngine::Impl {
     bool use_fused_router = true;
     bool all_vram_preloaded = false;
     bool use_full_graph = true;
+    // NC-4 (Phase 3B): lossless CPU-expert path + d=+1 cold-only lookahead.
+    //   - cpu_experts_live: non-VRAM routed experts execute directly on NcCpuExpertPool (P-core vpdpwssd); VRAM-hot
+    //     experts stay on GPU via the grouped M1 kernel; zero weight H2D for non-VRAM experts.
+    //   - lookahead_k: predicted next-ordinal top-K (0 = off).  h_sc is rebuilt on the host from a 36 KB D2H copy of
+    //     the pre-mixer streams; gates/biases/norm are read once from device into host tables at open.
+    std::unique_ptr<NcCpuExpertPool> cpu_pool;
+    bool cpu_experts_requested = true;
+    bool cpu_experts_live = false;
+    int lookahead_k = 10;
+    bool lookahead_live = false;
+    float* h_latent_pinned = nullptr;   // [LD] D2H staging of the router's latent
+    float* h_streams_pinned = nullptr;  // [3*H] non-WC pinned D2H of pre-mixer S0/S1/S2 (lookahead h_sc)
+    float* h_cpu_partial = nullptr;     // [LD] NON-WC mapped pinned CPU-expert partial routed sum (Mode A1)
+    float* d_cpu_partial = nullptr;     // device alias of h_cpu_partial
+    cudaEvent_t ev_latent = nullptr;
+    cudaEvent_t ev_hsc = nullptr;
+    std::vector<uint16_t> la_gate_host;  // [n_moe][E*H] BF16 next-router gates
+    std::vector<uint16_t> la_norm_host;  // [n_moe][H]   BF16 shortcut_moe_pre_norm
+    std::vector<float> la_bias_host;     // [n_moe][E]
+    std::vector<float> la_h;             // [H] host h_sc scratch
     // Phase 3A.7: decode-only fused elementwise kernels (embed+3 copies, post-mixer write+FFN RMSNorm,
     // post-FFN write+next mixer RMSNorm, moe_tail copy+scale_add). SLENDER_NC_FUSED_MISC=0 disables them
     // for A/B measurement or parity bisection; default ON.
@@ -611,6 +635,13 @@ struct NcEngine::Impl {
     } prefill_arena;
 
     ~Impl() {
+        // NC-4: stop the P-core worker threads first so no pool thread can touch pinned RAM during teardown.
+        cpu_pool.reset();
+        if (h_latent_pinned) { cudaFreeHost(h_latent_pinned); h_latent_pinned = nullptr; }
+        if (h_streams_pinned) { cudaFreeHost(h_streams_pinned); h_streams_pinned = nullptr; }
+        if (h_cpu_partial) { cudaFreeHost(h_cpu_partial); h_cpu_partial = nullptr; d_cpu_partial = nullptr; }
+        if (ev_latent) { cudaEventDestroy(ev_latent); ev_latent = nullptr; }
+        if (ev_hsc) { cudaEventDestroy(ev_hsc); ev_hsc = nullptr; }
         if (decode_profile && dp_tokens > 0) {
             const double inv = 1.0 / (double) dp_tokens;
             double gpu_sum = 0.0;
@@ -630,6 +661,7 @@ struct NcEngine::Impl {
                          "  moe_expert_gpu  : %7.3f ms/tok\n"
                          "  moe_tail        : %7.3f ms/tok\n"
                          "  moe_pager_h2d   : %7.3f ms/tok (cpu_pager_wall=%.3f)\n"
+                         "  cpu_expert_wait : %7.3f ms/tok (cpu_layer_wall=%.3f)\n"
                          "  lmhead          : %7.3f ms/tok\n"
                          "  misc            : %7.3f ms/tok\n"
                          "  host_launch_gap : %7.3f ms/tok (wall - gpu_sum; resid=%.3f%%)\n"
@@ -650,6 +682,7 @@ struct NcEngine::Impl {
                          dp_ms[DP_MOE_EXPERT_GPU] * inv,
                          dp_ms[DP_MOE_TAIL] * inv,
                          dp_ms[DP_MOE_PAGER_H2D] * inv, dp_pager_cpu_ms * inv,
+                         dp_ms[DP_CPU_EXPERT_WAIT] * inv, dp_cpu_wall_ms * inv,
                          dp_ms[DP_LMHEAD] * inv,
                          dp_ms[DP_MISC] * inv,
                          gap_ms * inv,
@@ -815,6 +848,106 @@ struct NcEngine::Impl {
         return upload_u16(host, raw_out, err);
     }
 
+    // NC-4 / P6.1: one contiguous device allocation for all 7 lossless PAL12 GDP matrices of a layer.
+    // Before NC-4 each matrix used 5-6 cudaMalloc calls (sm, e4, palette, esc_off, esc_col, esc_exp), and WDDM rounds
+    // every allocation > 1 MiB up to the next 2 MiB multiple, which wasted ~306 MiB (~90 VRAM slots) across 32 layers.
+    // One arena per layer keeps the exact same lossless bytes with a single 2 MiB rounding step per layer.  Every
+    // sub-buffer is 256 B aligned, so all kernel vector loads and pointer arithmetic are unchanged.
+    struct GdpMatSpec {
+        const char* suffix;
+        int out_dim;
+        int in_dim;
+        uint16_t** raw;
+        NcPal12Dev* pal;
+    };
+
+    bool read_upload_gdp_layer(const NemochonkCheckpoint& ck, const std::string& mpre, int H, int heads, int Hh,
+                               GdpW& g, std::string& err) {
+        GdpMatSpec specs[7] = {
+            {"attention.wq.weight", g.q_dim, H, &g.wq, &g.wq_pal},
+            {"attention.wk.weight", g.k_dim, H, &g.wk, &g.wk_pal},
+            {"attention.wv.weight", g.v_dim, H, &g.wv, &g.wv_pal},
+            {"attention.wo_gate.weight", g.out_dim, H, &g.wo_gate, &g.wo_gate_pal},
+            {"attention.wo.weight", H, g.out_dim, &g.wo, &g.wo_pal},
+            {"attention.w_decay.weight", heads, H, &g.w_decay, &g.w_decay_pal},
+            {"attention.w_beta.weight", heads * Hh, H, &g.w_beta, &g.w_beta_pal},
+        };
+        bool all_pal = use_pal12;
+        for (const GdpMatSpec& s : specs) all_pal = all_pal && ((s.in_dim % 16) == 0);
+        if (!all_pal) {
+            // PAL12 off or a shape in_dim % 16 != 0: per-matrix upload, exactly the pre-NC-4 path.
+            for (const GdpMatSpec& s : specs) {
+                if (!read_upload_gdp_mat(ck, mpre + s.suffix, s.out_dim, s.in_dim, s.raw, *s.pal, err)) return false;
+            }
+            return true;
+        }
+        constexpr size_t kSubAlign = 256;
+        auto up = [](size_t v) { return (v + kSubAlign - 1) & ~(kSubAlign - 1); };
+        std::vector<NcPal12Host> hp(7);
+        for (int i = 0; i < 7; ++i) {
+            std::vector<uint16_t> host;
+            if (!read_host_bf16_bits(ck, mpre + specs[i].suffix, {specs[i].out_dim, specs[i].in_dim}, host, err))
+                return false;
+            if (!nc_pal12_pack(host.data(), specs[i].in_dim, specs[i].out_dim, hp[(size_t) i], err)) return false;
+        }
+        struct Slice {
+            size_t sm = 0, e4 = 0, pal = 0, off = 0, col = 0, exp = 0;
+        };
+        Slice sl[7];
+        size_t cursor = 0;
+        for (int i = 0; i < 7; ++i) {
+            const NcPal12Host& h = hp[(size_t) i];
+            Slice& s = sl[i];
+            cursor = up(cursor);
+            s.sm = cursor;
+            cursor = up(cursor + h.sm.size());
+            s.e4 = cursor;
+            cursor = up(cursor + h.e4.size());
+            s.pal = cursor;
+            cursor = up(cursor + 16 * sizeof(uint32_t));
+            s.off = cursor;
+            cursor = up(cursor + h.esc_off.size() * sizeof(uint32_t));
+            s.col = cursor;
+            cursor = up(cursor + h.esc_col.size() * sizeof(uint32_t));
+            s.exp = cursor;
+            cursor = up(cursor + h.esc_exp.size());
+        }
+        void* arena = nullptr;
+        if (cursor == 0 || cudaMalloc(&arena, cursor) != cudaSuccess) {
+            err = "NEMOCHONK: cudaMalloc failed (pal12 layer arena)";
+            return false;
+        }
+        allocs.push_back(arena);
+        uint8_t* base = static_cast<uint8_t*>(arena);
+        auto upload = [&](const void* src, size_t bytes, size_t off) -> bool {
+            if (bytes == 0) return true;
+            return cudaMemcpy(base + off, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        };
+        for (int i = 0; i < 7; ++i) {
+            const NcPal12Host& h = hp[(size_t) i];
+            const Slice& s = sl[i];
+            NcPal12Dev& d = *specs[i].pal;
+            d = NcPal12Dev{};
+            d.in = h.in;
+            d.out = h.out;
+            d.sm = base + s.sm;
+            d.e4 = base + s.e4;
+            d.pal32 = reinterpret_cast<uint32_t*>(base + s.pal);
+            d.esc_off = reinterpret_cast<uint32_t*>(base + s.off);
+            d.esc_col = h.esc_col.empty() ? nullptr : reinterpret_cast<uint32_t*>(base + s.col);
+            d.esc_exp = h.esc_exp.empty() ? nullptr : (base + s.exp);
+            if (!upload(h.sm.data(), h.sm.size(), s.sm) || !upload(h.e4.data(), h.e4.size(), s.e4) ||
+                !upload(h.pal32, 16 * sizeof(uint32_t), s.pal) ||
+                !upload(h.esc_off.data(), h.esc_off.size() * sizeof(uint32_t), s.off) ||
+                !upload(h.esc_col.data(), h.esc_col.size() * sizeof(uint32_t), s.col) ||
+                !upload(h.esc_exp.data(), h.esc_exp.size(), s.exp)) {
+                err = "NEMOCHONK: pal12 layer arena upload failed";
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool ensure_pal12_unpack(size_t n_elems, std::string& err) {
         if (n_elems <= pal12_unpack_cap && pal12_unpack_dev != nullptr) return true;
         if (pal12_unpack_dev != nullptr) {
@@ -849,6 +982,36 @@ struct NcEngine::Impl {
         }
         if (ldy == out_dim) return nc_linear_batched(x, wptr, in_dim, out_dim, m, y, err, stream);
         return nc_linear_batched_strided(x, wptr, in_dim, out_dim, m, y, ldy, err, stream);
+    }
+
+    // NC-4 lookahead: rebuild h_sc on the host from the pinned pre-mixer streams, then pick the top-K experts of the
+    // target MoE ordinal's router (zero-shot: sigmoid(gate @ h_sc) + bias, same scoring as the model router).
+    void lookahead_predict(int target_ord, const uint16_t* norm_bf16, float f0, float f1, float f2, int K,
+                           int32_t* out_ids) {
+        const int H = cfg.hidden_size;
+        const int E = cfg.num_experts;
+        const float* s0 = h_streams_pinned;
+        const float* s1 = h_streams_pinned + H;
+        const float* s2 = h_streams_pinned + 2 * H;
+        float part = 0.0f;
+        for (int i = 0; i < H; ++i) {
+            const float v = f0 * s0[i] + f1 * s1[i] + f2 * s2[i];
+            la_h[(size_t) i] = v;
+            part += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(part / (float) H + cfg.norm_eps);
+        for (int i = 0; i < H; ++i) {
+            const uint32_t bits = (uint32_t) norm_bf16[i] << 16;
+            float w = 0.0f;
+            std::memcpy(&w, &bits, 4);
+            la_h[(size_t) i] = la_h[(size_t) i] * inv * w;
+        }
+        const uint16_t* gate = la_gate_host.data() + (size_t) target_ord * E * H;
+        const float* bias = la_bias_host.data() + (size_t) target_ord * E;
+        if (cpu_pool)
+            cpu_pool->lookahead_topk_bf16(gate, bias, la_h.data(), E, H, K, out_ids);
+        else
+            nc_lookahead_topk_bf16(gate, bias, la_h.data(), E, H, K, out_ids);
     }
 
     bool upload_u16(const std::vector<uint16_t>& host, uint16_t** out, std::string& err) {
@@ -996,23 +1159,8 @@ struct NcEngine::Impl {
                 g.out_dim = heads * vd;
                 g.conv_dim = g.q_dim + g.k_dim + g.v_dim;
                 // GDP projections are plain BF16 (no qscale_weight): store in lossless pal12_opt when enabled (default).
-                if (!read_upload_gdp_mat(ck, mpre + "attention.wq.weight", g.q_dim, H, &g.wq, g.wq_pal, err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.wk.weight", g.k_dim, H, &g.wk, g.wk_pal, err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.wv.weight", g.v_dim, H, &g.wv, g.wv_pal, err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.wo_gate.weight", g.out_dim, H, &g.wo_gate,
-                                         g.wo_gate_pal, err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.wo.weight", H, g.out_dim, &g.wo, g.wo_pal, err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.w_decay.weight", heads, H, &g.w_decay, g.w_decay_pal,
-                                         err))
-                    return false;
-                if (!read_upload_gdp_mat(ck, mpre + "attention.w_beta.weight", heads * Hh, H, &g.w_beta, g.w_beta_pal,
-                                         err))
-                    return false;
+                // NC-4: all 7 matrices share one contiguous per-layer device arena (one WDDM rounding step/layer).
+                if (!read_upload_gdp_layer(ck, mpre, H, heads, Hh, g, err)) return false;
                 // depthwise conv weights [q|k|v, K] combined into one [conv_dim, K] BF16 tensor
                 const int K = cfg.gdp_conv_kernel;
                 std::vector<uint16_t> conv((size_t) g.conv_dim * (size_t) K);
@@ -1663,6 +1811,9 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
         // Pre-attention shortcut read + hoisted router/down/prefetch for MoE blocks (NC-3).
         bool moe_hoisted = false;
         bool router_poll_pending = false;
+        // NC-4: set when this MoE block's pre-mixer streams / latent were queued D2H for lookahead / CPU experts.
+        bool h_sc_copy_pending = false;
+        bool latent_copy_pending = false;
         uint32_t router_cur_seq = 0;
         int32_t ids_hoist_i32[64];
         float w_hoist[64];
@@ -1743,7 +1894,9 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     std::chrono::steady_clock::time_point t_pg;
                     if (dp_on) t_pg = std::chrono::steady_clock::now();
                     pager.begin_layer();
-                    if (!pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
+                    // NC-4: with the CPU-expert path the exact reads are deferred until after the hot-VRAM split, so
+                    // hot GPU experts can run first (and no H2D is queued for non-VRAM experts).
+                    if (!cpu_experts_live && !pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
                     if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
                     dp_end(sp_p);
                     moe_hoisted = true;
@@ -1817,7 +1970,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     std::chrono::steady_clock::time_point t_pg;
                     if (dp_on) t_pg = std::chrono::steady_clock::now();
                     pager.begin_layer();
-                    if (!pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
+                    if (!cpu_experts_live && !pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
                     if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
                     dp_end(sp_p);
                     moe_hoisted = true;
@@ -1825,6 +1978,39 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             } else {
                 dp_end(sp_r);
             }
+            }
+        }
+        // NC-4: publish the pre-mixer streams and router latent to pinned host memory AFTER the router/down stage and
+        // BEFORE the mixer launch (stream order guarantees the copy sees the pre-mixer S0/S1/S2).  Lookahead rebuilds
+        // h_sc on the host from these 36 KB; the CPU-expert pool consumes the 3 KB latent.  No stream write has
+        // happened yet: the first write to S0..S2 in a block is post-mixer (P5 audit).
+        if (bw.ffn == FfnKind::Moe && !all_vram_preloaded && !dumping) {
+            if (lookahead_live && h_streams_pinned != nullptr && ev_hsc != nullptr) {
+                const cudaError_t ce = cudaMemcpyAsync(h_streams_pinned, S0, (size_t) 3 * H * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream);
+                if (ce != cudaSuccess) {
+                    err = std::string("NEMOCHONK: lookahead stream D2H failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (cudaEventRecord(ev_hsc, stream) != cudaSuccess) {
+                    err = "NEMOCHONK: lookahead h_sc event record failed";
+                    return false;
+                }
+                h_sc_copy_pending = true;
+            }
+            if (cpu_experts_live && h_latent_pinned != nullptr && ev_latent != nullptr) {
+                const cudaError_t ce = cudaMemcpyAsync(h_latent_pinned, latent,
+                                                       (size_t) cfg.expert_latent_dim * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream);
+                if (ce != cudaSuccess) {
+                    err = std::string("NEMOCHONK: CPU-expert latent D2H failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (cudaEventRecord(ev_latent, stream) != cudaSuccess) {
+                    err = "NEMOCHONK: CPU-expert latent event record failed";
+                    return false;
+                }
+                latent_copy_pending = true;
             }
         }
         // Mixer input: fused wide read + RMSNorm (NC-3). Phase 3A.7: for a non-MoE block following a
@@ -2175,7 +2361,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     dp_k(1);
                     dp_end(sp_r);
                     pager.begin_layer();
-                    if (!pager.prefetch(m.ordinal, ids_ptr, cfg.top_k, err, stream)) return false;
+                    if (!cpu_experts_live && !pager.prefetch(m.ordinal, ids_ptr, cfg.top_k, err, stream)) return false;
                 }
                 // NC-3: shared expert runs BEFORE polling the hoisted router (overlaps GPU mixer + shared with D2H).
                 {
@@ -2236,11 +2422,29 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     std::chrono::steady_clock::time_point t_pg;
                     if (dp_on) t_pg = std::chrono::steady_clock::now();
                     pager.begin_layer();
-                    if (!pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
+                    if (!cpu_experts_live && !pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
                     if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
                     dp_end(sp_p);
                     router_poll_pending = false;
                 }
+                auto run_lookahead = [&](bool wait_copy) -> bool {
+                    if (!lookahead_live || m.ordinal < 0 || m.ordinal + 1 >= cfg.n_moe_blocks) return true;
+                    if (wait_copy) {
+                        if (cudaEventSynchronize(ev_hsc) != cudaSuccess) {
+                            err = "NEMOCHONK: lookahead h_sc D2H sync failed";
+                            return false;
+                        }
+                    }
+                    const int K = std::min(std::min(lookahead_k, 64), cfg.num_experts);
+                    if (K <= 0) return true;
+                    int32_t pred[64];
+                    lookahead_predict(m.ordinal + 1, la_norm_host.data() + (size_t) m.ordinal * cfg.hidden_size,
+                                      m.shortcut_read_f[0], m.shortcut_read_f[1], m.shortcut_read_f[2], K, pred);
+                    int pred_i[64];
+                    for (int i = 0; i < K; ++i) pred_i[i] = (int) pred[i];
+                    if (!pager.submit_lookahead_async(m.ordinal + 1, pred_i, K, err)) return false;
+                    return true;
+                };
                 const bool can_grouped_m1 = (bank_is_col4 && !dumping && cfg.top_k <= kNcMoeM1MaxK &&
                                              m1_expert_act != nullptr && m1_expert_out != nullptr &&
                                              m1_done_cnt != nullptr && pager.vram_slots() >= cfg.top_k);
@@ -2288,6 +2492,105 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         dp_k(4);
                         dp_end(sp_ex);
                     }
+                } else if (cpu_experts_live && !dumping && bw.ffn == FfnKind::Moe) {
+                    // NC-4 Case 2 (P1b + P5 + P6.2): hot VRAM experts stay on the GPU (zero H2D, zero SSD); every
+                    // non-VRAM expert runs directly on the P-core vpdpwssd pool against its RAM record.  No weight is
+                    // copied over PCIe for the non-VRAM experts; their 3 KB weighted partial sum is published to
+                    // NON-WC mapped pinned memory (Mode A1) and read by the GPU join kernel right before moe_tail.
+                    const int sp_hot = dp_begin(DP_MOE_EXPERT_GPU);
+                    NcMoeM1Batch batch;
+                    batch.top_k = 0;
+                    batch.latent_dim = cfg.expert_latent_dim;
+                    batch.hidden_dim = cfg.expert_hidden_dim;
+                    batch.w1_low_off = cs_w1_layout.low_codes_off;
+                    batch.w1_sc_off = cs_w1_layout.scales_off;
+                    batch.w1_chunks = cs_w1_layout.chunks;
+                    batch.w1_groups = cs_w1_layout.groups;
+                    batch.w1_strips = cs_w1_layout.strips;
+                    batch.w2_base_off = (int64_t) cs_w1_bytes;
+                    batch.w2_low_off = cs_w2_layout.low_codes_off;
+                    batch.w2_sc_off = cs_w2_layout.scales_off;
+                    batch.w2_chunks = cs_w2_layout.chunks;
+                    batch.w2_groups = cs_w2_layout.groups;
+                    batch.w2_strips = cs_w2_layout.strips;
+                    int cpu_ids[64];
+                    float cpu_wts[64];
+                    int n_cpu = 0;
+                    for (int k = 0; k < cfg.top_k; ++k) {
+                        const uint8_t* rec = nullptr;
+                        if (pager.fetch_vram_hit(m.ordinal, ids_ptr[k], &rec, err)) {
+                            batch.rec[batch.top_k] = rec;
+                            batch.wt[batch.top_k] = w_ptr[k];
+                            ++batch.top_k;
+                        } else {
+                            cpu_ids[n_cpu] = ids_ptr[k];
+                            cpu_wts[n_cpu] = w_ptr[k];
+                            ++n_cpu;
+                        }
+                    }
+                    const bool had_hot = batch.top_k > 0;
+                    if (const char* ncdbg = std::getenv("SLENDER_NC_NC4_DEBUG"); ncdbg != nullptr && ncdbg[0] == '1') {
+                        std::fprintf(stderr, "[NC4] tok_pos=%d blk=%d ord=%d hot=%d cpu=%d pager_vram_hits=%llu ram_hits=%llu nvme=%llu\n",
+                                     POS, b, m.ordinal, batch.top_k, n_cpu, (unsigned long long) pager.vram_hits(),
+                                     (unsigned long long) pager.ram_hits(), (unsigned long long) pager.nvme_reads());
+                    }
+                    if (had_hot) {
+                        TRY_K(nc_moe_grouped_m1(batch, latent, m1_expert_act, m1_expert_out, m1_done_cnt,
+                                                routed_sum, err, stream));
+                        dp_k(2);
+                    }
+                    dp_end(sp_hot);
+                    // Exact cold misses for this layer (this also drains the previous layer's lookahead reads) run on
+                    // the host while the GPU hot subset / mixer / shared expert execute.
+                    if (n_cpu > 0) {
+                        const int sp_pf = dp_begin(DP_MOE_PAGER_H2D);
+                        std::chrono::steady_clock::time_point t_pg;
+                        if (dp_on) t_pg = std::chrono::steady_clock::now();
+                        // Host-only RAM records have no in-flight GPU H2D consumer on the CPU-expert path: pass a null
+                        // stream so a RAM-slot reuse never calls cudaStreamSynchronize and stalls queued GPU work.
+                        if (!pager.prefetch(m.ordinal, cpu_ids, n_cpu, err, nullptr)) return false;
+                        if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                        dp_end(sp_pf);
+                    } else {
+                        if (!pager.wait_prefetch_async(err)) return false;
+                    }
+                    // Host pointers to this layer's CPU records (all RAM-resident after the exact prefetch).
+                    NcCpuExpertJob jobs[64];
+                    for (int k = 0; k < n_cpu; ++k) {
+                        const uint8_t* hrec = nullptr;
+                        if (!pager.fetch_host(m.ordinal, cpu_ids[k], &hrec, err, nullptr)) return false;
+                        jobs[k].rec = hrec;
+                        jobs[k].route_weight = cpu_wts[k];
+                    }
+                    // Wait for the router's latent D2H (stream-ordered right after the router; usually already done).
+                    if (latent_copy_pending) {
+                        if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
+                            err = "NEMOCHONK: CPU-expert latent sync failed";
+                            return false;
+                        }
+                    }
+                    // d=+1 cold-only lookahead for the next MoE ordinal: after this layer's exact reads, before the
+                    // CPU layer, so its NVMe reads overlap the CPU layer + moe_tail + next router/mixer.
+                    if (!run_lookahead(h_sc_copy_pending)) return false;
+                    const int sp_cpu = dp_begin(DP_CPU_EXPERT_WAIT);
+                    std::chrono::steady_clock::time_point t_cpu;
+                    if (dp_on) t_cpu = std::chrono::steady_clock::now();
+                    if (n_cpu > 0) {
+                        cpu_pool->run_layer_col4_vpdpwssd(jobs, n_cpu, cs_w1_layout, cs_w2_layout, h_latent_pinned,
+                                                          /*bf16_clamp=*/true, h_cpu_partial);
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
+                    // Mode A1 join: the GPU reads the non-WC mapped pinned partial sum directly (3 KB; no weight H2D).
+                    if (n_cpu > 0) {
+                        TRY_K(nc_cpu_partial_join(d_cpu_partial, routed_sum, cfg.expert_latent_dim, had_hot, err,
+                                                  stream));
+                        dp_k(1);
+                    } else if (!had_hot) {
+                        TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
+                        dp_k(1);
+                    }
+                    if (dp_on) dp_cpu_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
+                    dp_end(sp_cpu);
                 } else if (can_grouped_m1) {
                     NcMoeM1Batch batch;
                     batch.top_k = cfg.top_k;
@@ -2392,6 +2695,11 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         dp_k(1);
                         dp_end(sp_ex);
                     }
+                }
+                // NC-4: non-CPU path lookahead is submitted after this layer's fetch/H2D loop, so the next layer's
+                // exact prefetch drains it; the CPU path already submitted inside its branch before the CPU layer.
+                if (lookahead_live && !cpu_experts_live && h_sc_copy_pending) {
+                    if (!run_lookahead(/*wait_copy=*/true)) return false;
                 }
                 auto run_moe_tail = [&]() -> bool {
                     TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
@@ -2557,6 +2865,20 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->use_fused_misc = !(fm_env != nullptr && fm_env[0] == '0');
     const char* ib_env = std::getenv("SLENDER_NC_IDX_BYPASS");
     impl->use_idx_bypass = !(ib_env != nullptr && ib_env[0] == '0');
+    // NC-4: lossless CPU-expert path (default ON when the pager runs with a RAM cache) and d=+1 cold-only
+    // lookahead (K=10 default, 0 disables; P4 pruned K>=16, so the env is clamped to <= 12 for A/B only).
+    const char* ce_env = std::getenv("SLENDER_NC_CPU_EXPERTS");
+    impl->cpu_experts_requested = !(ce_env != nullptr && ce_env[0] == '0');
+    {
+        int k = 10;
+        const char* lk_env = std::getenv("SLENDER_NC_LOOKAHEAD_K");
+        if (lk_env != nullptr && lk_env[0] != '\0') {
+            k = std::atoi(lk_env);
+            if (k < 0) k = 0;
+            if (k > 12) k = 12;
+        }
+        impl->lookahead_k = k;
+    }
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
@@ -2686,6 +3008,93 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                          "nemochonk: expert banks: drive 0 %s (even expert ids), drive 1 %s (odd expert ids); "
                          "layout=%s; reads split by expert_id & 1\n",
                          bank.c_str(), bank2.c_str(), impl->bank_is_col4 ? "col4" : "raw");
+        }
+        // NC-4: initialize the lossless CPU-expert pool and/or the d=+1 lookahead host tables (only when the pager is
+        // actually used; the all-VRAM path and top_k > 10 stay GPU-only).
+        if (!impl->all_vram_preloaded && impl->cfg.top_k <= kNcMoeM1MaxK && impl->cfg.n_moe_blocks > 0) {
+            const int H = impl->cfg.hidden_size;
+            const int E = impl->cfg.num_experts;
+            const int LD = impl->cfg.expert_latent_dim;
+            const bool want_cpu =
+                impl->cpu_experts_requested && impl->bank_is_col4 && impl->pager.ram_slots() > 0;
+            // Lookahead is wired to the CPU-expert path: there are no in-flight weight H2D copies whose pinned RAM
+            // source slots a speculative eviction could race.  With CPU_EXPERTS=0 lookahead stays off (the GPU path
+            // already overlaps its exact prefetch behind the mixer/shared work).
+            const bool want_la = impl->lookahead_k > 0 && impl->cfg.n_moe_blocks > 1 && want_cpu;
+            if (impl->lookahead_k > 0 && !want_cpu) {
+                std::fprintf(stderr, "nemochonk: NC-4 lookahead OFF (CPU experts off; lookahead rides the CPU-expert path)\n");
+            }
+            if (want_cpu) {
+                if (cudaHostAlloc(reinterpret_cast<void**>(&impl->h_latent_pinned), (size_t) LD * sizeof(float),
+                                  cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(reinterpret_cast<void**>(&impl->h_cpu_partial), (size_t) LD * sizeof(float),
+                                  cudaHostAllocMapped) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&impl->ev_latent, cudaEventDisableTiming) != cudaSuccess) {
+                    err = "NEMOCHONK: NC-4 CPU-expert pinned staging allocation failed";
+                    return nullptr;
+                }
+                if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&impl->d_cpu_partial), impl->h_cpu_partial, 0) !=
+                    cudaSuccess) {
+                    err = "NEMOCHONK: NC-4 mapped pinned device alias failed";
+                    return nullptr;
+                }
+                impl->cpu_pool = std::make_unique<NcCpuExpertPool>(0);
+                impl->cpu_experts_live = true;
+                std::fprintf(stderr,
+                             "nemochonk: NC-4 CPU experts ON: %d P-core threads (%s), %zu pinned RAM slots; non-VRAM "
+                             "routed experts execute on host (zero weight H2D)\n",
+                             impl->cpu_pool->num_threads(),
+                             impl->cpu_pool->avx_vnni() ? "AVX-VNNI vpdpwssd" : "AVX2 exact fallback",
+                             impl->pager.ram_slots());
+            } else if (impl->cpu_experts_requested) {
+                std::fprintf(stderr, "nemochonk: NC-4 CPU experts OFF (%s)\n",
+                             !impl->bank_is_col4 ? "bank is not Col4Interleaved"
+                                                 : "no pinned RAM cache (--ram-cache-gib 0)");
+            }
+            if (want_la) {
+                if (impl->h_streams_pinned == nullptr) {
+                    if (cudaHostAlloc(reinterpret_cast<void**>(&impl->h_streams_pinned),
+                                      (size_t) 3 * H * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&impl->ev_hsc, cudaEventDisableTiming) != cudaSuccess) {
+                        err = "NEMOCHONK: NC-4 lookahead pinned staging allocation failed";
+                        return nullptr;
+                    }
+                }
+                impl->la_gate_host.resize((size_t) impl->cfg.n_moe_blocks * E * H);
+                impl->la_norm_host.resize((size_t) impl->cfg.n_moe_blocks * H);
+                impl->la_bias_host.assign((size_t) impl->cfg.n_moe_blocks * E, 0.0f);
+                impl->la_h.assign((size_t) H, 0.0f);
+                bool complete = true;
+                for (const BlockW& bw : impl->blocks) {
+                    if (bw.ffn != FfnKind::Moe) continue;
+                    const int ord = bw.moe.ordinal;
+                    if (ord < 0 || ord >= impl->cfg.n_moe_blocks || bw.moe.gate == nullptr ||
+                        bw.moe.shortcut_norm == nullptr) {
+                        complete = false;
+                        continue;
+                    }
+                    if (cudaMemcpy(impl->la_gate_host.data() + (size_t) ord * E * H, bw.moe.gate,
+                                   (size_t) E * H * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(impl->la_norm_host.data() + (size_t) ord * H, bw.moe.shortcut_norm,
+                                   (size_t) H * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        err = "NEMOCHONK: NC-4 lookahead host table D2H failed";
+                        return nullptr;
+                    }
+                    for (int e = 0; e < E; ++e) {
+                        impl->la_bias_host[(size_t) ord * E + e] =
+                            e < (int) bw.moe.biases_host.size() ? bw.moe.biases_host[(size_t) e] : 0.0f;
+                    }
+                }
+                if (complete) {
+                    impl->lookahead_live = true;
+                    std::fprintf(stderr,
+                                 "nemochonk: NC-4 lookahead ON: d=+1 K=%d zero-shot next-router on h_sc (%.1f MiB host "
+                                 "gate tables)\n",
+                                 impl->lookahead_k, (double) impl->la_gate_host.size() * 2.0 / (1024.0 * 1024.0));
+                } else {
+                    std::fprintf(stderr, "nemochonk: NC-4 lookahead OFF (incomplete MoE gate/norm tables)\n");
+                }
+            }
         }
     }
     impl->dump.open_from_env();
@@ -3872,6 +4281,22 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
         err = "NEMOCHONK: forward_chunk received null token pointer";
         return false;
     }
+    // NC-4: the P-core CPU-expert path (and its d=+1 lookahead) is a decode-step path only.  Prompt/prefill calls
+    // stay on the GPU expert path, which is also what fills the VRAM expert cache that the decode step later hits
+    // (hot VRAM experts -> GPU grouped M1, non-VRAM -> CPU pool).  Restore the flags on every return path.
+    const bool saved_cpu_live = impl_->cpu_experts_live;
+    const bool saved_la_live = impl_->lookahead_live;
+    struct Nc4PrefillScope {
+        Impl* im;
+        bool cpu;
+        bool la;
+        ~Nc4PrefillScope() {
+            im->cpu_experts_live = cpu;
+            im->lookahead_live = la;
+        }
+    } nc4_scope{impl_.get(), saved_cpu_live, saved_la_live};
+    impl_->cpu_experts_live = false;
+    impl_->lookahead_live = false;
     if (n > 1 && impl_->bank_is_col4 && !impl_->dump.enabled() && impl_->use_batched_prefill) {
         int win = 32768;
         if (const char* wenv = std::getenv("SLENDER_NC_PREFILL_WIN")) {

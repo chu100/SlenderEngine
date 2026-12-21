@@ -206,6 +206,19 @@ __global__ void k_scale_add(float* dst, const float* src, float alpha, int n) {
     if (i < n) dst[i] += alpha * src[i];
 }
 
+// NC-4: join the CPU-expert partial sum (non-WC mapped pinned host memory, 3 KB) into routed_sum.  The source is
+// read directly over PCIe (Mode A1); a single CTA covers latent_dim (768 = 3 blocks of 256).  Plain loads: mapped
+// host memory is not cached in L1/L2 on this path and the host stores complete before the kernel is launched.
+__global__ void k_cpu_partial_join(const float* mapped, float* __restrict__ routed_sum, int n, int had_gpu) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        // volatile: mapped host memory must not be served from a stale GPU cache line between tokens.
+        const volatile float* src = mapped;
+        const float v = src[i];
+        routed_sum[i] = had_gpu ? (routed_sum[i] + v) : v;
+    }
+}
+
 __global__ void k_embed(const uint16_t* table, int hidden, int tok, float* out) {
     for (int i = threadIdx.x; i < hidden; i += blockDim.x)
         out[i] = bf16_bits_to_f32(table[(size_t) tok * hidden + i]);
@@ -1043,6 +1056,12 @@ bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string&
     if (n <= 0) return true;
     k_scale_add<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(dst, src, alpha, n);
     return check_cuda("scale_add", err);
+}
+bool nc_cpu_partial_join(const float* mapped, float* routed_sum, int n, bool had_gpu, std::string& err,
+                         void* stream) {
+    if (n <= 0) return true;
+    k_cpu_partial_join<<<(n + 255) / 256, 256, 0, to_stream(stream)>>>(mapped, routed_sum, n, had_gpu ? 1 : 0);
+    return check_cuda("cpu_partial_join", err);
 }
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream) {
     k_embed<<<1, 256, 0, to_stream(stream)>>>(table, hidden, tok, out);

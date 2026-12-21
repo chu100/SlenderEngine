@@ -4,12 +4,14 @@
 // The dual-SSD pager checks open the pager on a tiny synthetic bank, which needs a CUDA device for cudaMalloc /
 // cudaHostRegister / cudaMemcpy; they use only a couple of hundred KB of VRAM and pinned host RAM.
 #include "models/nemochonk/nc_config.hpp"
+#include "models/nemochonk/nc_cpu_expert.hpp"
 #include "models/nemochonk/nc_expert_bank.hpp"
 #include "models/nemochonk/nc_forward.hpp"
 #include "models/nemochonk/nc_kernels.hpp"
 #include "models/nemochonk/nc_pager.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 #include "slender/artifact/native_probe.hpp"
+#include "slender/kernels/code_strips.hpp"
 #include "slender/models/nemochonk.hpp"
 #include "slender/platform/direct_file.hpp"
 #include "slender/runtime/registry.hpp"
@@ -26,9 +28,14 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -1332,6 +1339,611 @@ void test_fused_router() {
     run_case(64, 16, 32, 4, "fused router NaN slow path: exact vs old serial top-k", true);
 }
 
+// ====================================================================================================================
+// NC-4: CPU expert pool (lossless AVX-VNNI vpdpwssd) and router lookahead.  CPU-only.
+//
+// Synthetic Col4Interleaved MXFP4 experts are built through slender::kernels::cs_from_mxfp4 at the 95B geometry
+// (W1 [EH=4096, LH=768], W2 [LH=768, EH=4096]).  All references read the ORIGINAL row-major E2M1/E8M0 arrays, so the
+// CodeStrips packing is validated too.  Three independent references:
+//   * FP32 block-FMA ("W4A16"): y[r] = sum_chunks fmaf(chunk_acc, 0.5*E8M0, y[r]),
+//     chunk_acc = sum_{c=0..31} fmaf(table[code], x[col], chunk_acc); h = relu2(W1) with raw floats; then W2.
+//   * exact scalar: per-32 int64 dot of the E2M1 table x int16 activation q, then fmaf((float)dot*xsc, 0.5*E8M0, acc),
+//     the same activation quantiser and relu2; on the int16 grid (x = q*2^-10, amax 32767) the kernel must be
+//     bit-identical to this reference (0.0).
+//   * lookahead: scores[e] = sigmoid(dot(gate[e], h)) + bias[e] in double, top-K descending, lower id wins ties.
+// ====================================================================================================================
+
+constexpr int kCpuEh = 4096;  // expert hidden dim (W1 rows, W2 cols)
+constexpr int kCpuLh = 768;   // expert latent dim (W1 cols, W2 rows)
+
+// Exact 2x E2M1 codebook: true weight = table[code] * 0.5 * 2^(E8M0 - 127).
+constexpr int8_t kCpuE2m1[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+float cpu_e8m0_to_f32(uint8_t b) {
+    const uint32_t bits = (b == 0) ? 0x00400000u : ((uint32_t) b << 23);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+bool cpu_has_avx_vnni_cpuid() {
+#if defined(_MSC_VER)
+    int r[4] = {0, 0, 0, 0};
+    __cpuidex(r, 0, 0);
+    if (r[0] < 7) return false;
+    __cpuidex(r, 7, 1);
+    return (r[0] & (1 << 4)) != 0;  // CPUID.(EAX=07H, ECX=01H):EAX[4] = AVX-VNNI (VEX)
+#else
+    return false;
+#endif
+}
+
+// BF16 bits -> FP32 (exact widening), GPU bf16_round, model relu2 (nc_kernels.cu k_clamped_relu2 / M1 path):
+//   clamped = 16*tanh(v/16); if (bf16_clamp) clamped = bf16_round(clamped); r = max(clamped, 0); out = r*r.
+float cpu_bf16_round(float x) {
+    uint32_t b = 0;
+    std::memcpy(&b, &x, sizeof(b));
+    b = b + 0x7FFFu + ((b >> 16) & 1u);
+    b &= 0xFFFF0000u;
+    float out = 0.0f;
+    std::memcpy(&out, &b, sizeof(out));
+    return out;
+}
+
+float cpu_relu2_ref(float v, bool bf16_clamp) {
+    // v * (1/16) is exact for normal v (a power-of-two multiply), so this is the same argument as v / 16; written
+    // the way the pool kernel writes it so tanhf sees identical bits.
+    float clamped = 16.0f * std::tanhf(v * (1.0f / 16.0f));
+    if (bf16_clamp) clamped = cpu_bf16_round(clamped);
+    const float r = (clamped > 0.0f) ? clamped : 0.0f;
+    return r * r;
+}
+
+// A multiply that cannot be contracted into the following add (the pool rounds value*weight into per-job scratch,
+// then adds the scratch values in job order).
+float cpu_mul_rn(float a, float b) {
+    volatile float t = a * b;
+    return t;
+}
+
+// Per-32-block symmetric int16 activation quantiser: xsc = amax/32767, q = lrint(x/xsc) clamped to +-32767.
+void cpu_quant16_ref(const float* x, int64_t n, int16_t* q, float* sc) {
+    const int64_t nch = n / 32;
+    for (int64_t ch = 0; ch < nch; ++ch) {
+        const float* s = x + ch * 32;
+        int16_t* d = q + ch * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = std::fabs(s[i]);
+            if (a > amax) amax = a;
+        }
+        const float scv = (amax > 0.0f) ? (amax / 32767.0f) : 0.0f;
+        const float inv = (scv > 0.0f) ? (1.0f / scv) : 0.0f;
+        sc[ch] = scv;
+        for (int i = 0; i < 32; ++i) {
+            long v = std::lrintf(s[i] * inv);
+            if (v > 32767) v = 32767;
+            else if (v < -32767) v = -32767;
+            d[i] = (int16_t) v;
+        }
+    }
+}
+
+// One int16-grid activation vector: q random in [-32767, 32767] with q[0]=+32767, q[1]=-32767 per 32-block (so the
+// block amax is exactly 32767 * 2^-10 and the quantiser must reproduce q and xsc == 2^-10).
+void cpu_fill_grid(std::vector<int16_t>& q, std::mt19937& rng) {
+    std::uniform_int_distribution<int> d(-32767, 32767);
+    for (size_t ch = 0; ch < q.size() / 32; ++ch) {
+        for (int i = 0; i < 32; ++i) q[ch * 32 + (size_t) i] = (int16_t) d(rng);
+        q[ch * 32 + 0] = 32767;
+        q[ch * 32 + 1] = -32767;
+    }
+}
+
+double cpu_max_abs_diff(const float* a, const float* b, size_t n) {
+    double d = 0.0;
+    for (size_t i = 0; i < n; ++i) d = std::max(d, (double) std::fabs((double) a[i] - (double) b[i]));
+    return d;
+}
+
+double cpu_max_abs(const float* a, size_t n) {
+    double d = 0.0;
+    for (size_t i = 0; i < n; ++i) d = std::max(d, (double) std::fabs((double) a[i]));
+    return d;
+}
+
+// Row-major source arrays + the packed [W1 col4 buffer][W2 col4 buffer] record.
+struct CpuSynthRecord {
+    int64_t eh = 0, lh = 0;
+    std::vector<uint8_t> w1_codes, w1_scales, w2_codes, w2_scales;
+    std::vector<uint8_t> rec;
+    slender::kernels::StripLayout w1_layout, w2_layout;
+};
+
+void cpu_build_synth_record(CpuSynthRecord& r, int64_t eh, int64_t lh, int e8m0_lo, int e8m0_hi, uint32_t seed) {
+    r.eh = eh;
+    r.lh = lh;
+    std::mt19937 rng(seed);
+    auto fill_codes = [&](std::vector<uint8_t>& v, int64_t rows, int64_t cols) {
+        v.resize((size_t) (rows * (cols / 2)));
+        std::uniform_int_distribution<int> d(0, 255);  // two random E2M1 codes per byte
+        for (auto& b : v) b = (uint8_t) d(rng);
+    };
+    auto fill_scales = [&](std::vector<uint8_t>& v, int64_t rows, int64_t cols) {
+        v.resize((size_t) (rows * (cols / 32)));
+        std::uniform_int_distribution<int> d(e8m0_lo, e8m0_hi);
+        for (auto& s : v) s = (uint8_t) d(rng);
+    };
+    fill_codes(r.w1_codes, eh, lh);
+    fill_scales(r.w1_scales, eh, lh);
+    fill_codes(r.w2_codes, lh, eh);
+    fill_scales(r.w2_scales, lh, eh);
+
+    slender::kernels::IntGroups d1, d2;
+    std::vector<uint8_t> b1, b2;
+    std::string err;
+    check(slender::kernels::cs_from_mxfp4(r.w1_codes.data(), r.w1_scales.data(), eh, lh,
+                                          slender::kernels::CodeOrder::Col4Interleaved, d1, r.w1_layout, b1, err),
+          "NC-4 test: synthetic W1 [4096,768] packs into Col4Interleaved CodeStrips");
+    check(slender::kernels::cs_from_mxfp4(r.w2_codes.data(), r.w2_scales.data(), lh, eh,
+                                          slender::kernels::CodeOrder::Col4Interleaved, d2, r.w2_layout, b2, err),
+          "NC-4 test: synthetic W2 [768,4096] packs into Col4Interleaved CodeStrips");
+    check(r.w1_layout.rows == eh && r.w1_layout.cols == lh && r.w1_layout.strips == 256 && r.w1_layout.chunks == 24 &&
+              r.w2_layout.rows == lh && r.w2_layout.cols == eh && r.w2_layout.strips == 48 && r.w2_layout.chunks == 128,
+          "NC-4 test: 95B expert geometry is W1 strips=256 chunks=24, W2 strips=48 chunks=128");
+    check(r.w1_layout.total_bytes == 1671168ull && r.w2_layout.total_bytes == 1671168ull,
+          "NC-4 test: both col4 buffers are 1,671,168 bytes (record = 3,342,336 B)");
+    r.rec.resize((size_t) (r.w1_layout.total_bytes + r.w2_layout.total_bytes));
+    std::memcpy(r.rec.data(), b1.data(), b1.size());
+    std::memcpy(r.rec.data() + r.w1_layout.total_bytes, b2.data(), b2.size());
+}
+
+// FP32 block-FMA reference ("W4A16"): per chunk, chunk_acc = sum_{c=0..31} fmaf(table[code], x[col], chunk_acc) in
+// column order, then acc = fmaf(chunk_acc, 0.5*E8M0, acc).  This is the arithmetic the GPU W4A16 path uses.
+void cpu_gemv_raw_ref(const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales, int64_t rows, int64_t cols,
+                      const float* x, float* y) {
+    const int64_t code_stride = cols / 2, scale_stride = cols / 32;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t* crow = codes.data() + r * code_stride;
+        const uint8_t* srow = scales.data() + r * scale_stride;
+        float acc = 0.0f;
+        for (int64_t ch = 0; ch < cols / 32; ++ch) {
+            float chunk = 0.0f;
+            for (int c = 0; c < 32; ++c) {
+                const int64_t col = ch * 32 + c;
+                const uint8_t byte = crow[col >> 1];
+                const uint8_t code = (col & 1) ? (uint8_t) ((byte >> 4) & 0x0Fu) : (uint8_t) (byte & 0x0Fu);
+                chunk = std::fmaf((float) kCpuE2m1[code], x[col], chunk);
+            }
+            acc = std::fmaf(chunk, cpu_e8m0_to_f32(srow[ch]) * 0.5f, acc);
+        }
+        y[r] = acc;
+    }
+}
+
+// Exact scalar reference for the int16 activation path: per-32 int64 dot of the E2M1 table x int16 q, then
+// acc = fmaf((float)dot * xsc, 0.5*E8M0, acc) in FP32 (the same per-chunk FMA order as the kernel).  The int64 dot
+// is the integer sum; on the int16 grid the kernel's int32 vpdpwssd sum and this int64 sum are identical.
+void cpu_gemv_exact_ref(const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales, int64_t rows, int64_t cols,
+                        const int16_t* q, const float* xsc, float* y) {
+    const int64_t code_stride = cols / 2, scale_stride = cols / 32;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t* crow = codes.data() + r * code_stride;
+        const uint8_t* srow = scales.data() + r * scale_stride;
+        float acc = 0.0f;
+        for (int64_t ch = 0; ch < cols / 32; ++ch) {
+            int64_t dot = 0;
+            for (int c = 0; c < 32; ++c) {
+                const int64_t col = ch * 32 + c;
+                const uint8_t byte = crow[col >> 1];
+                const uint8_t code = (col & 1) ? (uint8_t) ((byte >> 4) & 0x0Fu) : (uint8_t) (byte & 0x0Fu);
+                dot += (int64_t) kCpuE2m1[code] * (int64_t) q[col];
+            }
+            const float t = cpu_mul_rn((float) dot, xsc[ch]);
+            const float wsc = cpu_e8m0_to_f32(srow[ch]) * 0.5f;
+            acc = std::fmaf(t, wsc, acc);
+        }
+        y[r] = acc;
+    }
+}
+
+// Two-term int16 activation quantiser reference, mirroring NcCpuExpertPool's quant16x2_range exactly:
+//   s1 = amax/32767, q1 = lrint(x/s1); rem = x - (float)q1*s1; s2 = max|rem|/32767, q2 = lrint(rem/s2).
+void cpu_quant16x2_ref(const float* x, int64_t n, int16_t* q1, int16_t* q2, float* s1, float* s2) {
+    const int64_t nch = n / 32;
+    for (int64_t ch = 0; ch < nch; ++ch) {
+        const float* xs = x + ch * 32;
+        int16_t* d1 = q1 + ch * 32;
+        int16_t* d2 = q2 + ch * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = std::fabs(xs[i]);
+            if (a > amax) amax = a;
+        }
+        const float sc1 = (amax > 0.0f) ? (amax / 32767.0f) : 0.0f;
+        const float inv1 = (sc1 > 0.0f) ? (1.0f / sc1) : 0.0f;
+        s1[ch] = sc1;
+        float rem[32] = {};
+        for (int i = 0; i < 32; ++i) {
+            long v = std::lrintf(xs[i] * inv1);
+            if (v > 32767) v = 32767;
+            else if (v < -32767) v = -32767;
+            d1[i] = (int16_t) v;
+            const float prod = cpu_mul_rn((float) v, sc1);
+            rem[i] = xs[i] - prod;
+        }
+        float amax2 = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = std::fabs(rem[i]);
+            if (a > amax2) amax2 = a;
+        }
+        const float sc2 = (amax2 > 0.0f) ? (amax2 / 32767.0f) : 0.0f;
+        const float inv2 = (sc2 > 0.0f) ? (1.0f / sc2) : 0.0f;
+        s2[ch] = sc2;
+        for (int i = 0; i < 32; ++i) {
+            long v = std::lrintf(rem[i] * inv2);
+            if (v > 32767) v = 32767;
+            else if (v < -32767) v = -32767;
+            d2[i] = (int16_t) v;
+        }
+    }
+}
+
+// Two-term exact scalar reference: per-32 int64 dot for both int16 terms, then the kernel's per-chunk FP32 FMA order
+// (c = float(dot1)*s1 + float(dot2)*s2 computed with separate rounded multiplies, acc = fmaf(c, 0.5*E8M0, acc)).
+void cpu_gemv_exact2_ref(const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales, int64_t rows,
+                         int64_t cols, const int16_t* q1, const int16_t* q2, const float* s1, const float* s2,
+                         float* y) {
+    const int64_t code_stride = cols / 2, scale_stride = cols / 32;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t* crow = codes.data() + r * code_stride;
+        const uint8_t* srow = scales.data() + r * scale_stride;
+        float acc = 0.0f;
+        for (int64_t ch = 0; ch < cols / 32; ++ch) {
+            int64_t dot1 = 0, dot2 = 0;
+            for (int c = 0; c < 32; ++c) {
+                const int64_t col = ch * 32 + c;
+                const uint8_t byte = crow[col >> 1];
+                const uint8_t code = (col & 1) ? (uint8_t) ((byte >> 4) & 0x0Fu) : (uint8_t) (byte & 0x0Fu);
+                const int64_t tw = (int64_t) kCpuE2m1[code];
+                dot1 += tw * (int64_t) q1[col];
+                dot2 += tw * (int64_t) q2[col];
+            }
+            const float t1 = cpu_mul_rn((float) dot1, s1[ch]);
+            const float t2 = cpu_mul_rn((float) dot2, s2[ch]);
+            const float csum = t1 + t2;
+            const float wsc = cpu_e8m0_to_f32(srow[ch]) * 0.5f;
+            acc = std::fmaf(csum, wsc, acc);
+        }
+        y[r] = acc;
+    }
+}
+
+// Full-chain references: W1 -> model relu2 -> W2, route weight 1.0.
+void cpu_chain_raw_ref(const CpuSynthRecord& r, const float* x, bool bf16_clamp, float* out) {
+    std::vector<float> h((size_t) r.eh);
+    cpu_gemv_raw_ref(r.w1_codes, r.w1_scales, r.eh, r.lh, x, h.data());
+    for (int64_t i = 0; i < r.eh; ++i) h[(size_t) i] = cpu_relu2_ref(h[(size_t) i], bf16_clamp);
+    cpu_gemv_raw_ref(r.w2_codes, r.w2_scales, r.lh, r.eh, h.data(), out);
+}
+
+void cpu_chain_exact_ref(const CpuSynthRecord& r, const float* x, bool bf16_clamp, float* out) {
+    std::vector<int16_t> q1((size_t) r.lh), q2((size_t) r.lh);
+    std::vector<float> s1((size_t) (r.lh / 32)), s2((size_t) (r.lh / 32));
+    cpu_quant16x2_ref(x, r.lh, q1.data(), q2.data(), s1.data(), s2.data());
+    std::vector<float> h((size_t) r.eh);
+    cpu_gemv_exact2_ref(r.w1_codes, r.w1_scales, r.eh, r.lh, q1.data(), q2.data(), s1.data(), s2.data(), h.data());
+    for (int64_t i = 0; i < r.eh; ++i) h[(size_t) i] = cpu_relu2_ref(h[(size_t) i], bf16_clamp);
+    std::vector<int16_t> hq1((size_t) r.eh), hq2((size_t) r.eh);
+    std::vector<float> hs1((size_t) (r.eh / 32)), hs2((size_t) (r.eh / 32));
+    cpu_quant16x2_ref(h.data(), r.eh, hq1.data(), hq2.data(), hs1.data(), hs2.data());
+    cpu_gemv_exact2_ref(r.w2_codes, r.w2_scales, r.lh, r.eh, hq1.data(), hq2.data(), hs1.data(), hs2.data(), out);
+}
+
+void test_cpu_expert() {
+    using slender::nemochonk::NcCpuExpertJob;
+    using slender::nemochonk::NcCpuExpertPool;
+    using slender::nemochonk::nc_cpu_expert_gemv_col4;
+
+    // Records A/B/C: E8M0 scales uniform in [118,121] (real bank records sit at 119..122: W1 mean 116.9 with a low
+    // tail, W2 mean 120.4).  Record D: E8M0 [116,119], one step lower, used for the tight full-chain random-x
+    // check (the per-32 int16 quantisation of the W2 input h makes the full-chain error scale steeply with the
+    // weight magnitude; see the bounds below).
+    const int e8m0_lo = 118, e8m0_hi = 121;
+    CpuSynthRecord ra, rb, rc, rd;
+    cpu_build_synth_record(ra, kCpuEh, kCpuLh, e8m0_lo, e8m0_hi, 0x4E433441u);
+    cpu_build_synth_record(rb, kCpuEh, kCpuLh, e8m0_lo, e8m0_hi, 0x4E433442u);
+    cpu_build_synth_record(rc, kCpuEh, kCpuLh, e8m0_lo, e8m0_hi, 0x4E433443u);
+    cpu_build_synth_record(rd, kCpuEh, kCpuLh, 116, 119, 0x4E433444u);
+
+    NcCpuExpertPool pool;
+    std::printf("\n--- NC-4 CPU expert pool: num_threads=%d avx_vnni=%d (CPUID 7.1 EAX[4]=%d) ---\n", pool.num_threads(),
+                pool.avx_vnni() ? 1 : 0, cpu_has_avx_vnni_cpuid() ? 1 : 0);
+    check(pool.num_threads() >= 1, "NC-4 pool has at least one worker thread");
+    check(!pool.avx_vnni() || cpu_has_avx_vnni_cpuid(),
+          "NC-4 pool only reports AVX-VNNI when CPUID leaf 7 subleaf 1 EAX bit 4 is set");
+    const bool have_vnni = pool.avx_vnni();
+
+    std::mt19937 rng(0xC0FFEEu);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    std::vector<float> x_lh((size_t) kCpuLh), x_eh((size_t) kCpuEh);
+    for (auto& v : x_lh) v = uni(rng);
+    for (auto& v : x_eh) v = uni(rng);
+
+    // ---- per-matrix checks through the test/bench hook: one matrix alone with the pool's own int16 quantisation +
+    //      per-chunk FP32 FMA (W1 with random FP32 x; W2 with random FP32 h; W1 on an int16 grid). ----
+    auto run_matrix = [&](const char* what, const uint8_t* buf, const slender::kernels::StripLayout& layout,
+                          const std::vector<uint8_t>& codes, const std::vector<uint8_t>& scales, const float* x,
+                          const std::vector<int16_t>* grid_q, const float* grid_sc, double* out_diff) {
+        const int64_t rows = layout.rows;
+        std::vector<float> ref((size_t) rows), y((size_t) rows), y_avx2((size_t) rows);
+        const bool grid = (grid_q != nullptr);
+        if (grid) cpu_gemv_exact_ref(codes, scales, rows, layout.cols, grid_q->data(), grid_sc, ref.data());
+        else cpu_gemv_raw_ref(codes, scales, rows, layout.cols, x, ref.data());
+        const double mag = cpu_max_abs(ref.data(), (size_t) rows);
+        if (have_vnni) {
+            check(nc_cpu_expert_gemv_col4(buf, layout, x, true, y.data()),
+                  "NC-4 per-matrix hook: AVX-VNNI run succeeds");
+            check(nc_cpu_expert_gemv_col4(buf, layout, x, false, y_avx2.data()),
+                  "NC-4 per-matrix hook: AVX2 fallback run succeeds");
+            check(std::memcmp(y.data(), y_avx2.data(), (size_t) rows * sizeof(float)) == 0,
+                  "NC-4 per-matrix: AVX2 madd_epi16 fallback is bit-identical to vpdpwssd");
+        } else {
+            check(nc_cpu_expert_gemv_col4(buf, layout, x, false, y.data()),
+                  "NC-4 per-matrix hook: AVX2 fallback run succeeds");
+        }
+        const double diff = cpu_max_abs_diff(y.data(), ref.data(), (size_t) rows);
+        std::printf("NC-4 %-8s %-10s: max|ref|=%.4f max|kernel-ref|=%.3e\n", what, grid ? "int16-grid" : "random-f32",
+                    mag, diff);
+        *out_diff = diff;
+    };
+
+    double d = 0.0;
+    run_matrix("W1 alone", ra.rec.data(), ra.w1_layout, ra.w1_codes, ra.w1_scales, x_lh.data(), nullptr, nullptr, &d);
+    check(d <= 5e-5, "NC-4 W1 alone [4096,768] with random FP32 x: max abs diff <= 5e-5 (P1a vpdpwssd vs W4A16)");
+    run_matrix("W2 alone", ra.rec.data() + ra.w1_layout.total_bytes, ra.w2_layout, ra.w2_codes, ra.w2_scales,
+               x_eh.data(), nullptr, nullptr, &d);
+    check(d <= 5e-5, "NC-4 W2 alone [768,4096] with random FP32 h: max abs diff <= 5e-5 (P1a vpdpwssd vs W4A16)");
+
+    // int16 grid for the W1-alone check: x = q*2^-10, q random in +-32767 with q[0]=+32767, q[1]=-32767 per block.
+    std::vector<int16_t> qg((size_t) kCpuLh);
+    cpu_fill_grid(qg, rng);
+    std::vector<float> xg((size_t) kCpuLh);
+    for (size_t i = 0; i < xg.size(); ++i) xg[i] = (float) qg[i] * (1.0f / 1024.0f);
+    std::vector<int16_t> qg_ref((size_t) kCpuLh);
+    std::vector<float> scg_ref((size_t) (kCpuLh / 32));
+    cpu_quant16_ref(xg.data(), kCpuLh, qg_ref.data(), scg_ref.data());
+    int qmis = 0, scmis = 0;
+    for (int64_t i = 0; i < kCpuLh; ++i)
+        if (qg_ref[(size_t) i] != qg[(size_t) i]) ++qmis;
+    for (int64_t ch = 0; ch < kCpuLh / 32; ++ch)
+        if (scg_ref[(size_t) ch] != (1.0f / 1024.0f)) ++scmis;
+    check(qmis == 0 && scmis == 0,
+          "NC-4 int16 grid: the per-32 quantiser reproduces q exactly and xsc == 2^-10 (0 mismatches)");
+    run_matrix("W1 alone", ra.rec.data(), ra.w1_layout, ra.w1_codes, ra.w1_scales, xg.data(), &qg, scg_ref.data(), &d);
+    check(d == 0.0, "NC-4 W1 alone on the int16 grid: bit-identical (0.0) to the exact scalar reference");
+
+    // ---- full-chain checks: W1 -> model relu2 -> W2, weight 1.0, through run_expert_col4_vpdpwssd. ----
+    // The kernel uses the TWO-TERM int16 activation (q1*s1 + q2*s2); the second term makes the representation error
+    // ~1e-9 relative, so the full chain is compared directly against the raw FP32 ("W4A16") chain and must stay
+    // inside the same <= 5e-5 budget as the per-matrix P1a checks.  The single-term exact scalar chain is printed
+    // only as a diagnostic (it includes the larger single-int16 activation error and is not the kernel's reference).
+    std::vector<float> out_ref((size_t) kCpuLh), out((size_t) kCpuLh), out_true((size_t) kCpuLh);
+    cpu_chain_raw_ref(ra, x_lh.data(), true, out_ref.data());
+    pool.run_expert_col4_vpdpwssd(ra.rec.data(), ra.w1_layout, ra.w2_layout, x_lh.data(), true, out.data());
+    out_true = out;
+    d = cpu_max_abs_diff(out.data(), out_ref.data(), (size_t) kCpuLh);
+    std::printf("NC-4 full chain random-f32  bf16_clamp=1 vs raw FP32 chain: max|ref|=%.4f max|kernel-ref|=%.3e "
+                "(target <=5e-5)\n",
+                cpu_max_abs(out_ref.data(), (size_t) kCpuLh), d);
+    check(d <= 5e-5,
+          "NC-4 full chain [4096->768] with random FP32 x and E8M0 118..121: max abs diff vs raw FP32 chain <= 5e-5");
+    {
+        cpu_chain_exact_ref(ra, x_lh.data(), true, out_ref.data());
+        const double de = cpu_max_abs_diff(out.data(), out_ref.data(), (size_t) kCpuLh);
+        std::printf("NC-4 full chain random-f32  bf16_clamp=1 vs two-term exact scalar chain (informational, "
+                    "isolates per-32 int16 activation error): %.3e\n", de);
+    }
+
+    // bf16_clamp=false: raw FP32 chain without the bf16 rounding step; the flag must actually change the output.
+    cpu_chain_raw_ref(ra, x_lh.data(), false, out_ref.data());
+    pool.run_expert_col4_vpdpwssd(ra.rec.data(), ra.w1_layout, ra.w2_layout, x_lh.data(), false, out.data());
+    d = cpu_max_abs_diff(out.data(), out_ref.data(), (size_t) kCpuLh);
+    std::printf("NC-4 full chain random-f32  bf16_clamp=0 vs raw FP32 chain: max|kernel-ref|=%.3e (target <=5e-5)\n", d);
+    check(d <= 5e-5, "NC-4 full chain with bf16_clamp=false: max abs diff vs raw FP32 chain <= 5e-5");
+    check(std::memcmp(out.data(), out_true.data(), (size_t) kCpuLh * sizeof(float)) != 0,
+          "NC-4 bf16_clamp flag changes the output (bf16_round of the clamped relu2 value is applied when true)");
+
+    // Tight full-chain random-x check on the lower-scale record D.
+    cpu_chain_raw_ref(rd, x_lh.data(), true, out_ref.data());
+    pool.run_expert_col4_vpdpwssd(rd.rec.data(), rd.w1_layout, rd.w2_layout, x_lh.data(), true, out.data());
+    d = cpu_max_abs_diff(out.data(), out_ref.data(), (size_t) kCpuLh);
+    std::printf("NC-4 full chain random-f32  bf16_clamp=1 vs raw FP32 chain (E8M0 116..119): max|ref|=%.4f "
+                "max|kernel-ref|=%.3e (target <=5e-5)\n",
+                cpu_max_abs(out_ref.data(), (size_t) kCpuLh), d);
+    check(d <= 5e-5, "NC-4 full chain with random FP32 x and E8M0 116..119: max abs diff <= 5e-5");
+
+    // Full chain on the int16 grid: the W1 input is exactly q*2^-10 (quantiser exact), W2's input h is quantised to
+    // int16 exactly like the kernel; the scalar exact reference includes that same per-32 quantisation, so the
+    // integer kernel must match it bit-for-bit (0.0), including relu2's bf16 rounding and the W2 chunk FMA order.
+    cpu_chain_exact_ref(ra, xg.data(), true, out_ref.data());
+    pool.run_expert_col4_vpdpwssd(ra.rec.data(), ra.w1_layout, ra.w2_layout, xg.data(), true, out.data());
+    d = cpu_max_abs_diff(out.data(), out_ref.data(), (size_t) kCpuLh);
+    std::printf("NC-4 full chain int16-grid  bf16_clamp=1: max|ref|=%.4f max|kernel-exact ref|=%.3e (target ==0)\n",
+                cpu_max_abs(out_ref.data(), (size_t) kCpuLh), d);
+    check(d == 0.0, "NC-4 full chain on the int16 grid: bit-identical (0.0) to the exact scalar reference");
+
+    // ---- multi-job: run_layer sums the per-job weighted outputs in job order; compare with the job-order sum of
+    //      single-expert runs (weight 1.0), for num_jobs = 1..3. ----
+    std::vector<float> single[3];
+    const uint8_t* recs[3] = {ra.rec.data(), rb.rec.data(), rc.rec.data()};
+    for (int j = 0; j < 3; ++j) {
+        single[j].assign((size_t) kCpuLh, 0.0f);
+        pool.run_expert_col4_vpdpwssd(recs[j], ra.w1_layout, ra.w2_layout, x_lh.data(), true, single[j].data());
+    }
+    // 1 job, weight 1.0: identical to the single-expert run.
+    {
+        NcCpuExpertJob job;
+        job.rec = recs[0];
+        job.route_weight = 1.0f;
+        std::vector<float> sum_out((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(&job, 1, ra.w1_layout, ra.w2_layout, x_lh.data(), true, sum_out.data());
+        check(std::memcmp(sum_out.data(), single[0].data(), (size_t) kCpuLh * sizeof(float)) == 0,
+              "NC-4 multi-job: num_jobs=1, weight 1.0 is bit-identical to run_expert_col4_vpdpwssd");
+    }
+    // 2 and 3 jobs with non-trivial weights; and 3 jobs with weight 1.0 (plain job-order sum).
+    const float w_mixed[3] = {0.5f, 1.25f, 2.0f};
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool plain = (pass == 1);
+        const int nj_lo = plain ? 3 : 2;
+        for (int nj = nj_lo; nj <= 3; ++nj) {
+            NcCpuExpertJob jobs[3];
+            for (int j = 0; j < nj; ++j) {
+                jobs[j].rec = recs[j];
+                jobs[j].route_weight = plain ? 1.0f : w_mixed[j];
+            }
+            std::vector<float> sum_out((size_t) kCpuLh, 0.0f), sum_ref((size_t) kCpuLh, 0.0f);
+            pool.run_layer_col4_vpdpwssd(jobs, nj, ra.w1_layout, ra.w2_layout, x_lh.data(), true, sum_out.data());
+            for (int r = 0; r < kCpuLh; ++r) {
+                float s = 0.0f;
+                for (int j = 0; j < nj; ++j) {
+                    const float t = plain ? single[j][(size_t) r]
+                                          : cpu_mul_rn(single[j][(size_t) r], w_mixed[j]);
+                    s = s + t;
+                }
+                sum_ref[(size_t) r] = s;
+            }
+            const double dm = cpu_max_abs_diff(sum_out.data(), sum_ref.data(), (size_t) kCpuLh);
+            std::printf("NC-4 multi-job num_jobs=%d weight=%s: max|layer - job-order sum of single runs|=%.3e\n", nj,
+                        plain ? "1.0" : "0.5/1.25/2.0", dm);
+            check(dm <= 1e-6,
+                  "NC-4 multi-job: layer sum equals the job-order sum of single-expert runs (<= 1e-6)");
+        }
+    }
+    // job order matters for the float sum: reversing the job order must still match the job-order reference.
+    {
+        NcCpuExpertJob jobs[2];
+        jobs[0].rec = recs[1];
+        jobs[0].route_weight = 1.25f;
+        jobs[1].rec = recs[0];
+        jobs[1].route_weight = 0.5f;
+        std::vector<float> sum_out((size_t) kCpuLh, 0.0f), sum_ref((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(jobs, 2, ra.w1_layout, ra.w2_layout, x_lh.data(), true, sum_out.data());
+        for (int r = 0; r < kCpuLh; ++r) {
+            float s = 0.0f;
+            s = s + cpu_mul_rn(single[1][(size_t) r], 1.25f);
+            s = s + cpu_mul_rn(single[0][(size_t) r], 0.5f);
+            sum_ref[(size_t) r] = s;
+        }
+        const double dm = cpu_max_abs_diff(sum_out.data(), sum_ref.data(), (size_t) kCpuLh);
+        std::printf("NC-4 multi-job reversed order [B*1.25, A*0.5]: max|layer - job-order sum|=%.3e\n", dm);
+        check(dm <= 1e-6, "NC-4 multi-job: reversed job order matches the job-order reference (<= 1e-6)");
+    }
+}
+
+void test_lookahead() {
+    using slender::nemochonk::nc_lookahead_topk_bf16;
+
+    // Reference: scores[e] = sigmoid(dot(gate[e], h)) + bias[e] in double (gate is BF16 [E, H]); top-K descending,
+    // lower expert id wins ties (strict '>' selection, as the GPU fused router does).
+    auto run_case = [&](const char* what, int E, int H, int K, const std::vector<uint16_t>& gate,
+                        const std::vector<float>& bias, const std::vector<float>& h, const std::vector<int32_t>* expect) {
+        std::vector<int32_t> got((size_t) K, -1), ref((size_t) K, -1);
+        nc_lookahead_topk_bf16(gate.data(), bias.data(), h.data(), E, H, K, got.data());
+        std::vector<double> sc((size_t) E);
+        for (int e = 0; e < E; ++e) {
+            double dot = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const uint32_t bits = (uint32_t) gate[(size_t) e * H + i] << 16;
+                float g = 0.0f;
+                std::memcpy(&g, &bits, sizeof(g));
+                dot += (double) g * (double) h[(size_t) i];
+            }
+            sc[(size_t) e] = 1.0 / (1.0 + std::exp(-dot)) + (double) bias[(size_t) e];
+        }
+        std::vector<char> used((size_t) E, 0);
+        for (int j = 0; j < K; ++j) {
+            int best = -1;
+            double bestv = 0.0;
+            for (int e = 0; e < E; ++e) {
+                if (used[(size_t) e]) continue;
+                if (best < 0 || sc[(size_t) e] > bestv) {
+                    best = e;
+                    bestv = sc[(size_t) e];
+                }
+            }
+            if (best < 0) break;
+            used[(size_t) best] = 1;
+            ref[(size_t) j] = best;
+        }
+        check(got == ref, what);
+        if (expect != nullptr) check(got == *expect, "NC-4 lookahead: ties break to the lower expert id");
+    };
+
+    std::mt19937 rng(0x10C0C0u);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> ubias(-0.2f, 0.2f);
+    auto make_gate = [&](int E, int H, bool zeros) {
+        std::vector<uint16_t> g((size_t) E * H);
+        for (auto& v : g) v = zeros ? (uint16_t) 0x0000u : bf16_bits(uni(rng));
+        return g;
+    };
+    auto make_vec = [&](int n, float lo, float hi) {
+        std::vector<float> v((size_t) n);
+        std::uniform_real_distribution<float> d(lo, hi);
+        for (auto& x : v) x = d(rng);
+        return v;
+    };
+
+    // Production shape: E=512, H=3072, K=10.
+    {
+        const int E = 512, H = 3072, K = 10;
+        const std::vector<uint16_t> gate = make_gate(E, H, false);
+        const std::vector<float> bias = make_vec(E, -0.2f, 0.2f);
+        const std::vector<float> h = make_vec(H, -1.0f, 1.0f);
+        std::vector<int32_t> got((size_t) K, -1);
+        nc_lookahead_topk_bf16(gate.data(), bias.data(), h.data(), E, H, K, got.data());
+        std::printf("NC-4 lookahead 512x3072 top-10 ids:");
+        for (int j = 0; j < K; ++j) std::printf(" %d", got[(size_t) j]);
+        std::printf("\n");
+        run_case("NC-4 lookahead 512x3072 top-10 matches the scalar reference (ids, descending score)",
+                 E, H, K, gate, bias, h, nullptr);
+        // The pooled multi-threaded predictor (used by nc_forward) must return the exact same ids.
+        std::vector<int32_t> got_pool((size_t) K, -1);
+        slender::nemochonk::NcCpuExpertPool pool;
+        pool.lookahead_topk_bf16(gate.data(), bias.data(), h.data(), E, H, K, got_pool.data());
+        check(got_pool == got, "NC-4 lookahead pool predictor matches the single-threaded top-10 ids");
+    }
+    // Hidden not a multiple of 8: exercises the scalar tail of the AVX2 dot.
+    {
+        const int E = 16, H = 13, K = 4;
+        const std::vector<uint16_t> gate = make_gate(E, H, false);
+        const std::vector<float> bias = make_vec(E, -0.2f, 0.2f);
+        const std::vector<float> h = make_vec(H, -1.0f, 1.0f);
+        run_case("NC-4 lookahead H=13 (AVX2 tail) matches the scalar reference", E, H, K, gate, bias, h, nullptr);
+    }
+    // K=1.
+    {
+        const int E = 64, H = 128, K = 1;
+        const std::vector<uint16_t> gate = make_gate(E, H, false);
+        const std::vector<float> bias = make_vec(E, -0.2f, 0.2f);
+        const std::vector<float> h = make_vec(H, -1.0f, 1.0f);
+        run_case("NC-4 lookahead K=1 picks the single best expert", E, H, K, gate, bias, h, nullptr);
+    }
+    // Ties: all gate rows are zero -> dot = 0 -> sigmoid = 0.5; bias 0.5 on experts 2 and 5, 0.1 elsewhere ->
+    // scores 1.0 for 2 and 5, 0.6 for the rest.  Top-5 must be 2, 5 (tie -> lower id first), then 0, 1, 3.
+    {
+        const int E = 8, H = 64, K = 5;
+        const std::vector<uint16_t> gate = make_gate(E, H, true);
+        std::vector<float> bias((size_t) E, 0.1f);
+        bias[2] = 0.5f;
+        bias[5] = 0.5f;
+        const std::vector<float> h = make_vec(H, -1.0f, 1.0f);
+        const std::vector<int32_t> expect = {2, 5, 0, 1, 3};
+        run_case("NC-4 lookahead equal scores: lower expert id wins each tie", E, H, K, gate, bias, h, &expect);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1361,6 +1973,8 @@ int main(int argc, char** argv) {
     }
     test_sm80_fp16_blockdot();
     test_fused_router();
+    test_cpu_expert();
+    test_lookahead();
     std::printf("nemochonk unit: %d checks passed\n", checks);
     return 0;
 }
