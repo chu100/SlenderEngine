@@ -211,4 +211,31 @@ bool nc_mxfp4_expert_mlp_gathered_bf16(const uint16_t* w1_bf16, const uint16_t* 
                                        int m, int lh, int eh, float* d_y,
                                        std::string& err, void* stream = nullptr);
 
+// Wave 1d-1: >= sm_89 native block-scaled per-32 UE8M0 mma.sync.aligned.m16n8k32 kernels.
+// Default ON on sm_89+ unless SLENDER_NC_NATIVE_MXFP8_PREFILL=0. Automatic BF16 fallback below sm_89.
+bool nc_native_mxfp8_prefill_enabled();
+bool nc_mxfp8_quant_act_ue8m0(const float* x, int m, int k, bool safe_fp16,
+                              uint8_t* q_out, uint8_t* s_out, std::string& err, void* stream = nullptr);
+bool nc_gather_mxfp8_quant_act_ue8m0(const float* src, const int32_t* ids, int m, int k, bool safe_fp16,
+                                     uint8_t* q_out, uint8_t* s_out, std::string& err, void* stream = nullptr);
+bool nc_mxfp4_mxfp8_gemm_sm89(const uint8_t* a_q, const uint8_t* a_s,
+                              const slender::kernels::StripLayout& b_layout, const uint8_t* b_buf,
+                              int m, int n, int k, float* c_out, int ldc,
+                              std::string& err, void* stream = nullptr);
+bool nc_mxfp4_mxfp8_gemm_relu2_quant_sm89(const uint8_t* a_q, const uint8_t* a_s,
+                                          const slender::kernels::StripLayout& b_layout, const uint8_t* b_buf,
+                                          int m, int n, int k, uint8_t* c_q_out, uint8_t* c_s_out,
+                                          std::string& err, void* stream = nullptr);
+bool nc_mxfp8_mxfp8_gemm_sm89(const uint8_t* a_q, const uint8_t* a_s,
+                              const uint8_t* b_q, const uint8_t* b_s,
+                              int m, int n, int k, float* c_out, int ldc,
+                              std::string& err, void* stream = nullptr);
+bool nc_mxfp4_expert_mlp_gathered_sm89(const slender::kernels::StripLayout& w1_layout, const uint8_t* w1_buf,
+                                       const slender::kernels::StripLayout& w2_layout, const uint8_t* w2_buf,
+                                       const float* c_latent, const int32_t* d_bids,
+                                       int m, int lh, int eh,
+                                       uint8_t* x_q_scratch, uint8_t* x_s_scratch,
+                                       uint8_t* mid_q_scratch, uint8_t* mid_s_scratch,
+                                       float* d_y, std::string& err, void* stream = nullptr);
+
 }  // namespace slender::nemochonk

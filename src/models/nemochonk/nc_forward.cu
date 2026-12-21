@@ -2484,7 +2484,28 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 }
                 if (do_prof) prof_add(t_moe_pref, _mp0, prof_stamp());
 
-                // Phase 1c: Dequant each expert w1/w2 ONCE per layer into idle gdp_layer_bf16 (0 extra VRAM).
+                // Wave 1d-1: >= sm_89 native block-scaled MXFP4 x MXFP8 with tile_n = 2048 carved from idle gdp_layer_bf16.
+                const bool use_native_sm89 = nc_native_mxfp8_prefill_enabled();
+                const int exp_tile_n = 2048;
+                auto align256_s = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+                const size_t sm89_xq_b = align256_s((size_t) exp_tile_n * (size_t) LH);
+                const size_t sm89_xs_b = align256_s((size_t) exp_tile_n * (size_t) (LH >> 5));
+                const size_t sm89_mq_b = align256_s((size_t) exp_tile_n * (size_t) EH);
+                const size_t sm89_ms_b = align256_s((size_t) exp_tile_n * (size_t) (EH >> 5));
+                const size_t sm89_y_b = align256_s((size_t) exp_tile_n * (size_t) LH * sizeof(float));
+                const size_t sm89_need_b = sm89_xq_b + sm89_xs_b + sm89_mq_b + sm89_ms_b + sm89_y_b;
+                const bool can_use_sm89_moe = use_native_sm89 &&
+                                              (a.gdp_layer_bf16 != nullptr) &&
+                                              (a.cap_gdp_layer_bf16 * sizeof(uint16_t) >= sm89_need_b) &&
+                                              ((LH & 31) == 0) && ((EH & 31) == 0);
+                uint8_t* sm89_base = can_use_sm89_moe ? reinterpret_cast<uint8_t*>(a.gdp_layer_bf16) : nullptr;
+                uint8_t* sm89_xq = sm89_base;
+                uint8_t* sm89_xs = sm89_base ? (sm89_xq + sm89_xq_b) : nullptr;
+                uint8_t* sm89_mq = sm89_base ? (sm89_xs + sm89_xs_b) : nullptr;
+                uint8_t* sm89_ms = sm89_base ? (sm89_mq + sm89_mq_b) : nullptr;
+                float* sm89_y = sm89_base ? reinterpret_cast<float*>(sm89_ms + sm89_ms_b) : nullptr;
+
+                // Phase 1c fallback: Dequant each expert w1/w2 ONCE per layer into idle gdp_layer_bf16 (0 extra VRAM).
                 const size_t exp_w_elems = (size_t) LH * (size_t) EH;
                 const bool can_cache_exp = (a.gdp_layer_bf16 != nullptr && a.cap_gdp_layer_bf16 >= 2u * exp_w_elems);
                 uint16_t* exp_w1_bf16 = can_cache_exp ? a.gdp_layer_bf16 : nullptr;
@@ -2506,7 +2527,17 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     const uint8_t* cs_w1 = rec;
                     const uint8_t* cs_w2 = rec + cs_w1_bytes;
                     const auto _mg0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    if (can_cache_exp && bcnt > 8) {
+                    if (can_use_sm89_moe) {
+                        for (int b0 = 0; b0 < bcnt && ok; b0 += exp_tile_n) {
+                            const int bm = std::min(exp_tile_n, bcnt - b0);
+                            ok = nc_mxfp4_expert_mlp_gathered_sm89(cs_w1_layout, cs_w1, cs_w2_layout, cs_w2,
+                                                                   c_latent, d_bids + b0, bm, LH, EH,
+                                                                   sm89_xq, sm89_xs, sm89_mq, sm89_ms, sm89_y,
+                                                                   err, stream) &&
+                                 nc_scatter_add_rows(c_routed_sum, sm89_y, d_bids + b0, d_bwts + b0, LH, bm, err,
+                                                     stream);
+                        }
+                    } else if (can_cache_exp && bcnt > 8) {
                         ok = nc_mxfp4_dequant_col4_to_bf16(cs_w1_layout, cs_w1, exp_w1_bf16, err, stream) &&
                              nc_mxfp4_dequant_col4_to_bf16(cs_w2_layout, cs_w2, exp_w2_bf16, err, stream);
                         for (int b0 = 0; b0 < bcnt && ok; b0 += tile_n) {
@@ -2533,11 +2564,11 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     if (!ok) break;
                 }
                 if (!ok) break;
-                // Cache shared_w1/w2 MXFP8->BF16 once per layer in idle gdp_layer_bf16 (0 extra VRAM, 64x less dequant).
+                // Shared expert: native MXFP8xMXFP8 on sm_89+ (zero BF16 weight dequant), BF16 fallback otherwise.
                 const auto _ms0 = prof_stamp();
                 const uint16_t* sh_w1_bf = m.shared_w1.mxfp8 ? nullptr : m.shared_w1.w;
                 const uint16_t* sh_w2_bf = m.shared_w2.mxfp8 ? nullptr : m.shared_w2.w;
-                if (a.gdp_layer_bf16 != nullptr && m.shared_w1.mxfp8 && m.shared_w2.mxfp8) {
+                if (!use_native_sm89 && a.gdp_layer_bf16 != nullptr && m.shared_w1.mxfp8 && m.shared_w2.mxfp8) {
                     const size_t n1 = (size_t) m.shared_w1.in * (size_t) m.shared_w1.out;
                     const size_t n2 = (size_t) m.shared_w2.in * (size_t) m.shared_w2.out;
                     if (n1 + n2 <= a.cap_gdp_layer_bf16) {
