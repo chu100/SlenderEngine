@@ -24,8 +24,33 @@ bool nc_moe_router_topk_mapped(const float* logits, const float* biases, int num
                                int32_t* out_ids, float* out_weights,
                                int32_t* mapped_ids, float* mapped_weights, uint32_t* mapped_seq, uint32_t seq_val,
                                std::string& err, void* stream = nullptr);
+// Phase 3A.7: ONE-LAUNCH fused MoE router: wide-read RMSNorm(S0,S1,S2 -> h_sc, shared per CTA) + gate GEMV
+// (gate_w [E,H], 3072->512) + down GEMV (down_w [LD,H], 3072->768 -> latent_out) + parallel in-kernel top-k.
+// Bit-exact to nc_wide_read_rmsnorm(S0,S1,S2,f0,f1,f2,norm_w,H,eps,h_sc) + nc_linear(h_sc,gate_w,H,E,logits) +
+// nc_moe_router_topk[_mapped](logits,biases,E,top_k,routed_scale,...) + nc_linear(h_sc,down_w,H,LD,latent_out):
+// same rmsnorm 256-thread tree, same GEMV lane/FMA/reduction order, same score/key/weight arithmetic and
+// leftmost tie-break (strict '>' NaN semantics included).  mapped_ids/mapped_weights/mapped_seq may be
+// nullptr (all-VRAM and fallback paths): only the mapped path writes them and does the __threadfence_system()
+// + seq store.  `gate_done` is a persistent 4-byte device ticket counter, zeroed once at engine open and
+// self-reset by the last gate row warp inside each launch (graph-capture/replay safe; no host sync, no alloc).
+// Returns false (and leaves the caller to fall back) if the shape is not eligible; see nc_moe_router_fused_ok.
+bool nc_moe_router_fused_ok(int hidden_dim, int num_experts, int latent_dim, int top_k);
+bool nc_moe_router_fused(const float* s0, const float* s1, const float* s2,
+                         float f0, float f1, float f2, const uint16_t* norm_w, int hidden_dim, float eps,
+                         const uint16_t* gate_w, const uint16_t* down_w, int num_experts, int latent_dim,
+                         const float* biases, int top_k, float routed_scale,
+                         float* logits, float* latent_out,
+                         int32_t* out_ids, float* out_weights,
+                         int32_t* mapped_ids, float* mapped_weights, uint32_t* mapped_seq, uint32_t seq_val,
+                         uint32_t* gate_done, std::string& err, void* stream = nullptr);
 bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream = nullptr);
+// Phase 3A.7: fused copy + scale_add (one launch; bitwise-exact to nc_copy(src0->dst) + nc_scale_add(dst, src1, alpha)).
+bool nc_copy_scale_add(float* dst, const float* src0, const float* src1, float alpha, int n, std::string& err,
+                       void* stream = nullptr);
 bool nc_embed(const uint16_t* table, int hidden, int tok, float* out, std::string& err, void* stream = nullptr);
+// Phase 3A.7: fused embed + 3 stream copies (one launch; writes h0 and S0/S1/S2 with the embedding row).
+bool nc_embed_wide(const uint16_t* table, int hidden, int tok, float* h0, float* s0, float* s1, float* s2,
+                   std::string& err, void* stream = nullptr);
 bool nc_bf16_to_f32(const uint16_t* src, float* dst, int64_t n, std::string& err, void* stream = nullptr);
 bool nc_rmsnorm(const float* x, const uint16_t* weight, int n, float eps, float* out, std::string& err,
                 void* stream = nullptr);
@@ -44,6 +69,14 @@ bool nc_wide_read(const float* s0, const float* s1, const float* s2, int n, floa
                   float* out, std::string& err, void* stream = nullptr);
 bool nc_wide_write(float* s0, float* s1, float* s2, const float* update, int n, float ret0, float ret1, float ret2,
                    float w0, float w1, float w2, std::string& err, void* stream = nullptr);
+// Phase 3A.7: fused wide residual write + wide-read RMSNorm (one launch, 1 CTA). Bitwise-exact to
+// nc_wide_write(s0,s1,s2, update, n, ret0,ret1,ret2, w0,w1,w2) followed by
+// nc_wide_read_rmsnorm(s0,s1,s2, f0,f1,f2, weight, n, eps, out): the FP32 contraction order of both
+// standalone kernels is pinned with intrinsics (see k_wide_write_rmsnorm).
+bool nc_wide_write_rmsnorm(float* s0, float* s1, float* s2, const float* update, int n,
+                           float ret0, float ret1, float ret2, float w0, float w1, float w2,
+                           float f0, float f1, float f2, const uint16_t* weight, float eps,
+                           float* out, std::string& err, void* stream = nullptr);
 
 // Plain FP32 matmul with BF16 weights (weight is [out, in] BF16 bits, row-major).
 bool nc_linear(const float* x, const uint16_t* W, int in, int out, float* y, std::string& err, void* stream = nullptr);
@@ -92,6 +125,13 @@ bool nc_sparse_attn(const float* q, const uint8_t* kcache, const float* kscales,
 // y = alpha * (x @ W^T).
 bool nc_mxfp4_linear(const float* x, const uint8_t* codes, const uint8_t* scales, int in, int out, float alpha,
                      float* y, std::string& err, void* stream = nullptr);
+// Phase 3A.7: raw-layout MXFP4 linear for one selected expert, keyed by DEVICE expert id d_ids[k]
+// (raw-bank all-VRAM / full-graph capture; no host id read, no pager). Same per-output scalar arithmetic as
+// nc_mxfp4_linear on record blk_base + d_ids[k]*rec_bytes + {codes_off, scales_off}: alpha is the given
+// value when use_wt is false, else d_wts[k] (the w2 route weight).
+bool nc_mxfp4_linear_raw_idx(const float* x, const uint8_t* blk_base, int64_t rec_bytes, int64_t codes_off,
+                             int64_t scales_off, const int32_t* d_ids, const float* d_wts, int k, int in, int out,
+                             float alpha, bool use_wt, float* y, std::string& err, void* stream = nullptr);
 
 // Opt-in CodeStrips MXFP4 helpers (lossless Col4Interleaved packing + W4A16 dispatch on explicit stream).
 bool nc_mxfp4_pack_codestrips(const uint8_t* codes, const uint8_t* scales_e8m0, int rows, int cols,
@@ -341,12 +381,34 @@ bool nc_add_wide_write_batched(float* s0, float* s1, float* s2,
 // Phase 3A.6: Runtime SM count, sm_80 branchless E4M3->FP16 bit-trick test, and device-pointer decode helpers
 // for full-token single CUDA Graph capture (all_vram_resident() mode).
 int nc_sm_count();
+// Phase 3A.7: adaptive Split-K count for the MQA16xD256 sparse-attention split kernel.
+// One 64-thread CTA per split; each CTA walks its key chunk through 16 serial head-softmax chains, so the
+// kernel is latency-bound on chunk = ceil(active_keys / split_k) (see k_sparse_attn_mqa16_d256_split SASS:
+// 80 SHFL.BFLY + 32 MUFU.EX2 per key per thread, 2 warps/CTA). Target chunk <= 32 keys:
+// split_k = clamp(ceil(active_keys / 32), 1, 64) from the active key count min(seq_len, dsa_topk) only (no
+// SM-count term): 2048 -> 64, 1024 -> 32, 512 -> 16, 256 -> 8, 128 -> 4. Optional tuning override:
+// SLENDER_NC_M1_SP_SPLIT_K=1..128 forces the split count for both forward and the bench.
+int nc_m1_sp_split_k(int active_keys);
 bool nc_test_e4m3_sm8_trick(int& tested, int& mismatches, std::string& err);
 bool nc_linear_mxfp8_sm8_trick(const uint8_t* xq, const uint8_t* xs, const uint8_t* Wq, const uint8_t* Ws,
                                int in, int out, float* y, std::string& err, void* stream = nullptr);
+// Phase 3A.7: normal-range FP16 __hfma2 "block dot" path for the sm_80 M=1 GEMVs (MXFP4 Col4 grouped M=1 and
+// MXFP8).  Runtime toggle: SLENDER_NC_SM80_FP16=1 forces the FP16 kernels on any arch (local sm_89 parity/bench
+// verification), =0 forces the legacy FP32 kernels, unset -> FP16 only on real sm_80 (compute capability < 8.9);
+// sm_89+ keeps its native / FP32 path untouched by default.  All FP16 kernels are compiled for every arch.
+bool nc_sm80_fp16_dot_enabled();
+// Explicit override for unit tests / bench: 0 = legacy FP32, 1 = force FP16, <0 = back to env/arch auto.
+// Returns the previously resolved mode (for save/restore).
+int nc_sm80_fp16_dot_set(int mode);
+// Phase 3A.7 self-test: normal-range E2M1 -> FP16 half2 unpack exact for all 16 E2M1 codes (tested = 16,
+// mismatches = number of differing bit patterns over 512 decoded values; 0 expected).
+bool nc_test_mxfp4_fp16_unpack(int& tested, int& mismatches, std::string& err);
 
 bool nc_embed_dev(const uint16_t* table, int hidden, const int32_t* d_tok, float* out, std::string& err,
                   void* stream = nullptr);
+// Phase 3A.7: device-position variant of the fused embed + 3 stream copies (full-graph/1-graph decode).
+bool nc_embed_wide_dev(const uint16_t* table, int hidden, const int32_t* d_tok, float* h0, float* s0, float* s1,
+                       float* s2, std::string& err, void* stream = nullptr);
 bool nc_iota_i32_dev(int32_t* dst, const int32_t* d_pos, int max_n, std::string& err, void* stream = nullptr);
 bool nc_kv_quant_store_dev(const float* kvec, const float* vvec, int head_dim, int kv_block, const int32_t* d_pos,
                            uint8_t* k_cache, float* k_scales, uint8_t* v_cache, float* v_scales,

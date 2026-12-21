@@ -87,6 +87,22 @@ int main() {
     }
     std::printf("e4m3x4_to_half2_sm8: %d/254 finite codes EXACT (0 mismatches)\n", e4_tested);
 
+    // Phase 3A.7: toggle state + normal-range E2M1 -> FP16 unpack check.  Every MXFP4/MXFP8 row below is measured
+    // twice where both paths exist: forced legacy (mode 0) and forced normal-range FP16 __hfma2 block-dot (mode 1),
+    // so both rows are directly comparable on sm_89 even though the sm_80 production default is FP16-only.
+    std::printf("SLENDER_NC_SM80_FP16 auto: %s\n",
+                nc_sm80_fp16_dot_enabled() ? "FP16 __hfma2 block-dot (sm_80 default / =1 force / =0 legacy)"
+                                           : "legacy FP32 / native (sm_89 default; =1 forces FP16 block-dot)");
+    {
+        int e2_tested = 0, e2_mm = 0;
+        if (!nc_test_mxfp4_fp16_unpack(e2_tested, e2_mm, err) || e2_tested != 16 || e2_mm != 0) {
+            std::fprintf(stderr, "MXFP4 FP16 unpack check failed: tested=%d mm=%d err=%s\n", e2_tested, e2_mm,
+                         err.c_str());
+            return 1;
+        }
+        std::printf("e2m1x2_to_half2_norm: %d/16 E2M1 codes EXACT (%d mismatches)\n", e2_tested, e2_mm);
+    }
+
     // 1. PEAK_READ_BW (256 MiB rotating read buffer -> cold DRAM/HBM)
     const size_t peak_bytes = 256ull * 1024 * 1024;
     void* d_peak = nullptr;
@@ -206,18 +222,22 @@ int main() {
             CK(cudaMemset(d_wq[i], 0x38, wq_b));
             CK(cudaMemset(d_ws[i], 127, ws_b));
         }
+        // Phase 3A.7: measure the legacy path and the normal-range FP16 __hfma2 block-dot path back to back.
+        nc_sm80_fp16_dot_set(0);
         int mi = 0;
         const double ms_nat = bench_ms([&]() {
             nc_linear_mxfp8(d_xq, d_xs, d_wq[mi & 15], d_ws[mi & 15], m_in, m_out, d_y, err, s);
             ++mi;
         }, 8, 48, s);
+        nc_sm80_fp16_dot_set(1);
         mi = 0;
         const double ms_tr = bench_ms([&]() {
             nc_linear_mxfp8_sm8_trick(d_xq, d_xs, d_wq[mi & 15], d_ws[mi & 15], m_in, m_out, d_y, err, s);
             ++mi;
         }, 8, 48, s);
-        print_row("MXFP8_native", (double) (wq_b + ws_b), ms_nat, peak_gbs, "4096x3072 rot16");
-        print_row("MXFP8_sm8_trick", (double) (wq_b + ws_b), ms_tr, peak_gbs, "prmt E4M3->FP16");
+        nc_sm80_fp16_dot_set(-1);  // back to env/arch auto
+        print_row("MXFP8_native", (double) (wq_b + ws_b), ms_nat, peak_gbs, "4096x3072 rot16 legacy");
+        print_row("MXFP8_sm8_trick", (double) (wq_b + ws_b), ms_tr, peak_gbs, "4096x3072 rot16 FP16 hfma2 dot");
         for (int i = 0; i < copies; ++i) { cudaFree(d_wq[i]); cudaFree(d_ws[i]); }
         cudaFree(d_xq);
         cudaFree(d_xs);
@@ -264,18 +284,27 @@ int main() {
         CK(cudaMemcpy(d_ids, h_ids.data(), top_k * sizeof(int32_t), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_wts, h_wts.data(), top_k * sizeof(float), cudaMemcpyHostToDevice));
         CK(cudaMemset(d_done, 0, (size_t) l2.strips * sizeof(int32_t)));
+        // Phase 3A.7: legacy FP32 path vs normal-range FP16 __hfma2 block-dot path, back to back on the same bank.
         int mb = 0;
-        const double moe_ms = bench_ms([&]() {
+        auto run_moe = [&]() {
             nc_moe_grouped_m1_indexed(d_bank, (int64_t) rec_b, (mb & 7), top_k,
                                       d_ids, d_wts, top_k, lh, eh,
                                       l1.low_codes_off, l1.scales_off, l1.chunks, l1.groups, l1.strips,
                                       (int64_t) buf1.size(), l2.low_codes_off, l2.scales_off, l2.chunks, l2.groups, l2.strips,
                                       d_x, d_eact, d_eout, d_done, d_rsum, err, s);
             ++mb;
-        }, 4, 24, s);
+        };
+        nc_sm80_fp16_dot_set(0);
+        const double moe_ms = bench_ms(run_moe, 4, 24, s);
+        nc_sm80_fp16_dot_set(1);
+        mb = 0;
+        const double moe_ms_fp16 = bench_ms(run_moe, 4, 24, s);
+        nc_sm80_fp16_dot_set(-1);  // back to env/arch auto
         char note[64];
-        std::snprintf(note, sizeof(note), "28L=%.3f ms/tok", moe_ms * 28.0);
+        std::snprintf(note, sizeof(note), "28L=%.3f ms/tok legacy FP32", moe_ms * 28.0);
         print_row("MXFP4_Col4_grouped", (double) rec_b * top_k, moe_ms, peak_gbs, note);
+        std::snprintf(note, sizeof(note), "28L=%.3f ms/tok FP16 block-dot", moe_ms_fp16 * 28.0);
+        print_row("MXFP4_Col4_fp16", (double) rec_b * top_k, moe_ms_fp16, peak_gbs, note);
         cudaFree(d_bank);
         cudaFree(d_ids);
         cudaFree(d_wts);
@@ -289,7 +318,9 @@ int main() {
     {
         const int ctx = 32768, sel = 2048, nh = 16, hd = 256, kvb = 32;
         const int nblk = hd / kvb;
-        const int sp_k = (nc_sm_count() >= 96) ? 64 : 32;
+        // Phase 3A.7: same active-key split formula as forward_body (sel == active keys here):
+        // clamp(ceil(sel/32), 1, 64) -> 64 splits at 2048 selected, on any SM count.
+        const int sp_k = nc_m1_sp_split_k(sel);
         uint8_t* d_kc = nullptr;
         uint8_t* d_vc = nullptr;
         float* d_ks = nullptr;
@@ -319,7 +350,9 @@ int main() {
             nc_sparse_attn(d_q, d_kc, d_ks, d_vc, d_vs, d_sel, sel, nh, hd, kvb, 0.0625f, d_out, err, s, d_sp, sp_k);
         }, 5, 40, s);
         char note[64];
-        std::snprintf(note, sizeof(note), "split_k=%d 11L=%.3f ms", sp_k, sp_ms * 11.0);
+        // Real NemoChonk-95B pattern has 8 sparse-attention blocks (8x '*'); keep 11L for comparison with
+        // the Phase 3A.6 baseline note.
+        std::snprintf(note, sizeof(note), "split_k=%d 8L=%.3f ms (11L=%.3f)", sp_k, sp_ms * 8.0, sp_ms * 11.0);
         print_row("E4M3_attn_kv_scan", kv_bytes, sp_ms, peak_gbs, note);
         cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_ks); cudaFree(d_vs);
         cudaFree(d_sel); cudaFree(d_q); cudaFree(d_out); cudaFree(d_sp);

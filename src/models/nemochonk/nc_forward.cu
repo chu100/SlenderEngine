@@ -451,6 +451,9 @@ struct NcEngine::Impl {
     float* router_logits = nullptr;
     int32_t* router_ids_dev = nullptr;
     float* router_weights_dev = nullptr;
+    // Phase 3A.7: 4-byte device ticket counter for the fused-router last-gate-warp top-k (zeroed once at open;
+    // the last gate row warp resets it in-kernel before running top-k, so graph replay needs no host write).
+    uint32_t* router_gate_done = nullptr;
     // NC-3: Grouped M=1 MoE, MQA Split-K attention, and non-WC mapped pinned router polling scratch.
     float* m1_expert_act = nullptr;
     float* m1_expert_out = nullptr;
@@ -465,9 +468,16 @@ struct NcEngine::Impl {
     uint32_t router_seq_counter = 0;
     cudaEvent_t ev_router = nullptr;
     bool use_mapped_router = true;
+    bool use_fused_router = true;
     bool all_vram_preloaded = false;
     bool use_full_graph = true;
-    int m1_sp_split_k = 32;
+    // Phase 3A.7: decode-only fused elementwise kernels (embed+3 copies, post-mixer write+FFN RMSNorm,
+    // post-FFN write+next mixer RMSNorm, moe_tail copy+scale_add). SLENDER_NC_FUSED_MISC=0 disables them
+    // for A/B measurement or parity bisection; default ON.
+    bool use_fused_misc = true;
+    // Phase 3A.7: short-context indexer bypass (identity selection while seq_len <= dsa_topk).
+    // SLENDER_NC_IDX_BYPASS=0 disables it for A/B or parity bisection; default ON.
+    bool use_idx_bypass = true;
     struct FullTokGraphEntry {
         int key = 0;
         cudaGraphExec_t exec = nullptr;
@@ -477,6 +487,10 @@ struct NcEngine::Impl {
     int32_t* d_argmax = nullptr;
     int32_t* h_tok_pos = nullptr;
     int32_t* h_argmax = nullptr;
+    // Phase 3A.7: pinned logits staging for the generic-geometry full-token graph (local synth). The graph
+    // captures a D2H logits copy so FULL_GRAPH=0/1 can be compared bitwise; stays nullptr for 16x256 (real
+    // 95B keeps its argmax-only graph, unchanged).
+    float* h_logits_pinned = nullptr;
     float* latent = nullptr;
     float* expert_mid = nullptr;
     float* expert_act = nullptr;
@@ -658,6 +672,7 @@ struct NcEngine::Impl {
         if (h_mapped_rseq) { cudaFreeHost(h_mapped_rseq); h_mapped_rseq = nullptr; d_mapped_rseq = nullptr; }
         if (h_tok_pos) { cudaFreeHost(h_tok_pos); h_tok_pos = nullptr; }
         if (h_argmax) { cudaFreeHost(h_argmax); h_argmax = nullptr; }
+        if (h_logits_pinned) { cudaFreeHost(h_logits_pinned); h_logits_pinned = nullptr; }
         for (FullTokGraphEntry& fe : full_tok_graphs) {
             if (fe.exec != nullptr) cudaGraphExecDestroy(fe.exec);
         }
@@ -1218,6 +1233,20 @@ struct NcEngine::Impl {
             allocs.push_back(p);
             router_ids_dev = static_cast<int32_t*>(p);
         }
+        {
+            // Phase 3A.7: fused-router gate-row ticket counter (4 B); zeroed once here, self-reset in-kernel.
+            void* p = nullptr;
+            if (cudaMalloc(&p, sizeof(uint32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMalloc failed for router_gate_done";
+                return false;
+            }
+            allocs.push_back(p);
+            router_gate_done = static_cast<uint32_t*>(p);
+            if (cudaMemset(router_gate_done, 0, sizeof(uint32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMemset failed for router_gate_done";
+                return false;
+            }
+        }
         if (!alloc_u8(idx_qraw_n, &idx_qbytes, err)) return false;
         if (!alloc_f32(cfg.num_experts, &router_logits, err) ||
             !alloc_f32(cfg.top_k, &router_weights_dev, err) || !alloc_f32(cfg.expert_latent_dim, &latent, err) ||
@@ -1298,8 +1327,11 @@ struct NcEngine::Impl {
             }
         }
         if (cfg.num_q_heads == 16 && cfg.head_dim == 256) {
-            m1_sp_split_k = (nc_sm_count() >= 96) ? 64 : 32;
-            if (!alloc_f32((size_t) 16 * (size_t) m1_sp_split_k * 260, &m1_sp_split_scratch, err)) return false;
+            // Phase 3A.7: the split count is chosen per token from the active key count by
+            // nc_m1_sp_split_k(active_keys) = clamp(ceil(active/32), 1, 64), no SM-count term.
+            // Scratch is sized for the override maximum (16 * 128 * 260 floats = 2.13 MB).
+            const int max_split_k = 128;
+            if (!alloc_f32((size_t) 16 * (size_t) max_split_k * 260, &m1_sp_split_scratch, err)) return false;
         }
         {
             void* ptp = nullptr;
@@ -1320,6 +1352,14 @@ struct NcEngine::Impl {
             }
             if (cudaHostAlloc(reinterpret_cast<void**>(&h_argmax), sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
                 h_argmax = nullptr;
+            }
+            // Phase 3A.7: generic-geometry full graph (synth) also captures a logits D2H copy into pinned
+            // memory so FULL_GRAPH=0/1 logits can be compared bitwise; 16x256 (real 95B) leaves it null.
+            if (!(cfg.num_q_heads == 16 && cfg.head_dim == 256)) {
+                if (cudaHostAlloc(reinterpret_cast<void**>(&h_logits_pinned),
+                                  (size_t) cfg.vocab_size * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                    h_logits_pinned = nullptr;
+                }
             }
         }
         if (!alloc_f32((size_t) cfg.vocab_size, &logits_dev, err)) return false;
@@ -1396,12 +1436,19 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         return false;
     }
     const bool dumping = dump.enabled();
+    // Phase 3A.7: full-token single-graph decode now also covers raw-bank all-VRAM models with non-16x256
+    // sparse geometry (local synth): dev-pos sparse attention falls back to k_sparse_attn_dev_generic and
+    // the MoE experts to raw indexed kernels keyed by device ids. 16x256 still uses the split kernel, so
+    // its scratch and kv_block%4==0 are required only for that geometry. Real 95B (col4, all-VRAM) is
+    // unchanged; raw all-VRAM itself is gated in open() (SLENDER_NC_RAW_ALLVRAM=0 opts out).
+    const bool split_sparse_ok =
+        !(cfg.num_q_heads == 16 && cfg.head_dim == 256) ||
+        (m1_sp_split_scratch != nullptr && (cfg.kv_block_size() % 4) == 0);
     const bool can_full_graph =
         all_vram_preloaded && !host_embed && !dumping && use_cuda_graphs && use_full_graph &&
-        bank_is_col4 && cfg.top_k <= kNcMoeM1MaxK &&
+        cfg.top_k <= kNcMoeM1MaxK &&
         m1_expert_act != nullptr && m1_expert_out != nullptr && m1_done_cnt != nullptr &&
-        m1_sp_split_scratch != nullptr && cfg.num_q_heads == 16 && cfg.head_dim == 256 &&
-        (cfg.kv_block_size() % 4) == 0 &&
+        split_sparse_ok &&
         d_tok_pos != nullptr && d_argmax != nullptr && h_tok_pos != nullptr && h_argmax != nullptr;
     if (can_full_graph) {
         const int POS = (int) position_val;
@@ -1446,6 +1493,17 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
                     err = "NEMOCHONK: full-graph argmax D2H failed";
                     return false;
                 }
+                // Phase 3A.7: generic-geometry full graph also captures a pinned logits D2H copy (synth A/B
+                // can compare logits bitwise); 16x256 keeps the argmax-only graph unchanged.
+                if (h_logits_pinned != nullptr &&
+                    cudaMemcpyAsync(h_logits_pinned, logits_dev, (size_t) cfg.vocab_size * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                    cudaGraph_t tmp = nullptr;
+                    cudaStreamEndCapture(stream, &tmp);
+                    if (tmp) cudaGraphDestroy(tmp);
+                    err = "NEMOCHONK: full-graph logits D2H failed";
+                    return false;
+                }
             }
             cudaGraph_t graph = nullptr;
             const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
@@ -1485,6 +1543,10 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
             ++dp_tokens;
         }
         prev_argmax = h_argmax[0];
+        // Phase 3A.7: publish the pinned full-graph logits copy (generic geometry only; null for 16x256).
+        if (h_logits_pinned != nullptr) {
+            std::memcpy(logits_host.data(), h_logits_pinned, (size_t) cfg.vocab_size * sizeof(float));
+        }
         ++position_val;
         return true;
     }
@@ -1570,20 +1632,31 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                 err = std::string("NEMOCHONK: embedding row upload failed: ") + cudaGetErrorString(ce);
                 return false;
             }
-            TRY_K(nc_embed(embed_row, H, 0, h0, err, stream));
+            // Phase 3A.7: fused embed + S0/S1/S2 copy (was nc_embed + 3x nc_copy = 4 launches).
+            if (use_fused_misc) TRY_K(nc_embed_wide(embed_row, H, 0, h0, S0, S1, S2, err, stream));
+            else TRY_K(nc_embed(embed_row, H, 0, h0, err, stream));
         } else if (use_dev_pos) {
-            TRY_K(nc_embed_dev(embed, H, d_tok_ptr, h0, err, stream));
+            if (use_fused_misc) TRY_K(nc_embed_wide_dev(embed, H, d_tok_ptr, h0, S0, S1, S2, err, stream));
+            else TRY_K(nc_embed_dev(embed, H, d_tok_ptr, h0, err, stream));
         } else {
-            TRY_K(nc_embed(embed, H, tok, h0, err, stream));
+            if (use_fused_misc) TRY_K(nc_embed_wide(embed, H, tok, h0, S0, S1, S2, err, stream));
+            else TRY_K(nc_embed(embed, H, tok, h0, err, stream));
         }
-        TRY_K(nc_copy(h0, H, S0, err, stream));
-        TRY_K(nc_copy(h0, H, S1, err, stream));
-        TRY_K(nc_copy(h0, H, S2, err, stream));
-        dp_k(4);
+        if (use_fused_misc) {
+            dp_k(1);
+        } else {
+            TRY_K(nc_copy(h0, H, S0, err, stream));
+            TRY_K(nc_copy(h0, H, S1, err, stream));
+            TRY_K(nc_copy(h0, H, S2, err, stream));
+            dp_k(4);
+        }
         dp_end(sp_m);
     }
     if (dumping) dump.add_device(dname(-1, "embed"), h0, (size_t) H);
 
+    // Phase 3A.7: set when the previous block's post-FFN fused write+RMSNorm already produced h_mix
+    // for this block (only for non-MoE blocks, which have no shortcut read before their mixer input).
+    bool h_mix_precomputed = false;
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const int b = (int) bi;
         const BlockW& bw = blocks[bi];
@@ -1597,14 +1670,95 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
             const int sp_r = dp_begin(DP_MOE_ROUTER);
+            // Phase 3A.7: all-VRAM router path also for raw banks (col4 unchanged; raw-bank all-VRAM is
+            // gated in open()). mapped_router stays false here, so no event query / host poll in capture.
+            const bool av_router = all_vram_preloaded && cfg.top_k <= kNcMoeM1MaxK;
+            const bool mapped_router = !av_router && use_mapped_router && cfg.top_k <= kNcMoeM1MaxK &&
+                                       h_mapped_rseq != nullptr && ev_router != nullptr;
+            // Phase 3A.7: ONE fused launch (wide-read RMSNorm + gate GEMV + down GEMV + parallel top-k)
+            // replaces the four-kernel sequence below.  h_sc is consumed only by gate/down inside this
+            // stage and router_logits only by top-k, so the fused kernel keeps both in shared/global scratch
+            // and writes router_ids_dev/router_weights_dev (+ mapped pinned outputs on the mapped path) and
+            // latent directly.  The old path is kept verbatim for dumping, top_k > 64, ineligible shapes and
+            // SLENDER_NC_FUSED_ROUTER=0 A/B runs.
+            const bool fused_router = use_fused_router && !dumping && cfg.top_k <= 64 &&
+                                      router_gate_done != nullptr &&
+                                      nc_moe_router_fused_ok(H, cfg.num_experts, cfg.expert_latent_dim, cfg.top_k);
+            if (fused_router) {
+                int32_t* f_mapped_ids = nullptr;
+                float* f_mapped_wts = nullptr;
+                uint32_t* f_mapped_seq = nullptr;
+                uint32_t f_seq = 0;
+                if (mapped_router) {
+                    router_cur_seq = ++router_seq_counter;
+                    if (router_cur_seq == 0) router_cur_seq = ++router_seq_counter;
+                    f_mapped_ids = d_mapped_rids + (size_t) b * kNcMoeM1MaxK;
+                    f_mapped_wts = d_mapped_rwts + (size_t) b * kNcMoeM1MaxK;
+                    f_mapped_seq = d_mapped_rseq + b;
+                    f_seq = router_cur_seq;
+                }
+                TRY_K(nc_moe_router_fused(S0, S1, S2, m.shortcut_read_f[0], m.shortcut_read_f[1],
+                                          m.shortcut_read_f[2], m.shortcut_norm, H, eps, m.gate, m.down,
+                                          cfg.num_experts, cfg.expert_latent_dim, m.biases_dev, cfg.top_k,
+                                          cfg.routed_scale, router_logits, latent, router_ids_dev,
+                                          router_weights_dev, f_mapped_ids, f_mapped_wts, f_mapped_seq, f_seq,
+                                          router_gate_done, err, stream));
+                dp_k(1);
+                if (av_router) {
+                    // 100%-VRAM-resident zero-sync/zero-poll path (A100 80GB / G4 96GB): mapped pointers are
+                    // nullptr, so the kernel does no mapped writes, no __threadfence_system and no seq store.
+                    dp_end(sp_r);
+                    moe_hoisted = true;
+                } else if (mapped_router) {
+                    // NC-3 zero-sync path: the last gate warp wrote the mapped pinned ids/weights + seq stamp
+                    // inside the fused kernel; nudge the WDDM flush without stalling and poll on CPU later.
+                    cudaEventRecord(ev_router, stream);
+                    cudaEventQuery(ev_router);  // nudge WDDM flush without stalling
+                    dp_end(sp_r);
+                    router_poll_pending = true;
+                    moe_hoisted = true;
+                } else {
+                    // Fallback hoist: copy the top-k to host, sync, and prefetch expert pages before the mixer.
+                    const cudaError_t ce_id = cudaMemcpyAsync(ids_hoist_i32, router_ids_dev,
+                                                              (size_t) cfg.top_k * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                                              stream);
+                    const cudaError_t ce_w = cudaMemcpyAsync(w_hoist, router_weights_dev,
+                                                             (size_t) cfg.top_k * sizeof(float), cudaMemcpyDeviceToHost,
+                                                             stream);
+                    if (ce_id != cudaSuccess || ce_w != cudaSuccess) {
+                        err = "NEMOCHONK: hoisted router top-k copy failed";
+                        return false;
+                    }
+                    std::chrono::steady_clock::time_point t_rs;
+                    if (dp_on) t_rs = std::chrono::steady_clock::now();
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        err = "NEMOCHONK: hoisted router sync failed";
+                        return false;
+                    }
+                    dp_s();
+                    if (dp_on) dp_router_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rs).count();
+                    for (int k = 0; k < cfg.top_k; ++k) ids_hoist[k] = (int) ids_hoist_i32[k];
+                    dp_end(sp_r);
+                    const int sp_p = dp_begin(DP_MOE_PAGER_H2D);
+                    std::chrono::steady_clock::time_point t_pg;
+                    if (dp_on) t_pg = std::chrono::steady_clock::now();
+                    pager.begin_layer();
+                    if (!pager.prefetch(m.ordinal, ids_hoist, cfg.top_k, err, stream)) return false;
+                    if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                    dp_end(sp_p);
+                    moe_hoisted = true;
+                }
+            } else {
+            // Old four-kernel path, kept verbatim (dumping / top_k > 64 / ineligible shapes / A/B runs).
             TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, m.shortcut_read_f[0], m.shortcut_read_f[1],
                                        m.shortcut_read_f[2], m.shortcut_norm, H, eps, h_sc, err, stream));
             dp_k(1);
             if (dumping) dump.add_device(dname(b, "h_sc"), h_sc, (size_t) H);
             if (!dumping && cfg.top_k <= 64) {
                 TRY_K(nc_linear(h_sc, m.gate, H, cfg.num_experts, router_logits, err, stream));
-                if (all_vram_preloaded && bank_is_col4 && cfg.top_k <= kNcMoeM1MaxK) {
-                    // Phase 3A.5: 100%-VRAM-resident zero-sync/zero-poll path (A100 80GB / G4 96GB).
+                if (all_vram_preloaded && cfg.top_k <= kNcMoeM1MaxK) {
+                    // Phase 3A.5: 100%-VRAM-resident zero-sync/zero-poll path (A100 80GB / G4 96GB);
+                    // Phase 3A.7: also raw-bank all-VRAM (raw indexed experts keyed by router_ids_dev).
                     TRY_K(nc_moe_router_topk(router_logits, m.biases_dev, cfg.num_experts, cfg.top_k, cfg.routed_scale,
                                              router_ids_dev, router_weights_dev, err, stream));
                     dp_k(2);
@@ -1671,14 +1825,20 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             } else {
                 dp_end(sp_r);
             }
+            }
         }
-        // Mixer input: fused wide read + RMSNorm (NC-3).
+        // Mixer input: fused wide read + RMSNorm (NC-3). Phase 3A.7: for a non-MoE block following a
+        // block with an FFN, this was already produced by the previous block's fused post-FFN write.
         {
-            const int sp_m = dp_begin(DP_MISC);
-            TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, bw.read_f[0], bw.read_f[1], bw.read_f[2],
-                                       bw.attn_norm, H, eps, h_mix, err, stream));
-            dp_k(1);
-            dp_end(sp_m);
+            if (h_mix_precomputed) {
+                h_mix_precomputed = false;
+            } else {
+                const int sp_m = dp_begin(DP_MISC);
+                TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, bw.read_f[0], bw.read_f[1], bw.read_f[2],
+                                           bw.attn_norm, H, eps, h_mix, err, stream));
+                dp_k(1);
+                dp_end(sp_m);
+            }
         }
         if (dumping) dump.add_device(dname(b, "h_mix"), h_mix, (size_t) H);
 
@@ -1774,80 +1934,98 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             int sel_count = 0;
             if (sp.has_indexer) {
                 const int sp_ai = dp_begin(DP_ATTN_IDX_TOPK);
-                TRY_K(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream));
-                TRY_K(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
-                TRY_K(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
-                TRY_K(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
-                dp_k(1 + lin_k(sp.idx_wq_b) + lin_k(sp.idx_wk) + lin_k(sp.idx_weights));
-                const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
-                                     (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
-                TRY_K(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                         idx_qbytes, idx_wprime, err, stream));
-                if (use_dev_pos) {
-                    TRY_K(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps,
-                                                 d_pos_ptr, idx_k_cache[bi], idx_k_scales[bi], err, stream));
-                } else {
-                    TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
-                                             idx_k_cache[bi], idx_k_scales[bi], err, stream));
-                }
-                dp_k(2);
-                if (use_dev_pos) {
-                    if ((POS + 1) <= cfg.dsa_topk) {
+                const bool idx_bypass = use_idx_bypass && !dumping && (POS + 1) <= cfg.dsa_topk;
+                if (idx_bypass) {
+                    // Phase 3A.7 short-context bypass (seq_len <= dsa_topk): the indexer would select every
+                    // prior position, so the identity ids are filled directly and q-norm / idx_wq_b /
+                    // idx_weights / q-quant / scores / top-k are skipped. The indexer-K cache row for this
+                    // position is still computed and stored: once seq_len crosses dsa_topk the full path
+                    // scores against k_cache[0..POS], so token-by-token runs that cross 2048 stay exact
+                    // (batched prefill already fills the cache for prompt positions).
+                    TRY_K(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                    if (use_dev_pos) {
+                        TRY_K(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps,
+                                                     d_pos_ptr, idx_k_cache[bi], idx_k_scales[bi], err, stream));
                         TRY_K(nc_iota_i32_dev(selected, d_pos_ptr, graph_max_n_pos, err, stream));
                         sel_count = cfg.dsa_topk;
                     } else {
+                        TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                                 idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                        TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
+                        sel_count = POS + 1;
+                    }
+                    dp_k(lin_k(sp.idx_wk) + 2);  // idx_wk GEMV + indexer-K store + identity fill
+                } else {
+                    // Full indexer path: seq_len > dsa_topk (or a tensor-dump reference run).
+                    TRY_K(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream));
+                    TRY_K(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
+                    TRY_K(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                    TRY_K(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
+                    dp_k(1 + lin_k(sp.idx_wq_b) + lin_k(sp.idx_wk) + lin_k(sp.idx_weights));
+                    const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                         (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+                    TRY_K(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                             idx_qbytes, idx_wprime, err, stream));
+                    if (use_dev_pos) {
+                        TRY_K(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps,
+                                                     d_pos_ptr, idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                    } else {
+                        TRY_K(nc_indexer_k_store(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, POS,
+                                                 idx_k_cache[bi], idx_k_scales[bi], err, stream));
+                    }
+                    dp_k(2);
+                    if (use_dev_pos) {
+                        // idx_bypass is false with use_dev_pos (dev-pos implies !dumping), so seq_len > dsa_topk.
                         TRY_K(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                                     idx_k_cache[bi], idx_k_scales[bi], d_pos_ptr, graph_max_n_pos,
                                                     scores, err, stream));
                         TRY_K(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, selected, err, stream));
                         sel_count = cfg.dsa_topk;
+                    } else if (!dumping) {
+                        TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
+                        const int kk = std::min(cfg.dsa_topk, POS + 1);
+                        TRY_K(nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream));
+                        dp_k(2);
+                        sel_count = kk;
+                    } else {
+                        TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                                idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
+                        std::vector<float> host_scores((size_t) (POS + 1));
+                        const cudaError_t ce = cudaMemcpyAsync(host_scores.data(), scores,
+                                                               host_scores.size() * sizeof(float),
+                                                               cudaMemcpyDeviceToHost, stream);
+                        if (ce != cudaSuccess) {
+                            err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
+                            return false;
+                        }
+                        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                            err = "NEMOCHONK: score sync failed";
+                            return false;
+                        }
+                        const int kk = std::min(cfg.dsa_topk, POS + 1);
+                        std::vector<int> rank = select_topk(host_scores.data(), POS + 1, kk);
+                        std::vector<int32_t> sel(rank.begin(), rank.end());
+                        std::sort(sel.begin(), sel.end());
+                        if (dumping) {
+                            std::vector<float> ids_f((size_t) cfg.dsa_topk, -1.0f);
+                            for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
+                            dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
+                        }
+                        const cudaError_t ce2 = cudaMemcpyAsync(selected, sel.data(),
+                                                                sel.size() * sizeof(int32_t),
+                                                                cudaMemcpyHostToDevice, stream);
+                        if (ce2 != cudaSuccess) {
+                            err = std::string("NEMOCHONK: selected ids upload failed: ") +
+                                  cudaGetErrorString(ce2);
+                            return false;
+                        }
+                        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                            err = "NEMOCHONK: selected ids sync failed";
+                            return false;
+                        }
+                        sel_count = kk;
                     }
-                } else if (!dumping && (POS + 1) <= cfg.dsa_topk) {
-                    TRY_K(nc_iota_i32(selected, POS + 1, err, stream));
-                    dp_k(1);
-                    sel_count = POS + 1;
-                } else if (!dumping) {
-                    TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                            idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
-                    const int kk = std::min(cfg.dsa_topk, POS + 1);
-                    TRY_K(nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream));
-                    dp_k(2);
-                    sel_count = kk;
-                } else {
-                    TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
-                                            idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
-                    std::vector<float> host_scores((size_t) (POS + 1));
-                    const cudaError_t ce = cudaMemcpyAsync(host_scores.data(), scores,
-                                                           host_scores.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                                           stream);
-                    if (ce != cudaSuccess) {
-                        err = std::string("NEMOCHONK: score copy failed: ") + cudaGetErrorString(ce);
-                        return false;
-                    }
-                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                        err = "NEMOCHONK: score sync failed";
-                        return false;
-                    }
-                    const int kk = std::min(cfg.dsa_topk, POS + 1);
-                    std::vector<int> rank = select_topk(host_scores.data(), POS + 1, kk);
-                    std::vector<int32_t> sel(rank.begin(), rank.end());
-                    std::sort(sel.begin(), sel.end());
-                    if (dumping) {
-                        std::vector<float> ids_f((size_t) cfg.dsa_topk, -1.0f);
-                        for (int i = 0; i < kk; ++i) ids_f[(size_t) i] = (float) rank[(size_t) i];
-                        dump.add_host(dname(b, "indexer_ids"), ids_f.data(), ids_f.size());
-                    }
-                    const cudaError_t ce2 = cudaMemcpyAsync(selected, sel.data(), sel.size() * sizeof(int32_t),
-                                                            cudaMemcpyHostToDevice, stream);
-                    if (ce2 != cudaSuccess) {
-                        err = std::string("NEMOCHONK: selected ids upload failed: ") + cudaGetErrorString(ce2);
-                        return false;
-                    }
-                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                        err = "NEMOCHONK: selected ids sync failed";
-                        return false;
-                    }
-                    sel_count = kk;
                 }
                 dp_end(sp_ai);
             } else {
@@ -1865,12 +2043,16 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             const int kv_block = cfg.kv_block_size();
             const int sp_as = dp_begin(DP_ATTN_SP);
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+            // Phase 3A.7: adaptive Split-K from the active key count only: clamp(ceil(sel_count/32),1,64).
+            // Dev-pos: sel_count is dsa_topk (the graph-wide active-key upper bound, 2048 -> 64 splits), so
+            // each captured graph keeps a fixed split count; the kernel still clamps to *d_pos+1.
+            const int sp_split_k = nc_m1_sp_split_k(sel_count);
             if (use_dev_pos) {
                 TRY_K(nc_kv_quant_store_dev(sk, sv, cfg.head_dim, kv_block, d_pos_ptr, k_cache[bi], k_scales[bi],
                                             v_cache[bi], v_scales[bi], err, stream));
                 TRY_K(nc_sparse_attn_dev(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected,
                                          d_pos_ptr, sel_count, cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale,
-                                         s_attn, err, stream, m1_sp_split_scratch, m1_sp_split_k));
+                                         s_attn, err, stream, m1_sp_split_scratch, sp_split_k));
             } else {
                 TRY_K(nc_kv_quant_store(sk, sv, cfg.head_dim, kv_block, POS, k_cache[bi], k_scales[bi], v_cache[bi],
                                         v_scales[bi], err, stream));
@@ -1879,7 +2061,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                 TRY_K(nc_sparse_attn(sq, k_cache[bi], k_scales[bi], v_cache[bi], v_scales[bi], selected, sel_count,
                                      cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err, stream,
                                      use_sp_split ? m1_sp_split_scratch : nullptr,
-                                     use_sp_split ? m1_sp_split_k : 1));
+                                     use_sp_split ? sp_split_k : 1));
                 dp_k(use_sp_split ? 3 : 2);
             }
             dp_end(sp_as);
@@ -1888,10 +2070,22 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             dp_k(lin_k(sp.wo));
             dp_end(sp_ao);
         }
+        // Phase 3A.7: post-mixer wide residual write + FFN input wide-read RMSNorm fused into one 1-CTA
+        // kernel (was nc_wide_write + nc_wide_read_rmsnorm): same FP32 contraction order, saves one launch
+        // and the S0..S2 read-back. Tensor-dump runs keep the two-kernel sequence so dumps are unchanged.
+        bool ffn_read_done = false;
         {
             const int sp_m = dp_begin(DP_MISC);
-            TRY_K(nc_wide_write(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
-                                bw.write_f[1], bw.write_f[2], err, stream));
+            if (use_fused_misc && !dumping && bw.ffn != FfnKind::None) {
+                TRY_K(nc_wide_write_rmsnorm(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2],
+                                            bw.write_f[0], bw.write_f[1], bw.write_f[2],
+                                            bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2], bw.ffn_norm, eps,
+                                            h_ffn, err, stream));
+                ffn_read_done = true;
+            } else {
+                TRY_K(nc_wide_write(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
+                                    bw.write_f[1], bw.write_f[2], err, stream));
+            }
             dp_k(1);
             dp_end(sp_m);
         }
@@ -1901,7 +2095,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
         }
 
         if (bw.ffn != FfnKind::None) {
-            {
+            if (!ffn_read_done) {
                 const int sp_m = dp_begin(DP_MISC);
                 TRY_K(nc_wide_read_rmsnorm(S0, S1, S2, bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
                                            bw.ffn_norm, H, eps, h_ffn, err, stream));
@@ -2065,6 +2259,35 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         latent, m1_expert_act, m1_expert_out, m1_done_cnt, routed_sum, err, stream));
                     dp_k(2);
                     dp_end(sp_ex);
+                } else if (all_vram_preloaded && !bank_is_col4 && !dumping && cfg.top_k <= kNcMoeM1MaxK) {
+                    // Phase 3A.7: raw-bank all-VRAM indexed MoE (local synth full-graph; raw all-VRAM is gated
+                    // in open()). Same arithmetic as the host-id scalar raw path below, in the same per-expert
+                    // order: zero routed_sum; for k: w1 [1.0f] -> clamped_relu2(bf16) -> w2 [w_k] -> +expert_out.
+                    // Expert records are resolved from device router_ids_dev/weights_dev, so the loop is
+                    // graph-capture safe (fixed top_k iterations, no host id read, no pager).
+                    const int sp_z = dp_begin(DP_MOE_EXPERT_GPU);
+                    TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
+                    dp_k(1);
+                    dp_end(sp_z);
+                    const int64_t rec_b = (int64_t) expert_layout.record_bytes;
+                    const uint8_t* blk_base = pager.vram_base_ptr() +
+                                              (int64_t) m.ordinal * (int64_t) cfg.num_experts * rec_b;
+                    const int64_t w1s_off = (int64_t) expert_layout.w1_codes_bytes;
+                    const int64_t w2c_off = w1s_off + (int64_t) expert_layout.w1_scales_bytes;
+                    const int64_t w2s_off = w2c_off + (int64_t) expert_layout.w2_codes_bytes;
+                    for (int k = 0; k < cfg.top_k; ++k) {
+                        const int sp_ex = dp_begin(DP_MOE_EXPERT_GPU);
+                        TRY_K(nc_mxfp4_linear_raw_idx(latent, blk_base, rec_b, 0, w1s_off, router_ids_dev,
+                                                      router_weights_dev, k, cfg.expert_latent_dim,
+                                                      cfg.expert_hidden_dim, 1.0f, false, expert_mid, err, stream));
+                        TRY_K(nc_clamped_relu2(expert_mid, cfg.expert_hidden_dim, true, expert_act, err, stream));
+                        TRY_K(nc_mxfp4_linear_raw_idx(expert_act, blk_base, rec_b, w2c_off, w2s_off, router_ids_dev,
+                                                      router_weights_dev, k, cfg.expert_hidden_dim,
+                                                      cfg.expert_latent_dim, 0.0f, true, expert_out, err, stream));
+                        TRY_K(nc_scale_add(routed_sum, expert_out, 1.0f, cfg.expert_latent_dim, err, stream));
+                        dp_k(4);
+                        dp_end(sp_ex);
+                    }
                 } else if (can_grouped_m1) {
                     NcMoeM1Batch batch;
                     batch.top_k = cfg.top_k;
@@ -2174,8 +2397,14 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
                     TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
                                         routed_out, err));
-                    TRY_K(nc_copy(routed_out, H, update, err, stream));
-                    TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
+                    // Phase 3A.7: fused copy + scale_add (was nc_copy + nc_scale_add): update =
+                    // fma(1.0f, shared_out, routed_out), the exact FFMA k_scale_add emits on the copy.
+                    if (use_fused_misc) {
+                        TRY_K(nc_copy_scale_add(update, routed_out, shared_out, 1.0f, H, err, stream));
+                    } else {
+                        TRY_K(nc_copy(routed_out, H, update, err, stream));
+                        TRY_K(nc_scale_add(update, shared_out, 1.0f, H, err, stream));
+                    }
                     return true;
                 };
                 const int sp_mt = dp_begin(DP_MOE_TAIL);
@@ -2200,19 +2429,33 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                             err = "NEMOCHONK: MoE tail cudaGraphLaunch failed";
                             return false;
                         }
-                        dp_g(4);
+                        dp_g(use_fused_misc ? 3 : 4);
                     }
                 } else {
                     if (!run_moe_tail()) return false;
-                    dp_k(4);
+                    dp_k(use_fused_misc ? 3 : 4);
                 }
                 dp_end(sp_mt);
             }
             if (dumping) dump.add_device(dname(b, "ffn_out"), update, (size_t) H);
+            // Phase 3A.7: when the next block is not MoE it has no shortcut-read between this write and
+            // its mixer input, so the post-FFN wide write and the next block's mixer-input wide-read
+            // RMSNorm are fused into one 1-CTA kernel (h_mix is then ready at the top of the next block).
+            const bool fuse_next_mix = use_fused_misc && !dumping && (bi + 1) < blocks.size() &&
+                                       blocks[bi + 1].ffn != FfnKind::Moe;
             {
                 const int sp_m = dp_begin(DP_MISC);
-                TRY_K(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
-                                    bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream));
+                if (fuse_next_mix) {
+                    const BlockW& nb = blocks[bi + 1];
+                    TRY_K(nc_wide_write_rmsnorm(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1],
+                                                bw.ffn_ret_f[2], bw.ffn_write_f[0], bw.ffn_write_f[1],
+                                                bw.ffn_write_f[2], nb.read_f[0], nb.read_f[1], nb.read_f[2],
+                                                nb.attn_norm, eps, h_mix, err, stream));
+                    h_mix_precomputed = true;
+                } else {
+                    TRY_K(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                        bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream));
+                }
                 dp_k(1);
                 dp_end(sp_m);
             }
@@ -2305,8 +2548,15 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->decode_profile = (dp_env != nullptr && dp_env[0] == '1');
     const char* mr_env = std::getenv("SLENDER_NC_MAPPED_ROUTER");
     impl->use_mapped_router = !(mr_env != nullptr && mr_env[0] == '0');
+    // Phase 3A.7: one-launch fused MoE router; =0 keeps the old rmsnorm+gate+top-k+down sequence for A/B.
+    const char* fr_env = std::getenv("SLENDER_NC_FUSED_ROUTER");
+    impl->use_fused_router = !(fr_env != nullptr && fr_env[0] == '0');
     const char* fg_env = std::getenv("SLENDER_NC_FULL_GRAPH");
     impl->use_full_graph = !(fg_env != nullptr && fg_env[0] == '0');
+    const char* fm_env = std::getenv("SLENDER_NC_FUSED_MISC");
+    impl->use_fused_misc = !(fm_env != nullptr && fm_env[0] == '0');
+    const char* ib_env = std::getenv("SLENDER_NC_IDX_BYPASS");
+    impl->use_idx_bypass = !(ib_env != nullptr && ib_env[0] == '0');
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
         if (se != cudaSuccess) {
@@ -2414,7 +2664,15 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             }
             return nullptr;
         }
-        if (impl->bank_is_col4 && impl->pager.all_vram_resident() && impl->cfg.top_k <= kNcMoeM1MaxK) {
+        // Phase 3A.7: all-VRAM zero-sync expert mode now also covers raw banks (local synth full-graph);
+        // real 95B uses col4 and is unchanged. Raw all-VRAM is skipped when CodeStrips MXFP4 is enabled
+        // (that opt-in path expects the host-record flow), and can be disabled with SLENDER_NC_RAW_ALLVRAM=0
+        // to restore the old scalar host-id raw path (A/B and parity bisection).
+        const char* ra_env = std::getenv("SLENDER_NC_RAW_ALLVRAM");
+        const bool raw_allvram = !(ra_env != nullptr && ra_env[0] == '0');
+        const bool allow_all_vram =
+            impl->bank_is_col4 || (raw_allvram && !impl->use_codestrips_mxfp4);
+        if (allow_all_vram && impl->pager.all_vram_resident() && impl->cfg.top_k <= kNcMoeM1MaxK) {
             if (!impl->pager.preload_all_to_vram(err, impl->stream)) return nullptr;
             impl->all_vram_preloaded = true;
             std::fprintf(stderr, "nemochonk: full-VRAM zero-sync expert mode ON (%d slots, fixed slot==record)\n",

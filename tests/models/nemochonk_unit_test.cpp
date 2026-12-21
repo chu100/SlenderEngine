@@ -942,6 +942,185 @@ void test_probe(const std::filesystem::path& work) {
     for (const auto& dir : {nemochonk_dir, empty_dir, other_dir}) std::filesystem::remove_all(dir);
 }
 
+// Phase 3A.7: normal-range FP16 __hfma2 block-dot path vs the legacy FP32 path, on the real MXFP4 Col4 grouped
+// M=1 kernels (w1 -> clamped_relu2 -> w2 -> routed sum), for a small synthetic expert pair:
+//   w1: hidden=64 rows x latent=32 cols  -> 4 strips, 1 chunk  (exercises the odd-chunk tail path)
+//   w2: latent=32 rows x hidden=64 cols  -> 2 strips, 2 chunks (exercises the chunk-pair path)
+// Run "mixed": every E2M1 code appears in both nibble positions of w1, latent values are exact FP16 quarters, so
+//   the w1 dot sums (0.75..3.0) are exact in both paths and the FP16 half2 block dot must reproduce the FP32
+//   path's clamped_relu2 activation (act 0.56..8.82, unsaturated).  w2 then uses non-negative codes so the
+//   (FP16-rounded r^2) input error cannot be amplified by cancellation: expert_out / routed_sum must agree to
+//   5e-3 relative (measured 8.2e-5 in a float16 model of the kernel).
+// Run "saturated": w1 rows are all +6 (odd rows) / all -6 (even rows) with latent=2, so the w1 sums are +-192/384
+//   and clamped_relu2 saturates to 256 / 0 exactly; w2 then has all 16 codes in its high nibbles (which multiply
+//   the non-zero w2 inputs {0, 256}, exact in FP16) and its dot does not cancel, so expert_out (9216..36864) and
+//   routed_sum must match the FP32 path exactly.
+// Both launchers are checked: nc_moe_grouped_m1 (batch, paged path) and nc_moe_grouped_m1_indexed (full-VRAM).
+void test_sm80_fp16_blockdot() {
+    using namespace slender::nemochonk;
+    std::string err;
+    int tested = 0, mismatches = 0;
+    check(nc_test_mxfp4_fp16_unpack(tested, mismatches, err) && tested == 16 && mismatches == 0,
+          "normal-range E2M1->FP16 unpack is exact for all 16 E2M1 codes");
+
+    const int LD = 32, EH = 64;
+    const size_t max_rec = 8192;
+    uint8_t* d_bank = nullptr;
+    float* d_lat = nullptr;
+    int32_t* d_ids = nullptr;
+    float* d_wts = nullptr;
+    float* d_act = nullptr;
+    float* d_out = nullptr;
+    int32_t* d_done = nullptr;
+    float* d_rsum = nullptr;
+    check(cudaMalloc(&d_bank, max_rec) == cudaSuccess && cudaMalloc(&d_lat, LD * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_ids, sizeof(int32_t)) == cudaSuccess && cudaMalloc(&d_wts, sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_act, EH * sizeof(float)) == cudaSuccess && cudaMalloc(&d_out, LD * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_done, 16 * sizeof(int32_t)) == cudaSuccess && cudaMalloc(&d_rsum, LD * sizeof(float)) == cudaSuccess,
+          "test_sm80_fp16_blockdot: device buffers");
+
+    struct Out {
+        std::vector<float> act, out, rsum;
+    };
+    auto run = [&](int mode, bool indexed, const std::vector<float>& lat, int64_t rec_b,
+                   const slender::kernels::StripLayout& l1, const slender::kernels::StripLayout& l2, int64_t w2_base) -> Out {
+        nc_sm80_fp16_dot_set(mode);
+        check(cudaMemset(d_done, 0, 16 * sizeof(int32_t)) == cudaSuccess, "test_sm80_fp16_blockdot: zero done_cnt");
+        check(cudaMemcpy(d_lat, lat.data(), LD * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+              "test_sm80_fp16_blockdot: copy latent");
+        if (indexed) {
+            check(nc_moe_grouped_m1_indexed(
+                      d_bank, rec_b, /*moe_block=*/0, /*num_experts=*/1, d_ids, d_wts, /*top_k=*/1, LD, EH,
+                      (int64_t) l1.low_codes_off, (int64_t) l1.scales_off, (int64_t) l1.chunks, (int64_t) l1.groups,
+                      (int64_t) l1.strips,
+                      w2_base, (int64_t) l2.low_codes_off, (int64_t) l2.scales_off, (int64_t) l2.chunks,
+                      (int64_t) l2.groups, (int64_t) l2.strips,
+                      d_lat, d_act, d_out, d_done, d_rsum, err) && err.empty(),
+                  "test_sm80_fp16_blockdot: nc_moe_grouped_m1_indexed runs");
+        } else {
+            NcMoeM1Batch batch;
+            batch.rec[0] = d_bank;
+            batch.wt[0] = 1.0f;
+            batch.top_k = 1;
+            batch.latent_dim = LD;
+            batch.hidden_dim = EH;
+            batch.w1_low_off = (int64_t) l1.low_codes_off;
+            batch.w1_sc_off = (int64_t) l1.scales_off;
+            batch.w1_chunks = (int64_t) l1.chunks;
+            batch.w1_groups = (int64_t) l1.groups;
+            batch.w1_strips = (int64_t) l1.strips;
+            batch.w2_base_off = w2_base;
+            batch.w2_low_off = (int64_t) l2.low_codes_off;
+            batch.w2_sc_off = (int64_t) l2.scales_off;
+            batch.w2_chunks = (int64_t) l2.chunks;
+            batch.w2_groups = (int64_t) l2.groups;
+            batch.w2_strips = (int64_t) l2.strips;
+            check(nc_moe_grouped_m1(batch, d_lat, d_act, d_out, d_done, d_rsum, err) && err.empty(),
+                  "test_sm80_fp16_blockdot: nc_moe_grouped_m1 runs");
+        }
+        check(cudaDeviceSynchronize() == cudaSuccess, "test_sm80_fp16_blockdot: stream clean");
+        Out o;
+        o.act.resize(EH);
+        o.out.resize(LD);
+        o.rsum.resize(LD);
+        check(cudaMemcpy(o.act.data(), d_act, EH * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(o.out.data(), d_out, LD * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(o.rsum.data(), d_rsum, LD * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "test_sm80_fp16_blockdot: copy results");
+        return o;
+    };
+
+    auto run_config = [&](const char* tag, const std::vector<uint8_t>& w1_codes, const std::vector<uint8_t>& w1_sc,
+                          const std::vector<uint8_t>& w2_codes, const std::vector<uint8_t>& w2_sc,
+                          const std::vector<float>& lat, const std::vector<float>* expect_act, float w2_tol) {
+        slender::kernels::IntGroups d1, d2;
+        slender::kernels::StripLayout l1, l2;
+        std::vector<uint8_t> b1, b2;
+        check(nc_mxfp4_pack_codestrips(w1_codes.data(), w1_sc.data(), EH, LD, d1, l1, b1, err) &&
+                  nc_mxfp4_pack_codestrips(w2_codes.data(), w2_sc.data(), LD, EH, d2, l2, b2, err),
+              "test_sm80_fp16_blockdot: col4 pack");
+        std::vector<uint8_t> rec(b1);
+        rec.insert(rec.end(), b2.begin(), b2.end());
+        check(rec.size() <= max_rec, "test_sm80_fp16_blockdot: record fits");
+        check(cudaMemcpy(d_bank, rec.data(), rec.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "test_sm80_fp16_blockdot: copy bank");
+        int32_t one = 0;
+        float onef = 1.0f;
+        check(cudaMemcpy(d_ids, &one, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_wts, &onef, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+              "test_sm80_fp16_blockdot: copy ids/wts");
+        for (bool indexed : {false, true}) {
+            const Out a = run(0, indexed, lat, (int64_t) rec.size(), l1, l2, (int64_t) b1.size());
+            const Out b = run(1, indexed, lat, (int64_t) rec.size(), l1, l2, (int64_t) b1.size());
+            bool ok_act = true, ok_out = true, ok_rsum = true;
+            for (int i = 0; i < EH; ++i) {
+                ok_act = ok_act && near(a.act[i], b.act[i], 1e-6f) && std::isfinite(b.act[i]);
+                if (expect_act != nullptr) ok_act = ok_act && a.act[i] == (*expect_act)[i] && b.act[i] == (*expect_act)[i];
+            }
+            for (int i = 0; i < LD; ++i) {
+                ok_out = ok_out && near(a.out[i], b.out[i], w2_tol) && std::isfinite(b.out[i]);
+                ok_rsum = ok_rsum && near(a.rsum[i], b.rsum[i], w2_tol) && std::isfinite(b.rsum[i]);
+                ok_rsum = ok_rsum && near(a.rsum[i], a.out[i], 1e-6f);  // top_k=1, wt=1 -> routed sum == expert_out
+            }
+            check(ok_act, tag);
+            check(ok_out, tag);
+            check(ok_rsum, tag);
+        }
+    };
+
+    // ---- mixed run: w1 all 16 codes, latent exact halves; w2 non-negative codes so rounding is not amplified ----
+    {
+        std::vector<uint8_t> w1_codes((size_t) EH * (LD / 2)), w1_sc((size_t) EH * (LD / 32));
+        for (size_t i = 0; i < w1_codes.size(); ++i)
+            w1_codes[i] = (uint8_t) (((i * 5 + 1) & 0x0F) | (((i * 11 + 7) & 0x0F) << 4));
+        for (size_t i = 0; i < w1_sc.size(); ++i) w1_sc[i] = (uint8_t) (126 + (i % 3));
+        std::vector<uint8_t> w2_codes((size_t) LD * (EH / 2)), w2_sc((size_t) LD * (EH / 32));
+        const uint8_t kPos[4] = {0, 2, 4, 6};  // E2M1 +0, +1, +2, +4 -> no cancellation in the w2 dot
+        for (size_t i = 0; i < w2_codes.size(); ++i)
+            w2_codes[i] = (uint8_t) (kPos[(i * 3 + 1) & 3] | (kPos[(i * 7 + 2) & 3] << 4));
+        for (size_t i = 0; i < w2_sc.size(); ++i) w2_sc[i] = (uint8_t) (126 + (i % 4));
+        // {0.25, 0.5, 0.75, 1.0, 1.25}: exact FP16 values; w1 sums land in [0.75, 3.0] -> relu2 output is
+        // non-trivial and unsaturated (act in [0.56, 8.82]); every intermediate sum stays exactly representable.
+        std::vector<float> lat(LD);
+        for (int j = 0; j < LD; ++j) lat[j] = 0.25f * (float) (1 + (j % 5));
+        run_config("fp16 block-dot vs FP32 (mixed w1 codes): w1 clamped_relu2 and w2 (r^2 rounded to FP16) agree",
+                   w1_codes, w1_sc, w2_codes, w2_sc, lat, nullptr, 5e-3f);
+    }
+    // ---- saturated run: w1 rows all +6/-6 with latent=2 -> act exactly 256/0; w2 all 16 codes -> both exact ----
+    {
+        std::vector<uint8_t> w1_codes((size_t) EH * (LD / 2)), w1_sc((size_t) EH * (LD / 32));
+        std::vector<float> lat(LD, 2.0f);
+        std::vector<float> expect((size_t) EH);
+        for (int r = 0; r < EH; ++r) {
+            for (int k = 0; k < LD / 2; ++k) w1_codes[(size_t) r * (LD / 2) + k] = (r & 1) ? 0x77 : 0xFF;  // +6/-6
+            for (int k = 0; k < LD / 32; ++k) w1_sc[(size_t) r * (LD / 32) + k] = (uint8_t) (126 + ((r + k) & 1));
+            expect[r] = (r & 1) ? 256.0f : 0.0f;
+        }
+        // w2 high nibbles (the only ones that multiply the non-zero w2 inputs x = 256, since act is non-zero on
+        // odd hidden dims): all 16 codes appear, non-uniform so the 64-element dot does not cancel.  Low nibbles
+        // cycle all 16 codes too.  Both w2 inputs {0, 256} and the dot are exact in FP16, so the paths must agree
+        // exactly (and the outputs are non-zero: 9216..36864).
+        std::vector<uint8_t> w2_codes((size_t) LD * (EH / 2)), w2_sc((size_t) LD * (EH / 32));
+        for (size_t i = 0; i < w2_codes.size(); ++i) {
+            const uint32_t hi = (i < 24) ? (uint32_t) ((i * 7) & 0x0F) : 6u;
+            w2_codes[i] = (uint8_t) (((i * 5 + 1) & 0x0F) | (hi << 4));
+        }
+        for (size_t i = 0; i < w2_sc.size(); ++i) w2_sc[i] = (uint8_t) (126 + (i % 4));
+        run_config("fp16 block-dot vs FP32 (saturated w1, all 16 w2 codes): w2 expert_out/routed_sum exact",
+                   w1_codes, w1_sc, w2_codes, w2_sc, lat, &expect, 1e-6f);
+    }
+
+    nc_sm80_fp16_dot_set(-1);  // restore env/arch auto
+    cudaFree(d_bank);
+    cudaFree(d_lat);
+    cudaFree(d_ids);
+    cudaFree(d_wts);
+    cudaFree(d_act);
+    cudaFree(d_out);
+    cudaFree(d_done);
+    cudaFree(d_rsum);
+}
+
 void test_registry_and_stub() {
     using namespace slender::runtime;
     clear_backends();
@@ -956,6 +1135,201 @@ void test_registry_and_stub() {
     check(backend == nullptr, "nemochonk_open without --model returns nullptr");
     check(!err.empty(), "nemochonk_open without --model reports an error");
     clear_backends();
+}
+
+// Phase 3A.7: the one-launch fused MoE router must reproduce the old four-kernel router sequence exactly
+// (bitwise ids, weights, latent and raw gate logits):
+//   old = nc_wide_read_rmsnorm + nc_linear(gate) + nc_moe_router_topk + nc_linear(down)
+//   new = nc_moe_router_fused (same h_sc/score/key/weight arithmetic, mapped ids/weights + seq stamp,
+//         self-resetting gate ticket).
+// Covers: E=512/H=256/LD=768 production geometry with exact key ties (identical gate rows + equal biases),
+// negative biases and mapped pinned outputs; E=8/top_k=2 synth-like; and a NaN-key case that must take the
+// exact serial slow path.
+void test_fused_router() {
+    using namespace slender::nemochonk;
+    std::string err;
+    uint32_t seed = 0x9e3779b9u;
+    auto rnd = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) & 0xFFFFFFu;
+    };
+    auto rf = [&rnd](float scale) { return ((float) (int) (rnd() % 20001u) - 10000.0f) * (scale * 1e-4f); };
+    const float kScale = 3.16f;
+    int case_idx = 0;
+    auto run_case = [&](int H, int E, int LD, int TK, const char* tag, bool nan_case) {
+        std::vector<uint16_t> h_gate((size_t) E * H), h_down((size_t) LD * H), h_norm((size_t) H);
+        std::vector<float> h_bias((size_t) E), h_s0((size_t) H), h_s1((size_t) H), h_s2((size_t) H);
+        for (auto& x : h_gate) x = bf16_bits(rf(0.5f));
+        for (auto& x : h_down) x = bf16_bits(rf(0.5f));
+        for (auto& x : h_norm) x = bf16_bits(0.5f + (float) (rnd() % 1000u) * 1e-3f);
+        for (auto& x : h_bias) x = rf(1.0f) - 0.25f;  // negative and positive biases
+        for (auto& x : h_s0) x = rf(1.5f);
+        for (auto& x : h_s1) x = rf(1.5f);
+        for (auto& x : h_s2) x = rf(1.5f);
+        // Exact key ties: identical gate rows + identical biases -> the lowest expert index must win.
+        auto copy_row = [&](int dst, int src) {
+            for (int k = 0; k < H; ++k) h_gate[(size_t) dst * H + k] = h_gate[(size_t) src * H + k];
+            h_bias[(size_t) dst] = h_bias[(size_t) src];
+        };
+        if (E >= 8) copy_row(5, 2);
+        if (E >= 32) copy_row(17, 5);
+        if (E > 400) {
+            copy_row(200, 100);
+            copy_row(300, 100);
+            copy_row(400, 100);
+        }
+        // Push the tied groups' equal biases above every other expert's key (others have bias <= 0.75 and
+        // score <= 1) so the exact ties are guaranteed to be selected and the lowest-index order is tested.
+        if (E >= 8) {
+            h_bias[2] = 2.0f;
+            h_bias[5] = 2.0f;
+        }
+        if (E >= 32) h_bias[17] = 2.0f;
+        if (E > 400) {
+            h_bias[100] = 1.9f;
+            h_bias[200] = 1.9f;
+            h_bias[300] = 1.9f;
+            h_bias[400] = 1.9f;
+        }
+        if (nan_case) {
+            h_bias[0] = std::numeric_limits<float>::quiet_NaN();
+            if (E > 7) h_bias[7] = std::numeric_limits<float>::quiet_NaN();
+            if (E > 9) h_bias[9] = std::numeric_limits<float>::quiet_NaN();
+        }
+        uint16_t *d_gate = nullptr, *d_down = nullptr, *d_norm = nullptr;
+        float *d_s0 = nullptr, *d_s1 = nullptr, *d_s2 = nullptr, *d_bias = nullptr, *d_hs = nullptr;
+        float *d_logits_old = nullptr, *d_logits_new = nullptr, *d_lat_old = nullptr, *d_lat_new = nullptr;
+        float *d_w_old = nullptr, *d_w_new = nullptr;
+        int32_t *d_ids_old = nullptr, *d_ids_new = nullptr;
+        uint32_t* d_gd = nullptr;
+        int32_t* h_mids = nullptr;
+        float* h_mwts = nullptr;
+        uint32_t* h_mseq = nullptr;
+        int32_t* d_mids = nullptr;
+        float* d_mwts = nullptr;
+        uint32_t* d_mseq = nullptr;
+        auto ck = [&](cudaError_t e, const char* what) { check(e == cudaSuccess, what); };
+        ck(cudaMalloc(&d_gate, h_gate.size() * sizeof(uint16_t)), tag);
+        ck(cudaMalloc(&d_down, h_down.size() * sizeof(uint16_t)), tag);
+        ck(cudaMalloc(&d_norm, h_norm.size() * sizeof(uint16_t)), tag);
+        ck(cudaMalloc(&d_s0, h_s0.size() * sizeof(float)), tag);
+        ck(cudaMalloc(&d_s1, h_s1.size() * sizeof(float)), tag);
+        ck(cudaMalloc(&d_s2, h_s2.size() * sizeof(float)), tag);
+        ck(cudaMalloc(&d_bias, h_bias.size() * sizeof(float)), tag);
+        ck(cudaMalloc(&d_hs, h_s0.size() * sizeof(float)), tag);
+        ck(cudaMalloc(&d_logits_old, (size_t) E * sizeof(float)), tag);
+        ck(cudaMalloc(&d_logits_new, (size_t) E * sizeof(float)), tag);
+        ck(cudaMalloc(&d_lat_old, (size_t) LD * sizeof(float)), tag);
+        ck(cudaMalloc(&d_lat_new, (size_t) LD * sizeof(float)), tag);
+        ck(cudaMalloc(&d_ids_old, (size_t) TK * sizeof(int32_t)), tag);
+        ck(cudaMalloc(&d_ids_new, (size_t) TK * sizeof(int32_t)), tag);
+        ck(cudaMalloc(&d_w_old, (size_t) TK * sizeof(float)), tag);
+        ck(cudaMalloc(&d_w_new, (size_t) TK * sizeof(float)), tag);
+        ck(cudaMalloc(&d_gd, sizeof(uint32_t)), tag);
+        ck(cudaMemset(d_gd, 0, sizeof(uint32_t)), tag);
+        ck(cudaHostAlloc((void**) &h_mids, (size_t) TK * sizeof(int32_t), cudaHostAllocMapped), tag);
+        ck(cudaHostAlloc((void**) &h_mwts, (size_t) TK * sizeof(float), cudaHostAllocMapped), tag);
+        ck(cudaHostAlloc((void**) &h_mseq, sizeof(uint32_t), cudaHostAllocMapped), tag);
+        ck(cudaHostGetDevicePointer((void**) &d_mids, h_mids, 0), tag);
+        ck(cudaHostGetDevicePointer((void**) &d_mwts, h_mwts, 0), tag);
+        ck(cudaHostGetDevicePointer((void**) &d_mseq, h_mseq, 0), tag);
+        std::memset(h_mseq, 0, sizeof(uint32_t));
+        ck(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_down, h_down.data(), h_down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_norm, h_norm.data(), h_norm.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_s0, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_s1, h_s1.data(), h_s1.size() * sizeof(float), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_s2, h_s2.data(), h_s2.size() * sizeof(float), cudaMemcpyHostToDevice), tag);
+        ck(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice), tag);
+
+        const float f0 = 0.5f, f1 = 0.3f, f2 = 0.2f, eps = 1e-5f;
+        // --- old four-kernel sequence ---
+        check(nc_wide_read_rmsnorm(d_s0, d_s1, d_s2, f0, f1, f2, d_norm, H, eps, d_hs, err, nullptr), tag);
+        check(nc_linear(d_hs, d_gate, H, E, d_logits_old, err, nullptr), tag);
+        check(nc_moe_router_topk(d_logits_old, d_bias, E, TK, kScale, d_ids_old, d_w_old, err, nullptr), tag);
+        check(nc_linear(d_hs, d_down, H, LD, d_lat_old, err, nullptr), tag);
+        ck(cudaStreamSynchronize(nullptr), tag);
+
+        std::vector<float> c_logits_old((size_t) E), c_logits_new((size_t) E);
+        std::vector<float> c_lat_old((size_t) LD), c_lat_new((size_t) LD);
+        std::vector<float> c_w_old((size_t) TK), c_w_new((size_t) TK), c_mwts((size_t) TK);
+        std::vector<int32_t> c_ids_old((size_t) TK), c_ids_new((size_t) TK), c_mids((size_t) TK);
+        auto read_back = [&](const char* what) {
+            ck(cudaMemcpy(c_logits_old.data(), d_logits_old, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_logits_new.data(), d_logits_new, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_lat_old.data(), d_lat_old, (size_t) LD * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_lat_new.data(), d_lat_new, (size_t) LD * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_w_old.data(), d_w_old, (size_t) TK * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_w_new.data(), d_w_new, (size_t) TK * sizeof(float), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_ids_old.data(), d_ids_old, (size_t) TK * sizeof(int32_t), cudaMemcpyDeviceToHost), what);
+            ck(cudaMemcpy(c_ids_new.data(), d_ids_new, (size_t) TK * sizeof(int32_t), cudaMemcpyDeviceToHost), what);
+        };
+
+        // --- fused single launch: mapped path (mapped ids/weights + seq stamp) ---
+        check(nc_moe_router_fused_ok(H, E, LD, TK), tag);
+        const uint32_t seq_val = 0xC0FFEEu + (uint32_t) (++case_idx);
+        check(nc_moe_router_fused(d_s0, d_s1, d_s2, f0, f1, f2, d_norm, H, eps, d_gate, d_down, E, LD, d_bias, TK,
+                                  kScale, d_logits_new, d_lat_new, d_ids_new, d_w_new, d_mids, d_mwts, d_mseq,
+                                  seq_val, d_gd, err, nullptr),
+              tag);
+        ck(cudaStreamSynchronize(nullptr), tag);
+        read_back(tag);
+        check(c_logits_old == c_logits_new, tag);          // gate GEMV bitwise identical
+        check(c_lat_old == c_lat_new, tag);                // down GEMV bitwise identical
+        check(c_ids_old == c_ids_new, tag);                // rank order + lowest-index tie-break
+        check(std::memcmp(c_w_old.data(), c_w_new.data(), (size_t) TK * sizeof(float)) == 0, tag);
+        for (int k = 0; k < TK; ++k) {
+            c_mids[(size_t) k] = h_mids[k];
+            c_mwts[(size_t) k] = h_mwts[k];
+        }
+        check(c_mids == c_ids_old, tag);                   // mapped pinned ids + seq-stamped publish
+        check(std::memcmp(c_mwts.data(), c_w_old.data(), (size_t) TK * sizeof(float)) == 0, tag);
+        check(*h_mseq == seq_val, tag);
+
+        // ticket counter self-reset + repeatable second launch (graph-replay equivalent, no host writes)
+        uint32_t gd = 1u;
+        ck(cudaMemcpy(&gd, d_gd, sizeof(uint32_t), cudaMemcpyDeviceToHost), tag);
+        check(gd == 0u, tag);
+        std::memset(h_mseq, 0, sizeof(uint32_t));
+        const uint32_t seq_val2 = 0xC0FFEEu + (uint32_t) (++case_idx);
+        check(nc_moe_router_fused(d_s0, d_s1, d_s2, f0, f1, f2, d_norm, H, eps, d_gate, d_down, E, LD, d_bias, TK,
+                                  kScale, d_logits_new, d_lat_new, d_ids_new, d_w_new, d_mids, d_mwts, d_mseq,
+                                  seq_val2, d_gd, err, nullptr),
+              tag);
+        ck(cudaStreamSynchronize(nullptr), tag);
+        read_back(tag);
+        check(c_ids_old == c_ids_new, tag);
+        check(std::memcmp(c_w_old.data(), c_w_new.data(), (size_t) TK * sizeof(float)) == 0, tag);
+        check(*h_mseq == seq_val2, tag);
+
+        cudaFree(d_gate);
+        cudaFree(d_down);
+        cudaFree(d_norm);
+        cudaFree(d_s0);
+        cudaFree(d_s1);
+        cudaFree(d_s2);
+        cudaFree(d_bias);
+        cudaFree(d_hs);
+        cudaFree(d_logits_old);
+        cudaFree(d_logits_new);
+        cudaFree(d_lat_old);
+        cudaFree(d_lat_new);
+        cudaFree(d_w_old);
+        cudaFree(d_w_new);
+        cudaFree(d_ids_old);
+        cudaFree(d_ids_new);
+        cudaFree(d_gd);
+        cudaFreeHost(h_mids);
+        cudaFreeHost(h_mwts);
+        cudaFreeHost(h_mseq);
+        ck(cudaDeviceSynchronize(), tag);
+    };
+    // production geometry (E=512, top_k=10, H=256, LD=768) with exact ties + mapped publish
+    run_case(256, 512, 768, 10, "fused router 512/10: logits/ids/weights/latent/mapped exact vs old 4-kernel path", false);
+    // synth-like geometry (E=8, top_k=2, H=128, LD=512)
+    run_case(128, 8, 512, 2, "fused router 8/2 (synth): exact vs old 4-kernel path", false);
+    // NaN keys: must take the exact serial slow path (NaN at the first unused index wins, other NaNs ignored)
+    run_case(64, 16, 32, 4, "fused router NaN slow path: exact vs old serial top-k", true);
 }
 
 }  // namespace
@@ -985,6 +1359,8 @@ int main(int argc, char** argv) {
         check(tested == 254 && mismatches == 0,
               "e4m3x4_to_half2_sm8 matches all 254 finite E4M3 codes (0 mismatches)");
     }
+    test_sm80_fp16_blockdot();
+    test_fused_router();
     std::printf("nemochonk unit: %d checks passed\n", checks);
     return 0;
 }
