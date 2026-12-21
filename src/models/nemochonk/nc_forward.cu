@@ -2202,12 +2202,22 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     return gdp_linear_batched(c_h_mix, rw, pw, H, out_d, m, y, ldy, err);
                 };
                 if (ok) {
-                    ok = lin_gdp_bx(w_wq, g.wq, g.wq_pal, g.q_dim, c_gmixed, g.conv_dim) &&
-                         lin_gdp_bx(w_wk, g.wk, g.wk_pal, g.k_dim, c_gmixed + g.q_dim, g.conv_dim) &&
-                         lin_gdp_bx(w_wv, g.wv, g.wv_pal, g.v_dim, c_gmixed + g.q_dim + g.k_dim, g.conv_dim) &&
-                         lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
-                         lin_gdp_bx(w_wd, g.w_decay, g.w_decay_pal, heads, c_gdecay, heads) &&
-                         lin_gdp_bx(w_wb, g.w_beta, g.w_beta_pal, heads * Hh, c_gbeta, heads * Hh);
+                    // Wave 1d-2: Fuse contiguous unpacked pal12 [wq; wk; wv] into 1 cublasGemmEx call (3 -> 1).
+                    if (cached_pal && g.wq_pal.valid() && g.wk_pal.valid() && g.wv_pal.valid() &&
+                        w_wk == w_wq + (size_t) g.q_dim * (size_t) H &&
+                        w_wv == w_wk + (size_t) g.k_dim * (size_t) H) {
+                        ok = nc_linear_bf16x_bf16w(h_mix_bf16, w_wq, H, g.conv_dim, m, c_gmixed, g.conv_dim,
+                                                   err, stream);
+                    } else {
+                        ok = lin_gdp_bx(w_wq, g.wq, g.wq_pal, g.q_dim, c_gmixed, g.conv_dim) &&
+                             lin_gdp_bx(w_wk, g.wk, g.wk_pal, g.k_dim, c_gmixed + g.q_dim, g.conv_dim) &&
+                             lin_gdp_bx(w_wv, g.wv, g.wv_pal, g.v_dim, c_gmixed + g.q_dim + g.k_dim, g.conv_dim);
+                    }
+                    if (ok) {
+                        ok = lin_gdp_bx(w_wog, g.wo_gate, g.wo_gate_pal, g.out_dim, c_ggate, g.out_dim) &&
+                             lin_gdp_bx(w_wd, g.w_decay, g.w_decay_pal, heads, c_gdecay, heads) &&
+                             lin_gdp_bx(w_wb, g.w_beta, g.w_beta_pal, heads * Hh, c_gbeta, heads * Hh);
+                    }
                 }
                 if (do_prof) prof_add(t_gdp_gemm, _gg0, prof_stamp());
                 if (!ok) break;
@@ -2512,6 +2522,149 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 uint16_t* exp_w2_bf16 = can_cache_exp ? (a.gdp_layer_bf16 + exp_w_elems) : nullptr;
 
                 const auto _mc0 = prof_stamp();
+                // Wave 1d-2: Device-side grouped MoE dispatch using idle gdp_layer_bf16 (0 extra VRAM).
+                // Collapses 44K per-expert launches down to ~750 grouped launches (3 launches per group).
+                const size_t gdp_bytes = (a.gdp_layer_bf16 != nullptr) ? (a.cap_gdp_layer_bf16 * sizeof(uint16_t)) : 0u;
+                const size_t meta_reserve = 65536u;
+                const size_t per_row_b = (size_t) LH + (size_t) (LH >> 5) + (size_t) EH + (size_t) (EH >> 5);
+                const bool can_grouped_sm89 = use_native_sm89 &&
+                                              (a.gdp_layer_bf16 != nullptr) &&
+                                              (gdp_bytes > meta_reserve + 4096u * 4096u) &&
+                                              ((LH & 31) == 0) && ((EH & 31) == 0) &&
+                                              ((int) unique_experts.size() <= 512);
+                if (can_grouped_sm89) {
+                    const size_t data_bytes = gdp_bytes - meta_reserve;
+                    const int max_grp_rows = (int) ((data_bytes / (per_row_b + 64u)) & ~size_t(255u));
+                    const size_t n_u = unique_experts.size();
+                    std::vector<const uint8_t*> h_w1_low(n_u), h_w1_sc(n_u), h_w2_low(n_u), h_w2_sc(n_u);
+                    std::vector<int32_t> h_row_off(n_u), h_row_cnt(n_u), h_tile_off(n_u + 1);
+                    std::vector<int32_t> h_src_off(n_u);
+                    // Fetch all unique expert pointers first (single layer <= 512 fits in 951..1149 VRAM slots).
+                    const auto _mf0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    for (size_t gi = 0; gi < n_u; ++gi) {
+                        const int e = unique_experts[gi];
+                        const uint8_t* rec = nullptr;
+                        if (!pager.fetch(m.ordinal, e, &rec, err, stream)) {
+                            ok = false;
+                            break;
+                        }
+                        h_w1_low[gi] = rec + cs_w1_layout.low_codes_off;
+                        h_w1_sc[gi] = rec + cs_w1_layout.scales_off;
+                        h_w2_low[gi] = rec + cs_w1_bytes + cs_w2_layout.low_codes_off;
+                        h_w2_sc[gi] = rec + cs_w1_bytes + cs_w2_layout.scales_off;
+                        h_src_off[gi] = exp_offsets[(size_t) e];
+                        h_row_cnt[gi] = exp_counts[(size_t) e];
+                    }
+                    if (do_prof) prof_add(t_moe_fetch, _mf0, std::chrono::steady_clock::now());
+
+                    if (ok && max_grp_rows >= 256) {
+                        uint8_t* base = reinterpret_cast<uint8_t*>(a.gdp_layer_bf16);
+                        const size_t xq_b = align256_s((size_t) max_grp_rows * (size_t) LH);
+                        const size_t xs_b = align256_s((size_t) max_grp_rows * (size_t) (LH >> 5));
+                        const size_t mq_b = align256_s((size_t) max_grp_rows * (size_t) EH);
+                        const size_t ms_b = align256_s((size_t) max_grp_rows * (size_t) (EH >> 5));
+                        uint8_t* g_xq = base;
+                        uint8_t* g_xs = g_xq + xq_b;
+                        uint8_t* g_mq = g_xs + xs_b;
+                        uint8_t* g_ms = g_mq + mq_b;
+                        uint8_t* g_meta = base + data_bytes;
+                        const size_t ptr_b = align256_s(512u * sizeof(const uint8_t*));
+                        const size_t i32_b = align256_s(513u * sizeof(int32_t));
+                        const uint8_t** d_w1_low = reinterpret_cast<const uint8_t**>(g_meta);
+                        const uint8_t** d_w1_sc = reinterpret_cast<const uint8_t**>(g_meta + ptr_b);
+                        const uint8_t** d_w2_low = reinterpret_cast<const uint8_t**>(g_meta + 2 * ptr_b);
+                        const uint8_t** d_w2_sc = reinterpret_cast<const uint8_t**>(g_meta + 3 * ptr_b);
+                        int32_t* d_row_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b);
+                        int32_t* d_row_cnt = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + i32_b);
+                        int32_t* d_tile_off = reinterpret_cast<int32_t*>(g_meta + 4 * ptr_b + 2 * i32_b);
+                        if (xq_b + xs_b + mq_b + ms_b > data_bytes) {
+                            ok = false;
+                            err = "NEMOCHONK: grouped MoE scratch overflow";
+                        }
+
+                        const auto _mg0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        size_t g0 = 0;
+                        while (g0 < n_u && ok) {
+                            // Greedily pack contiguous experts into one group up to max_grp_rows.
+                            size_t g1 = g0;
+                            int grp_rows = 0;
+                            int grp_tiles = 0;
+                            const int src_start = h_src_off[g0];
+                            while (g1 < n_u) {
+                                const int cnt = h_row_cnt[g1];
+                                if (g1 > g0 && grp_rows + cnt > max_grp_rows) break;
+                                if (g1 == g0 && cnt > max_grp_rows) break;
+                                // Ensure contiguous slice in c_flat_ids / c_flat_weights.
+                                if (h_src_off[g1] != src_start + grp_rows) break;
+                                h_row_off[g1 - g0] = grp_rows;
+                                h_row_cnt[g1 - g0] = cnt;
+                                h_tile_off[g1 - g0] = grp_tiles;
+                                grp_rows += cnt;
+                                grp_tiles += (cnt + 127) / 128;
+                                ++g1;
+                            }
+                            if (g1 == g0) {
+                                // Single oversized expert fallback (> max_grp_rows): use Wave 1d-1 single-expert path.
+                                const int e = unique_experts[g0];
+                                const uint8_t* rec = h_w1_low[g0] - cs_w1_layout.low_codes_off;
+                                const int off = exp_offsets[(size_t) e];
+                                const int bcnt = exp_counts[(size_t) e];
+                                for (int b0 = 0; b0 < bcnt && ok; b0 += exp_tile_n) {
+                                    const int bm = std::min(exp_tile_n, bcnt - b0);
+                                    ok = nc_mxfp4_expert_mlp_gathered_sm89(
+                                             cs_w1_layout, rec, cs_w2_layout, rec + cs_w1_bytes,
+                                             c_latent, a.c_flat_ids + off + b0, bm, LH, EH,
+                                             sm89_xq, sm89_xs, sm89_mq, sm89_ms, sm89_y, err, stream) &&
+                                         nc_scatter_add_rows(c_routed_sum, sm89_y, a.c_flat_ids + off + b0,
+                                                             a.c_flat_weights + off + b0, LH, bm, err, stream);
+                                }
+                                ++g0;
+                                continue;
+                            }
+                            const int32_t ne = (int32_t) (g1 - g0);
+                            h_tile_off[(size_t) ne] = grp_tiles;
+                            if (cudaMemcpyAsync(d_w1_low, h_w1_low.data() + g0, (size_t) ne * sizeof(uint8_t*),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_w1_sc, h_w1_sc.data() + g0, (size_t) ne * sizeof(uint8_t*),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_w2_low, h_w2_low.data() + g0, (size_t) ne * sizeof(uint8_t*),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_w2_sc, h_w2_sc.data() + g0, (size_t) ne * sizeof(uint8_t*),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_row_off, h_row_off.data(), (size_t) ne * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_row_cnt, h_row_cnt.data(), (size_t) ne * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                                cudaMemcpyAsync(d_tile_off, h_tile_off.data(), (size_t) (ne + 1) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                err = "NEMOCHONK: grouped MoE metadata H2D failed";
+                                ok = false;
+                                break;
+                            }
+                            NcMoeGroupMeta gm;
+                            gm.num_experts = ne;
+                            gm.total_rows = grp_rows;
+                            gm.total_m_tiles = grp_tiles;
+                            gm.d_w1_low = d_w1_low;
+                            gm.d_w1_sc = d_w1_sc;
+                            gm.d_w2_low = d_w2_low;
+                            gm.d_w2_sc = d_w2_sc;
+                            gm.d_row_off = d_row_off;
+                            gm.d_row_cnt = d_row_cnt;
+                            gm.d_tile_off = d_tile_off;
+                            gm.d_src_ids = a.c_flat_ids + src_start;
+                            gm.d_src_wts = a.c_flat_weights + src_start;
+                            gm.w1_chunks = cs_w1_layout.chunks;
+                            gm.w1_groups = cs_w1_layout.groups;
+                            gm.w2_chunks = cs_w2_layout.chunks;
+                            gm.w2_groups = cs_w2_layout.groups;
+                            ok = nc_moe_grouped_mlp_sm89(gm, c_latent, c_routed_sum, LH, EH,
+                                                         g_xq, g_xs, g_mq, g_ms, err, stream);
+                            g0 = g1;
+                        }
+                        if (do_prof) prof_add(t_moe_gemm, _mg0, std::chrono::steady_clock::now());
+                    }
+                } else {
                 for (int e : unique_experts) {
                     const uint8_t* rec = nullptr;
                     const auto _mf0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2563,6 +2716,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     if (do_prof) prof_add(t_moe_gemm, _mg0, std::chrono::steady_clock::now());
                     if (!ok) break;
                 }
+                }  // end else (!can_grouped_sm89)
                 if (!ok) break;
                 // Shared expert: native MXFP8xMXFP8 on sm_89+ (zero BF16 weight dequant), BF16 fallback otherwise.
                 const auto _ms0 = prof_stamp();
@@ -2603,11 +2757,10 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                               ? nc_linear_batched(c_shared_act, sh_w2_bf, m.shared_w2.in, m.shared_w2.out, mm,
                                                   c_shared_out, err, stream)
                               : linear_apply_batched_n(m.shared_w2, c_shared_act, mm, c_shared_out)) &&
-                         nc_copy(c_routed_out, mm * H, c_update, err, stream) &&
-                         nc_scale_add(c_update, c_shared_out, 1.0f, mm * H, err, stream) &&
-                         nc_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off, c_update, H, mm,
-                                               bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
-                                               bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream);
+                         nc_add_wide_write_batched(c_S0 + h_off, c_S1 + h_off, c_S2 + h_off,
+                                                   c_routed_out, c_shared_out, H, mm,
+                                                   bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                                   bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream);
                 }
                 if (do_prof) prof_add(t_moe_shared, _ms0, prof_stamp());
                 if (do_prof) prof_add(t_moe_comp, _mc0, prof_stamp());

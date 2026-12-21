@@ -238,4 +238,36 @@ bool nc_mxfp4_expert_mlp_gathered_sm89(const slender::kernels::StripLayout& w1_l
                                        uint8_t* mid_q_scratch, uint8_t* mid_s_scratch,
                                        float* d_y, std::string& err, void* stream = nullptr);
 
+// Wave 1d-2: Device-side grouped MoE dispatch (collapses 44K per-expert launches to ~840 grouped launches)
+// and fused routed+shared wide residual write.
+struct NcMoeGroupMeta {
+    int32_t num_experts = 0;
+    int32_t total_rows = 0;
+    int32_t total_m_tiles = 0;
+    const uint8_t* const* d_w1_low = nullptr;
+    const uint8_t* const* d_w1_sc = nullptr;
+    const uint8_t* const* d_w2_low = nullptr;
+    const uint8_t* const* d_w2_sc = nullptr;
+    const int32_t* d_row_off = nullptr;
+    const int32_t* d_row_cnt = nullptr;
+    const int32_t* d_tile_off = nullptr;  // [num_experts + 1]
+    const int32_t* d_src_ids = nullptr;   // [total_rows]
+    const float* d_src_wts = nullptr;     // [total_rows]
+    int64_t w1_chunks = 0;
+    int64_t w1_groups = 0;
+    int64_t w2_chunks = 0;
+    int64_t w2_groups = 0;
+};
+bool nc_moe_grouped_mlp_sm89(const NcMoeGroupMeta& meta,
+                             const float* c_latent, float* c_routed_sum,
+                             int lh, int eh,
+                             uint8_t* x_q, uint8_t* x_s,
+                             uint8_t* mid_q, uint8_t* mid_s,
+                             std::string& err, void* stream = nullptr);
+bool nc_add_wide_write_batched(float* s0, float* s1, float* s2,
+                               const float* a, const float* b, int h, int m,
+                               float ret0, float ret1, float ret2,
+                               float w0, float w1, float w2,
+                               std::string& err, void* stream = nullptr);
+
 }  // namespace slender::nemochonk
