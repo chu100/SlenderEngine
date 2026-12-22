@@ -2,6 +2,7 @@
 #include "nc_weights.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "nc_pal12_cache.hpp"   // nc_parallel_chunks / nc_load_threads (startup load path)
 #include "slender/artifact/json.hpp"
 
 namespace slender::nemochonk {
@@ -127,32 +129,35 @@ float e4m3fn_to_float(uint8_t code) {
     return sign ? -value : value;
 }
 
+// Phase 3B.5a: exact integer fast path for FP32 -> E4M3FN (same round-to-nearest-even, +-448 saturation and
+// NaN -> 0x7F as the original double/ilogb/ldexp reference; verified exhaustively against that reference).  The
+// hot path is a few integer ops on the float bits; only small magnitudes (a < 2^-6, the subnormal E4M3 range) use
+// the exact double RNE helper, which is cheap because that branch is rare.
 uint8_t float_to_e4m3fn(float value) {
-    if (std::isnan(value)) return 0x7F;
-    const uint8_t sign = std::signbit(value) ? 0x80u : 0x00u;
-    double a = std::fabs((double) value);
-    if (a > 448.0) a = 448.0;
-    if (a == 0.0) return sign;
-    if (a < std::ldexp(1.0, -6)) {
-        const int m = round_to_even(a * 512.0);
-        if (m >= 8) return (uint8_t) (sign | 0x08u);   // rounded up to the minimum normal
+    uint32_t u = 0;
+    std::memcpy(&u, &value, sizeof(u));
+    const uint8_t sign = (uint8_t) ((u >> 24) & 0x80u);
+    const uint32_t abs = u & 0x7FFFFFFFu;
+    if (abs > 0x7F800000u) return 0x7Fu;                    // NaN (sign dropped, same as the old isnan path)
+    if (abs == 0u) return sign;                             // +-0
+    if (abs >= 0x43E00000u) return (uint8_t) (sign | 0x7Eu);  // >= 448 or +-inf: saturate
+    if (abs < 0x3C800000u) {                                // a < 2^-6: E4M3FN subnormal range
+        const int m = round_to_even(std::fabs((double) value) * 512.0);
+        if (m >= 8) return (uint8_t) (sign | 0x08u);        // rounded up to the minimum normal
         return (uint8_t) (sign | (uint8_t) m);
     }
-    int e = std::ilogb(a);
-    const double scaled = std::ldexp(a, 3 - e);
-    int m = round_to_even(scaled);
-    if (m == 16) {
-        m = 8;
-        ++e;
+    const int e = (int) ((abs >> 23) & 0xFFu) - 127;
+    const uint32_t mant23 = abs & 0x7FFFFFu;
+    // Round the 23-bit mantissa to 3 bits, nearest-even: add 0x7FFFF plus the LSB of the kept bits.
+    const uint32_t rounded = mant23 + 0x7FFFFu + ((mant23 >> 20) & 1u);
+    uint32_t m = 8u + (rounded >> 20);                      // 8..16
+    int exp = e;
+    if (m == 16u) {
+        m = 8u;
+        ++exp;
     }
-    int exp_field = e + 7;
-    int mant = m - 8;
-    if (exp_field < 0) {
-        exp_field = 0;
-        mant = 0;
-    }
-    if (exp_field >= 15 && (exp_field > 15 || mant > 6)) return (uint8_t) (sign | 0x7Eu);  // saturate at 448
-    return (uint8_t) (sign | (uint8_t) ((exp_field << 3) | mant));
+    if (exp > 8 || (exp == 8 && (m - 8u) > 6u)) return (uint8_t) (sign | 0x7Eu);
+    return (uint8_t) (sign | (uint8_t) (((exp + 7) << 3) | (int) (m - 8u)));
 }
 
 float bf16_to_float(uint16_t bits) {
@@ -174,26 +179,48 @@ bool convert_bf16_qscale_to_mxfp8(const uint16_t* bf16_weight, const float* qsca
         return false;
     }
     const int64_t blocks = cols / 32;
-    for (int64_t r = 0; r < rows; ++r) {
-        for (int64_t b = 0; b < blocks; ++b) {
-            const float scale = qscale_weight[r * blocks + b];
-            uint8_t e8m0 = 0;
-            if (!mxfp8_scale_to_e8m0(scale, e8m0)) {
-                err = "MXFP8 conversion: qscale_weight is not a positive power-of-two normal";
-                return false;
-            }
-            out_e8m0[r * blocks + b] = e8m0;
-            const int64_t base = r * cols + b * 32;
-            for (int k = 0; k < 32; ++k) {
-                const float w = bf16_to_float(bf16_weight[base + k]);
-                float scaled = w / scale;
-                if (!std::isnan(scaled)) {
-                    if (scaled > 448.0f) scaled = 448.0f;
-                    if (scaled < -448.0f) scaled = -448.0f;
+    // Phase 3B.5a: rows are independent, so large matrices convert row-parallel; each element's output depends only
+    // on its own BF16 weight and its block's qscale, so the result is bitwise identical to the serial loop.
+    // `scale` is an exact power of two, so w / scale is computed as w * (1/scale) (one exact rounding for both).
+    const int threads = (rows * cols >= (int64_t) (1 << 20)) ? nc_load_threads() : 1;
+    std::atomic<bool> bad_scale{false};
+    nc_parallel_chunks((int) rows, threads, [&](int r0, int r1, int) {
+        for (int64_t r = r0; r < r1; ++r) {
+            if (bad_scale.load(std::memory_order_relaxed)) return;
+            const float* qrow = qscale_weight + r * blocks;
+            const uint16_t* wrow = bf16_weight + r * cols;
+            uint8_t* orow = out_fp8 + r * cols;
+            uint8_t* erow = out_e8m0 + r * blocks;
+            for (int64_t b = 0; b < blocks; ++b) {
+                uint8_t e8m0 = 0;
+                if (!mxfp8_scale_to_e8m0(qrow[b], e8m0)) {
+                    bad_scale.store(true, std::memory_order_relaxed);
+                    return;
                 }
-                out_fp8[base + k] = float_to_e4m3fn(scaled);
+                erow[b] = e8m0;
+                // 1 / 2^(e8m0-127) = 2^(127-e8m0): exact power of two (2^127 for e8m0==0, 2^-127 subnormal for 254).
+                float inv = 0.0f;
+                if (e8m0 == 0) {
+                    const uint32_t bits = 0x7F000000u;
+                    std::memcpy(&inv, &bits, 4);
+                } else if (e8m0 == 254) {
+                    const uint32_t bits = 0x00400000u;
+                    std::memcpy(&inv, &bits, 4);
+                } else {
+                    const uint32_t bits = (uint32_t) (254 - (int) e8m0) << 23;
+                    std::memcpy(&inv, &bits, 4);
+                }
+                const int64_t base = b * 32;
+                for (int k = 0; k < 32; ++k) {
+                    const float w = bf16_to_float(wrow[base + k]);
+                    orow[base + k] = float_to_e4m3fn(w * inv);
+                }
             }
         }
+    });
+    if (bad_scale.load()) {
+        err = "MXFP8 conversion: qscale_weight is not a positive power-of-two normal";
+        return false;
     }
     return true;
 }

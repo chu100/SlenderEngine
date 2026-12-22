@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -233,14 +234,28 @@ private:
         Value v;
         v.kind = Kind::Object;
         if (eat('}')) return v;
+        // Duplicate-key detection: a linear scan is O(n^2) and made a 60k-entry safetensors index (and the 15k-tensor
+        // shard headers) take ~12 s to parse.  Small objects keep the cheap linear scan; once an object grows past 16
+        // members a hash set takes over, preserving the same refusal and message.
+        std::unordered_set<std::string> seen;
+        bool seen_ready = false;
         while (true) {
             ws();
             if (pos_ >= n_ || p_[pos_] != '"') fail("an object key that is not a string");
             std::string key = str();
             expect(':');
             Value item = value(depth + 1);
-            for (const auto& kv : v.object)
-                if (kv.first == key) fail("the duplicate key \"" + key + "\"");
+            if (v.object.size() < 16u) {
+                for (const auto& kv : v.object)
+                    if (kv.first == key) fail("the duplicate key \"" + key + "\"");
+            } else {
+                if (!seen_ready) {
+                    seen.reserve(v.object.size() * 2u + 8u);
+                    for (const auto& kv : v.object) seen.insert(kv.first);
+                    seen_ready = true;
+                }
+                if (!seen.insert(key).second) fail("the duplicate key \"" + key + "\"");
+            }
             v.object.push_back(Member{std::move(key), std::move(item)});
             if (eat('}')) break;
             expect(',');

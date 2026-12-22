@@ -85,6 +85,7 @@ int main(int argc, char** argv) {
     int max_context = 0;
     int prompt_len = 0;
     bool batch_prefill = false;
+    bool bench_fixed_tokens = false;  // 3B.5b: deterministic fixed decode token trajectory (A/B noise control)
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         auto next = [&](const char* flag) -> const char* {
@@ -107,6 +108,8 @@ int main(int argc, char** argv) {
             out_dir = v;
         } else if (std::strcmp(a, "--batch-prefill") == 0) {
             batch_prefill = true;
+        } else if (std::strcmp(a, "--bench-fixed-tokens") == 0) {
+            bench_fixed_tokens = true;
         } else if (const char* v = next("--max-context")) {
             max_context = std::atoi(v);
         } else if (const char* v = next("--ctx")) {
@@ -156,7 +159,9 @@ int main(int argc, char** argv) {
                      "                          (overrides SLENDER_NC_RAM_CACHE_GIB; default: auto from available host RAM)\n"
                      "  --host-embed/--no-host-embed  force the BF16 embedding into host RAM / VRAM (overrides\n"
                      "                          SLENDER_NC_HOST_EMBED and the free-VRAM auto rule)\n"
-                     "  --vram-slots <N>        VRAM expert staging slots, 1..1024 (overrides SLENDER_NC_VRAM_SLOTS)\n");
+                     "  --vram-slots <N>        VRAM expert staging slots, 1..1024 (overrides SLENDER_NC_VRAM_SLOTS)\n"
+                     "  --bench-fixed-tokens    deterministic decode inputs (prompt tokens cycled; default OFF; never\n"
+                     "                          alters parity modes; for controlled A/B routing trajectories)\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -234,6 +239,11 @@ int main(int argc, char** argv) {
         }
     }
     Sink sink;
+    if (bench_fixed_tokens) {
+        std::fprintf(stderr,
+                     "nc_test_parity: --bench-fixed-tokens ON: decode inputs = prompt tokens cycled (deterministic "
+                     "trajectory; default OFF)\n");
+    }
     int pos = 0;
     bool ok = true;
     const auto t_prefill0 = std::chrono::steady_clock::now();
@@ -285,7 +295,11 @@ int main(int argc, char** argv) {
     if (ok) {
         for (int step = 0; step < decode; ++step) {
             if (step == half_step) t_decode_half = std::chrono::steady_clock::now();
-            const slender::runtime::Row row{0, {last_pick, 0}, 1};
+            // 3B.5b --bench-fixed-tokens: feed a deterministic fixed token sequence (the prompt tokens cycled) instead
+            // of the model's own greedy pick, so every A/B run executes the same token trajectory and the same
+            // routing sequence (no synthetic-prompt decode-attractor divergence between runs).
+            const int32_t tok_in = bench_fixed_tokens ? prompt[(size_t) step % prompt.size()] : last_pick;
+            const slender::runtime::Row row{0, {tok_in, 0}, 1};
             if (!session->step(&row, 1)) {
                 std::fprintf(stderr, "nc_test_parity: decode step failed\n");
                 ok = false;
