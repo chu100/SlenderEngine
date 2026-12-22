@@ -1947,8 +1947,306 @@ void test_lookahead() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Phase 3B.5a: PAL12 host pack round-trip, validated sidecar cache, fast E4M3 equivalence, prefill seed selector
+// Phase 3B.5b: GPU d=+1 lookahead top-k parity vs the CPU reference + confidence gating + async VRAM promotion
 // ----------------------------------------------------------------------------------------------------------------
+
+void test_lookahead_gpu_and_gate() {
+    using slender::nemochonk::nc_lookahead_gate_select;
+    using slender::nemochonk::nc_lookahead_topk_bf16;
+    using slender::nemochonk::nc_lookahead_topk_gpu;
+
+    // Reference: CPU h_sc rebuild (exact old host predictor) + CPU top-K; scores recomputed in double for the -1
+    // comparison.  The GPU kernel must agree on the ids and on every score/rank-(K+1) confidence within float noise.
+    auto run_case = [&](const char* what, int E, int H, int K, int kind) {
+        // kind: 0 = sparse monotonic production-like; 1 = all-zero gate tie test; 2 = dense small gate + spaced bias.
+        std::mt19937 rng(0x5EEDu + (unsigned) E * 31u + (unsigned) H * 7u + (unsigned) K);
+        std::uniform_real_distribution<float> u(-0.1f, 0.1f);
+        const float f0 = 1.0f, f1 = 0.0f, f2 = 0.0f, eps = 1e-5f;
+        std::vector<float> s0((size_t) H), s1((size_t) H, 0.0f), s2((size_t) H, 0.0f), bias((size_t) E, 0.0f);
+        std::vector<uint16_t> norm((size_t) H, (uint16_t) 0x3F80u), gate((size_t) E * (size_t) H, 0u);
+        std::vector<int32_t> expect;
+        if (kind == 1) {
+            std::fill(s0.begin(), s0.end(), 1.0f);
+            bias.assign((size_t) E, 0.1f);
+            if (E > 2) bias[2] = 0.5f;
+            if (E > 5) bias[5] = 0.5f;
+            expect = {2, 5, 0, 1, 3};
+        } else if (kind == 2) {
+            for (int i = 0; i < H; ++i) {
+                s0[(size_t) i] = 1.0f + 0.2f * u(rng);
+                s1[(size_t) i] = 0.2f * u(rng);
+                s2[(size_t) i] = 0.2f * u(rng);
+            }
+            for (int e = 0; e < E; ++e) {
+                bias[(size_t) e] = -2.0f * (float) e;
+                for (int i = 0; i < H; ++i) gate[(size_t) e * (size_t) H + (size_t) i] = bf16_bits(u(rng));
+            }
+            for (int k = 0; k < K; ++k) expect.push_back(k);
+        } else {
+            // Sparse gate: expert e reads h_sc[e] only, with h_sc slowly increasing in e; tiny bias perturbations.
+            for (int i = 0; i < H; ++i) {
+                s0[(size_t) i] = 10.0f + 0.1f * (float) i + 0.001f * u(rng);
+                s1[(size_t) i] = 0.5f * u(rng);
+                s2[(size_t) i] = 0.5f * u(rng);
+            }
+            for (int e = 0; e < E; ++e) {
+                bias[(size_t) e] = 0.0002f * std::sin((float) e * 1.7f);
+                gate[(size_t) e * (size_t) H + (size_t) (e % H)] = bf16_bits(1.0f);
+            }
+        }
+        std::vector<float> h((size_t) H);
+        float part = 0.0f;
+        for (int i = 0; i < H; ++i) {
+            const float v = f0 * s0[(size_t) i] + f1 * s1[(size_t) i] + f2 * s2[(size_t) i];
+            h[(size_t) i] = v;
+            part += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(part / (float) H + eps);
+        for (int i = 0; i < H; ++i) {
+            uint32_t bits = (uint32_t) norm[(size_t) i] << 16;
+            float w = 0.0f;
+            std::memcpy(&w, &bits, 4);
+            h[(size_t) i] = h[(size_t) i] * inv * w;
+        }
+        std::vector<int32_t> ref_ids((size_t) K, -1);
+        nc_lookahead_topk_bf16(gate.data(), bias.data(), h.data(), E, H, K, ref_ids.data());
+        std::vector<int32_t> ref_plus((size_t) K + 1, -1);
+        nc_lookahead_topk_bf16(gate.data(), bias.data(), h.data(), E, H, std::min(K + 1, E), ref_plus.data());
+        auto ref_score = [&](int e) {
+            double dot = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const uint32_t bits = (uint32_t) gate[(size_t) e * (size_t) H + (size_t) i] << 16;
+                float g = 0.0f;
+                std::memcpy(&g, &bits, 4);
+                dot += (double) g * (double) h[(size_t) i];
+            }
+            return (float) (1.0 / (1.0 + std::exp(-dot)) + (double) bias[(size_t) e]);
+        };
+        uint16_t* d_norm = nullptr;
+        uint16_t* d_gate = nullptr;
+        float *d_s0 = nullptr, *d_s1 = nullptr, *d_s2 = nullptr, *d_bias = nullptr;
+        float* d_scores_scratch = nullptr;
+        uint32_t* d_ticket = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_scores = nullptr;
+        auto ck = [&](cudaError_t e, const char* w) { check(e == cudaSuccess, w); };
+        ck(cudaMalloc(&d_norm, norm.size() * sizeof(uint16_t)), what);
+        ck(cudaMalloc(&d_gate, gate.size() * sizeof(uint16_t)), what);
+        ck(cudaMalloc(&d_s0, s0.size() * sizeof(float)), what);
+        ck(cudaMalloc(&d_s1, s1.size() * sizeof(float)), what);
+        ck(cudaMalloc(&d_s2, s2.size() * sizeof(float)), what);
+        ck(cudaMalloc(&d_bias, bias.size() * sizeof(float)), what);
+        ck(cudaMalloc(&d_scores_scratch, (size_t) E * sizeof(float)), what);
+        ck(cudaMalloc(&d_ticket, sizeof(uint32_t)), what);
+        ck(cudaMemset(d_ticket, 0, sizeof(uint32_t)), what);
+        ck(cudaMalloc(&d_ids, (size_t) K * sizeof(int32_t)), what);
+        ck(cudaMalloc(&d_scores, (size_t) (K + 1) * sizeof(float)), what);
+        ck(cudaMemcpy(d_norm, norm.data(), norm.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_gate, gate.data(), gate.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_s0, s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_s1, s1.data(), s1.size() * sizeof(float), cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_s2, s2.data(), s2.size() * sizeof(float), cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice), what);
+        std::string e;
+        check(nc_lookahead_topk_gpu(d_s0, d_s1, d_s2, f0, f1, f2, d_norm, H, eps, d_gate, d_bias, E, K, d_ids, d_scores,
+                                    d_scores_scratch, d_ticket, e, nullptr),
+              what);
+        ck(cudaStreamSynchronize(nullptr), what);
+        std::vector<int32_t> got_ids((size_t) K, -1);
+        std::vector<float> got_scores((size_t) (K + 1), 0.0f);
+        ck(cudaMemcpy(got_ids.data(), d_ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost), what);
+        ck(cudaMemcpy(got_scores.data(), d_scores, (size_t) (K + 1) * sizeof(float), cudaMemcpyDeviceToHost), what);
+        check(got_ids == ref_ids, what);
+        if (!expect.empty()) {
+            std::vector<int32_t> exp_ids(expect.begin(), expect.begin() + std::min((int) expect.size(), K));
+            check(got_ids == exp_ids, what);
+        }
+        bool scores_ok = true;
+        for (int i = 0; i < K; ++i) {
+            if (!near(got_scores[(size_t) i], ref_score(got_ids[(size_t) i]), 2e-4f)) scores_ok = false;
+        }
+        check(scores_ok, what);
+        if (E > K) check(near(got_scores[(size_t) K], ref_score(ref_plus[(size_t) K]), 2e-4f), what);
+        // ticket self-reset: a second launch on the same ticket buffer returns the identical ids.
+        check(nc_lookahead_topk_gpu(d_s0, d_s1, d_s2, f0, f1, f2, d_norm, H, eps, d_gate, d_bias, E, K, d_ids, d_scores,
+                                    d_scores_scratch, d_ticket, e, nullptr),
+              what);
+        ck(cudaStreamSynchronize(nullptr), what);
+        std::vector<int32_t> got_ids2((size_t) K, -1);
+        ck(cudaMemcpy(got_ids2.data(), d_ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost), what);
+        check(got_ids2 == got_ids, what);
+        cudaFree(d_norm);
+        cudaFree(d_gate);
+        cudaFree(d_s0);
+        cudaFree(d_s1);
+        cudaFree(d_s2);
+        cudaFree(d_bias);
+        cudaFree(d_scores_scratch);
+        cudaFree(d_ticket);
+        cudaFree(d_ids);
+        cudaFree(d_scores);
+    };
+    // Production geometry (E=512, H=3072, K=10): sparse monotonic gate, ids + all scores + rank-(K+1) confidence.
+    run_case("3B.5b GPU lookahead 512x3072 K=10 ids/scores/rankK+1 match the CPU reference", 512, 3072, 10, 0);
+    // Small sparse geometry (H=64, E=16, K=4): exercises a small hidden size and 2 blocks.
+    run_case("3B.5b GPU lookahead 16x64 K=4 matches the CPU reference", 16, 64, 4, 0);
+    // All-zero gate: exact ties -> lower expert id wins (2,5 then 0,1,3), scores 1.0 / 0.6 exactly.
+    run_case("3B.5b GPU lookahead tie case: lower expert id wins each tie", 8, 64, 5, 1);
+    // Dense small gate with widely spaced biases: exercises the warp GEMV reduction against the CPU dot.
+    run_case("3B.5b GPU lookahead dense 16x64 gate matches the CPU reference", 16, 64, 4, 2);
+
+    // Ineligible shape (H not a multiple of 8) is rejected with an error, never launched.
+    {
+        float* d = nullptr;
+        check(cudaMalloc(&d, 128 * sizeof(float)) == cudaSuccess, "lookahead ineligible-shape fixture alloc");
+        std::string e;
+        check(!nc_lookahead_topk_gpu(d, d, d, 0.5f, 0.5f, 0.5f, nullptr, 13, 1e-5f, nullptr, nullptr, 16, 4, nullptr,
+                                     nullptr, nullptr, nullptr, e, nullptr),
+              "3B.5b GPU lookahead rejects an ineligible shape (H=13)");
+        check(!e.empty(), "3B.5b GPU lookahead ineligible shape fills an error message");
+        cudaFree(d);
+    }
+
+    // Confidence gating (pure host): absolute min-score floor and top-1 relative margin; order is preserved.
+    {
+        const int32_t ids[5] = {10, 20, 30, 40, 50};
+        const float sc[5] = {0.95f, 0.90f, 0.80f, 0.70f, 0.60f};
+        int32_t out[5] = {0, 0, 0, 0, 0};
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.0f, 0.0f, out, 5) == 5 && out[4] == 50,
+              "3B.5b lookahead gate: zero thresholds keep all K predictions in order");
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.85f, 0.0f, out, 5) == 2 && out[0] == 10 && out[1] == 20,
+              "3B.5b lookahead gate: absolute min_score keeps only scores >= threshold");
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.0f, 0.16f, out, 5) == 3 && out[2] == 30,
+              "3B.5b lookahead gate: margin keeps only predictions within margin of top-1");
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.75f, 0.09f, out, 5) == 2 && out[0] == 10 && out[1] == 20,
+              "3B.5b lookahead gate: min_score and margin combine");
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.0f, 0.0f, out, 2) == 2,
+              "3B.5b lookahead gate: output capacity caps the kept count");
+        check(nc_lookahead_gate_select(ids, sc, 5, 0.99f, 0.0f, out, 5) == 0,
+              "3B.5b lookahead gate: a threshold above every prediction skips the whole batch");
+        check(nc_lookahead_gate_select(nullptr, sc, 5, 0.0f, 0.0f, out, 5) == 0,
+              "3B.5b lookahead gate: null inputs return zero");
+    }
+}
+
+void test_vram_promotion(const std::filesystem::path& work) {
+    NemochonkConfig cfg;
+    cfg.num_experts = 5;
+    cfg.expert_hidden_dim = 256;
+    cfg.expert_latent_dim = 512;
+    const NcExpertLayout layout = slender::nemochonk::make_expert_layout(cfg);
+    const size_t rec = (size_t) layout.record_bytes;
+    check(layout.record_bytes == 139264, "3B.5b promotion fixture: 139264-byte records");
+    const int nblocks = 1, E = 5, total = nblocks * E;
+    std::vector<uint8_t> bank((size_t) total * rec);
+    for (int r = 0; r < total; ++r) std::memset(bank.data() + (size_t) r * rec, (int) (uint8_t) (0x40 + r), rec);
+    const std::filesystem::path bank_path = work / "nc_unit_promo_bank.bin";
+    std::error_code ec;
+    std::filesystem::remove(bank_path, ec);
+    check(write_bytes(bank_path, bank), "3B.5b promotion fixture: bank written");
+
+    NcExpertPager pager;
+    std::string e;
+    // Exclusive mode keeps one spare RAM buffer for D2H demotions: 5 * record_bytes of RAM -> 4 pinned RAM slots.
+    check(pager.open(bank_path.string(), std::string(), layout, nblocks, (size_t) (total + 1) * rec, /*vram_slots=*/2,
+                     e),
+          "3B.5b promotion pager opens (4 RAM slots + spare, 2 VRAM slots)");
+    check(pager.ram_slots() == (size_t) (total - 1), "3B.5b promotion fixture: four pinned RAM slots + spare");
+    for (int ex = 0; ex < 4; ++ex) {
+        const uint8_t* hrec = nullptr;
+        check(pager.fetch_host(0, ex, &hrec, e, nullptr), "3B.5b promotion fixture: fetch_host into pinned RAM");
+        check(hrec != nullptr && std::memcmp(hrec, bank.data() + (size_t) ex * rec, rec) == 0,
+              "3B.5b promotion fixture: RAM record matches the bank bytes");
+    }
+    check(pager.ram_hits() == 4 && pager.nvme_reads() == 4 && pager.vram_hits() == 0,
+          "3B.5b promotion fixture: four RAM loads, no VRAM hits");
+
+    // 1) Rate limit: four candidates at the hit threshold and budget 2 -> exactly two async promotions, two deferred.
+    int budget = 2;
+    int promoted = -1;
+    const int sel4[4] = {0, 1, 2, 3};
+    pager.begin_layer();
+    check(pager.note_decode_layer(0, sel4, 4, /*min_hits=*/1, &budget, &promoted, e),
+          "3B.5b promotion: note_decode_layer (rate limit)");
+    check(promoted == 2 && budget == 0 && pager.pending_promotions() == 2 && pager.vram_hits() == 0,
+          "3B.5b async promotion: budget caps promotions at 2 of 4 candidates (no sync, no vram hit yet)");
+    const uint8_t* dv = nullptr;
+    check(!pager.is_vram_resident(0, 0) && !pager.fetch_vram_hit(0, 0, &dv, e),
+          "3B.5b async promotion: a pending promotion is invisible before its copy event completes");
+    check(!pager.is_vram_resident(0, 2) && !pager.is_vram_resident(0, 3),
+          "3B.5b async promotion: candidates beyond the budget stay in RAM");
+    // Once the copy stream has finished, a non-blocking poll makes the two promoted experts VRAM-visible.
+    check(cudaDeviceSynchronize() == cudaSuccess, "3B.5b promotion: device sync before polling");
+    check(pager.poll_decode_promotions(/*wait_all=*/false, e), "3B.5b promotion: poll_decode_promotions");
+    check(pager.pending_promotions() == 0 && pager.is_vram_resident(0, 0) && pager.is_vram_resident(0, 1),
+          "3B.5b async promotion: completed copy events make the promoted experts VRAM-visible");
+    {
+        const uint8_t* d0 = nullptr;
+        check(pager.fetch_vram_hit(0, 0, &d0, e), "3B.5b async promotion: promoted expert 0 is a VRAM hit");
+        std::vector<uint8_t> got(rec);
+        check(cudaMemcpy(got.data(), d0, rec, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "3B.5b promotion: promoted VRAM bytes readable");
+        check(std::memcmp(got.data(), bank.data(), rec) == 0,
+              "3B.5b async promotion: promoted VRAM record bytes equal the RAM/bank record");
+    }
+    // 2) Slot pinning: both VRAM slots hold the active layer's selected experts {0,1}; candidate 2 reaching the hit
+    //    threshold must not evict either of them.
+    budget = 1;
+    promoted = -1;
+    pager.begin_layer();
+    check(pager.note_decode_layer(0, sel4, 4, /*min_hits=*/2, &budget, &promoted, e),
+          "3B.5b promotion: note_decode_layer (pinned active layer)");
+    check(promoted == 0 && budget == 1 && pager.pending_promotions() == 0,
+          "3B.5b async promotion: never evicts an active-layer selected expert even with 2/2 VRAM slots pinned");
+    check(pager.is_vram_resident(0, 0) && pager.is_vram_resident(0, 1) && !pager.is_vram_resident(0, 2),
+          "3B.5b async promotion: pinned active experts remain resident; the candidate stays in RAM");
+    // 3) A later layer that selects only {2} leaves the other slots unpinned: expert 2 is promoted by evicting one of
+    //    them (never the newly selected expert; 2 is RAM-resident so it does not need eviction).
+    budget = 1;
+    promoted = -1;
+    pager.begin_layer();
+    const int sel2[1] = {2};
+    check(pager.note_decode_layer(0, sel2, 1, /*min_hits=*/2, &budget, &promoted, e),
+          "3B.5b promotion: note_decode_layer (unpinned victim)");
+    check(promoted == 1 && budget == 0 && pager.pending_promotions() == 1,
+          "3B.5b async promotion: promotes when an unpinned victim slot exists");
+    check(cudaDeviceSynchronize() == cudaSuccess && pager.poll_decode_promotions(false, e),
+          "3B.5b promotion: poll after device sync");
+    check(pager.is_vram_resident(0, 2) && pager.pending_promotions() == 0,
+          "3B.5b async promotion: expert 2 becomes VRAM-visible");
+    {
+        const bool r0 = pager.is_vram_resident(0, 0), r1 = pager.is_vram_resident(0, 1);
+        check(r0 != r1, "3B.5b async promotion: exactly one unpinned LRU slot is evicted for the promoted expert");
+        const uint8_t* d2 = nullptr;
+        check(pager.fetch_vram_hit(0, 2, &d2, e), "3B.5b async promotion: promoted expert 2 is a VRAM hit");
+        std::vector<uint8_t> got(rec);
+        check(cudaMemcpy(got.data(), d2, rec, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "3B.5b promotion: promoted expert 2 bytes readable");
+        check(std::memcmp(got.data(), bank.data() + 2 * rec, rec) == 0,
+              "3B.5b async promotion: promoted expert 2 bytes equal bank record 2");
+    }
+    // 4) reset_decode_promotions drains an in-flight promotion, makes it visible and clears the hit counts.
+    budget = 3;
+    promoted = -1;
+    pager.begin_layer();
+    const int sel3[1] = {3};
+    check(pager.note_decode_layer(0, sel3, 1, /*min_hits=*/2, &budget, &promoted, e),
+          "3B.5b promotion: note_decode_layer (second hit of expert 3)");
+    check(promoted == 1 && pager.pending_promotions() == 1, "3B.5b async promotion: expert 3 promoted on hit 2");
+    check(pager.reset_decode_promotions(e), "3B.5b promotion: reset_decode_promotions drains pending copies");
+    check(pager.pending_promotions() == 0 && pager.is_vram_resident(0, 3),
+          "3B.5b promotion: reset makes the drained promotion visible");
+    budget = 3;
+    promoted = -1;
+    pager.begin_layer();
+    check(pager.note_decode_layer(0, sel3, 1, /*min_hits=*/2, &budget, &promoted, e),
+          "3B.5b promotion: note after reset");
+    check(promoted == 0 && budget == 3,
+          "3B.5b promotion: reset_decode_promotions cleared the per-request decode hit counts");
+    pager.close();
+}
+
+
 
 // Exact copy of the pre-3B.5a reference FP32 -> E4M3FN conversion (double/ilogb/ldexp); the fast path must match it
 // for every input.
@@ -2283,6 +2581,217 @@ void test_pal12_cache(const std::filesystem::path& work) {
     std::filesystem::remove(bad_path, ec);
 }
 
+// Phase 3B.5b: device-position sparse-attention path used inside local CUDA graphs must be bitwise identical to the
+// host-position decode path for the same active keys: KV/indexer stores, iota, sparse attention (bypass non-split,
+// bypass split, and 2048-key non-bypass), indexer scores and the deterministic radix top-k.
+void test_sparse_dev_parity() {
+    using namespace slender::nemochonk;
+    const int n_heads = 16, head_dim = 256, kv_block = 128, nblocks = 2;
+    const int max_pos = 2304, idx_dim = 128, idx_heads = 4, dsa_topk = 2048;
+    const float scale = 1.0f / std::sqrt((float) head_dim);
+    auto ck = [&](cudaError_t e, const char* what) { check(e == cudaSuccess, what); };
+    auto same = [](const void* a, const void* b, size_t n) { return std::memcmp(a, b, n) == 0; };
+    std::mt19937 rng(0x5A17u);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    uint8_t *k_cache = nullptr, *v_cache = nullptr, *idx_cache = nullptr, *qbytes = nullptr, *sel = nullptr;
+    float *k_scales = nullptr, *v_scales = nullptr, *idx_scales = nullptr, *wprime = nullptr, *scores = nullptr;
+    float *q = nullptr, *out_h = nullptr, *out_d = nullptr, *split = nullptr;
+    float *d_kvec = nullptr, *d_vvec = nullptr, *d_kraw = nullptr;
+    int32_t *d_pos = nullptr, *iota = nullptr, *ids_h = nullptr, *ids_d = nullptr;
+    uint16_t *ln_w = nullptr, *ln_b = nullptr;
+    ck(cudaMalloc(&k_cache, (size_t) max_pos * head_dim), "sparse dev parity alloc");
+    ck(cudaMalloc(&v_cache, (size_t) max_pos * head_dim), "sparse dev parity alloc");
+    ck(cudaMalloc(&idx_cache, (size_t) max_pos * idx_dim), "sparse dev parity alloc");
+    ck(cudaMalloc(&k_scales, (size_t) max_pos * nblocks * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&v_scales, (size_t) max_pos * nblocks * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&idx_scales, (size_t) max_pos * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&qbytes, (size_t) idx_heads * idx_dim), "sparse dev parity alloc");
+    ck(cudaMalloc(&wprime, (size_t) idx_heads * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&scores, (size_t) max_pos * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&q, (size_t) n_heads * head_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&out_h, (size_t) n_heads * head_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&out_d, (size_t) n_heads * head_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&split, (size_t) 16 * 128 * 260 * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&d_kvec, (size_t) head_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&d_vvec, (size_t) head_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&d_kraw, (size_t) idx_dim * sizeof(float)), "sparse dev parity alloc");
+    ck(cudaMalloc(&d_pos, sizeof(int32_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&iota, (size_t) max_pos * sizeof(int32_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&ids_h, (size_t) dsa_topk * sizeof(int32_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&ids_d, (size_t) dsa_topk * sizeof(int32_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&sel, (size_t) dsa_topk * sizeof(int32_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&ln_w, (size_t) idx_dim * sizeof(uint16_t)), "sparse dev parity alloc");
+    ck(cudaMalloc(&ln_b, (size_t) idx_dim * sizeof(uint16_t)), "sparse dev parity alloc");
+    std::string e;
+
+    // ---- KV cache: fill every row with the host-position store, snapshot, then re-store sample rows with the
+    //      device-position store using the SAME inputs and require the cache bytes to stay bitwise identical.
+    const int samples[] = {0, 1, 63, 64, 127, 128, 129, 301, 2047, 2048, 2303};
+    const int n_samples = (int) (sizeof(samples) / sizeof(samples[0]));
+    std::vector<std::vector<float>> sam_k((size_t) n_samples), sam_v((size_t) n_samples);
+    std::vector<float> kvec((size_t) head_dim), vvec((size_t) head_dim);
+    for (int pos = 0; pos < max_pos; ++pos) {
+        for (int d = 0; d < head_dim; ++d) { kvec[(size_t) d] = uf(rng); vvec[(size_t) d] = uf(rng); }
+        for (int si = 0; si < n_samples; ++si) {
+            if (samples[si] == pos) { sam_k[(size_t) si] = kvec; sam_v[(size_t) si] = vvec; }
+        }
+        ck(cudaMemcpy(d_kvec, kvec.data(), (size_t) head_dim * sizeof(float), cudaMemcpyHostToDevice), "sparse dev parity");
+        ck(cudaMemcpy(d_vvec, vvec.data(), (size_t) head_dim * sizeof(float), cudaMemcpyHostToDevice), "sparse dev parity");
+        check(nc_kv_quant_store(d_kvec, d_vvec, head_dim, kv_block, pos, k_cache, k_scales, v_cache, v_scales, e),
+              "sparse dev parity: host KV store");
+    }
+    ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+    std::vector<uint8_t> k_snap((size_t) max_pos * head_dim), v_snap((size_t) max_pos * head_dim);
+    std::vector<float> ks_snap((size_t) max_pos * nblocks), vs_snap((size_t) max_pos * nblocks);
+    ck(cudaMemcpy(k_snap.data(), k_cache, k_snap.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+    ck(cudaMemcpy(v_snap.data(), v_cache, v_snap.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+    ck(cudaMemcpy(ks_snap.data(), k_scales, ks_snap.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+    ck(cudaMemcpy(vs_snap.data(), v_scales, vs_snap.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+    for (int si = 0; si < n_samples; ++si) {
+        const int pos = samples[si];
+        ck(cudaMemcpy(d_kvec, sam_k[(size_t) si].data(), (size_t) head_dim * sizeof(float), cudaMemcpyHostToDevice),
+           "sparse dev parity");
+        ck(cudaMemcpy(d_vvec, sam_v[(size_t) si].data(), (size_t) head_dim * sizeof(float), cudaMemcpyHostToDevice),
+           "sparse dev parity");
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "sparse dev parity");
+        check(nc_kv_quant_store_dev(d_kvec, d_vvec, head_dim, kv_block, d_pos, k_cache, k_scales, v_cache, v_scales, e),
+              "sparse dev parity: device KV store");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        std::vector<uint8_t> kb((size_t) head_dim), vb((size_t) head_dim);
+        std::vector<float> ks((size_t) nblocks), vs((size_t) nblocks);
+        ck(cudaMemcpy(kb.data(), k_cache + (size_t) pos * head_dim, kb.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+        ck(cudaMemcpy(vb.data(), v_cache + (size_t) pos * head_dim, vb.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+        ck(cudaMemcpy(ks.data(), k_scales + (size_t) pos * nblocks, ks.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "sparse dev parity");
+        ck(cudaMemcpy(vs.data(), v_scales + (size_t) pos * nblocks, vs.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "sparse dev parity");
+        check(same(kb.data(), k_snap.data() + (size_t) pos * head_dim, kb.size()) &&
+                  same(vb.data(), v_snap.data() + (size_t) pos * head_dim, vb.size()) &&
+                  same(ks.data(), ks_snap.data() + (size_t) pos * nblocks, ks.size() * sizeof(float)) &&
+                  same(vs.data(), vs_snap.data() + (size_t) pos * nblocks, vs.size() * sizeof(float)),
+              "3B.5b sparse dev parity: device-position KV store is bitwise identical to the host-position store");
+    }
+
+    // ---- Indexer key cache: same snapshot / re-store test on sample rows.
+    std::vector<uint16_t> lnw_h((size_t) idx_dim), lnb_h((size_t) idx_dim);
+    for (int d = 0; d < idx_dim; ++d) { lnw_h[(size_t) d] = bf16_bits(0.5f + 0.25f * uf(rng)); lnb_h[(size_t) d] = bf16_bits(0.1f * uf(rng)); }
+    ck(cudaMemcpy(ln_w, lnw_h.data(), lnw_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "sparse dev parity");
+    ck(cudaMemcpy(ln_b, lnb_h.data(), lnb_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "sparse dev parity");
+    std::vector<float> kraw((size_t) idx_dim);
+    std::vector<std::vector<float>> sam_kraw((size_t) n_samples);
+    for (int pos = 0; pos < max_pos; ++pos) {
+        for (int d = 0; d < idx_dim; ++d) kraw[(size_t) d] = uf(rng);
+        for (int si = 0; si < n_samples; ++si) {
+            if (samples[si] == pos) sam_kraw[(size_t) si] = kraw;
+        }
+        ck(cudaMemcpy(d_kraw, kraw.data(), (size_t) idx_dim * sizeof(float), cudaMemcpyHostToDevice), "sparse dev parity");
+        check(nc_indexer_k_store(d_kraw, ln_w, ln_b, idx_dim, 1e-6f, pos, idx_cache, idx_scales, e),
+              "sparse dev parity: host indexer K store");
+    }
+    ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+    std::vector<uint8_t> ic_snap((size_t) max_pos * idx_dim);
+    std::vector<float> is_snap((size_t) max_pos);
+    ck(cudaMemcpy(ic_snap.data(), idx_cache, ic_snap.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+    ck(cudaMemcpy(is_snap.data(), idx_scales, is_snap.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+    for (int si = 0; si < n_samples; ++si) {
+        const int pos = samples[si];
+        ck(cudaMemcpy(d_kraw, sam_kraw[(size_t) si].data(), (size_t) idx_dim * sizeof(float), cudaMemcpyHostToDevice),
+           "sparse dev parity");
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "sparse dev parity");
+        check(nc_indexer_k_store_dev(d_kraw, ln_w, ln_b, idx_dim, 1e-6f, d_pos, idx_cache, idx_scales, e),
+              "sparse dev parity: device indexer K store");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        std::vector<uint8_t> ib((size_t) idx_dim);
+        float isb = 0.0f;
+        ck(cudaMemcpy(ib.data(), idx_cache + (size_t) pos * idx_dim, ib.size(), cudaMemcpyDeviceToHost), "sparse dev parity");
+        ck(cudaMemcpy(&isb, idx_scales + pos, sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+        check(same(ib.data(), ic_snap.data() + (size_t) pos * idx_dim, ib.size()) &&
+                  same(&isb, is_snap.data() + pos, sizeof(float)),
+              "3B.5b sparse dev parity: device-position indexer K store is bitwise identical to the host-position store");
+    }
+
+    // ---- Random query buffer, indexer q bytes / weights.
+    std::vector<float> qh((size_t) n_heads * head_dim);
+    for (float& v : qh) v = uf(rng);
+    ck(cudaMemcpy(q, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice), "sparse dev parity");
+    std::vector<uint8_t> qb_h((size_t) idx_heads * idx_dim);
+    for (uint8_t& b : qb_h) b = (uint8_t) (rng() % 127u);
+    std::vector<float> wp_h((size_t) idx_heads);
+    for (float& v : wp_h) v = 0.5f + 0.5f * uf(rng);
+    ck(cudaMemcpy(qbytes, qb_h.data(), qb_h.size(), cudaMemcpyHostToDevice), "sparse dev parity");
+    ck(cudaMemcpy(wprime, wp_h.data(), wp_h.size() * sizeof(float), cudaMemcpyHostToDevice), "sparse dev parity");
+
+    // ---- Bypass positions (selected = iota 0..POS, like the indexer-bypass path): non-split (POS=50, active keys
+    //      < 128) and split (POS=300, active keys 301, split_k=10).  The local graph passes max_sel=dsa_topk and the
+    //      split count derived from min(dsa_topk, POS+1); both must match the host-position dispatch exactly.
+    auto bypass_case = [&](int pos, const char* what) {
+        std::string le;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), what);
+        const int sel_count = pos + 1;
+        const int split_k = nc_m1_sp_split_k(sel_count);
+        check(nc_iota_i32(iota, sel_count, le), what);
+        check(nc_sparse_attn(q, k_cache, k_scales, v_cache, v_scales, iota, sel_count, n_heads, head_dim, kv_block,
+                             scale, out_h, le, nullptr, sel_count >= 128 ? split : nullptr,
+                             sel_count >= 128 ? split_k : 1),
+              what);
+        check(nc_iota_i32_dev(iota, d_pos, dsa_topk, le), what);
+        check(nc_sparse_attn_dev(q, k_cache, k_scales, v_cache, v_scales, iota, d_pos, dsa_topk, n_heads, head_dim,
+                                 kv_block, scale, out_d, le, nullptr, split, split_k, sel_count),
+              what);
+        ck(cudaDeviceSynchronize(), what);
+        std::vector<float> oh((size_t) n_heads * head_dim), od((size_t) n_heads * head_dim);
+        ck(cudaMemcpy(oh.data(), out_h, oh.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        ck(cudaMemcpy(od.data(), out_d, od.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        check(same(oh.data(), od.data(), oh.size() * sizeof(float)), what);
+    };
+    bypass_case(50, "3B.5b sparse dev parity: bypass non-split (POS=50) matches the host-position path bitwise");
+    bypass_case(300, "3B.5b sparse dev parity: bypass split (POS=300) matches the host-position path bitwise");
+
+    // ---- Non-bypass position POS=2299 (> dsa_topk): indexer scores, radix top-k (2048 keys), split sparse attention.
+    {
+        const int pos = 2299;
+        std::string le;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "sparse dev parity");
+        check(nc_indexer_scores(qbytes, wprime, idx_heads, idx_dim, idx_cache, idx_scales, pos + 1, scores, le),
+              "sparse dev parity: host indexer scores");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        std::vector<float> sh((size_t) (pos + 1)), sd((size_t) (pos + 1));
+        ck(cudaMemcpy(sh.data(), scores, sh.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+        check(nc_indexer_scores_dev(qbytes, wprime, idx_heads, idx_dim, idx_cache, idx_scales, d_pos, 4096, scores, le),
+              "sparse dev parity: device indexer scores");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        ck(cudaMemcpy(sd.data(), scores, sd.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+        check(same(sh.data(), sd.data(), sh.size() * sizeof(float)),
+              "3B.5b sparse dev parity: device-position indexer scores match the host-position scores bitwise");
+        check(nc_dsa_topk_gpu(scores, pos + 1, dsa_topk, ids_h, le), "sparse dev parity: host top-k");
+        check(nc_dsa_topk_gpu_dev(scores, d_pos, dsa_topk, ids_d, le), "sparse dev parity: device top-k");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        std::vector<int32_t> ih((size_t) dsa_topk), idd((size_t) dsa_topk);
+        ck(cudaMemcpy(ih.data(), ids_h, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "sparse dev parity");
+        ck(cudaMemcpy(idd.data(), ids_d, idd.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "sparse dev parity");
+        check(same(ih.data(), idd.data(), ih.size() * sizeof(int32_t)),
+              "3B.5b sparse dev parity: device-position radix top-k ids match the host-position ids bitwise");
+        check(nc_sparse_attn(q, k_cache, k_scales, v_cache, v_scales, ids_h, dsa_topk, n_heads, head_dim, kv_block,
+                             scale, out_h, le, nullptr, split, 64),
+              "sparse dev parity: host split sparse attention");
+        check(nc_sparse_attn_dev(q, k_cache, k_scales, v_cache, v_scales, ids_d, d_pos, dsa_topk, n_heads, head_dim,
+                                 kv_block, scale, out_d, le, nullptr, split, 64, dsa_topk),
+              "sparse dev parity: device split sparse attention");
+        ck(cudaDeviceSynchronize(), "sparse dev parity sync");
+        std::vector<float> oh((size_t) n_heads * head_dim), od((size_t) n_heads * head_dim);
+        ck(cudaMemcpy(oh.data(), out_h, oh.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+        ck(cudaMemcpy(od.data(), out_d, od.size() * sizeof(float), cudaMemcpyDeviceToHost), "sparse dev parity");
+        check(same(oh.data(), od.data(), oh.size() * sizeof(float)),
+              "3B.5b sparse dev parity: non-bypass split sparse attention (POS=2299, 2048 keys) matches the host path bitwise");
+    }
+
+    cudaFree(k_cache); cudaFree(v_cache); cudaFree(idx_cache); cudaFree(qbytes); cudaFree(sel);
+    cudaFree(k_scales); cudaFree(v_scales); cudaFree(idx_scales); cudaFree(wprime); cudaFree(scores);
+    cudaFree(q); cudaFree(out_h); cudaFree(out_d); cudaFree(split);
+    cudaFree(d_kvec); cudaFree(d_vvec); cudaFree(d_kraw); cudaFree(d_pos); cudaFree(iota);
+    cudaFree(ids_h); cudaFree(ids_d); cudaFree(ln_w); cudaFree(ln_b);
+}
+
 void test_prefill_seed_plan() {
     using namespace slender::nemochonk;
     // Quota derivation: 28 MoE layers, 512 experts, 10 GiB RAM cache (3211 logical slots).
@@ -2428,6 +2937,9 @@ int main(int argc, char** argv) {
     test_fused_router();
     test_cpu_expert();
     test_lookahead();
+    test_lookahead_gpu_and_gate();
+    test_vram_promotion(work);
+    test_sparse_dev_parity();
     std::printf("nemochonk unit: %d checks passed\n", checks);
     return 0;
 }

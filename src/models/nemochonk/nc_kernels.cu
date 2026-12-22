@@ -8190,6 +8190,148 @@ k_mxfp4_grouped_m1_indexed_w2_reduce(const uint8_t* __restrict__ vram_base, int6
 }
 
 // ============================================================================
+// Phase 3B.5b: GPU d=+1 lookahead — ONE launch per MoE layer, replacing the host-side 36 KB stream D2H + CPU BF16
+// GEMV + serial top-k that stalled the CUDA submit thread in Phase 3B.5a.
+//   Phase 1: h_sc = RMSNorm_w(f0*S0 + f1*S1 + f2*S2) in shared memory (same expression/order as k_moe_router_fused,
+//            so gate dots see the same h_sc bits the real router would).
+//   Phase 2: one warp per expert row (8 warps/CTA), same lane mapping / 2x unroll / FMA order / shfl-down reduction
+//            as the fused router gate GEMV; score = sigmoid(dot) + bias in double, rounded once (same arithmetic form
+//            as the CPU reference nc_lookahead_topk_bf16).
+//   Phase 3: ticket over the E expert rows; the warp finishing the last row runs the deterministic top-(K+1) scan on
+//            lane 0 with the CPU reference's insertion rule (ascending expert id, strict '>', lower id wins ties).
+//            Writes out_ids[0..K-1], out_scores[0..K-1] and the rank-(K+1) score at out_scores[K], then a system fence
+//            so the mapped-pinned outputs are host-visible; ticket self-resets for graph replay.
+// ============================================================================
+__global__ void __launch_bounds__(256, 3)
+k_lookahead_topk_gpu(const float* __restrict__ s0, const float* __restrict__ s1, const float* __restrict__ s2,
+                     float f0, float f1, float f2, const uint16_t* __restrict__ norm_w, int H, float eps,
+                     const uint16_t* __restrict__ gate_w, const float* __restrict__ biases, int num_experts,
+                     int top_k, int32_t* __restrict__ out_ids, float* __restrict__ out_scores,
+                     float* __restrict__ score_scratch, uint32_t* __restrict__ ticket) {
+    extern __shared__ float la_smem[];
+    __shared__ float s_red[256];
+    float* s_x = la_smem;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    // ---- Phase 1: wide-read RMSNorm -> s_x (bit-identical to k_moe_router_fused / k_wide_read_rmsnorm) ----
+    {
+        float part = 0.0f;
+        #pragma unroll 4
+        for (int i = tid; i < H; i += 256) {
+            const float v = f0 * s0[i] + f1 * s1[i] + f2 * s2[i];
+            s_x[i] = v;
+            part += v * v;
+        }
+        s_red[tid] = part;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_red[tid] += s_red[tid + off];
+            __syncthreads();
+        }
+        const float mean = s_red[0] / (float) H;
+        const float inv = rsqrtf(mean + eps);
+        #pragma unroll 4
+        for (int i = tid; i < H; i += 256) s_x[i] = s_x[i] * inv * bf16_bits_to_f32(norm_w[i]);
+        __syncthreads();
+    }
+    // ---- Phase 2: one warp per expert row ----
+    const int row = (int) blockIdx.x * 8 + warp;
+    const bool active = row < num_experts;
+    if (active) {
+        const uint16_t* wrow = gate_w + (size_t) row * (size_t) H;
+        float acc = 0.0f;
+        int k = lane * 8;
+        for (; k + 256 < H; k += 512) {
+            const uint4 w0 = nc_ld_cs_v4(wrow + k);
+            const uint4 w1 = nc_ld_cs_v4(wrow + k + 256);
+            const float4 x00 = *reinterpret_cast<const float4*>(s_x + k);
+            const float4 x01 = *reinterpret_cast<const float4*>(s_x + k + 4);
+            const float4 x10 = *reinterpret_cast<const float4*>(s_x + k + 256);
+            const float4 x11 = *reinterpret_cast<const float4*>(s_x + k + 260);
+            acc = fmaf(__uint_as_float((w0.x & 0xFFFFu) << 16), x00.x, acc);
+            acc = fmaf(__uint_as_float(w0.x & 0xFFFF0000u), x00.y, acc);
+            acc = fmaf(__uint_as_float((w0.y & 0xFFFFu) << 16), x00.z, acc);
+            acc = fmaf(__uint_as_float(w0.y & 0xFFFF0000u), x00.w, acc);
+            acc = fmaf(__uint_as_float((w0.z & 0xFFFFu) << 16), x01.x, acc);
+            acc = fmaf(__uint_as_float(w0.z & 0xFFFF0000u), x01.y, acc);
+            acc = fmaf(__uint_as_float((w0.w & 0xFFFFu) << 16), x01.z, acc);
+            acc = fmaf(__uint_as_float(w0.w & 0xFFFF0000u), x01.w, acc);
+            acc = fmaf(__uint_as_float((w1.x & 0xFFFFu) << 16), x10.x, acc);
+            acc = fmaf(__uint_as_float(w1.x & 0xFFFF0000u), x10.y, acc);
+            acc = fmaf(__uint_as_float((w1.y & 0xFFFFu) << 16), x10.z, acc);
+            acc = fmaf(__uint_as_float(w1.y & 0xFFFF0000u), x10.w, acc);
+            acc = fmaf(__uint_as_float((w1.z & 0xFFFFu) << 16), x11.x, acc);
+            acc = fmaf(__uint_as_float(w1.z & 0xFFFF0000u), x11.y, acc);
+            acc = fmaf(__uint_as_float((w1.w & 0xFFFFu) << 16), x11.z, acc);
+            acc = fmaf(__uint_as_float(w1.w & 0xFFFF0000u), x11.w, acc);
+        }
+        for (; k < H; k += 256) {
+            const uint4 w8 = nc_ld_cs_v4(wrow + k);
+            const float4 x0 = *reinterpret_cast<const float4*>(s_x + k);
+            const float4 x1 = *reinterpret_cast<const float4*>(s_x + k + 4);
+            acc = fmaf(__uint_as_float((w8.x & 0xFFFFu) << 16), x0.x, acc);
+            acc = fmaf(__uint_as_float(w8.x & 0xFFFF0000u), x0.y, acc);
+            acc = fmaf(__uint_as_float((w8.y & 0xFFFFu) << 16), x0.z, acc);
+            acc = fmaf(__uint_as_float(w8.y & 0xFFFF0000u), x0.w, acc);
+            acc = fmaf(__uint_as_float((w8.z & 0xFFFFu) << 16), x1.x, acc);
+            acc = fmaf(__uint_as_float(w8.z & 0xFFFF0000u), x1.y, acc);
+            acc = fmaf(__uint_as_float((w8.w & 0xFFFFu) << 16), x1.z, acc);
+            acc = fmaf(__uint_as_float(w8.w & 0xFFFF0000u), x1.w, acc);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) {
+            // Same arithmetic form as the CPU reference: sigmoid + bias in double, rounded once to float.
+            const float sc = (float) (1.0 / (1.0 + exp(-(double) acc)) + (double) biases[row]);
+            score_scratch[row] = sc;
+        }
+    }
+    // ---- Phase 3: last expert row runs the deterministic top-(K+1) selection ----
+    if (!active) return;
+    uint32_t old = 0u;
+    if (lane == 0) {
+        __threadfence();
+        old = atomicAdd(ticket, 1u);
+    }
+    old = __shfl_sync(0xFFFFFFFFu, old, 0);
+    if (old != (uint32_t) (num_experts - 1)) return;
+    if (lane == 0) {
+        *ticket = 0u;
+        __threadfence();
+        const int K = top_k;
+        const int kp = (num_experts > K) ? (K + 1) : num_experts;
+        float best[65];
+        int bid[65];
+        int n = 0;
+        for (int e = 0; e < num_experts; ++e) {
+            const float s = __ldcg(score_scratch + e);
+            if (n == kp && !(s > best[kp - 1])) continue;
+            int pos = (n < kp) ? n : kp - 1;
+            if (n < kp) ++n;
+            while (pos > 0 && s > best[pos - 1]) {
+                best[pos] = best[pos - 1];
+                bid[pos] = bid[pos - 1];
+                --pos;
+            }
+            best[pos] = s;
+            bid[pos] = e;
+        }
+        for (int i = 0; i < K; ++i) {
+            if (i < n) {
+                out_ids[i] = bid[i];
+                out_scores[i] = best[i];
+            } else {
+                out_ids[i] = 0;
+                out_scores[i] = 0.0f;
+            }
+        }
+        out_scores[K] = (n > K) ? best[K] : 0.0f;
+        __threadfence_system();
+    }
+}
+
+// ============================================================================
 // Phase 3A.7: Fused MoE router — ONE launch per layer (replaces four: wide_read_rmsnorm, gate, top-k, down).
 //   Phase 1: wide-read RMSNorm S0/S1/S2 -> h_sc in shared memory.  Bit-identical to k_wide_read_rmsnorm
 //            (same i=tid;i+=256 loop, same f0*s0+f1*s1+f2*s2 contraction, same 256-thread s[] tree, same
@@ -8222,7 +8364,7 @@ k_moe_router_fused(const float* __restrict__ s0, const float* __restrict__ s1, c
                    int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
                    int32_t* __restrict__ mapped_ids, float* __restrict__ mapped_weights,
                    uint32_t* __restrict__ mapped_seq, uint32_t seq_val,
-                   uint32_t* __restrict__ gate_done) {
+                   uint32_t* __restrict__ gate_done, uint32_t* __restrict__ seq_counter) {
     extern __shared__ float4 smem_v4[];
     __shared__ float s_red[256];
     __shared__ __align__(16) int32_t s_sel[64];
@@ -8428,7 +8570,10 @@ k_moe_router_fused(const float* __restrict__ s0, const float* __restrict__ s1, c
         }
         if (mapped_seq != nullptr) {
             __threadfence_system();
-            *mapped_seq = seq_val;
+            // 3B.5b: with a device counter the published value is generated on the GPU, so a captured graph replay
+            // publishes a fresh sequence number without any host-written kernel argument.
+            if (seq_counter != nullptr) *mapped_seq = ++(*seq_counter);
+            else *mapped_seq = seq_val;
         }
     }
 }
@@ -8465,7 +8610,7 @@ bool nc_moe_router_fused(const float* s0, const float* s1, const float* s2,
                          float* logits, float* latent_out,
                          int32_t* out_ids, float* out_weights,
                          int32_t* mapped_ids, float* mapped_weights, uint32_t* mapped_seq, uint32_t seq_val,
-                         uint32_t* gate_done, std::string& err, void* stream) {
+                         uint32_t* gate_done, std::string& err, void* stream, uint32_t* seq_counter) {
     if (num_experts <= 0 || top_k <= 0) return true;
     if (!nc_moe_router_fused_ok(hidden_dim, num_experts, latent_dim, top_k)) {
         err = "NEMOCHONK: fused router: shape not eligible";
@@ -8486,8 +8631,45 @@ bool nc_moe_router_fused(const float* s0, const float* s1, const float* s2,
         s0, s1, s2, f0, f1, f2, norm_w, hidden_dim, eps,
         gate_w, down_w, num_experts, latent_dim,
         biases, top_k, routed_scale, logits, latent_out,
-        out_ids, out_weights, mapped_ids, mapped_weights, mapped_seq, seq_val, gate_done);
+        out_ids, out_weights, mapped_ids, mapped_weights, mapped_seq, seq_val, gate_done, seq_counter);
     return check_cuda("moe_router_fused", err);
+}
+
+bool nc_lookahead_topk_gpu(const float* s0, const float* s1, const float* s2,
+                           float f0, float f1, float f2, const uint16_t* norm_w, int hidden_dim, float eps,
+                           const uint16_t* gate_w, const float* biases, int num_experts, int top_k,
+                           int32_t* out_ids, float* out_scores, float* score_scratch, uint32_t* ticket,
+                           std::string& err, void* stream) {
+    if (num_experts <= 0 || top_k <= 0) return true;
+    if (!nc_moe_router_fused_ok(hidden_dim, num_experts, 1, top_k)) {
+        err = "NEMOCHONK: lookahead: shape not eligible";
+        return false;
+    }
+    if (s0 == nullptr || s1 == nullptr || s2 == nullptr || norm_w == nullptr || gate_w == nullptr ||
+        biases == nullptr || out_ids == nullptr || out_scores == nullptr || score_scratch == nullptr ||
+        ticket == nullptr) {
+        err = "NEMOCHONK: lookahead: null argument";
+        return false;
+    }
+    const int blocks = (num_experts + 7) >> 3;  // 8 warps/CTA, 1 warp per expert row
+    const size_t smem_bytes = (size_t) hidden_dim * sizeof(float);
+    k_lookahead_topk_gpu<<<blocks, 256, smem_bytes, to_stream(stream)>>>(
+        s0, s1, s2, f0, f1, f2, norm_w, hidden_dim, eps, gate_w, biases, num_experts, top_k,
+        out_ids, out_scores, score_scratch, ticket);
+    return check_cuda("lookahead_topk_gpu", err);
+}
+
+int nc_lookahead_gate_select(const int32_t* ids, const float* scores, int k, float min_score, float margin,
+                             int32_t* out_ids, int max_out) {
+    if (ids == nullptr || scores == nullptr || out_ids == nullptr || k <= 0 || max_out <= 0) return 0;
+    const float top1 = scores[0];
+    int n = 0;
+    for (int i = 0; i < k && n < max_out; ++i) {
+        if (min_score > 0.0f && !(scores[i] >= min_score)) continue;
+        if (margin > 0.0f && (top1 - scores[i]) > margin) continue;
+        out_ids[n++] = ids[i];
+    }
+    return n;
 }
 
 bool nc_clamped_relu2_mxfp8_quant(const float* x, int n, bool bf16_clamp, uint8_t* qbytes, uint8_t* scales,
@@ -9208,9 +9390,16 @@ bool nc_sparse_attn_dev(const float* q, const uint8_t* kcache, const float* ksca
                         const uint8_t* vcache, const float* vscales, const int32_t* selected,
                         const int32_t* d_pos, int max_sel, int n_heads, int head_dim,
                         int kv_block, float scale, float* out, std::string& err, void* stream,
-                        float* split_scratch, int split_k) {
+                        float* split_scratch, int split_k, int sel_count_hint) {
     const int nblocks = head_dim / kv_block;
-    if (n_heads == 16 && head_dim == 256 && split_scratch != nullptr && split_k > 1) {
+    // 3B.5b: when the caller knows the active key count (`sel_count_hint` = min(dsa_topk, pos+1) at capture time),
+    // mirror nc_sparse_attn's exact dispatch: split only for 16x256, kv_block%4==0 and active keys >= 128, with the
+    // split count chosen from the same key count.  The generic device-position kernel is bit-identical to the
+    // non-dev non-split kernel, and the split kernel/reduce match the non-dev split path for the same sel_count and
+    // split_k, so a local graph replay is bitwise identical to the host-position decode path.
+    const bool split_ok = sel_count_hint < 0 ? true : (sel_count_hint >= 128);
+    if (n_heads == 16 && head_dim == 256 && split_scratch != nullptr && split_k > 1 && split_ok &&
+        (kv_block % 4) == 0) {
         k_sparse_attn_mqa16_d256_split_dev<<<split_k, 64, 0, to_stream(stream)>>>(
             q, kcache, kscales, vcache, vscales, selected, d_pos, max_sel, kv_block, scale, nblocks,
             split_k, split_scratch);
@@ -9218,8 +9407,8 @@ bool nc_sparse_attn_dev(const float* q, const uint8_t* kcache, const float* ksca
         k_sparse_attn_mqa16_d256_reduce<<<16, 64, 0, to_stream(stream)>>>(split_scratch, split_k, out);
         return check_cuda("sparse_attn_dev_reduce", err);
     }
-    // Phase 3A.7: generic device-position sparse attention (arbitrary n_heads/head_dim, e.g. synth 2x32).
-    // Same math as the non-dev k_sparse_attn; smem sized for max_sel active keys + 256 reduce slots.
+    // Generic device-position sparse attention (arbitrary n_heads/head_dim, e.g. synth 2x32), or the low-position
+    // non-split path (active keys < 128) that matches nc_sparse_attn's non-split kernel decision.
     if (max_sel <= 0 || n_heads <= 0 || head_dim <= 0) return true;
     const size_t smem = ((size_t) max_sel + 256) * sizeof(float);
     k_sparse_attn_dev_generic<<<n_heads, 256, smem, to_stream(stream)>>>(

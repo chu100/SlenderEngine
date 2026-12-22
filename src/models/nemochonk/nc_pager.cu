@@ -70,6 +70,12 @@ struct SlruCache {
         // all-pinned fallback while any non-sticky victim exists) and are skipped by lookahead's victim scan.  The
         // flag lives on the slot and is cleared when the slot is reused/replaced by a different key.
         bool sticky = false;
+        // Phase 3B.5b: async decode promotion flags.  `pending` (VRAM cache): an H2D copy from RAM is in flight into
+        // this slot, so the expert is not yet VRAM-visible and the slot cannot be evicted.  `h2d_pending` (RAM
+        // cache): this record is the source of an in-flight promotion H2D (or a possibly-visible VRAM copy), so the
+        // slot is not an eviction victim until the copy completes (then cleared by poll_decode_promotions).
+        bool pending = false;
+        bool h2d_pending = false;
     };
     struct List {
         int head = -1;  // MRU
@@ -155,10 +161,13 @@ struct SlruCache {
     }
 
     // Allocates a free slot or evicts an LRU victim (preferring probation, skipping slots pinned at `pin_epoch` or
-    // at `pin_epoch_keep` when given).  Speculative lookahead pins its slots at the NEXT layer epoch while the
-    // current layer's slots stay pinned at the current epoch, so both epochs must be protected from eviction.
+    // at `pin_epoch_keep` when given, sticky slots and in-flight async-promotion slots).  Speculative lookahead pins
+    // its slots at the NEXT layer epoch while the current layer's slots stay pinned at the current epoch, so both
+    // epochs must be protected from eviction.  With `strict` (3B.5b async promotion) the all-pinned fallback is
+    // disabled: the call returns -1 when every slot is protected/pending, so an active layer's selected experts are
+    // never evicted to make room for a speculative promotion.
     int acquire(int64_t key, uint64_t pin_epoch, bool& reused, int64_t* evicted_key = nullptr,
-                uint64_t pin_epoch_keep = ~0ull) {
+                uint64_t pin_epoch_keep = ~0ull, bool strict = false) {
         if (free_cursor < capacity) {
             const int slot = free_cursor++;
             Node& n = nodes[(size_t) slot];
@@ -166,6 +175,8 @@ struct SlruCache {
             n.seg = 0;
             n.pin_epoch = pin_epoch;
             n.sticky = false;
+            n.pending = false;
+            n.h2d_pending = false;
             list_push_front(prob, slot);
             key_to_slot[(size_t) key] = slot;
             reused = false;
@@ -175,6 +186,7 @@ struct SlruCache {
         auto pick_from = [&](List& l) -> int {
             for (int idx = l.tail; idx != -1; idx = nodes[(size_t) idx].prev) {
                 if (nodes[(size_t) idx].sticky) continue;   // 3B.5a: retained RAM experts are never evicted
+                if (nodes[(size_t) idx].pending || nodes[(size_t) idx].h2d_pending) continue;  // 3B.5b in-flight H2D
                 const uint64_t pe = nodes[(size_t) idx].pin_epoch;
                 if (pe != pin_epoch && pe != pin_epoch_keep) return idx;
             }
@@ -186,12 +198,19 @@ struct SlruCache {
             victim = pick_from(prot);
             from = &prot;
         }
+        if (victim == -1 && strict) {
+            reused = false;
+            if (evicted_key) *evicted_key = -1;
+            return -1;  // every slot is pinned by the active layer (or in flight); do not steal one
+        }
         if (victim == -1) {
             // Fallback if layer top_k > capacity (e.g. tiny synthetic cache).  Non-sticky slots are preferred even
             // when they are pinned at the current epoch; a sticky slot is only evicted if nothing else remains (the
-            // quota code keeps enough non-sticky headroom that this cannot happen in normal operation).
+            // quota code keeps enough non-sticky headroom that this cannot happen in normal operation).  In-flight
+            // promotion slots are never stolen; if every slot is in flight the call fails with -1.
             auto pick_any = [&](List& l, bool allow_sticky) -> int {
                 for (int idx = l.tail; idx != -1; idx = nodes[(size_t) idx].prev) {
+                    if (nodes[(size_t) idx].pending || nodes[(size_t) idx].h2d_pending) continue;
                     if (!allow_sticky && nodes[(size_t) idx].sticky) continue;
                     return idx;
                 }
@@ -204,8 +223,17 @@ struct SlruCache {
                 from = &prot;
             }
             if (victim == -1) {
-                victim = (prob.tail != -1) ? prob.tail : prot.tail;
-                from = (prob.tail != -1) ? &prob : &prot;
+                victim = pick_any(prob, true);
+                from = &prob;
+            }
+            if (victim == -1) {
+                victim = pick_any(prot, true);
+                from = &prot;
+            }
+            if (victim == -1) {
+                reused = false;
+                if (evicted_key) *evicted_key = -1;
+                return -1;
             }
         }
         Node& n = nodes[(size_t) victim];
@@ -220,6 +248,8 @@ struct SlruCache {
         n.seg = 0;
         n.pin_epoch = pin_epoch;
         n.sticky = false;
+        n.pending = false;
+        n.h2d_pending = false;
         list_push_front(prob, victim);
         key_to_slot[(size_t) key] = victim;
         reused = true;
@@ -239,6 +269,8 @@ struct SlruCache {
         n.seg = 0;
         n.pin_epoch = pin_epoch;
         n.sticky = false;   // the slot now holds a different key: retention does not carry over
+        n.pending = false;
+        n.h2d_pending = false;
         list_push_front(prob, slot);
         if (new_key >= 0 && (size_t) new_key < key_to_slot.size()) key_to_slot[(size_t) new_key] = slot;
     }
@@ -285,8 +317,62 @@ struct NcExpertPager::Impl {
     cudaEvent_t ev_comp_done = nullptr;
     std::vector<cudaEvent_t> ev_grp;
 
-    bool drain_file(slender::platform::DirectFile& src, size_t n_expected, std::string& err) {
-        if (n_expected == 0) return true;
+    // Phase 3B.5b: async decode VRAM promotion state.
+    //   - decode_hits: per-(moe_block, expert) decode hit count, reset per request.
+    //   - promotions: one entry per in-flight RAM->VRAM H2D copy on copy_st.  The VRAM node is `pending` and the RAM
+    //     source node is `h2d_pending` until poll_decode_promotions() sees the event complete (or wait_all syncs it).
+    struct Promotion {
+        int64_t key = -1;
+        int vslot = -1;
+        int rslot = -1;
+        cudaEvent_t ev = nullptr;
+    };
+    std::vector<uint16_t> decode_hits;
+    std::vector<Promotion> promotions;
+
+    // Marks a completed promotion visible and releases its RAM source slot.
+    void finish_promotion(size_t idx) {
+        Promotion& p = promotions[idx];
+        if (std::getenv("SLENDER_NC_PAGER_TRACE") != nullptr)
+            std::fprintf(stderr, "[PROMO] finish key=%lld vslot=%d rslot=%d\n", (long long) p.key, p.vslot, p.rslot);
+        if (p.vslot >= 0 && (size_t) p.vslot < vram_cache.nodes.size()) vram_cache.nodes[(size_t) p.vslot].pending = false;
+        if (p.rslot >= 0 && (size_t) p.rslot < ram_cache.nodes.size() &&
+            ram_cache.nodes[(size_t) p.rslot].key == p.key) {
+            ram_cache.nodes[(size_t) p.rslot].h2d_pending = false;
+        }
+        if (p.ev != nullptr) cudaEventDestroy(p.ev);
+        promotions.erase(promotions.begin() + (std::ptrdiff_t) idx);
+    }
+
+    void drop_all_promotions() {
+        for (Promotion& p : promotions) {
+            if (p.vslot >= 0 && (size_t) p.vslot < vram_cache.nodes.size()) vram_cache.nodes[(size_t) p.vslot].pending = false;
+            if (p.rslot >= 0 && (size_t) p.rslot < ram_cache.nodes.size() &&
+                ram_cache.nodes[(size_t) p.rslot].key == p.key) {
+                ram_cache.nodes[(size_t) p.rslot].h2d_pending = false;
+            }
+            if (p.ev != nullptr) cudaEventDestroy(p.ev);
+        }
+        promotions.clear();
+    }
+
+    // Waits for the in-flight promotion that owns `vslot` and makes it visible (only used by the non-hot fetch path).
+    bool wait_pending_slot(int vslot, std::string& err) {
+        for (size_t i = 0; i < promotions.size(); ++i) {
+            if (promotions[i].vslot != vslot) continue;
+            const cudaError_t q = cudaEventSynchronize(promotions[i].ev);
+            if (q != cudaSuccess) {
+                err = std::string("NEMOCHONK pager: promotion event sync failed: ") + cudaGetErrorString(q);
+                return false;
+            }
+            finish_promotion(i);
+            return true;
+        }
+        if (vslot >= 0 && (size_t) vslot < vram_cache.nodes.size()) vram_cache.nodes[(size_t) vslot].pending = false;
+        return true;
+    }
+
+    bool drain_file(slender::platform::DirectFile& src, size_t n_expected, std::string& err) {        if (n_expected == 0) return true;
         std::vector<slender::platform::Completion> comps(n_expected);
         size_t got_total = 0;
         while (got_total < n_expected) {
@@ -350,6 +436,11 @@ struct NcExpertPager::Impl {
     }
 
     void release() {
+        if (copy_st != nullptr) {
+            cudaStreamSynchronize(copy_st);  // drain any in-flight promotion H2D before freeing VRAM
+        }
+        drop_all_promotions();
+        decode_hits.clear();
         if (vram_base != nullptr) {
             cudaFree(vram_base);
             vram_base = nullptr;
@@ -541,6 +632,8 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
                      (double) impl->ram_bytes / (1024.0 * 1024.0 * 1024.0), impl->ram_slots);
     }
     impl->open = true;
+    // Phase 3B.5b: per-(moe_block, expert) decode hit counts for async VRAM promotion (reset per request).
+    impl->decode_hits.assign((size_t) num_moe_blocks * (size_t) layout.num_experts, 0u);
     impl_ = std::move(impl);
     return true;
 }
@@ -594,6 +687,10 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
         }
         bool ram_reused = false;
         const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
+        if (rslot < 0) {
+            err = "NEMOCHONK pager: no evictable RAM slot";
+            return false;
+        }
         if (ram_reused && !synced_for_reuse && s != nullptr) {
             const cudaError_t se = cudaStreamSynchronize(s);
             if (se != cudaSuccess) {
@@ -656,6 +753,8 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
     // 1. O(1) Hot-VRAM cache hit: zero H2D copy, zero SSD read.
     const int vhit = m.vram_cache.find(key);
     if (vhit >= 0) {
+        // 3B.5b: a promotion still in flight is awaited here (this path is never the CPU-expert decode hot path).
+        if (m.vram_cache.nodes[(size_t) vhit].pending && !m.wait_pending_slot(vhit, err)) return false;
         m.vram_cache.touch(vhit, m.layer_epoch);
         ++m.vram_hits;
         ++m.records_fetched;
@@ -669,6 +768,10 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
     bool vram_reused = false;
     int64_t evicted_vkey = -1;
     const int vslot = m.vram_cache.acquire(key, m.layer_epoch, vram_reused, &evicted_vkey);
+    if (vslot < 0) {
+        err = "NEMOCHONK pager: no evictable VRAM slot (all slots pinned or in flight)";
+        return false;
+    }
     uint8_t* dev = m.vram_base + (size_t) vslot * rec_bytes;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -703,6 +806,10 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
             if (!m.streaming_no_d2h && m.exclusive && vram_reused && evicted_vkey >= 0 && m.spare_buf_idx >= 0) {
                 bool ram_reused = false;
                 const int victim_rslot = m.ram_cache.acquire(evicted_vkey, m.layer_epoch, ram_reused);
+                if (victim_rslot < 0) {
+                    err = "NEMOCHONK pager: no evictable RAM slot for demotion";
+                    return false;
+                }
                 if (ram_reused && s != nullptr) {
                     const cudaError_t se = cudaStreamSynchronize(s);
                     if (se != cudaSuccess) {
@@ -737,6 +844,10 @@ bool NcExpertPager::fetch(int moe_block, int expert, const uint8_t** device_reco
             }
             bool ram_reused = false;
             const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
+            if (rslot < 0) {
+                err = "NEMOCHONK pager: no evictable RAM slot for fetch";
+                return false;
+            }
             if (ram_reused && s != nullptr) {
                 const cudaError_t se = cudaStreamSynchronize(s);
                 if (se != cudaSuccess) {
@@ -775,7 +886,9 @@ bool NcExpertPager::is_vram_resident(int moe_block, int expert) const {
     if (moe_block < 0 || moe_block >= impl_->num_moe_blocks || expert < 0 || expert >= impl_->layout.num_experts)
         return false;
     const int64_t key = (int64_t) moe_block * impl_->layout.num_experts + expert;
-    return impl_->vram_cache.find(key) >= 0;
+    const int vs = impl_->vram_cache.find(key);
+    // 3B.5b: an in-flight promotion is not VRAM-visible yet.
+    return vs >= 0 && !impl_->vram_cache.nodes[(size_t) vs].pending;
 }
 
 bool NcExpertPager::fetch_vram_hit(int moe_block, int expert, const uint8_t** device_record, std::string& err) {
@@ -790,7 +903,9 @@ bool NcExpertPager::fetch_vram_hit(int moe_block, int expert, const uint8_t** de
     }
     const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
     const int vhit = m.vram_cache.find(key);
-    if (vhit < 0) return false;
+    // 3B.5b: a promotion whose copy event has not been observed complete is invisible (the expert is still served
+    // from its RAM copy by the CPU-expert path).
+    if (vhit < 0 || m.vram_cache.nodes[(size_t) vhit].pending) return false;
     m.vram_cache.touch(vhit, m.layer_epoch);
     ++m.vram_hits;
     ++m.records_fetched;
@@ -828,6 +943,10 @@ bool NcExpertPager::fetch_host(int moe_block, int expert, const uint8_t** host_r
     }
     bool ram_reused = false;
     const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
+    if (rslot < 0) {
+        err = "NEMOCHONK pager: no evictable RAM slot for fetch_host";
+        return false;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (ram_reused && s != nullptr) {
         const cudaError_t se = cudaStreamSynchronize(s);
@@ -918,6 +1037,7 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
         }
         bool ram_reused = false;
         const int rslot = m.ram_cache.acquire(key, m.layer_epoch + 1, ram_reused);
+        if (rslot < 0) break;  // every RAM slot is pinned / in flight: skip the rest
         if (ram_reused && !synced_for_reuse) {
             if (m.copy_st != nullptr) {
                 const cudaError_t cse = cudaStreamSynchronize(m.copy_st);
@@ -951,7 +1071,9 @@ bool NcExpertPager::wait_prefetch_async(std::string& err) {
     return impl_->drain_async(err);
 }
 
-bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err) {
+bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err,
+                                           uint8_t* out_cold) {
+    if (out_cold != nullptr && count > 0) std::memset(out_cold, 0, (size_t) count);
     if (!impl_ || !impl_->open) {
         err = "NEMOCHONK pager: not open";
         return false;
@@ -981,7 +1103,9 @@ bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, in
             bool has_victim = false;
             for (const SlruCache::Node& n : m.ram_cache.nodes) {
                 // 3B.5a: retained (sticky) RAM experts are never victims, so they never count as a free victim here.
-                if (n.seg >= 0 && !n.sticky && n.pin_epoch != m.layer_epoch && n.pin_epoch != m.layer_epoch + 1) {
+                // 3B.5b: RAM slots feeding an in-flight promotion H2D are not victims either.
+                if (n.seg >= 0 && !n.sticky && !n.h2d_pending && n.pin_epoch != m.layer_epoch &&
+                    n.pin_epoch != m.layer_epoch + 1) {
                     has_victim = true;
                     break;
                 }
@@ -992,6 +1116,7 @@ bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, in
         // Pin the speculative record at the TARGET layer epoch, keeping the current layer's slots protected too, so the
         // next layer's exact prefetch finds (and re-pins) the predicted experts before any eviction can touch them.
         const int rslot = m.ram_cache.acquire(key, m.layer_epoch + 1, ram_reused, nullptr, m.layer_epoch);
+        if (rslot < 0) break;  // every RAM slot is pinned / in flight: skip the rest
         (void) ram_reused;
         uint8_t* dst = m.ram_buf_ptr(rslot);
         slender::platform::DirectFile& src = (m.dual && (expert & 1) != 0) ? m.file2 : m.file;
@@ -1000,6 +1125,7 @@ bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, in
         if (!src.submit(offset, dst, (uint32_t) m.layout.record_bytes, tag, err)) return false;
         if (m.dual && (expert & 1) != 0) ++m.pending_async1;
         else ++m.pending_async0;
+        if (out_cold != nullptr) out_cold[i] = 1;
     }
     return true;
 }
@@ -1122,6 +1248,7 @@ bool NcExpertPager::pin_ram_retained(const int* moe_blocks, const int* experts, 
         // stream sync, before decode starts), so a reused RAM slot needs no stream sync.
         bool reused = false;
         const int rslot = m.ram_cache.acquire(key, m.layer_epoch, reused, nullptr);
+        if (rslot < 0) continue;
         (void) reused;
         if (!m.read_record((uint64_t) key, e, m.ram_buf_ptr(rslot), err)) return false;
         m.ram_cache.nodes[(size_t) rslot].sticky = true;
@@ -1138,7 +1265,7 @@ void NcExpertPager::clear_ram_retained() {
 
 bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts, int count, std::string& err,
                                        void* stream, uint64_t* out_h2d_bytes, int* out_from_ram,
-                                       int* out_from_ssd) {
+                                       int* out_from_ssd, bool read_missing) {
     if (out_h2d_bytes) *out_h2d_bytes = 0;
     if (out_from_ram) *out_from_ram = 0;
     if (out_from_ssd) *out_from_ssd = 0;
@@ -1167,14 +1294,23 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
     if (!m.drain_async(err)) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const size_t rec_b = (size_t) m.layout.record_bytes;
-    const int n = std::min(count, m.full_vram_slots);
-    // Fresh VRAM cache at full capacity: the seed keys take slots 0..n-1 in plan order (best-ranked first), so a
-    // later LRU eviction on the GPU-expert path drops the lowest-ranked seeds first.
+    // 3B.5b: no in-flight promotion may survive into a fresh VRAM seed.
+    if (!m.promotions.empty()) {
+        if (m.copy_st != nullptr) cudaStreamSynchronize(m.copy_st);
+        m.drop_all_promotions();
+    }
+    // Fresh VRAM cache at full capacity.  Keys are inserted in REVERSE plan order (worst-ranked first, best-ranked
+    // last) so the fresh SLRU list has the best-ranked seed at its MRU head and the lowest-ranked seed at its LRU
+    // tail: a later LRU eviction (GPU-expert fetch, or a 3B.5b async promotion choosing a cold victim) drops the
+    // lowest-ranked seeds first.  (Inserting in plan order put the best seed at the LRU tail instead.)
     m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
     int from_ram = 0;
     int from_ssd = 0;
     uint64_t h2d_bytes = 0;
-    for (int i = 0; i < n; ++i) {
+    const int n = count;  // slot assignment is sequential over actually-seeded keys; never exceeds full_vram_slots
+    int used_slots = 0;
+    for (int i = n - 1; i >= 0; --i) {
+        if (used_slots >= m.full_vram_slots) break;
         const int mb = moe_blocks[i];
         const int e = experts[i];
         if (mb < 0 || mb >= m.num_moe_blocks || e < 0 || e >= m.layout.num_experts) {
@@ -1195,8 +1331,12 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
             src = m.ram_buf_ptr(rhit);
             ++from_ram;
         } else {
+            // 3B.5b: short/medium prompts must never pull cold SSD reads during seeding: only RAM-resident keys
+            // are seeded (the plan's touched-expert set is already bounded by unique prompt experts).
+            if (!read_missing) continue;
             bool reused = false;
             const int rslot = m.ram_cache.acquire(key, m.layer_epoch, reused, nullptr);
+            if (rslot < 0) continue;
             (void) reused;
             if (!m.read_record((uint64_t) key, e, m.ram_buf_ptr(rslot), err)) return false;
             src = m.ram_buf_ptr(rslot);
@@ -1204,6 +1344,7 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
         }
         bool vreused = false;
         const int vslot = m.vram_cache.acquire(key, m.layer_epoch, vreused, nullptr);
+        if (vslot < 0) break;
         if (vreused) {
             err = "NEMOCHONK pager: seed_vram_from_ram internal VRAM slot reuse";
             return false;
@@ -1215,6 +1356,7 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
             return false;
         }
         h2d_bytes += (uint64_t) rec_b;
+        ++used_slots;
     }
     if (cudaStreamSynchronize(s) != cudaSuccess) {
         err = "NEMOCHONK pager: seed H2D sync failed";
@@ -1225,6 +1367,106 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
     if (out_from_ssd) *out_from_ssd = from_ssd;
     return true;
 }
+
+// ============================================================================
+// Phase 3B.5b: rate-limited async decode VRAM promotion from pinned RAM
+// ============================================================================
+
+bool NcExpertPager::note_decode_layer(int moe_block, const int* experts, int count, int min_hits, int* budget,
+                                      int* out_promoted, std::string& err) {
+    if (out_promoted) *out_promoted = 0;
+    if (!impl_ || !impl_->open) return true;
+    Impl& m = *impl_;
+    if (m.ram_slots <= 0 || moe_block < 0 || moe_block >= m.num_moe_blocks || experts == nullptr || count <= 0)
+        return true;
+    if (min_hits < 1) min_hits = 1;
+    const size_t rec_b = (size_t) m.layout.record_bytes;
+    int promoted = 0;
+    for (int i = 0; i < count; ++i) {
+        const int e = experts[i];
+        if (e < 0 || e >= m.layout.num_experts) continue;
+        const int64_t key = (int64_t) moe_block * m.layout.num_experts + e;
+        const int vs = m.vram_cache.find(key);
+        if (vs >= 0) {
+            // Pin the active layer's VRAM-resident selected experts (defensive: fetch_vram_hit already touched them);
+            // a pending promotion is already protected by its slot's pending flag.
+            if (!m.vram_cache.nodes[(size_t) vs].pending) m.vram_cache.touch(vs, m.layer_epoch);
+            continue;
+        }
+        const int rh = m.ram_cache.find(key);
+        if (rh < 0) continue;  // not RAM-resident: nothing to promote from (never read SSD here)
+        const size_t hi = (size_t) key;
+        if (hi >= m.decode_hits.size()) continue;
+        if (m.decode_hits[hi] < 0xFFFFu) ++m.decode_hits[hi];
+        if ((int) m.decode_hits[hi] < min_hits) continue;
+        if (budget != nullptr && *budget <= 0) continue;
+        // Strict victim: a free slot or a slot that is neither sticky, in flight, nor pinned at the current layer
+        // epoch (the active layer's selected VRAM experts).  It never falls back to stealing an active expert.
+        bool reused = false;
+        int64_t ev_key = -1;
+        const int vslot = m.vram_cache.acquire(key, m.layer_epoch, reused, &ev_key, m.layer_epoch, /*strict=*/true);
+        if (vslot < 0) break;  // every slot is pinned by the active layer / in flight: skip the rest of this layer
+        if (m.copy_st == nullptr) {
+            if (cudaStreamCreateWithFlags(&m.copy_st, cudaStreamNonBlocking) != cudaSuccess) {
+                err = "NEMOCHONK pager: promotion copy_stream create failed";
+                return false;
+            }
+        }
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "NEMOCHONK pager: promotion event create failed";
+            return false;
+        }
+        uint8_t* src = m.ram_buf_ptr(rh);
+        uint8_t* dst = m.vram_base + (size_t) vslot * rec_b;
+        cudaError_t ce = cudaMemcpyAsync(dst, src, rec_b, cudaMemcpyHostToDevice, m.copy_st);
+        if (ce == cudaSuccess) ce = cudaEventRecord(ev, m.copy_st);
+        if (ce != cudaSuccess) {
+            cudaEventDestroy(ev);
+            err = std::string("NEMOCHONK pager: promotion H2D enqueue failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        m.vram_cache.nodes[(size_t) vslot].pending = true;  // invisible to fetch_vram_hit until polled complete
+        m.ram_cache.nodes[(size_t) rh].h2d_pending = true;  // RAM source protected until the copy completes
+        m.promotions.push_back(Impl::Promotion{key, vslot, rh, ev});
+        if (std::getenv("SLENDER_NC_PAGER_TRACE") != nullptr)
+            std::fprintf(stderr, "[PROMO] enqueue key=%lld vslot=%d rslot=%d (budget_after=%d)\n", (long long) key, vslot,
+                         rh, budget != nullptr ? *budget : -1);
+        ++promoted;
+        if (budget != nullptr) --(*budget);
+    }
+    if (out_promoted) *out_promoted = promoted;
+    return true;
+}
+
+bool NcExpertPager::poll_decode_promotions(bool wait_all, std::string& err) {
+    if (!impl_ || !impl_->open) return true;
+    Impl& m = *impl_;
+    size_t i = 0;
+    while (i < m.promotions.size()) {
+        const cudaError_t q =
+            wait_all ? cudaEventSynchronize(m.promotions[i].ev) : cudaEventQuery(m.promotions[i].ev);
+        if (q == cudaSuccess) {
+            m.finish_promotion(i);  // erase shifts the next entry into i
+        } else if (!wait_all && q == cudaErrorNotReady) {
+            ++i;
+        } else {
+            err = std::string("NEMOCHONK pager: promotion event query failed: ") + cudaGetErrorString(q);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NcExpertPager::reset_decode_promotions(std::string& err) {
+    if (!impl_ || !impl_->open) return true;
+    Impl& m = *impl_;
+    if (!m.promotions.empty() && !poll_decode_promotions(/*wait_all=*/true, err)) return false;
+    std::fill(m.decode_hits.begin(), m.decode_hits.end(), 0u);
+    return true;
+}
+
+size_t NcExpertPager::pending_promotions() const { return impl_ ? impl_->promotions.size() : 0; }
 
 void NcExpertPager::close() {
     if (impl_) {

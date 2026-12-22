@@ -92,8 +92,31 @@ public:
     /// (older-epoch records have no in-flight consumer on the CPU-expert path); if every slot is pinned by the
     /// current layer, the remaining speculative experts are skipped.  All speculative records are pinned at the
     /// current layer epoch, so the next layer's exact prefetch re-pins the ones it uses.  Experts already VRAM/RAM
-    /// resident are skipped/touched.  A no-op (true) while another async batch is pending.
-    bool submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err);
+    /// resident are skipped/touched.  A no-op (true) while another async batch is pending.  `out_cold` (optional,
+    /// `count` bytes) receives 1 for each expert for which a cold NVMe read was actually submitted, else 0.
+    bool submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err,
+                                uint8_t* out_cold = nullptr);
+    /// Phase 3B.5b: rate-limited async decode VRAM promotion from pinned RAM.
+    /// Pins every selected expert that is already VRAM-resident at the current layer epoch, then for each selected
+    /// expert that is RAM-resident and not VRAM-resident increments its per-(moe_block, expert) decode hit count.
+    /// Once the count reaches `min_hits`, the expert is promoted: an async H2D (copy_stream) of its RAM record into a
+    /// free VRAM slot or a victim that is neither sticky nor pinned at the current layer epoch (so no expert of the
+    /// active layer's selected set is ever evicted), rate-limited to `*budget` promotions and decrementing it.  A
+    /// promotion is invisible to `fetch_vram_hit`/`is_vram_resident` until `poll_decode_promotions` observes the
+    /// copy event complete (cudaEventQuery == cudaSuccess); its RAM source slot is protected from eviction until
+    /// then.  Never calls cudaStreamSynchronize or blocks on the copy.  `out_promoted` (optional) receives the
+    /// number of promotions enqueued.  Never evicts a selected expert of the active layer.
+    bool note_decode_layer(int moe_block, const int* experts, int count, int min_hits, int* budget,
+                           int* out_promoted, std::string& err);
+    /// Polls pending async promotions without blocking: those whose H2D copy event is complete become VRAM-visible
+    /// (and their RAM source slots are released); the rest stay pending.  `wait_all` (used only when leaving the
+    /// decode path, e.g. a new request/reset) synchronizes the copy events instead.  Returns false on CUDA error.
+    bool poll_decode_promotions(bool wait_all, std::string& err);
+    /// Drains any pending promotions (waits), makes them visible, and clears the per-request decode hit counts.
+    /// Call at the start of a new request / reset, before any prefill work touches the VRAM cache.
+    bool reset_decode_promotions(std::string& err);
+    /// Number of async VRAM promotions still pending (tests / diagnostics).
+    size_t pending_promotions() const;
     /// Phase 3B.5a: sticky pinned-RAM retention for prefill-guided domain-warm decode.  Marks each
     /// (moe_block, expert) key sticky: a sticky slot is never chosen as an eviction victim and is skipped by the
     /// lookahead victim scan.  A key that is not RAM-resident is skipped when `load_missing` is false, or read from
@@ -103,14 +126,17 @@ public:
                           std::string& err);
     /// Clears every sticky RAM mark (does not evict anything or change LRU order).
     void clear_ram_retained();
-    /// Seeds the given keys into VRAM slots 0..count-1 (clamped to the full VRAM capacity) with one asynchronous H2D
-    /// per record from its pinned RAM copy, then synchronizes `stream`.  The VRAM cache is reset first, so call only
-    /// with the tail restored and no GPU work using the old VRAM cache (after the prefill stream sync).  Seeded keys
-    /// are visible to `fetch_vram_hit`/`fetch` but do not count as vram hits or fetched records; a key missing from
-    /// RAM is read from the bank into a RAM slot first (counted in nvme_reads).  `out_*` are optional diagnostics.
+    /// Seeds the given keys (plan order: best-ranked first) into the VRAM cache with one asynchronous H2D per record
+    /// from its pinned RAM copy, then synchronizes `stream`.  The key list is inserted in reverse plan order so the
+    /// fresh LRU tail is the lowest-ranked seed (the first eviction victim); count is capped at the VRAM capacity.
+    /// The VRAM cache is reset first, so call only with the tail restored and no GPU work using the old VRAM cache
+    /// (after the prefill stream sync).  Seeded keys are visible to `fetch_vram_hit`/`fetch` but do not count as vram
+    /// hits or fetched records; a key missing from RAM is read from the bank into a RAM slot first (counted in
+    /// nvme_reads) unless `read_missing` is false, in which case the missing key is skipped (3B.5b: short/medium
+    /// prompts never pull cold SSD reads during seeding).  `out_*` are optional diagnostics.
     bool seed_vram_from_ram(const int* moe_blocks, const int* experts, int count, std::string& err, void* stream,
                             uint64_t* out_h2d_bytes = nullptr, int* out_from_ram = nullptr,
-                            int* out_from_ssd = nullptr);
+                            int* out_from_ssd = nullptr, bool read_missing = true);
     /// Wave 1d-5: Dedicated non-blocking H2D copy stream + events for overlapping RAM->VRAM promotions
     /// with grouped MoE GPU compute (zero WDDM stall, zero extra VRAM).
     void* copy_stream();

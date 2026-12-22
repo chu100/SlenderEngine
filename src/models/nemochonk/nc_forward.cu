@@ -455,6 +455,7 @@ struct NcEngine::Impl {
         DP_CPU_EXPERT_WAIT,   // NC-4: GPU-visible wait for the P-core CPU-expert layer (hot GPU work runs first)
         DP_LMHEAD,
         DP_MISC,
+        DP_GRAPH_SEG,   // 3B.5b local graphs: static per-block GPU segments (front / mix / whole)
         DP_COUNT
     };
     std::vector<DecodeProfSpan> dp_spans;
@@ -576,23 +577,66 @@ struct NcEngine::Impl {
     // NC-4 (Phase 3B): lossless CPU-expert path + d=+1 cold-only lookahead.
     //   - cpu_experts_live: non-VRAM routed experts execute directly on NcCpuExpertPool (P-core vpdpwssd); VRAM-hot
     //     experts stay on GPU via the grouped M1 kernel; zero weight H2D for non-VRAM experts.
-    //   - lookahead_k: predicted next-ordinal top-K (0 = off).  h_sc is rebuilt on the host from a 36 KB D2H copy of
-    //     the pre-mixer streams; gates/biases/norm are read once from device into host tables at open.
+    //   - lookahead_k: predicted next-ordinal top-K (0 = off).
+    // Phase 3B.5b: the d=+1 lookahead GEMV + top-K runs on the GPU (nc_lookahead_topk_gpu) against the resident
+    // W_router targets and writes only <= K ids + K+1 confidence scores (~100 B) into non-WC mapped pinned memory.
+    // The host side only confidence-gates and submits the async cold-only prefetch; there is no h_sc D2H and no
+    // CPU BF16 predictor in the decode hot path anymore.
     std::unique_ptr<NcCpuExpertPool> cpu_pool;
     bool cpu_experts_requested = true;
     bool cpu_experts_live = false;
     int lookahead_k = 10;
     bool lookahead_live = false;
+    float lookahead_min_score = 0.0f;   // SLENDER_NC_LOOKAHEAD_MIN_SCORE: absolute score floor (<=0 off)
+    float lookahead_margin = 0.0f;      // SLENDER_NC_LOOKAHEAD_MARGIN: max distance below top-1 (<=0 off)
     float* h_latent_pinned = nullptr;   // [LD] D2H staging of the router's latent
-    float* h_streams_pinned = nullptr;  // [3*H] non-WC pinned D2H of pre-mixer S0/S1/S2 (lookahead h_sc)
     float* h_cpu_partial = nullptr;     // [LD] NON-WC mapped pinned CPU-expert partial routed sum (Mode A1)
     float* d_cpu_partial = nullptr;     // device alias of h_cpu_partial
     cudaEvent_t ev_latent = nullptr;
-    cudaEvent_t ev_hsc = nullptr;
-    std::vector<uint16_t> la_gate_host;  // [n_moe][E*H] BF16 next-router gates
-    std::vector<uint16_t> la_norm_host;  // [n_moe][H]   BF16 shortcut_moe_pre_norm
-    std::vector<float> la_bias_host;     // [n_moe][E]
-    std::vector<float> la_h;             // [H] host h_sc scratch
+    // GPU lookahead outputs: non-WC mapped pinned [n_moe][64] ids and [n_moe][65] scores (device aliases d_la_*);
+    // scores[0..K-1] = chosen scores, scores[K] = rank-(K+1) score.  Written by nc_lookahead_topk_gpu.
+    int32_t* h_la_ids = nullptr;
+    int32_t* d_la_ids = nullptr;
+    float* h_la_scores = nullptr;
+    float* d_la_scores = nullptr;
+    float* la_score_scratch = nullptr;  // device [E]
+    uint32_t* la_ticket = nullptr;      // device 4-byte ticket counter (zeroed at open, self-reset in kernel)
+    std::vector<int> moe_block_by_ord;  // MoE ordinal -> block index (for next-layer router tables)
+    // Per-request lookahead accounting (diagnostics + gate tuning): predictions for the next MoE ordinal, the cold
+    // reads the pager actually issued for them, and whether the next layer's exact top-K used them.
+    std::vector<int32_t> la_pred_ids;    // [n_moe][64]
+    std::vector<uint8_t> la_pred_cold;   // [n_moe][64]
+    std::vector<int> la_pred_n;          // [n_moe]
+    uint64_t la_stat_layers = 0;
+    uint64_t la_stat_pred = 0;
+    uint64_t la_stat_gated = 0;
+    uint64_t la_stat_cold = 0;
+    uint64_t la_stat_cold_used = 0;
+    uint64_t la_stat_used = 0;
+    uint64_t la_stat_tokens = 0;
+    // Phase 3B.5b Task 2: rate-limited async decode VRAM promotion (SLENDER_NC_VRAM_PROMOTE, default ON).
+    bool vram_promote_enabled = false;
+    int vram_promote_min_hits = 2;
+    int vram_promote_max_per_tok = 3;
+    int vram_promote_budget = 0;         // remaining promotions for the current decode token
+    uint64_t la_stat_promoted = 0;
+    uint64_t la_stat_promoted_bytes = 0;
+    // Phase 3B.5b Task 3: local multi-segment CUDA graphs for the streamed (!all_vram_resident) decode path.
+    bool use_local_graphs = true;
+    bool profile_graphs = false;         // SLENDER_NC_PROFILE_GRAPHS: keep local graphs on while profiling
+    bool local_graphs_live = false;      // set per token when the local-graph path is eligible
+    struct LocalGraphEntry {
+        uint64_t key = 0;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<LocalGraphEntry> lg_front;  // MoE blocks: [prev MoE tail +] h_mix read + lookahead + router + latent D2H
+    std::vector<LocalGraphEntry> lg_mix;    // MoE blocks: mixer + post-mixer write+rmsnorm + shared expert
+    std::vector<LocalGraphEntry> lg_whole;  // non-MoE blocks: [prev MoE tail +] [h_mix read +] mixer + dense FFN + write
+    std::vector<LocalGraphEntry> lg_lmhead; // lm_head: wide read + rmsnorm + output GEMV
+    uint32_t* d_router_seq = nullptr;       // device mapped-router sequence counter (graphed router: GPU-issued seq)
+    bool local_dp_tok = false;              // decode-profile instrumentation enabled for this local-graph token
+    int local_dp_bucket = 0;                // cached sparse bucket for local_dp_tok
+    bool local_dp_captured = false;         // a graph capture happened in this token (skip dp accounting)
     // Phase 3B.5a Task 1: PAL12 sidecar cache (validated binary cache of the packed coalesced GDP arenas).
     //   SLENDER_NC_PAL12_CACHE=0 disables; an explicit path overrides the default "<bank dir>/nc_pal12_cache.bin".
     //   A cache hit uploads the cached arena bytes directly (bitwise identical to the cold pack); a miss/stale/corrupt
@@ -637,6 +681,8 @@ struct NcEngine::Impl {
     std::vector<uint32_t> decode_expert_counts;   // [n_moe_blocks * num_experts] decode routing stats (reporting only)
     uint64_t decode_requests = 0;
     uint64_t decode_vram_hits_base = 0;   // pager.vram_hits() at the end of the prefill seed epilogue
+    uint64_t decode_nvme_base = 0;        // pager.nvme_reads() at the end of prefill (decode I/O attribution)
+    uint64_t decode_ram_hits_base = 0;    // pager.ram_hits() at the end of prefill
     // Phase 3A.7: decode-only fused elementwise kernels (embed+3 copies, post-mixer write+FFN RMSNorm,
     // post-FFN write+next mixer RMSNorm, moe_tail copy+scale_add). SLENDER_NC_FUSED_MISC=0 disables them
     // for A/B measurement or parity bisection; default ON.
@@ -780,10 +826,8 @@ struct NcEngine::Impl {
         // NC-4: stop the P-core worker threads first so no pool thread can touch pinned RAM during teardown.
         cpu_pool.reset();
         if (h_latent_pinned) { cudaFreeHost(h_latent_pinned); h_latent_pinned = nullptr; }
-        if (h_streams_pinned) { cudaFreeHost(h_streams_pinned); h_streams_pinned = nullptr; }
         if (h_cpu_partial) { cudaFreeHost(h_cpu_partial); h_cpu_partial = nullptr; d_cpu_partial = nullptr; }
         if (ev_latent) { cudaEventDestroy(ev_latent); ev_latent = nullptr; }
-        if (ev_hsc) { cudaEventDestroy(ev_hsc); ev_hsc = nullptr; }
         if (decode_profile && dp_tokens > 0) {
             const double inv = 1.0 / (double) dp_tokens;
             double gpu_sum = 0.0;
@@ -806,6 +850,7 @@ struct NcEngine::Impl {
                          "  cpu_expert_wait : %7.3f ms/tok (cpu_layer_wall=%.3f)\n"
                          "  lmhead          : %7.3f ms/tok\n"
                          "  misc            : %7.3f ms/tok\n"
+                         "  graph_seg       : %7.3f ms/tok (local graph segments; graphs on)\n"
                          "  host_launch_gap : %7.3f ms/tok (wall - gpu_sum; resid=%.3f%%)\n"
                          "  launches/tok    : %.1f (graph_launches=%.1f, graph_inner_kernels=%.1f, syncs/tok=%.1f)\n",
                          (unsigned long long) dp_tokens,
@@ -827,6 +872,7 @@ struct NcEngine::Impl {
                          dp_ms[DP_CPU_EXPERT_WAIT] * inv, dp_cpu_wall_ms * inv,
                          dp_ms[DP_LMHEAD] * inv,
                          dp_ms[DP_MISC] * inv,
+                         dp_ms[DP_GRAPH_SEG] * inv,
                          gap_ms * inv,
                          dp_wall_ms > 0.0 ? (100.0 * resid_ms / dp_wall_ms) : 0.0,
                          (double) dp_launches * inv,
@@ -845,11 +891,36 @@ struct NcEngine::Impl {
             const double actual = 100.0 * (double) dhits / (double) decode_requests;
             const double oracle =
                 dp.total_counts > 0 ? 100.0 * (double) dp.vram_predicted_hits / (double) dp.total_counts : 0.0;
+            const uint64_t dnvme = pager.nvme_reads() > decode_nvme_base ? pager.nvme_reads() - decode_nvme_base : 0;
+            const uint64_t dram =
+                pager.ram_hits() > decode_ram_hits_base ? pager.ram_hits() - decode_ram_hits_base : 0;
             std::fprintf(stderr,
                          "nemochonk: decode routing: vram hits %llu/%llu = %.1f%%; oracle top-%d coverage %.1f%%; "
-                         "seed-recent=%d\n",
+                         "decode nvme reads %llu, ram hits %llu; seed-recent=%d\n",
                          (unsigned long long) dhits, (unsigned long long) decode_requests, actual, pager.vram_slots(),
-                         oracle, seed_recent);
+                         oracle, (unsigned long long) dnvme, (unsigned long long) dram, seed_recent);
+        }
+        // Phase 3B.5b: GPU lookahead + async promotion diagnostics (gate tuning / A-B accounting).
+        if (lookahead_live && la_stat_tokens > 0) {
+            const double rec_mb = (double) expert_layout.record_bytes / (1024.0 * 1024.0);
+            const double toks = (double) la_stat_tokens;
+            const uint64_t over = la_stat_cold > la_stat_cold_used ? la_stat_cold - la_stat_cold_used : 0;
+            std::fprintf(stderr,
+                         "nemochonk: lookahead: K=%d min_score=%.3f margin=%.3f layers=%llu pred=%llu gated_out=%llu "
+                         "used=%llu cold_reads=%llu cold_used=%llu cold_read_MB/tok=%.2f overfetch_MB/tok=%.2f\n",
+                         lookahead_k, lookahead_min_score, lookahead_margin, (unsigned long long) la_stat_layers,
+                         (unsigned long long) la_stat_pred, (unsigned long long) la_stat_gated,
+                         (unsigned long long) la_stat_used, (unsigned long long) la_stat_cold,
+                         (unsigned long long) la_stat_cold_used, (double) la_stat_cold * rec_mb / toks,
+                         (double) over * rec_mb / toks);
+        }
+        if (vram_promote_enabled && la_stat_tokens > 0) {
+            std::fprintf(stderr,
+                         "nemochonk: async VRAM promotion: promoted %llu experts (%.1f MB H2D), min_hits=%d, "
+                         "max_per_tok=%d\n",
+                         (unsigned long long) la_stat_promoted,
+                         (double) la_stat_promoted_bytes / (1024.0 * 1024.0), vram_promote_min_hits,
+                         vram_promote_max_per_tok);
         }
         for (DecodeProfSpan& sp : dp_spans) {
             if (sp.ev0) cudaEventDestroy(sp.ev0);
@@ -878,6 +949,24 @@ struct NcEngine::Impl {
             if (g != nullptr) cudaGraphExecDestroy(g);
         }
         ffn_graphs.clear();
+        for (LocalGraphEntry& e : lg_front) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_front.clear();
+        for (LocalGraphEntry& e : lg_mix) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_mix.clear();
+        for (LocalGraphEntry& e : lg_whole) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_whole.clear();
+        for (LocalGraphEntry& e : lg_lmhead) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_lmhead.clear();
+        if (h_la_ids) { cudaFreeHost(h_la_ids); h_la_ids = nullptr; d_la_ids = nullptr; }
+        if (h_la_scores) { cudaFreeHost(h_la_scores); h_la_scores = nullptr; d_la_scores = nullptr; }
         if (pal12_unpack_dev != nullptr) {
             cudaFree(pal12_unpack_dev);
             pal12_unpack_dev = nullptr;
@@ -1319,8 +1408,16 @@ struct NcEngine::Impl {
         uint64_t h2d_bytes = 0;
         int from_ram = 0;
         int from_ssd = 0;
-        if (!pager.seed_vram_from_ram(plan.vram_blocks.data(), plan.vram_experts.data(),
-                                      (int) plan.vram_blocks.size(), err, stream, &h2d_bytes, &from_ram, &from_ssd))
+        // 3B.5b: cap post-prefill bulk seeding to min(vram_slots, unique prompt experts touched) and seed only
+        // RAM-resident keys: a short/medium prompt never pulls cold SSD reads during seeding.
+        int unique_touched = 0;
+        for (uint32_t c : prefill_expert_counts)
+            if (c > 0) ++unique_touched;
+        const int seed_cap = std::min(vram_slots, unique_touched);
+        int seed_count = (int) plan.vram_blocks.size();
+        if (seed_count > seed_cap) seed_count = seed_cap;
+        if (!pager.seed_vram_from_ram(plan.vram_blocks.data(), plan.vram_experts.data(), seed_count, err, stream,
+                                      &h2d_bytes, &from_ram, &from_ssd, /*read_missing=*/false))
             return false;
         const double seed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         prefill_seed_ms += seed_ms;
@@ -1346,11 +1443,12 @@ struct NcEngine::Impl {
         }
         const double hit_pct = raw_total > 0 ? 100.0 * (double) raw_hits / (double) raw_total : 0.0;
         std::fprintf(stderr,
-                     "nemochonk: prefill seed: vram %zu/%d slots in %.1f ms (%d from RAM, %d from SSD, %.2f GiB H2D, "
-                     "nvme+%llu); ram retained %d keys (%d non-VRAM/layer + top-V in VRAM); prompt coverage %.1f%% "
+                     "nemochonk: prefill seed: vram %d/%d slots in %.1f ms (%d from RAM, %d from SSD, %.2f GiB H2D, "
+                     "nvme+%llu; unique touched %d); ram retained %d keys (%d non-VRAM/layer + top-V in VRAM); prompt coverage %.1f%% "
                      "(oracle prompt %.1f%%, recent=%d w=%d)\n",
-                     plan.vram_blocks.size(), vram_slots, seed_ms, from_ram, from_ssd,
-                     (double) h2d_bytes / (1024.0 * 1024.0 * 1024.0), (unsigned long long) prefill_seed_nvme, resident,
+                     seed_count, vram_slots, seed_ms, from_ram, from_ssd,
+                     (double) h2d_bytes / (1024.0 * 1024.0 * 1024.0), (unsigned long long) prefill_seed_nvme,
+                     unique_touched, resident,
                      kRetainExtraPerLayer, hit_pct,
                      raw_total > 0 ? 100.0 * (double) oracle_hits / (double) raw_total : 0.0, seed_recent,
                      seed_recent_w);
@@ -1393,34 +1491,85 @@ struct NcEngine::Impl {
         return nc_linear_batched_strided(x, wptr, in_dim, out_dim, m, y, ldy, err, stream);
     }
 
-    // NC-4 lookahead: rebuild h_sc on the host from the pinned pre-mixer streams, then pick the top-K experts of the
-    // target MoE ordinal's router (zero-shot: sigmoid(gate @ h_sc) + bias, same scoring as the model router).
-    void lookahead_predict(int target_ord, const uint16_t* norm_bf16, float f0, float f1, float f2, int K,
-                           int32_t* out_ids) {
-        const int H = cfg.hidden_size;
-        const int E = cfg.num_experts;
-        const float* s0 = h_streams_pinned;
-        const float* s1 = h_streams_pinned + H;
-        const float* s2 = h_streams_pinned + 2 * H;
-        float part = 0.0f;
-        for (int i = 0; i < H; ++i) {
-            const float v = f0 * s0[i] + f1 * s1[i] + f2 * s2[i];
-            la_h[(size_t) i] = v;
-            part += v * v;
+    // Phase 3B.5b: launch the GPU d=+1 lookahead for the next MoE ordinal.  Reads the current layer's pre-mixer
+    // streams S0/S1/S2 (contracted with the current layer's shortcut_read scales and normalized with the current
+    // layer's shortcut norm, exactly like the old host predictor) and the target layer's resident router gate+bias;
+    // writes the predicted top-K ids and K+1 confidence scores to the mapped pinned output slot of the target.
+    bool launch_gpu_lookahead(const MoeW& m, const float* S0, const float* S1, const float* S2, std::string& err) {
+        if (!lookahead_live || m.ordinal < 0 || m.ordinal + 1 >= cfg.n_moe_blocks) return true;
+        const int target = m.ordinal + 1;
+        if ((int) moe_block_by_ord.size() != cfg.n_moe_blocks || moe_block_by_ord[(size_t) target] < 0) return true;
+        if (h_la_ids == nullptr || h_la_scores == nullptr) return true;
+        const int K = std::min(std::min(lookahead_k, 64), cfg.num_experts);
+        if (K <= 0) return true;
+        const MoeW& tm = blocks[(size_t) moe_block_by_ord[(size_t) target]].moe;
+        return nc_lookahead_topk_gpu(S0, S1, S2, m.shortcut_read_f[0], m.shortcut_read_f[1], m.shortcut_read_f[2],
+                                     m.shortcut_norm, cfg.hidden_size, cfg.norm_eps, tm.gate, tm.biases_dev,
+                                     cfg.num_experts, K, d_la_ids + (size_t) target * 64,
+                                     d_la_scores + (size_t) target * 65, la_score_scratch, la_ticket, err, stream);
+    }
+
+    // Phase 3B.5b: account the previous layer's prediction for `cur_ord` against this layer's actual top-K, then
+    // confidence-gate the GPU prediction for `cur_ord + 1` and submit the async cold-only lookahead prefetch.
+    // At most one lookahead batch is in flight; the next layer's exact prefetch drains it before its own reads.
+    bool lookahead_step(int cur_ord, const int* actual_ids, int actual_n, std::string& err) {
+        if (!lookahead_live || cur_ord < 0 || cur_ord + 1 >= cfg.n_moe_blocks) return true;
+        if ((int) la_pred_n.size() != cfg.n_moe_blocks || h_la_ids == nullptr || h_la_scores == nullptr) return true;
+        // 1) accuracy accounting for the prediction made for this ordinal at the previous MoE layer.
+        if (la_pred_n[(size_t) cur_ord] > 0) {
+            const size_t base = (size_t) cur_ord * 64;
+            int used_all = 0, used_cold = 0;
+            for (int i = 0; i < la_pred_n[(size_t) cur_ord]; ++i) {
+                const int32_t pid = la_pred_ids[base + (size_t) i];
+                bool hit = false;
+                for (int k = 0; k < actual_n; ++k) {
+                    if (actual_ids[k] == pid) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    ++used_all;
+                    if (la_pred_cold[base + (size_t) i] != 0) ++used_cold;
+                }
+            }
+            la_stat_used += (uint64_t) used_all;
+            la_stat_cold_used += (uint64_t) used_cold;
+            la_pred_n[(size_t) cur_ord] = 0;
         }
-        const float inv = 1.0f / std::sqrt(part / (float) H + cfg.norm_eps);
-        for (int i = 0; i < H; ++i) {
-            const uint32_t bits = (uint32_t) norm_bf16[i] << 16;
-            float w = 0.0f;
-            std::memcpy(&w, &bits, 4);
-            la_h[(size_t) i] = la_h[(size_t) i] * inv * w;
+        // 2) gate + submit the prediction for the next MoE ordinal.
+        const int target = cur_ord + 1;
+        const int K = std::min(std::min(lookahead_k, 64), cfg.num_experts);
+        const int32_t* pids = h_la_ids + (size_t) target * 64;
+        const float* psc = h_la_scores + (size_t) target * 65;
+        int32_t gated[64];
+        const int ng = nc_lookahead_gate_select(pids, psc, K, lookahead_min_score, lookahead_margin, gated, 64);
+        la_stat_pred += (uint64_t) ng;
+        la_stat_gated += (uint64_t) (K - ng);
+        uint8_t cold[64];
+        for (int i = 0; i < 64; ++i) cold[i] = 0;
+        if (ng > 0 && !pager.submit_lookahead_async(target, gated, ng, err, cold)) return false;
+        const size_t pbase = (size_t) target * 64;
+        for (int i = 0; i < 64; ++i) {
+            la_pred_ids[pbase + (size_t) i] = 0;
+            la_pred_cold[pbase + (size_t) i] = 0;
         }
-        const uint16_t* gate = la_gate_host.data() + (size_t) target_ord * E * H;
-        const float* bias = la_bias_host.data() + (size_t) target_ord * E;
-        if (cpu_pool)
-            cpu_pool->lookahead_topk_bf16(gate, bias, la_h.data(), E, H, K, out_ids);
-        else
-            nc_lookahead_topk_bf16(gate, bias, la_h.data(), E, H, K, out_ids);
+        for (int i = 0; i < ng; ++i) {
+            la_pred_ids[pbase + (size_t) i] = gated[i];
+            la_pred_cold[pbase + (size_t) i] = cold[i];
+            la_stat_cold += (uint64_t) cold[i];
+        }
+        la_pred_n[(size_t) target] = ng;
+        ++la_stat_layers;
+        if (const char* dmp = std::getenv("SLENDER_NC_LOOKAHEAD_DUMP"); dmp != nullptr && dmp[0] == '1') {
+            std::fprintf(stderr, "[LA] tok=%llu ord=%d actual:", (unsigned long long) la_stat_tokens, cur_ord);
+            for (int k = 0; k < actual_n; ++k) std::fprintf(stderr, " %d", actual_ids[k]);
+            std::fprintf(stderr, " | pred:");
+            for (int i = 0; i < K; ++i)
+                std::fprintf(stderr, " %d:%.4f:%d", pids[i], psc[i], (i < ng && cold[i] != 0) ? 1 : 0);
+            std::fprintf(stderr, " | rankK+1=%.4f\n", psc[K]);
+        }
+        return true;
     }
 
     bool upload_u16(const std::vector<uint16_t>& host, uint16_t** out, std::string& err) {
@@ -2005,17 +2154,28 @@ struct NcEngine::Impl {
         {
             void* ptp = nullptr;
             void* par = nullptr;
+            void* pseq = nullptr;
             if (cudaMalloc(&ptp, 2 * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&par, sizeof(int32_t)) != cudaSuccess) {
+                cudaMalloc(&par, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&pseq, sizeof(uint32_t)) != cudaSuccess) {
                 if (ptp) cudaFree(ptp);
                 if (par) cudaFree(par);
+                if (pseq) cudaFree(pseq);
                 err = "NEMOCHONK: cudaMalloc failed (full-graph tok/pos/argmax)";
                 return false;
             }
             allocs.push_back(ptp);
             allocs.push_back(par);
+            allocs.push_back(pseq);
             d_tok_pos = static_cast<int32_t*>(ptp);
             d_argmax = static_cast<int32_t*>(par);
+            // 3B.5b: device-mapped-router sequence counter for graph-captured routers (zeroed once; the captured
+            // kernel publishes ++counter, so a graph replay needs no host-written sequence argument).
+            d_router_seq = static_cast<uint32_t*>(pseq);
+            if (cudaMemset(pseq, 0, sizeof(uint32_t)) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMemset failed (router seq counter)";
+                return false;
+            }
             if (cudaHostAlloc(reinterpret_cast<void**>(&h_tok_pos), 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
                 h_tok_pos = nullptr;
             }
@@ -2088,6 +2248,10 @@ struct NcEngine::Impl {
 
     bool forward_chunk_batched(const int32_t* toks, int C, std::string& err);
     bool forward_body(int32_t tok, bool use_dev_pos, int graph_max_n_pos, std::string& err);
+    bool forward_local(int32_t tok, std::string& err);
+    bool local_graphs_eligible() const;
+    int local_sparse_split_k(int pos) const;
+    int local_sparse_bucket(int pos) const;
     bool forward(int32_t tok, std::string& err);
 };
 
@@ -2105,6 +2269,16 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         return false;
     }
     const bool dumping = dump.enabled();
+    // Phase 3B.5b: decode-token bookkeeping.  The lookahead/CPU-expert/promotion state is per request; only actual
+    // decode tokens (cpu_experts_live is temporarily cleared around prompt chunks) count.
+    if (lookahead_live && cpu_experts_live) ++la_stat_tokens;
+    if (cpu_experts_live && vram_promote_enabled && pager.is_open()) {
+        // Non-blocking: promotions whose copy event completed since the previous token become VRAM-visible now.
+        if (!pager.poll_decode_promotions(/*wait_all=*/false, err)) return false;
+        vram_promote_budget = vram_promote_max_per_tok;
+    }
+    // Phase 3B.5b Task 3: when eligible, decode runs through the local multi-segment CUDA graph path.
+    if (local_graphs_eligible()) return forward_local(tok, err);
     // Phase 3A.7: full-token single-graph decode now also covers raw-bank all-VRAM models with non-16x256
     // sparse geometry (local synth): dev-pos sparse attention falls back to k_sparse_attn_dev_generic and
     // the MoE experts to raw indexed kernels keyed by device ids. 16x256 still uses the split kernel, so
@@ -2332,8 +2506,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
         // Pre-attention shortcut read + hoisted router/down/prefetch for MoE blocks (NC-3).
         bool moe_hoisted = false;
         bool router_poll_pending = false;
-        // NC-4: set when this MoE block's pre-mixer streams / latent were queued D2H for lookahead / CPU experts.
-        bool h_sc_copy_pending = false;
+        // NC-4: set when this MoE block's router latent was queued D2H for the CPU-expert pool.
         bool latent_copy_pending = false;
         uint32_t router_cur_seq = 0;
         int32_t ids_hoist_i32[64];
@@ -2341,6 +2514,12 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
         int ids_hoist[64];
         if (bw.ffn == FfnKind::Moe) {
             const MoeW& m = bw.moe;
+            // Phase 3B.5b: GPU d=+1 lookahead for the next MoE ordinal, launched BEFORE the router kernel so it is
+            // stream-ordered ahead of the router's mapped-sequence publish (the host poll then also guarantees the
+            // lookahead outputs are ready).  It reads the pre-mixer S0/S1/S2 and the target layer's resident router
+            // tables; no h_sc D2H and no CPU BF16 GEMV remain in the decode path.
+            TRY_K(launch_gpu_lookahead(m, S0, S1, S2, err));
+            if (lookahead_live && m.ordinal >= 0 && m.ordinal + 1 < cfg.n_moe_blocks) dp_k(1);
             const int sp_r = dp_begin(DP_MOE_ROUTER);
             // Phase 3A.7: all-VRAM router path also for raw banks (col4 unchanged; raw-bank all-VRAM is
             // gated in open()). mapped_router stays false here, so no event query / host poll in capture.
@@ -2501,24 +2680,11 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             }
             }
         }
-        // NC-4: publish the pre-mixer streams and router latent to pinned host memory AFTER the router/down stage and
-        // BEFORE the mixer launch (stream order guarantees the copy sees the pre-mixer S0/S1/S2).  Lookahead rebuilds
-        // h_sc on the host from these 36 KB; the CPU-expert pool consumes the 3 KB latent.  No stream write has
-        // happened yet: the first write to S0..S2 in a block is post-mixer (P5 audit).
+        // NC-4: publish the router latent to pinned host memory AFTER the router/down stage and BEFORE the mixer
+        // launch (stream order guarantees the copy sees the router output).  The CPU-expert pool consumes the 3 KB
+        // latent.  Phase 3B.5b: the d=+1 lookahead no longer copies S0/S1/S2 (it runs on the GPU from the resident
+        // router tables), so only this latent D2H remains here.
         if (bw.ffn == FfnKind::Moe && !all_vram_preloaded && !dumping) {
-            if (lookahead_live && h_streams_pinned != nullptr && ev_hsc != nullptr) {
-                const cudaError_t ce = cudaMemcpyAsync(h_streams_pinned, S0, (size_t) 3 * H * sizeof(float),
-                                                       cudaMemcpyDeviceToHost, stream);
-                if (ce != cudaSuccess) {
-                    err = std::string("NEMOCHONK: lookahead stream D2H failed: ") + cudaGetErrorString(ce);
-                    return false;
-                }
-                if (cudaEventRecord(ev_hsc, stream) != cudaSuccess) {
-                    err = "NEMOCHONK: lookahead h_sc event record failed";
-                    return false;
-                }
-                h_sc_copy_pending = true;
-            }
             if (cpu_experts_live && h_latent_pinned != nullptr && ev_latent != nullptr) {
                 const cudaError_t ce = cudaMemcpyAsync(h_latent_pinned, latent,
                                                        (size_t) cfg.expert_latent_dim * sizeof(float),
@@ -2948,23 +3114,11 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     dp_end(sp_p);
                     router_poll_pending = false;
                 }
-                auto run_lookahead = [&](bool wait_copy) -> bool {
-                    if (!lookahead_live || m.ordinal < 0 || m.ordinal + 1 >= cfg.n_moe_blocks) return true;
-                    if (wait_copy) {
-                        if (cudaEventSynchronize(ev_hsc) != cudaSuccess) {
-                            err = "NEMOCHONK: lookahead h_sc D2H sync failed";
-                            return false;
-                        }
-                    }
-                    const int K = std::min(std::min(lookahead_k, 64), cfg.num_experts);
-                    if (K <= 0) return true;
-                    int32_t pred[64];
-                    lookahead_predict(m.ordinal + 1, la_norm_host.data() + (size_t) m.ordinal * cfg.hidden_size,
-                                      m.shortcut_read_f[0], m.shortcut_read_f[1], m.shortcut_read_f[2], K, pred);
-                    int pred_i[64];
-                    for (int i = 0; i < K; ++i) pred_i[i] = (int) pred[i];
-                    if (!pager.submit_lookahead_async(m.ordinal + 1, pred_i, K, err)) return false;
-                    return true;
+                auto run_lookahead = [&](bool) -> bool {
+                    // Phase 3B.5b: account this layer's actual routing and submit the GPU-predicted, confidence-gated
+                    // cold-only prefetch for the next MoE ordinal.  The lookahead kernel was launched before this
+                    // layer's router, so the router's mapped-sequence publish already guarantees its outputs.
+                    return lookahead_step(m.ordinal, ids_ptr, cfg.top_k, err);
                 };
                 const bool can_grouped_m1 = (bank_is_col4 && !dumping && cfg.top_k <= kNcMoeM1MaxK &&
                                              m1_expert_act != nullptr && m1_expert_out != nullptr &&
@@ -3092,6 +3246,17 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         jobs[k].rec = hrec;
                         jobs[k].route_weight = cpu_wts[k];
                     }
+                    // 3B.5b Task 2: rate-limited async VRAM promotion of hot RAM-resident experts.  Enqueued on the
+                    // dedicated copy stream; it overlaps the CPU-expert layer and never blocks or syncs.  The
+                    // expert becomes VRAM-visible on a later token once its copy event is observed complete.
+                    if (vram_promote_enabled) {
+                        int promoted = 0;
+                        if (!pager.note_decode_layer(m.ordinal, ids_ptr, cfg.top_k, vram_promote_min_hits,
+                                                     &vram_promote_budget, &promoted, err))
+                            return false;
+                        la_stat_promoted += (uint64_t) promoted;
+                        la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                    }
                     // Wait for the router's latent D2H (stream-ordered right after the router; usually already done).
                     if (latent_copy_pending) {
                         if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
@@ -3101,7 +3266,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     }
                     // d=+1 cold-only lookahead for the next MoE ordinal: after this layer's exact reads, before the
                     // CPU layer, so its NVMe reads overlap the CPU layer + moe_tail + next router/mixer.
-                    if (!run_lookahead(h_sc_copy_pending)) return false;
+                    if (!run_lookahead(false)) return false;
                     const int sp_cpu = dp_begin(DP_CPU_EXPERT_WAIT);
                     std::chrono::steady_clock::time_point t_cpu;
                     if (dp_on) t_cpu = std::chrono::steady_clock::now();
@@ -3226,11 +3391,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         dp_end(sp_ex);
                     }
                 }
-                // NC-4: non-CPU path lookahead is submitted after this layer's fetch/H2D loop, so the next layer's
-                // exact prefetch drains it; the CPU path already submitted inside its branch before the CPU layer.
-                if (lookahead_live && !cpu_experts_live && h_sc_copy_pending) {
-                    if (!run_lookahead(/*wait_copy=*/true)) return false;
-                }
+                // 3B.5b: lookahead rides the CPU-expert path only (submitted inside its branch before the CPU layer).
                 auto run_moe_tail = [&]() -> bool {
                     TRY_K(nc_rmsnorm(routed_sum, m.routed_norm, cfg.expert_latent_dim, eps, routed_normed, err, stream));
                     TRY_K(linear_apply(LinearW{false, cfg.expert_latent_dim, H, m.up, nullptr, nullptr}, routed_normed,
@@ -3357,6 +3518,703 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
 #undef TRY_K
 }
 
+// ================================================================================================================
+// Phase 3B.5b Task 3: local multi-segment CUDA graphs for the streamed (!all_vram_resident) decode path.
+//
+// Static per-layer GPU segments are captured and replayed as graphs; host-interacting operations (mapped router
+// poll, pager dispatch, variable-count hot nc_moe_grouped_m1, Mode A1 nc_cpu_partial_join, lookahead prefetch
+// submit) stay outside capture.  Segment layout per token:
+//   - MoE block b:   front[b] = [tail+post-FFN write of b-1 if b-1 was MoE] + h_mix read + GPU lookahead + fused
+//                    router (mapped outputs + device sequence counter) + latent D2H (CPU-expert path);
+//                    mix[b] = mixer (GDP or dev-pos sparse attention) + post-mixer write+RMSNorm + shared expert.
+//                    After mix[b] the host polls the router, runs the pager/CPU work, launches the dynamic hot M1 and
+//                    the join; the next block's graph starts with this block's MoE tail + post-FFN write.
+//   - non-MoE block: whole[b] = [tail+write of b-1 if b-1 was MoE] + [h_mix read if needed] + GDP mixer + post-mixer
+//                    write + [dense FFN] + post-FFN write (fused with the next block's h_mix read when eligible).
+//   - lm_head:       [wide read + RMSNorm + output GEMV] (the logits D2H + host argmax stay outside).
+// Sparse attention uses the device-position kernels keyed by a POS bucket / split-count; nc_sparse_attn_dev mirrors
+// the ungraphed split/non-split dispatch exactly, so results are bitwise identical to LOCAL_GRAPHS=0.
+// ================================================================================================================
+
+bool NcEngine::Impl::local_graphs_eligible() const {
+    if (!use_local_graphs || !use_cuda_graphs || all_vram_preloaded || dump.enabled()) return false;
+    // PROFILE=1 measures the ungraphed kernel-level stage table; SLENDER_NC_PROFILE_GRAPHS=1 keeps graphs on.
+    if (decode_profile && !profile_graphs) return false;
+    if (!bank_is_col4 || cfg.n_moe_blocks <= 0 || cfg.top_k < 1 || cfg.top_k > kNcMoeM1MaxK) return false;
+    if (!use_fused_misc || !use_idx_bypass || !use_fused_router) return false;
+    if (cfg.num_q_heads != 16 || cfg.head_dim != 256) return false;
+    if (cfg.num_experts < 1 || cfg.num_experts > 1024) return false;
+    if (!nc_moe_router_fused_ok(cfg.hidden_size, cfg.num_experts, cfg.expert_latent_dim, cfg.top_k)) return false;
+    if (cfg.kv_block_size() % 4 != 0) return false;
+    if (stream == nullptr || d_tok_pos == nullptr || h_tok_pos == nullptr || d_router_seq == nullptr) return false;
+    if (h_mapped_rids == nullptr || h_mapped_rwts == nullptr || h_mapped_rseq == nullptr || ev_router == nullptr)
+        return false;
+    if (m1_sp_split_scratch == nullptr || m1_expert_act == nullptr || m1_expert_out == nullptr ||
+        m1_done_cnt == nullptr)
+        return false;
+    if (pager.vram_slots() < cfg.top_k) return false;
+    if (cpu_experts_live) {
+        if (cpu_pool == nullptr || h_latent_pinned == nullptr || ev_latent == nullptr) return false;
+        if (lookahead_live && (h_la_ids == nullptr || h_la_scores == nullptr || la_score_scratch == nullptr ||
+                               la_ticket == nullptr))
+            return false;
+    }
+    return true;
+}
+
+int NcEngine::Impl::local_sparse_bucket(int pos) const {
+    if (pos + 1 <= cfg.dsa_topk) return 0;  // indexer bypass bucket
+    int bucket = std::max(1, cfg.dsa_topk * 2);
+    const int cap = (int) capacity_val;
+    while (bucket < pos + 1 && bucket < cap) bucket <<= 1;
+    if (bucket > cap) bucket = cap;
+    return bucket;
+}
+
+int NcEngine::Impl::local_sparse_split_k(int pos) const {
+    return nc_m1_sp_split_k(std::min(cfg.dsa_topk, pos + 1));
+}
+
+bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
+    if (position_val >= capacity_val) {
+        err = "NEMOCHONK: context capacity exceeded";
+        return false;
+    }
+    if (tok < 0 || tok >= cfg.vocab_size) {
+        err = "NEMOCHONK: token id out of vocabulary";
+        return false;
+    }
+    const int POS = (int) position_val;
+    const int H = cfg.hidden_size;
+    const int E = cfg.num_experts;
+    const int LD = cfg.expert_latent_dim;
+    const int top_k = cfg.top_k;
+    const float eps = cfg.norm_eps;
+    const float dsa_eps = cfg.dsa_norm_eps;
+    const int heads = cfg.gdp_heads;
+    const int qk = cfg.gdp_qk_head_dim;
+    const int vd = cfg.gdp_v_head_dim;
+    const int Hh = cfg.gdp_householder;
+    const bool cpu_live = cpu_experts_live;
+    const bool la = lookahead_live && cpu_live;
+    float* S0 = streams0;
+    float* S1 = streams1;
+    float* S2 = streams2;
+    // Sparse-attention device-position bucketing: POS is the same for every sparse block of this token.
+    const int sp_bucket = local_sparse_bucket(POS);
+    const int sel_hint = std::min(cfg.dsa_topk, POS + 1);
+    const int sp_split = nc_m1_sp_split_k(sel_hint);
+    const int sp_use_split = sel_hint >= 128 ? 1 : 0;
+    const int sp_gmax = sp_bucket > 0 ? sp_bucket : std::min((int) capacity_val, cfg.dsa_topk);
+    const int32_t* d_pos_ptr = d_tok_pos + 1;
+
+    auto find_exec = [](const std::vector<LocalGraphEntry>& vec, uint64_t key) -> cudaGraphExec_t {
+        for (const LocalGraphEntry& e : vec) {
+            if (e.key == key) return e.exec;
+        }
+        return nullptr;
+    };
+    auto front_key = [&](int bi) -> uint64_t {
+        return ((uint64_t) bi << 8) | (cpu_live ? 2u : 0u) | (la ? 1u : 0u);
+    };
+    auto mix_key = [&](int bi) -> uint64_t {
+        if (blocks[(size_t) bi].mixer == MixerKind::SparseMqa) {
+            return ((uint64_t) bi << 48) | ((uint64_t) (uint32_t) sp_bucket << 24) |
+                   ((uint64_t) (uint32_t) sp_split << 4) | (uint64_t) sp_use_split;
+        }
+        return (uint64_t) bi;
+    };
+
+    // ---- decode-profile bookkeeping: only measure tokens whose graphs already exist (events must not be captured) --
+    const bool dp_on_local = decode_profile && profile_graphs;
+    bool dp_this = dp_on_local;
+    if (dp_this) {
+        for (size_t bi = 0; bi < blocks.size() && dp_this; ++bi) {
+            if (blocks[bi].ffn == FfnKind::Moe) {
+                if (find_exec(lg_front, front_key((int) bi)) == nullptr ||
+                    find_exec(lg_mix, mix_key((int) bi)) == nullptr)
+                    dp_this = false;
+            } else if (find_exec(lg_whole, (uint64_t) bi) == nullptr) {
+                dp_this = false;
+            }
+        }
+        if (dp_this && find_exec(lg_lmhead, 0u) == nullptr) dp_this = false;
+    }
+    std::chrono::steady_clock::time_point dp_t0;
+    if (dp_this) {
+        dp_t0 = std::chrono::steady_clock::now();
+        dp_span_cursor = 0;
+        if (!dp_tok_ev0) cudaEventCreate(&dp_tok_ev0);
+        if (!dp_tok_ev1) cudaEventCreate(&dp_tok_ev1);
+        cudaEventRecord(dp_tok_ev0, stream);
+    }
+    auto dpb = [&](int bucket) -> int {
+        if (!dp_this) return -1;
+        if (dp_span_cursor >= dp_spans.size()) {
+            DecodeProfSpan sp;
+            sp.bucket = bucket;
+            cudaEventCreate(&sp.ev0);
+            cudaEventCreate(&sp.ev1);
+            dp_spans.push_back(sp);
+        }
+        const int idx = (int) dp_span_cursor++;
+        dp_spans[(size_t) idx].bucket = bucket;
+        cudaEventRecord(dp_spans[(size_t) idx].ev0, stream);
+        return idx;
+    };
+    auto dpe = [&](int idx) {
+        if (!dp_this || idx < 0) return;
+        cudaEventRecord(dp_spans[(size_t) idx].ev1, stream);
+    };
+    auto dpk = [&](int n = 1) {
+        if (dp_this) dp_launches += (uint64_t) n;
+    };
+    auto dps = [&]() {
+        if (dp_this) ++dp_syncs;
+    };
+
+#define TRY_L(expr)          \
+    do {                     \
+        if (!(expr)) return false; \
+    } while (0)
+
+    // Capture or replay a graph.  On capture failure after a successful body the stream state was mutated only if
+    // EndCapture failed; like the existing GDP/FFN graph code the body is only re-run directly when capture never
+    // started (BeginCapture failed) or instantiation failed (the captured graph never executed).
+    auto run_or_capture = [&](std::vector<LocalGraphEntry>& vec, uint64_t key, auto&& body) -> bool {
+        cudaGraphExec_t ex = find_exec(vec, key);
+        if (ex != nullptr) {
+            if (cudaGraphLaunch(ex, stream) != cudaSuccess) {
+                err = "NEMOCHONK: local cudaGraphLaunch failed";
+                return false;
+            }
+            if (dp_this) ++dp_graph_launches;
+            return true;
+        }
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            return body();  // capture unavailable: run directly
+        }
+        dp_this = false;  // events recorded inside a capture would become non-timing event nodes
+        const bool ok = body();
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
+        if (!ok) {
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            return false;
+        }
+        if (ec != cudaSuccess || graph == nullptr) {
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            err = std::string("NEMOCHONK: local graph EndCapture failed: ") + cudaGetErrorString(ec);
+            return false;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t ei = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (ei != cudaSuccess || exec == nullptr) {
+            err = std::string("NEMOCHONK: local graph Instantiate failed: ") + cudaGetErrorString(ei);
+            return false;
+        }
+        vec.push_back(LocalGraphEntry{key, exec});
+        if (cudaGraphLaunch(exec, stream) != cudaSuccess) {
+            err = "NEMOCHONK: local cudaGraphLaunch failed";
+            return false;
+        }
+        if (dp_this) ++dp_graph_launches;
+        return true;
+    };
+
+    // ---- static segment bodies (only device-side operations; safe to capture) ----
+    auto run_gdp_body = [&](const BlockW& bw, int bi) -> bool {
+        const GdpW& g = bw.gdp;
+        const bool can_fused6 = g.wq_pal.valid() && g.wk_pal.valid() && g.wv_pal.valid() && g.wo_gate_pal.valid() &&
+                                g.w_decay_pal.valid() && g.w_beta_pal.valid();
+        if (can_fused6) {
+            NcPal12Proj6 p6;
+            p6.w[0] = g.wq_pal;       p6.y[0] = gmixed;
+            p6.w[1] = g.wk_pal;       p6.y[1] = gmixed + g.q_dim;
+            p6.w[2] = g.wv_pal;       p6.y[2] = gmixed + g.q_dim + g.k_dim;
+            p6.w[3] = g.wo_gate_pal;  p6.y[3] = ggate;
+            p6.w[4] = g.w_decay_pal;  p6.y[4] = gdecay;
+            p6.w[5] = g.w_beta_pal;   p6.y[5] = gbeta;
+            p6.in_dim = H;
+            TRY_L(nc_linear_pal12_fused6(h_mix, p6, err, stream));
+        } else {
+            TRY_L(gdp_linear_m1(h_mix, g.wq, g.wq_pal, H, g.q_dim, gmixed, err));
+            TRY_L(gdp_linear_m1(h_mix, g.wk, g.wk_pal, H, g.k_dim, gmixed + g.q_dim, err));
+            TRY_L(gdp_linear_m1(h_mix, g.wv, g.wv_pal, H, g.v_dim, gmixed + g.q_dim + g.k_dim, err));
+            TRY_L(gdp_linear_m1(h_mix, g.wo_gate, g.wo_gate_pal, H, g.out_dim, ggate, err));
+            TRY_L(gdp_linear_m1(h_mix, g.w_decay, g.w_decay_pal, H, heads, gdecay, err));
+            TRY_L(gdp_linear_m1(h_mix, g.w_beta, g.w_beta_pal, H, heads * Hh, gbeta, err));
+        }
+        TRY_L(nc_causal_conv_silu(gmixed, g.conv, conv_state[(size_t) bi], g.conv_dim, cfg.gdp_conv_kernel, gconv, err,
+                                  stream));
+        const float* qc = gconv;
+        const float* kc = gconv + g.q_dim;
+        const float* vc = gconv + g.q_dim + g.k_dim;
+        const float qscale = 1.0f / std::sqrt((float) qk);
+        TRY_L(nc_gdp_l2norm_gates(qc, kc, gdecay, gbeta, g.dt_bias, g.A_log, heads, Hh, qk, qscale, 1e-6f, gqn, gkn, gg,
+                                  gbeta_s, err, stream));
+        TRY_L(nc_gdp_recurrence(gqn, gkn, vc, gg, gbeta_s, gdp_state[(size_t) bi], heads, Hh, qk, vd, gdpo, err,
+                                stream));
+        TRY_L(nc_rmsnorm_gated(gdpo, ggate, g.o_norm, heads, vd, eps, gdpnorm, err, stream));
+        TRY_L(gdp_linear_m1(gdpnorm, g.wo, g.wo_pal, g.out_dim, H, mixer_out, err));
+        return true;
+    };
+
+    auto run_sparse_body = [&](const BlockW& bw, int bi) -> bool {
+        const SparseW& sp = bw.sparse;
+        TRY_L(linear_apply(sp.wq, h_mix, sq, err));
+        TRY_L(linear_apply(sp.wk, h_mix, sk, err));
+        TRY_L(linear_apply(sp.wv, h_mix, sv, err));
+        const bool idx_bypass = (POS + 1) <= cfg.dsa_topk;
+        if (sp.has_indexer) {
+            if (idx_bypass) {
+                TRY_L(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                TRY_L(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, d_pos_ptr,
+                                             idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], err, stream));
+                TRY_L(nc_iota_i32_dev(selected, d_pos_ptr, std::min((int) capacity_val, cfg.dsa_topk), err, stream));
+            } else {
+                TRY_L(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream));
+                TRY_L(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
+                TRY_L(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                TRY_L(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
+                const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                     (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+                TRY_L(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                         idx_qbytes, idx_wprime, err, stream));
+                TRY_L(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, d_pos_ptr,
+                                             idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], err, stream));
+                TRY_L(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                            idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], d_pos_ptr, sp_gmax,
+                                            scores, err, stream));
+                TRY_L(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, selected, err, stream));
+            }
+        } else {
+            TRY_L(nc_iota_i32_dev(selected, d_pos_ptr, std::min((int) capacity_val, cfg.dsa_topk), err, stream));
+        }
+        const int kv_block = cfg.kv_block_size();
+        const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+        TRY_L(nc_kv_quant_store_dev(sk, sv, cfg.head_dim, kv_block, d_pos_ptr, k_cache[(size_t) bi],
+                                     k_scales[(size_t) bi], v_cache[(size_t) bi], v_scales[(size_t) bi], err, stream));
+        TRY_L(nc_sparse_attn_dev(sq, k_cache[(size_t) bi], k_scales[(size_t) bi], v_cache[(size_t) bi],
+                                 v_scales[(size_t) bi], selected, d_pos_ptr, cfg.dsa_topk, cfg.num_q_heads, cfg.head_dim,
+                                 kv_block, attn_scale, s_attn, err, stream, m1_sp_split_scratch, sp_split, sel_hint));
+        TRY_L(linear_apply(sp.wo, s_attn, mixer_out, err));
+        return true;
+    };
+
+    auto run_moe_tail_body = [&](int bprev) -> bool {
+        const BlockW& bw = blocks[(size_t) bprev];
+        const MoeW& m = bw.moe;
+        TRY_L(nc_rmsnorm(routed_sum, m.routed_norm, LD, eps, routed_normed, err, stream));
+        TRY_L(linear_apply(LinearW{false, LD, H, m.up, nullptr, nullptr}, routed_normed, routed_out, err));
+        TRY_L(nc_copy_scale_add(update, routed_out, shared_out, 1.0f, H, err, stream));
+        const bool fuse_next = (bprev + 1) < (int) blocks.size() && blocks[(size_t) bprev + 1].ffn != FfnKind::Moe;
+        if (fuse_next) {
+            const BlockW& nb = blocks[(size_t) bprev + 1];
+            TRY_L(nc_wide_write_rmsnorm(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                        bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], nb.read_f[0], nb.read_f[1],
+                                        nb.read_f[2], nb.attn_norm, eps, h_mix, err, stream));
+        } else {
+            TRY_L(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream));
+        }
+        return true;
+    };
+
+    auto run_front_body = [&](int bi) -> bool {
+        const BlockW& bw = blocks[(size_t) bi];
+        const MoeW& m = bw.moe;
+        if (bi > 0 && blocks[(size_t) bi - 1].ffn == FfnKind::Moe) TRY_L(run_moe_tail_body(bi - 1));
+        TRY_L(nc_wide_read_rmsnorm(S0, S1, S2, bw.read_f[0], bw.read_f[1], bw.read_f[2], bw.attn_norm, H, eps, h_mix,
+                                   err, stream));
+        if (la) TRY_L(launch_gpu_lookahead(m, S0, S1, S2, err));
+        int32_t* fm_ids = d_mapped_rids + (size_t) bi * kNcMoeM1MaxK;
+        float* fm_wts = d_mapped_rwts + (size_t) bi * kNcMoeM1MaxK;
+        uint32_t* fm_seq = d_mapped_rseq + bi;
+        TRY_L(nc_moe_router_fused(S0, S1, S2, m.shortcut_read_f[0], m.shortcut_read_f[1], m.shortcut_read_f[2],
+                                  m.shortcut_norm, H, eps, m.gate, m.down, E, LD, m.biases_dev, top_k, cfg.routed_scale,
+                                  router_logits, latent, router_ids_dev, router_weights_dev, fm_ids, fm_wts, fm_seq,
+                                  0u, router_gate_done, err, stream, d_router_seq));
+        if (cpu_live) {
+            const cudaError_t ce = cudaMemcpyAsync(h_latent_pinned, latent, (size_t) LD * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("NEMOCHONK: CPU-expert latent D2H failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto run_mix_body = [&](int bi) -> bool {
+        const BlockW& bw = blocks[(size_t) bi];
+        if (bw.mixer == MixerKind::Gdp) TRY_L(run_gdp_body(bw, bi));
+        else TRY_L(run_sparse_body(bw, bi));
+        TRY_L(nc_wide_write_rmsnorm(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
+                                    bw.write_f[1], bw.write_f[2], bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
+                                    bw.ffn_norm, eps, h_ffn, err, stream));
+        const MoeW& m = bw.moe;
+        TRY_L(linear_apply(m.shared_w1, h_ffn, shared_mid, err));
+        if (m.shared_w2.mxfp8 && (cfg.expert_hidden_dim & 31) == 0) {
+            TRY_L(nc_clamped_relu2_mxfp8_quant(shared_mid, cfg.expert_hidden_dim, false, quant_qbytes, quant_scales,
+                                               err, stream));
+            TRY_L(nc_linear_mxfp8(quant_qbytes, quant_scales, m.shared_w2.wq, m.shared_w2.ws, m.shared_w2.in,
+                                  m.shared_w2.out, shared_out, err, stream));
+        } else {
+            TRY_L(nc_clamped_relu2(shared_mid, cfg.expert_hidden_dim, false, act_buf, err, stream));
+            TRY_L(linear_apply(m.shared_w2, act_buf, shared_out, err));
+        }
+        return true;
+    };
+
+    auto run_whole_body = [&](int bi) -> bool {
+        const BlockW& bw = blocks[(size_t) bi];
+        if (bi > 0 && blocks[(size_t) bi - 1].ffn == FfnKind::Moe) TRY_L(run_moe_tail_body(bi - 1));
+        const bool need_read = (bi == 0) || (blocks[(size_t) bi - 1].ffn == FfnKind::None);
+        if (need_read)
+            TRY_L(nc_wide_read_rmsnorm(S0, S1, S2, bw.read_f[0], bw.read_f[1], bw.read_f[2], bw.attn_norm, H, eps,
+                                       h_mix, err, stream));
+        TRY_L(run_gdp_body(bw, bi));
+        if (bw.ffn != FfnKind::None) {
+            TRY_L(nc_wide_write_rmsnorm(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
+                                        bw.write_f[1], bw.write_f[2], bw.ffn_read_f[0], bw.ffn_read_f[1],
+                                        bw.ffn_read_f[2], bw.ffn_norm, eps, h_ffn, err, stream));
+        } else {
+            TRY_L(nc_wide_write(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
+                                bw.write_f[1], bw.write_f[2], err, stream));
+        }
+        if (bw.ffn == FfnKind::Dense) {
+            const DenseW& d = bw.dense;
+            TRY_L(linear_apply(d.w1, h_ffn, ffn_mid, err));
+            if (d.w2.mxfp8 && (cfg.dense_ffn_dim & 31) == 0) {
+                TRY_L(nc_clamped_relu2_mxfp8_quant(ffn_mid, cfg.dense_ffn_dim, false, quant_qbytes, quant_scales, err,
+                                                   stream));
+                TRY_L(nc_linear_mxfp8(quant_qbytes, quant_scales, d.w2.wq, d.w2.ws, d.w2.in, d.w2.out, update, err,
+                                      stream));
+            } else {
+                TRY_L(nc_clamped_relu2(ffn_mid, cfg.dense_ffn_dim, false, act_buf, err, stream));
+                TRY_L(linear_apply(d.w2, act_buf, update, err));
+            }
+        }
+        if (bw.ffn != FfnKind::None) {
+            const bool fuse_next = (bi + 1) < (int) blocks.size() && blocks[(size_t) bi + 1].ffn != FfnKind::Moe;
+            if (fuse_next) {
+                const BlockW& nb = blocks[(size_t) bi + 1];
+                TRY_L(nc_wide_write_rmsnorm(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                            bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], nb.read_f[0],
+                                            nb.read_f[1], nb.read_f[2], nb.attn_norm, eps, h_mix, err, stream));
+            } else {
+                TRY_L(nc_wide_write(S0, S1, S2, update, H, bw.ffn_ret_f[0], bw.ffn_ret_f[1], bw.ffn_ret_f[2],
+                                    bw.ffn_write_f[0], bw.ffn_write_f[1], bw.ffn_write_f[2], err, stream));
+            }
+        }
+        return true;
+    };
+
+    // ---- embedding (host-embed row H2D + fused embed; per-token so outside the graphs) ----
+    {
+        const int sp_m = dpb(DP_MISC);
+        if (host_embed) {
+            const uint16_t* row = embed_host.data() + (size_t) tok * (size_t) H;
+            const cudaError_t ce =
+                cudaMemcpyAsync(embed_row, row, (size_t) H * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("NEMOCHONK: embedding row upload failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            TRY_L(nc_embed_wide(embed_row, H, 0, h0, S0, S1, S2, err, stream));
+        } else {
+            TRY_L(nc_embed_wide(embed, H, tok, h0, S0, S1, S2, err, stream));
+        }
+        dpk(1);
+        dpe(sp_m);
+    }
+
+    // ---- token position H2D for the device-position sparse-attention kernels ----
+    h_tok_pos[0] = tok;
+    h_tok_pos[1] = POS;
+    if (cudaMemcpyAsync(d_tok_pos, h_tok_pos, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = "NEMOCHONK: local-graph tok/pos H2D failed";
+        return false;
+    }
+
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const BlockW& bw = blocks[bi];
+        if (bw.ffn != FfnKind::Moe) {
+            const int sp = dpb(DP_GRAPH_SEG);
+            if (!run_or_capture(lg_whole, (uint64_t) bi, [&]() { return run_whole_body((int) bi); })) return false;
+            dpk(1);
+            dpe(sp);
+            continue;
+        }
+        const MoeW& m = bw.moe;
+        const uint32_t seq_before = h_mapped_rseq[bi];
+        {
+            const int sp = dpb(DP_GRAPH_SEG);
+            if (!run_or_capture(lg_front, front_key((int) bi), [&]() { return run_front_body((int) bi); }))
+                return false;
+            dpk(1);
+            // Events are recorded after the front graph and before the mix graph is enqueued: ev_latent completes
+            // when the front graph (through the latent D2H) is done, while the mix graph (mixer + shared) still
+            // overlaps the host-side CPU-expert layer.  They double as the WDDM flush nudge for the mapped poll.
+            cudaEventRecord(ev_router, stream);
+            if (cpu_live) cudaEventRecord(ev_latent, stream);
+            cudaEventQuery(ev_router);
+            dpe(sp);
+        }
+        {
+            const int sp = dpb(DP_GRAPH_SEG);
+            if (!run_or_capture(lg_mix, mix_key((int) bi), [&]() { return run_mix_body((int) bi); })) return false;
+            dpk(1);
+            dpe(sp);
+        }
+        // ---- mapped router poll (zero cudaStreamSynchronize; the graphed router publishes a fresh device-issued
+        // sequence number, so the host waits for the mapped value to change from the pre-launch snapshot) ----
+        const int sp_poll = dpb(DP_MOE_ROUTER);
+        std::chrono::steady_clock::time_point t_poll;
+        if (dp_this) t_poll = std::chrono::steady_clock::now();
+        const volatile uint32_t* seq_p = h_mapped_rseq + bi;
+        int spins = 0;
+        while (*seq_p == seq_before) {
+#if defined(_MSC_VER)
+            _mm_pause();
+#endif
+            ++spins;
+            if ((spins & 0xFFFF) == 0) {
+                const cudaError_t qe = cudaEventQuery(ev_router);
+                if (qe == cudaSuccess) {
+                    if (*seq_p != seq_before) break;
+                } else if (qe != cudaErrorNotReady) {
+                    err = std::string("NEMOCHONK: router event query failed: ") + cudaGetErrorString(qe);
+                    return false;
+                }
+                if (spins >= 4000000) {
+                    if (cudaEventSynchronize(ev_router) != cudaSuccess) {
+                        err = "NEMOCHONK: router event sync failed";
+                        return false;
+                    }
+                    dps();
+                    break;
+                }
+            }
+        }
+        if (dp_this)
+            dp_router_cpu_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_poll).count();
+        dpe(sp_poll);
+        int ids_hoist[64];
+        float w_hoist[64];
+        {
+            const int32_t* mrids = h_mapped_rids + (size_t) bi * kNcMoeM1MaxK;
+            const float* mrwts = h_mapped_rwts + (size_t) bi * kNcMoeM1MaxK;
+            for (int k = 0; k < top_k; ++k) {
+                ids_hoist[k] = (int) mrids[k];
+                w_hoist[k] = mrwts[k];
+            }
+        }
+        pager.begin_layer();
+        if (!cpu_live) {
+            // CPU_EXPERTS=0 parity path: exact prefetch on the compute stream, per-expert weight H2D on the stream,
+            // then the dynamic grouped M1 (fixed args -> static; launched outside the graphs because the pager
+            // selects the record addresses).
+            const int sp_pf = dpb(DP_MOE_PAGER_H2D);
+            std::chrono::steady_clock::time_point t_pg;
+            if (dp_this) t_pg = std::chrono::steady_clock::now();
+            if (!pager.prefetch(m.ordinal, ids_hoist, top_k, err, stream)) return false;
+            if (dp_this)
+                dp_pager_cpu_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+            dpe(sp_pf);
+            NcMoeM1Batch batch;
+            batch.top_k = top_k;
+            batch.latent_dim = LD;
+            batch.hidden_dim = cfg.expert_hidden_dim;
+            batch.w1_low_off = cs_w1_layout.low_codes_off;
+            batch.w1_sc_off = cs_w1_layout.scales_off;
+            batch.w1_chunks = cs_w1_layout.chunks;
+            batch.w1_groups = cs_w1_layout.groups;
+            batch.w1_strips = cs_w1_layout.strips;
+            batch.w2_base_off = (int64_t) cs_w1_bytes;
+            batch.w2_low_off = cs_w2_layout.low_codes_off;
+            batch.w2_sc_off = cs_w2_layout.scales_off;
+            batch.w2_chunks = cs_w2_layout.chunks;
+            batch.w2_groups = cs_w2_layout.groups;
+            batch.w2_strips = cs_w2_layout.strips;
+            const int sp_pf2 = dpb(DP_MOE_PAGER_H2D);
+            if (dp_this) t_pg = std::chrono::steady_clock::now();
+            for (int k = 0; k < top_k; ++k) {
+                const uint8_t* rec = nullptr;
+                if (!pager.fetch(m.ordinal, ids_hoist[k], &rec, err, stream)) return false;
+                batch.rec[k] = rec;
+                batch.wt[k] = w_hoist[k];
+            }
+            if (dp_this)
+                dp_pager_cpu_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+            dpe(sp_pf2);
+            const int sp_ex = dpb(DP_MOE_EXPERT_GPU);
+            if (!nc_moe_grouped_m1(batch, latent, m1_expert_act, m1_expert_out, m1_done_cnt, routed_sum, err, stream))
+                return false;
+            dpk(2);
+            dpe(sp_ex);
+        } else {
+            // NC-4 CPU-expert path: hot VRAM experts on GPU (dynamic grouped M1), the rest on the P-core pool.
+            const int sp_hot = dpb(DP_MOE_EXPERT_GPU);
+            NcMoeM1Batch batch;
+            batch.top_k = 0;
+            batch.latent_dim = LD;
+            batch.hidden_dim = cfg.expert_hidden_dim;
+            batch.w1_low_off = cs_w1_layout.low_codes_off;
+            batch.w1_sc_off = cs_w1_layout.scales_off;
+            batch.w1_chunks = cs_w1_layout.chunks;
+            batch.w1_groups = cs_w1_layout.groups;
+            batch.w1_strips = cs_w1_layout.strips;
+            batch.w2_base_off = (int64_t) cs_w1_bytes;
+            batch.w2_low_off = cs_w2_layout.low_codes_off;
+            batch.w2_sc_off = cs_w2_layout.scales_off;
+            batch.w2_chunks = cs_w2_layout.chunks;
+            batch.w2_groups = cs_w2_layout.groups;
+            batch.w2_strips = cs_w2_layout.strips;
+            int cpu_ids[64];
+            float cpu_wts[64];
+            int n_cpu = 0;
+            for (int k = 0; k < top_k; ++k) {
+                const uint8_t* rec = nullptr;
+                if (pager.fetch_vram_hit(m.ordinal, ids_hoist[k], &rec, err)) {
+                    batch.rec[batch.top_k] = rec;
+                    batch.wt[batch.top_k] = w_hoist[k];
+                    ++batch.top_k;
+                } else {
+                    cpu_ids[n_cpu] = ids_hoist[k];
+                    cpu_wts[n_cpu] = w_hoist[k];
+                    ++n_cpu;
+                }
+            }
+            if (prefill_seed_enabled &&
+                (int) decode_expert_counts.size() == cfg.n_moe_blocks * cfg.num_experts) {
+                for (int k = 0; k < top_k; ++k)
+                    ++decode_expert_counts[(size_t) m.ordinal * (size_t) E + (size_t) ids_hoist[k]];
+                decode_requests += (uint64_t) top_k;
+            }
+            const bool had_hot = batch.top_k > 0;
+            if (had_hot) {
+                if (!nc_moe_grouped_m1(batch, latent, m1_expert_act, m1_expert_out, m1_done_cnt, routed_sum, err,
+                                       stream))
+                    return false;
+                dpk(2);
+            }
+            dpe(sp_hot);
+            if (n_cpu > 0) {
+                const int sp_pf = dpb(DP_MOE_PAGER_H2D);
+                std::chrono::steady_clock::time_point t_pg;
+                if (dp_this) t_pg = std::chrono::steady_clock::now();
+                // Host-only RAM records: pass a null stream so a RAM-slot reuse never calls cudaStreamSynchronize.
+                if (!pager.prefetch(m.ordinal, cpu_ids, n_cpu, err, nullptr)) return false;
+                if (dp_this)
+                    dp_pager_cpu_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                dpe(sp_pf);
+            } else {
+                if (!pager.wait_prefetch_async(err)) return false;
+            }
+            NcCpuExpertJob jobs[64];
+            for (int k = 0; k < n_cpu; ++k) {
+                const uint8_t* hrec = nullptr;
+                if (!pager.fetch_host(m.ordinal, cpu_ids[k], &hrec, err, nullptr)) return false;
+                jobs[k].rec = hrec;
+                jobs[k].route_weight = cpu_wts[k];
+            }
+            if (vram_promote_enabled) {
+                int promoted = 0;
+                if (!pager.note_decode_layer(m.ordinal, ids_hoist, top_k, vram_promote_min_hits, &vram_promote_budget,
+                                             &promoted, err))
+                    return false;
+                la_stat_promoted += (uint64_t) promoted;
+                la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+            }
+            // Wait for the router's latent D2H (inside the front graph; usually already done by now).
+            if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
+                err = "NEMOCHONK: CPU-expert latent sync failed";
+                return false;
+            }
+            if (la && !lookahead_step(m.ordinal, ids_hoist, top_k, err)) return false;
+            const int sp_cpu = dpb(DP_CPU_EXPERT_WAIT);
+            std::chrono::steady_clock::time_point t_cpu;
+            if (dp_this) t_cpu = std::chrono::steady_clock::now();
+            if (n_cpu > 0) {
+                cpu_pool->run_layer_col4_vpdpwssd(jobs, n_cpu, cs_w1_layout, cs_w2_layout, h_latent_pinned,
+                                                  /*bf16_clamp=*/true, h_cpu_partial);
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
+            if (n_cpu > 0) {
+                TRY_L(nc_cpu_partial_join(d_cpu_partial, routed_sum, LD, had_hot, err, stream));
+                dpk(1);
+            } else if (!had_hot) {
+                TRY_L(nc_zero(routed_sum, LD, err, stream));
+                dpk(1);
+            }
+            if (dp_this)
+                dp_cpu_wall_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
+            dpe(sp_cpu);
+        }
+    }
+
+    // ---- lm_head: graph of wide read + RMSNorm + output GEMV; logits D2H + host argmax outside ----
+    {
+        const int sp_lh = dpb(DP_LMHEAD);
+        if (!run_or_capture(lg_lmhead, 0u, [&]() -> bool {
+                TRY_L(nc_wide_read(S0, S1, S2, H, readout_f[0], readout_f[1], readout_f[2], read_tmp, err, stream));
+                TRY_L(nc_rmsnorm(read_tmp, final_norm, H, eps, h0, err, stream));
+                TRY_L(nc_linear(h0, output_w, H, cfg.vocab_size, logits_dev, err, stream));
+                return true;
+            }))
+            return false;
+        dpk(1);
+        const cudaError_t ce = cudaMemcpyAsync(logits_host.data(), logits_dev,
+                                               (size_t) cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost,
+                                               stream);
+        if (ce != cudaSuccess) {
+            err = std::string("NEMOCHONK: logits copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "NEMOCHONK: logits sync failed";
+            return false;
+        }
+        dps();
+        dpe(sp_lh);
+    }
+    int32_t arg = 0;
+    float best = logits_host[0];
+    for (int i = 1; i < cfg.vocab_size; ++i) {
+        if (logits_host[(size_t) i] > best) {
+            best = logits_host[(size_t) i];
+            arg = i;
+        }
+    }
+    prev_argmax = arg;
+    if (dp_this) {
+        cudaEventRecord(dp_tok_ev1, stream);
+        cudaEventSynchronize(dp_tok_ev1);
+        float tok_ms = 0.0f;
+        cudaEventElapsedTime(&tok_ms, dp_tok_ev0, dp_tok_ev1);
+        dp_span_ms += (double) tok_ms;
+        for (size_t si = 0; si < dp_span_cursor; ++si) {
+            float sms = 0.0f;
+            if (cudaEventElapsedTime(&sms, dp_spans[si].ev0, dp_spans[si].ev1) == cudaSuccess) {
+                dp_ms[dp_spans[si].bucket] += (double) sms;
+            }
+        }
+        dp_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dp_t0).count();
+        ++dp_tokens;
+    }
+    ++position_val;
+    return true;
+#undef TRY_L
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // engine API
 // ----------------------------------------------------------------------------------------------------------------
@@ -3413,6 +4271,42 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             if (k > 12) k = 12;
         }
         impl->lookahead_k = k;
+        // 3B.5b confidence gate: low-confidence cold guesses are skipped.  Default: margin gate 0.02 below top-1
+        // (sweep on 32K fixed-token A/B: 32K -> ~15 MB/tok cold reads, ~4.6 MB/tok over-fetch, 87% of predictions
+        // used; ungated K=10 was ~149 MB/tok cold reads / ~101 MB/tok over-fetch).  An explicit env value (0
+        // included) overrides the defaults; <= 0 disables that gate.
+        impl->lookahead_min_score = 0.0f;
+        if (const char* ms = std::getenv("SLENDER_NC_LOOKAHEAD_MIN_SCORE"); ms != nullptr && ms[0] != '\0') {
+            const double v = std::atof(ms);
+            impl->lookahead_min_score = v > 0.0 ? (float) v : 0.0f;
+        }
+        impl->lookahead_margin = 0.02f;
+        if (const char* mg = std::getenv("SLENDER_NC_LOOKAHEAD_MARGIN"); mg != nullptr && mg[0] != '\0') {
+            const double v = std::atof(mg);
+            impl->lookahead_margin = v > 0.0 ? (float) v : 0.0f;
+        }
+    }
+    {
+        // 3B.5b Task 2: async decode VRAM promotion (default ON; =0 opts out for clean A/B).
+        const char* vp = std::getenv("SLENDER_NC_VRAM_PROMOTE");
+        impl->vram_promote_enabled = !(vp != nullptr && vp[0] == '0');
+        impl->vram_promote_min_hits = 2;
+        if (const char* mh = std::getenv("SLENDER_NC_VRAM_PROMOTE_MIN_HITS"); mh != nullptr && mh[0] != '\0') {
+            const int v = std::atoi(mh);
+            if (v >= 1) impl->vram_promote_min_hits = v;
+        }
+        impl->vram_promote_max_per_tok = 3;
+        if (const char* mp = std::getenv("SLENDER_NC_VRAM_PROMOTE_MAX_PER_TOK"); mp != nullptr && mp[0] != '\0') {
+            const int v = std::atoi(mp);
+            if (v >= 0) impl->vram_promote_max_per_tok = v;
+        }
+        // 3B.5b Task 3: local multi-segment CUDA graphs (default ON; =0 opts out for clean A/B).
+        const char* lge = std::getenv("SLENDER_NC_LOCAL_GRAPHS");
+        impl->use_local_graphs = !(lge != nullptr && lge[0] == '0');
+        // PROFILE=1 measures the ungraphed kernel-level stage table (no graph capture, so every stage has an event);
+        // SLENDER_NC_PROFILE_GRAPHS=1 keeps the local graphs on under PROFILE with segment-level attribution.
+        const char* pge = std::getenv("SLENDER_NC_PROFILE_GRAPHS");
+        impl->profile_graphs = (pge != nullptr && pge[0] == '1');
     }
     {
         const cudaError_t se = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
@@ -3611,45 +4505,68 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             }
             t_pool_ms = open_ms(t_open0);
             if (want_la) {
-                if (impl->h_streams_pinned == nullptr) {
-                    if (cudaHostAlloc(reinterpret_cast<void**>(&impl->h_streams_pinned),
-                                      (size_t) 3 * H * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&impl->ev_hsc, cudaEventDisableTiming) != cudaSuccess) {
-                        err = "NEMOCHONK: NC-4 lookahead pinned staging allocation failed";
-                        return nullptr;
-                    }
+                // Phase 3B.5b: the predictor runs on the GPU against the resident W_router tables; no host gate/norm
+                // copies and no 36 KB/token h_sc D2H.  Only the <= K predicted ids and K+1 confidence scores are
+                // published to non-WC mapped pinned memory for the host-side gate + async prefetch submit.
+                impl->moe_block_by_ord.assign((size_t) impl->cfg.n_moe_blocks, -1);
+                for (size_t bi = 0; bi < impl->blocks.size(); ++bi) {
+                    const BlockW& bw = impl->blocks[bi];
+                    if (bw.ffn == FfnKind::Moe && bw.moe.ordinal >= 0 && bw.moe.ordinal < impl->cfg.n_moe_blocks)
+                        impl->moe_block_by_ord[(size_t) bw.moe.ordinal] = (int) bi;
                 }
-                impl->la_gate_host.resize((size_t) impl->cfg.n_moe_blocks * E * H);
-                impl->la_norm_host.resize((size_t) impl->cfg.n_moe_blocks * H);
-                impl->la_bias_host.assign((size_t) impl->cfg.n_moe_blocks * E, 0.0f);
-                impl->la_h.assign((size_t) H, 0.0f);
                 bool complete = true;
-                for (const BlockW& bw : impl->blocks) {
-                    if (bw.ffn != FfnKind::Moe) continue;
-                    const int ord = bw.moe.ordinal;
-                    if (ord < 0 || ord >= impl->cfg.n_moe_blocks || bw.moe.gate == nullptr ||
-                        bw.moe.shortcut_norm == nullptr) {
+                for (const int bi : impl->moe_block_by_ord) {
+                    if (bi < 0) {
                         complete = false;
-                        continue;
+                        break;
                     }
-                    if (cudaMemcpy(impl->la_gate_host.data() + (size_t) ord * E * H, bw.moe.gate,
-                                   (size_t) E * H * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
-                        cudaMemcpy(impl->la_norm_host.data() + (size_t) ord * H, bw.moe.shortcut_norm,
-                                   (size_t) H * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                        err = "NEMOCHONK: NC-4 lookahead host table D2H failed";
-                        return nullptr;
-                    }
-                    for (int e = 0; e < E; ++e) {
-                        impl->la_bias_host[(size_t) ord * E + e] =
-                            e < (int) bw.moe.biases_host.size() ? bw.moe.biases_host[(size_t) e] : 0.0f;
-                    }
+                    const MoeW& tm = impl->blocks[(size_t) bi].moe;
+                    if (tm.gate == nullptr || tm.shortcut_norm == nullptr || tm.biases_dev == nullptr) complete = false;
                 }
                 if (complete) {
-                    impl->lookahead_live = true;
-                    std::fprintf(stderr,
-                                 "nemochonk: NC-4 lookahead ON: d=+1 K=%d zero-shot next-router on h_sc (%.1f MiB host "
-                                 "gate tables)\n",
-                                 impl->lookahead_k, (double) impl->la_gate_host.size() * 2.0 / (1024.0 * 1024.0));
+                    const size_t n_la = (size_t) impl->cfg.n_moe_blocks;
+                    int32_t* hids = nullptr;
+                    float* hscores = nullptr;
+                    bool ok = cudaHostAlloc(reinterpret_cast<void**>(&hids), n_la * 64 * sizeof(int32_t),
+                                            cudaHostAllocMapped) == cudaSuccess;
+                    if (ok)
+                        ok = cudaHostAlloc(reinterpret_cast<void**>(&hscores), n_la * 65 * sizeof(float),
+                                           cudaHostAllocMapped) == cudaSuccess;
+                    if (ok) ok = cudaHostGetDevicePointer(reinterpret_cast<void**>(&impl->d_la_ids), hids, 0) == cudaSuccess;
+                    if (ok)
+                        ok = cudaHostGetDevicePointer(reinterpret_cast<void**>(&impl->d_la_scores), hscores, 0) == cudaSuccess;
+                    void* psc = nullptr;
+                    void* ptk = nullptr;
+                    if (ok) ok = cudaMalloc(&psc, (size_t) E * sizeof(float)) == cudaSuccess;
+                    if (ok) ok = cudaMalloc(&ptk, sizeof(uint32_t)) == cudaSuccess;
+                    if (ok) ok = cudaMemset(ptk, 0, sizeof(uint32_t)) == cudaSuccess;
+                    if (!ok) {
+                        if (hids) cudaFreeHost(hids);
+                        if (hscores) cudaFreeHost(hscores);
+                        if (psc) cudaFree(psc);
+                        if (ptk) cudaFree(ptk);
+                        impl->d_la_ids = nullptr;
+                        impl->d_la_scores = nullptr;
+                        std::fprintf(stderr, "nemochonk: NC-4 lookahead OFF (GPU lookahead buffers allocation failed)\n");
+                    } else {
+                        std::memset(hids, 0, n_la * 64 * sizeof(int32_t));
+                        std::memset(hscores, 0, n_la * 65 * sizeof(float));
+                        impl->h_la_ids = hids;
+                        impl->h_la_scores = hscores;
+                        impl->allocs.push_back(psc);
+                        impl->allocs.push_back(ptk);
+                        impl->la_score_scratch = static_cast<float*>(psc);
+                        impl->la_ticket = static_cast<uint32_t*>(ptk);
+                        impl->la_pred_ids.assign(n_la * 64, 0);
+                        impl->la_pred_cold.assign(n_la * 64, 0u);
+                        impl->la_pred_n.assign(n_la, 0);
+                        impl->lookahead_live = true;
+                        std::fprintf(stderr,
+                                     "nemochonk: NC-4 lookahead ON (GPU): d=+1 K=%d zero-shot next-router on W_router, "
+                                     "min_score=%.3f margin=%.3f (%.1f KiB mapped output)\n",
+                                     impl->lookahead_k, impl->lookahead_min_score, impl->lookahead_margin,
+                                     (double) (n_la * (64 * 4 + 65 * 4)) / 1024.0);
+                    }
                 } else {
                     std::fprintf(stderr, "nemochonk: NC-4 lookahead OFF (incomplete MoE gate/norm tables)\n");
                 }
@@ -4926,6 +5843,19 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
         err = "NEMOCHONK: forward_chunk received null token pointer";
         return false;
     }
+    // Phase 3B.5b: a new request starts with no in-flight promotions and clear decode hit / lookahead accounting.
+    if (!impl_->pager.reset_decode_promotions(err)) return false;
+    std::fill(impl_->la_pred_n.begin(), impl_->la_pred_n.end(), 0);
+    impl_->la_stat_layers = 0;
+    impl_->la_stat_pred = 0;
+    impl_->la_stat_gated = 0;
+    impl_->la_stat_cold = 0;
+    impl_->la_stat_cold_used = 0;
+    impl_->la_stat_used = 0;
+    impl_->la_stat_tokens = 0;
+    impl_->la_stat_promoted = 0;
+    impl_->la_stat_promoted_bytes = 0;
+    impl_->vram_promote_budget = 0;
     // NC-4: the P-core CPU-expert path (and its d=+1 lookahead) is a decode-step path only.  Prompt/prefill calls
     // stay on the GPU expert path, which is also what fills the VRAM expert cache that the decode step later hits
     // (hot VRAM experts -> GPU grouped M1, non-VRAM -> CPU pool).  Restore the flags on every return path.
@@ -4961,11 +5891,16 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
         // Phase 3B.5a: the borrowed VRAM tail has been released by forward_chunk_batched (BorrowGuard); with the
         // prefill stream synced, pin the per-layer RAM retention set and bulk-seed the VRAM cache from it.
         if (impl_->prefill_seed_enabled && !impl_->finish_prefill_seed(err)) return false;
+        // 3B.5b: decode-side pager attribution starts after prefill + seeding.
+        impl_->decode_nvme_base = impl_->pager.nvme_reads();
+        impl_->decode_ram_hits_base = impl_->pager.ram_hits();
         return true;
     }
     for (int i = 0; i < n; ++i) {
         if (!impl_->forward(toks[i], err)) return false;
     }
+    impl_->decode_nvme_base = impl_->pager.nvme_reads();
+    impl_->decode_ram_hits_base = impl_->pager.ram_hits();
     return true;
 }
 bool NcEngine::reset(std::string& err) {
@@ -4987,6 +5922,13 @@ bool NcEngine::reset(std::string& err) {
         impl_->prefill_borrowed_tail = false;
         impl_->pager.clear_ram_retained();
     }
+    // Phase 3B.5b: fresh request -> drain any in-flight promotion and clear per-request counters.
+    if (!impl_->pager.reset_decode_promotions(err)) return false;
+    std::fill(impl_->la_pred_n.begin(), impl_->la_pred_n.end(), 0);
+    impl_->la_stat_layers = impl_->la_stat_pred = impl_->la_stat_gated = 0;
+    impl_->la_stat_cold = impl_->la_stat_cold_used = impl_->la_stat_used = 0;
+    impl_->la_stat_tokens = impl_->la_stat_promoted = impl_->la_stat_promoted_bytes = 0;
+    impl_->vram_promote_budget = 0;
     return true;
 }
 uint64_t NcEngine::nvme_reads() const { return impl_ ? impl_->pager.nvme_reads() : 0; }

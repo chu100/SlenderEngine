@@ -42,7 +42,27 @@ bool nc_moe_router_fused(const float* s0, const float* s1, const float* s2,
                          float* logits, float* latent_out,
                          int32_t* out_ids, float* out_weights,
                          int32_t* mapped_ids, float* mapped_weights, uint32_t* mapped_seq, uint32_t seq_val,
-                         uint32_t* gate_done, std::string& err, void* stream = nullptr);
+                         uint32_t* gate_done, std::string& err, void* stream = nullptr,
+                         uint32_t* seq_counter = nullptr);
+// Phase 3B.5b: GPU d=+1 lookahead predictor (one launch per MoE layer; replaces the host-side 36 KB stream D2H +
+// CPU BF16 GEMV).  Computes h_sc = RMSNorm_w(f0*S0+f1*S1+f2*S2) in shared memory (same expression/order as the fused
+// router), scores[e] = sigmoid(gate[e] . h_sc) + bias[e] (same double-precision sigmoid+bias form as the CPU
+// reference nc_lookahead_topk_bf16), then the deterministic top-K (descending score, lower id wins ties, same strict
+// '>' insertion).  out_ids[0..K-1] and out_scores[0..K] are written to device or mapped pinned memory: out_scores[0..K-1]
+// are the chosen scores and out_scores[K] is the rank-(K+1) score (0 when E <= K).  `score_scratch` is a device
+// [num_experts] float buffer; `ticket` is a persistent 4-byte device counter (zeroed once at open; self-reset in the
+// last warp, capture/replay safe).  Eligible shapes are those of nc_moe_router_fused_ok (hidden multiple of 8, E<=1024).
+bool nc_lookahead_topk_gpu(const float* s0, const float* s1, const float* s2,
+                           float f0, float f1, float f2, const uint16_t* norm_w, int hidden_dim, float eps,
+                           const uint16_t* gate_w, const float* biases, int num_experts, int top_k,
+                           int32_t* out_ids, float* out_scores, float* score_scratch, uint32_t* ticket,
+                           std::string& err, void* stream = nullptr);
+// Phase 3B.5b: confidence gate over a GPU/CPU lookahead top-K (pure host).  Keeps predicted expert i when
+// scores[i] >= min_score (when min_score > 0) and scores[0] - scores[i] <= margin (when margin > 0); min_score <= 0
+// and margin <= 0 disable the respective gate.  `scores` is descending (scores[0] = top-1).  Returns the kept count
+// (<= min(k, max_out)); kept ids keep their predicted order.
+int nc_lookahead_gate_select(const int32_t* ids, const float* scores, int k, float min_score, float margin,
+                             int32_t* out_ids, int max_out);
 bool nc_scale_add(float* dst, const float* src, float alpha, int n, std::string& err, void* stream = nullptr);
 // Phase 3A.7: fused copy + scale_add (one launch; bitwise-exact to nc_copy(src0->dst) + nc_scale_add(dst, src1, alpha)).
 bool nc_copy_scale_add(float* dst, const float* src0, const float* src1, float alpha, int n, std::string& err,
@@ -430,7 +450,7 @@ bool nc_sparse_attn_dev(const float* q, const uint8_t* kcache, const float* ksca
                         const uint8_t* vcache, const float* vscales, const int32_t* selected,
                         const int32_t* d_pos, int max_sel, int n_heads, int head_dim,
                         int kv_block, float scale, float* out, std::string& err, void* stream = nullptr,
-                        float* split_scratch = nullptr, int split_k = 1);
+                        float* split_scratch = nullptr, int split_k = 1, int sel_count_hint = -1);
 bool nc_argmax_f32(const float* logits, int n, int32_t* d_argmax, std::string& err, void* stream = nullptr);
 
 }  // namespace slender::nemochonk
