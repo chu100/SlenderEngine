@@ -94,6 +94,23 @@ public:
     /// current layer epoch, so the next layer's exact prefetch re-pins the ones it uses.  Experts already VRAM/RAM
     /// resident are skipped/touched.  A no-op (true) while another async batch is pending.
     bool submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err);
+    /// Phase 3B.5a: sticky pinned-RAM retention for prefill-guided domain-warm decode.  Marks each
+    /// (moe_block, expert) key sticky: a sticky slot is never chosen as an eviction victim and is skipped by the
+    /// lookahead victim scan.  A key that is not RAM-resident is skipped when `load_missing` is false, or read from
+    /// the bank into a free/non-sticky RAM slot when true (the caller must ensure no GPU H2D from RAM is in flight
+    /// then).  `out_resident` (optional) receives the number of keys resident and sticky after the call.
+    bool pin_ram_retained(const int* moe_blocks, const int* experts, int count, bool load_missing, int* out_resident,
+                          std::string& err);
+    /// Clears every sticky RAM mark (does not evict anything or change LRU order).
+    void clear_ram_retained();
+    /// Seeds the given keys into VRAM slots 0..count-1 (clamped to the full VRAM capacity) with one asynchronous H2D
+    /// per record from its pinned RAM copy, then synchronizes `stream`.  The VRAM cache is reset first, so call only
+    /// with the tail restored and no GPU work using the old VRAM cache (after the prefill stream sync).  Seeded keys
+    /// are visible to `fetch_vram_hit`/`fetch` but do not count as vram hits or fetched records; a key missing from
+    /// RAM is read from the bank into a RAM slot first (counted in nvme_reads).  `out_*` are optional diagnostics.
+    bool seed_vram_from_ram(const int* moe_blocks, const int* experts, int count, std::string& err, void* stream,
+                            uint64_t* out_h2d_bytes = nullptr, int* out_from_ram = nullptr,
+                            int* out_from_ssd = nullptr);
     /// Wave 1d-5: Dedicated non-blocking H2D copy stream + events for overlapping RAM->VRAM promotions
     /// with grouped MoE GPU compute (zero WDDM stall, zero extra VRAM).
     void* copy_stream();

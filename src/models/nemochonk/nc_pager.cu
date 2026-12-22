@@ -5,6 +5,7 @@
 // second bank is validated at open and a missing/wrong-size second bank fails loudly, never falling back silently.
 #include "nc_pager.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,10 @@ struct SlruCache {
         int64_t key = -1;
         int8_t seg = -1;  // -1 = free, 0 = probation, 1 = protected
         uint64_t pin_epoch = 0;
+        // Phase 3B.5a: sticky RAM retention.  Sticky nodes are never chosen as eviction victims (not even by the
+        // all-pinned fallback while any non-sticky victim exists) and are skipped by lookahead's victim scan.  The
+        // flag lives on the slot and is cleared when the slot is reused/replaced by a different key.
+        bool sticky = false;
     };
     struct List {
         int head = -1;  // MRU
@@ -160,6 +165,7 @@ struct SlruCache {
             n.key = key;
             n.seg = 0;
             n.pin_epoch = pin_epoch;
+            n.sticky = false;
             list_push_front(prob, slot);
             key_to_slot[(size_t) key] = slot;
             reused = false;
@@ -168,6 +174,7 @@ struct SlruCache {
         }
         auto pick_from = [&](List& l) -> int {
             for (int idx = l.tail; idx != -1; idx = nodes[(size_t) idx].prev) {
+                if (nodes[(size_t) idx].sticky) continue;   // 3B.5a: retained RAM experts are never evicted
                 const uint64_t pe = nodes[(size_t) idx].pin_epoch;
                 if (pe != pin_epoch && pe != pin_epoch_keep) return idx;
             }
@@ -180,17 +187,39 @@ struct SlruCache {
             from = &prot;
         }
         if (victim == -1) {
-            // Fallback if layer top_k > capacity (e.g. tiny synthetic cache).
-            victim = (prob.tail != -1) ? prob.tail : prot.tail;
-            from = (prob.tail != -1) ? &prob : &prot;
+            // Fallback if layer top_k > capacity (e.g. tiny synthetic cache).  Non-sticky slots are preferred even
+            // when they are pinned at the current epoch; a sticky slot is only evicted if nothing else remains (the
+            // quota code keeps enough non-sticky headroom that this cannot happen in normal operation).
+            auto pick_any = [&](List& l, bool allow_sticky) -> int {
+                for (int idx = l.tail; idx != -1; idx = nodes[(size_t) idx].prev) {
+                    if (!allow_sticky && nodes[(size_t) idx].sticky) continue;
+                    return idx;
+                }
+                return -1;
+            };
+            victim = pick_any(prob, false);
+            from = &prob;
+            if (victim == -1) {
+                victim = pick_any(prot, false);
+                from = &prot;
+            }
+            if (victim == -1) {
+                victim = (prob.tail != -1) ? prob.tail : prot.tail;
+                from = (prob.tail != -1) ? &prob : &prot;
+            }
         }
         Node& n = nodes[(size_t) victim];
         if (evicted_key) *evicted_key = n.key;
         list_remove(*from, victim);
-        if (n.key >= 0 && (size_t) n.key < key_to_slot.size()) key_to_slot[(size_t) n.key] = -1;
+        // Only clear the key map when it still points at this slot: with a duplicate key in the RAM cache (possible
+        // during the prefill streaming duplicate window and with retained keys seeded to VRAM) another slot may now
+        // own the mapping, and clearing it would turn a live cache hit into a false miss.
+        if (n.key >= 0 && (size_t) n.key < key_to_slot.size() && key_to_slot[(size_t) n.key] == victim)
+            key_to_slot[(size_t) n.key] = -1;
         n.key = key;
         n.seg = 0;
         n.pin_epoch = pin_epoch;
+        n.sticky = false;
         list_push_front(prob, victim);
         key_to_slot[(size_t) key] = victim;
         reused = true;
@@ -201,12 +230,15 @@ struct SlruCache {
     // Used by exclusive VRAM->RAM demotion swap (O(1), zero list churn / allocation).
     void replace_key(int slot, int64_t new_key, uint64_t pin_epoch) {
         Node& n = nodes[(size_t) slot];
-        if (n.key >= 0 && (size_t) n.key < key_to_slot.size()) key_to_slot[(size_t) n.key] = -1;
+        // Same duplicate-key guard as acquire(): only clear the old key's mapping when this slot owns it.
+        if (n.key >= 0 && (size_t) n.key < key_to_slot.size() && key_to_slot[(size_t) n.key] == slot)
+            key_to_slot[(size_t) n.key] = -1;
         if (n.seg == 0) list_remove(prob, slot);
         else if (n.seg == 1) list_remove(prot, slot);
         n.key = new_key;
         n.seg = 0;
         n.pin_epoch = pin_epoch;
+        n.sticky = false;   // the slot now holds a different key: retention does not carry over
         list_push_front(prob, slot);
         if (new_key >= 0 && (size_t) new_key < key_to_slot.size()) key_to_slot[(size_t) new_key] = slot;
     }
@@ -375,6 +407,14 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
                          int num_moe_blocks, size_t ram_cache_bytes, int vram_slots, std::string& err) {
     close();
     auto impl = std::make_unique<Impl>();
+    // Startup timing trace (SLENDER_NC_PAGER_TRACE=1): where pager open spends its time (bank files, VRAM malloc,
+    // RAM allocation, page pinning).
+    const auto pt0 = std::chrono::steady_clock::now();
+    const bool ptrace = std::getenv("SLENDER_NC_PAGER_TRACE") != nullptr;
+    auto pts = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
+    };
+    double pt_bank = 0.0, pt_vram = 0.0, pt_alloc = 0.0, pt_pin = 0.0;
     if (layout.num_experts <= 0 || layout.record_bytes == 0 || layout.record_bytes % 4096 != 0 ||
         layout.record_bytes > 0xFFFFFFFFull) {
         err = "NEMOCHONK pager: invalid expert layout";
@@ -423,6 +463,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
             return false;
         }
     }
+    pt_bank = pts();
     // Hot-VRAM expert cache.
     impl->vram_slots = vram_slots;
     if ((uint64_t) impl->vram_slots > impl->total_records) impl->vram_slots = (int) impl->total_records;
@@ -437,6 +478,7 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
         return false;
     }
     impl->vram_cache.reset(impl->vram_slots, (size_t) impl->total_records);
+    pt_vram = pts();
     // Pinned RAM cache (bounded) or a single pinned staging record for pure cold streaming.
     const char* inc_env = std::getenv("SLENDER_NC_INCLUSIVE_CACHE");
     impl->exclusive = !(inc_env != nullptr && inc_env[0] == '1');
@@ -463,11 +505,13 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
             impl->release();
             return false;
         }
+        pt_alloc = pts();
         if (!pin_host_region(base, impl->ram_bytes, true, err)) {
             slender::platform::DirectFile::free_aligned(base);
             impl->release();
             return false;
         }
+        pt_pin = pts();
         impl->ram_base = base;
         impl->ram_buf_idx.resize((size_t) impl->ram_slots);
         for (int s_i = 0; s_i < impl->ram_slots; ++s_i) impl->ram_buf_idx[(size_t) s_i] = s_i;
@@ -487,6 +531,14 @@ bool NcExpertPager::open(const std::string& bank_path, const std::string& bank_p
             return false;
         }
         impl->staging_base = base;
+    }
+    if (ptrace) {
+        if (pt_alloc == 0.0) pt_alloc = pt_pin = pt_vram;
+        std::fprintf(stderr,
+                     "nemochonk: [pager] open %.1f ms: bank %.1f, vram-malloc %.1f, ram-alloc %.1f, pin %.1f, other %.1f "
+                     "(ram %.2f GiB, %d slots)\n",
+                     pts(), pt_bank, pt_vram - pt_bank, pt_alloc - pt_vram, pt_pin - pt_alloc, pts() - pt_pin,
+                     (double) impl->ram_bytes / (1024.0 * 1024.0 * 1024.0), impl->ram_slots);
     }
     impl->open = true;
     impl_ = std::move(impl);
@@ -928,7 +980,8 @@ bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, in
         if (m.ram_cache.free_cursor >= m.ram_cache.capacity) {
             bool has_victim = false;
             for (const SlruCache::Node& n : m.ram_cache.nodes) {
-                if (n.seg >= 0 && n.pin_epoch != m.layer_epoch && n.pin_epoch != m.layer_epoch + 1) {
+                // 3B.5a: retained (sticky) RAM experts are never victims, so they never count as a free victim here.
+                if (n.seg >= 0 && !n.sticky && n.pin_epoch != m.layer_epoch && n.pin_epoch != m.layer_epoch + 1) {
                     has_victim = true;
                     break;
                 }
@@ -1024,6 +1077,152 @@ bool NcExpertPager::record_compute_done(void* compute_stream, std::string& err) 
         err = std::string("NEMOCHONK pager: ev_comp_done record failed: ") + cudaGetErrorString(r);
         return false;
     }
+    return true;
+}
+
+// ============================================================================
+// Phase 3B.5a: prefill-guided sticky RAM retention + bulk VRAM seeding
+// ============================================================================
+
+bool NcExpertPager::pin_ram_retained(const int* moe_blocks, const int* experts, int count, bool load_missing,
+                                     int* out_resident, std::string& err) {
+    if (out_resident) *out_resident = 0;
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (count <= 0) return true;
+    if (m.ram_slots <= 0) {
+        err = "NEMOCHONK pager: RAM retention requires a pinned RAM cache (--ram-cache-gib > 0)";
+        return false;
+    }
+    if (moe_blocks == nullptr || experts == nullptr) {
+        err = "NEMOCHONK pager: RAM retention null key list";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    int resident = 0;
+    for (int i = 0; i < count; ++i) {
+        const int mb = moe_blocks[i];
+        const int e = experts[i];
+        if (mb < 0 || mb >= m.num_moe_blocks || e < 0 || e >= m.layout.num_experts) {
+            err = "NEMOCHONK pager: RAM retention expert index out of range";
+            return false;
+        }
+        const int64_t key = (int64_t) mb * m.layout.num_experts + e;
+        const int rhit = m.ram_cache.find(key);
+        if (rhit >= 0) {
+            m.ram_cache.nodes[(size_t) rhit].sticky = true;
+            ++resident;
+            continue;
+        }
+        if (!load_missing) continue;
+        // Caller contract: no in-flight GPU H2D is reading from RAM here (the engine calls this after the prefill
+        // stream sync, before decode starts), so a reused RAM slot needs no stream sync.
+        bool reused = false;
+        const int rslot = m.ram_cache.acquire(key, m.layer_epoch, reused, nullptr);
+        (void) reused;
+        if (!m.read_record((uint64_t) key, e, m.ram_buf_ptr(rslot), err)) return false;
+        m.ram_cache.nodes[(size_t) rslot].sticky = true;
+        ++resident;
+    }
+    if (out_resident) *out_resident = resident;
+    return true;
+}
+
+void NcExpertPager::clear_ram_retained() {
+    if (!impl_ || !impl_->open) return;
+    for (SlruCache::Node& n : impl_->ram_cache.nodes) n.sticky = false;
+}
+
+bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts, int count, std::string& err,
+                                       void* stream, uint64_t* out_h2d_bytes, int* out_from_ram,
+                                       int* out_from_ssd) {
+    if (out_h2d_bytes) *out_h2d_bytes = 0;
+    if (out_from_ram) *out_from_ram = 0;
+    if (out_from_ssd) *out_from_ssd = 0;
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (count <= 0) return true;
+    if (m.vram_borrowed) {
+        err = "NEMOCHONK pager: seed_vram_from_ram while the VRAM tail is borrowed";
+        return false;
+    }
+    if (m.ram_slots <= 0) {
+        err = "NEMOCHONK pager: seed_vram_from_ram requires a pinned RAM cache";
+        return false;
+    }
+    if (stream == nullptr) {
+        err = "NEMOCHONK pager: seed_vram_from_ram requires a CUDA stream";
+        return false;
+    }
+    if (moe_blocks == nullptr || experts == nullptr) {
+        err = "NEMOCHONK pager: seed_vram_from_ram null key list";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const size_t rec_b = (size_t) m.layout.record_bytes;
+    const int n = std::min(count, m.full_vram_slots);
+    // Fresh VRAM cache at full capacity: the seed keys take slots 0..n-1 in plan order (best-ranked first), so a
+    // later LRU eviction on the GPU-expert path drops the lowest-ranked seeds first.
+    m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+    int from_ram = 0;
+    int from_ssd = 0;
+    uint64_t h2d_bytes = 0;
+    for (int i = 0; i < n; ++i) {
+        const int mb = moe_blocks[i];
+        const int e = experts[i];
+        if (mb < 0 || mb >= m.num_moe_blocks || e < 0 || e >= m.layout.num_experts) {
+            err = "NEMOCHONK pager: seed expert index out of range";
+            return false;
+        }
+        const int64_t key = (int64_t) mb * m.layout.num_experts + e;
+        const uint8_t* src = nullptr;
+        const int rhit = m.ram_cache.find(key);
+        if (rhit >= 0) {
+            m.ram_cache.touch(rhit, m.layer_epoch);
+            // The seeded key now lives in VRAM (the hot path serves it from there); its RAM copy is no longer
+            // "retained": release the sticky flag so the LRU can give the slot back to the streaming/lookahead
+            // working set.  Keeping VRAM-seeded keys sticky would pin ~40% of the 10 GiB RAM cache to records the
+            // decode path never reads from RAM (measured: 2548 sticky slots left only 663 streaming slots and
+            // made decode NVMe-bound).
+            m.ram_cache.nodes[(size_t) rhit].sticky = false;
+            src = m.ram_buf_ptr(rhit);
+            ++from_ram;
+        } else {
+            bool reused = false;
+            const int rslot = m.ram_cache.acquire(key, m.layer_epoch, reused, nullptr);
+            (void) reused;
+            if (!m.read_record((uint64_t) key, e, m.ram_buf_ptr(rslot), err)) return false;
+            src = m.ram_buf_ptr(rslot);
+            ++from_ssd;
+        }
+        bool vreused = false;
+        const int vslot = m.vram_cache.acquire(key, m.layer_epoch, vreused, nullptr);
+        if (vreused) {
+            err = "NEMOCHONK pager: seed_vram_from_ram internal VRAM slot reuse";
+            return false;
+        }
+        const cudaError_t ce =
+            cudaMemcpyAsync(m.vram_base + (size_t) vslot * rec_b, src, rec_b, cudaMemcpyHostToDevice, s);
+        if (ce != cudaSuccess) {
+            err = std::string("NEMOCHONK pager: seed H2D failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        h2d_bytes += (uint64_t) rec_b;
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) {
+        err = "NEMOCHONK pager: seed H2D sync failed";
+        return false;
+    }
+    if (out_h2d_bytes) *out_h2d_bytes = h2d_bytes;
+    if (out_from_ram) *out_from_ram = from_ram;
+    if (out_from_ssd) *out_from_ssd = from_ssd;
     return true;
 }
 

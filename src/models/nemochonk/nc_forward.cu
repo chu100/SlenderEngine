@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -50,6 +51,8 @@
 #include "nc_expert_bank.hpp"
 #include "nc_kernels.hpp"
 #include "nc_pager.hpp"
+#include "nc_pal12_cache.hpp"
+#include "nc_prefill_seed.hpp"
 #include "nc_weights.hpp"
 
 namespace slender::nemochonk {
@@ -325,6 +328,101 @@ struct BlockW {
     MoeW moe;
 };
 
+// ----------------------------------------------------------------------------------------------------------------
+// Phase 3B.5a startup helpers (PAL12 sidecar cache path + key)
+// ----------------------------------------------------------------------------------------------------------------
+
+struct GdpSpecDims {
+    const char* suffix;
+    int out_dim;
+    int in_dim;
+};
+
+// The 7 GDP matrices of a layer, in the fixed order the loader and the PAL12 cache use.
+void gdp_mat_dims(const NemochonkConfig& cfg, GdpSpecDims out[7]) {
+    const int H = cfg.hidden_size;
+    const int heads = cfg.gdp_heads;
+    const int qk = cfg.gdp_qk_head_dim;
+    const int vd = cfg.gdp_v_head_dim;
+    const int Hh = cfg.gdp_householder;
+    const int q_dim = heads * qk;
+    const int k_dim = heads * Hh * qk;
+    const int v_dim = heads * Hh * vd;
+    const int out_dim = heads * vd;
+    const GdpSpecDims d[7] = {
+        {"attention.wq.weight", q_dim, H},        {"attention.wk.weight", k_dim, H},
+        {"attention.wv.weight", v_dim, H},        {"attention.wo_gate.weight", out_dim, H},
+        {"attention.wo.weight", H, out_dim},      {"attention.w_decay.weight", heads, H},
+        {"attention.w_beta.weight", heads * Hh, H},
+    };
+    for (int i = 0; i < 7; ++i) out[i] = d[i];
+}
+
+// Bank path precedence (explicit flag, env, default beside the model); shared by the pager open and the PAL12
+// cache-path default so the cache can be resolved before load_weights.
+std::string resolve_bank_path(const NcOpenOptions& opts) {
+    std::string bank = opts.bank_path;
+    if (bank.empty()) {
+        const char* env_bank = std::getenv("SLENDER_NC_BANK");
+        if (env_bank != nullptr && env_bank[0] != '\0') bank = env_bank;
+    }
+    if (bank.empty()) bank = opts.model_dir + "/nc_experts.bank";
+    return bank;
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back((uint8_t) ((v >> (8 * i)) & 0xFFu));
+}
+void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back((uint8_t) ((v >> (8 * i)) & 0xFFu));
+}
+void append_str(std::vector<uint8_t>& out, const std::string& s) {
+    append_u32(out, (uint32_t) s.size());
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+// Cache key: PAL12 layout/format version + model geometry + the GDP layer/matrix shape list + the checkpoint
+// identity (index + each shard's name, size and mtime).  Any weight change, geometry change or PAL12 version bump
+// invalidates the cache; a stale file is rejected and silently rebuilt.
+std::vector<uint8_t> build_pal12_cache_key(const NemochonkConfig& cfg, const NemochonkCheckpoint& ck,
+                                           const std::string& model_dir) {
+    std::vector<uint8_t> key;
+    append_str(key, "NCPAL12K");
+    append_u32(key, 2);   // key + arena layout version (bump with the cache format / PAL12 pack format)
+    append_u32(key, (uint32_t) cfg.hidden_size);
+    append_u32(key, (uint32_t) cfg.gdp_heads);
+    append_u32(key, (uint32_t) cfg.gdp_qk_head_dim);
+    append_u32(key, (uint32_t) cfg.gdp_v_head_dim);
+    append_u32(key, (uint32_t) cfg.gdp_householder);
+    append_u32(key, (uint32_t) cfg.n_moe_blocks);
+    append_u32(key, (uint32_t) cfg.num_experts);
+    auto append_file_id = [&](const std::string& tag, const std::filesystem::path& p) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(p, ec);
+        const uint64_t size = ec ? 0 : (uint64_t) sz;
+        ec.clear();
+        const auto mt = std::filesystem::last_write_time(p, ec);
+        const uint64_t mtime = ec ? 0 : (uint64_t) mt.time_since_epoch().count();
+        append_str(key, tag);
+        append_u64(key, size);
+        append_u64(key, mtime);
+    };
+    append_file_id("index", std::filesystem::path(model_dir) / "consolidated.safetensors.index.json");
+    for (const auto& entry : ck.shards()) append_file_id(entry.first, std::filesystem::path(entry.second->path()));
+    GdpSpecDims dims[7];
+    gdp_mat_dims(cfg, dims);
+    for (const BlockDesc& bd : cfg.blocks) {
+        if (bd.mixer != MixerKind::Gdp) continue;
+        append_str(key, "layers." + std::to_string(bd.mixer_sublayer) + ".");
+        for (int i = 0; i < 7; ++i) {
+            append_str(key, dims[i].suffix);
+            append_u32(key, (uint32_t) dims[i].out_dim);
+            append_u32(key, (uint32_t) dims[i].in_dim);
+        }
+    }
+    return key;
+}
+
 }  // namespace
 
 struct NcEngine::Impl {
@@ -495,6 +593,50 @@ struct NcEngine::Impl {
     std::vector<uint16_t> la_norm_host;  // [n_moe][H]   BF16 shortcut_moe_pre_norm
     std::vector<float> la_bias_host;     // [n_moe][E]
     std::vector<float> la_h;             // [H] host h_sc scratch
+    // Phase 3B.5a Task 1: PAL12 sidecar cache (validated binary cache of the packed coalesced GDP arenas).
+    //   SLENDER_NC_PAL12_CACHE=0 disables; an explicit path overrides the default "<bank dir>/nc_pal12_cache.bin".
+    //   A cache hit uploads the cached arena bytes directly (bitwise identical to the cold pack); a miss/stale/corrupt
+    //   cache is rebuilt from the checkpoint and rewritten.
+    bool pal12_cache_enabled = false;
+    std::string pal12_cache_path;
+    std::unique_ptr<NcPal12CacheReader> pal12_reader;
+    std::unique_ptr<NcPal12CacheWriter> pal12_writer;
+    bool pal12_cache_hit = false;
+    uint32_t pal12_layer_cursor = 0;
+    uint32_t pal12_expected_layers = 0;
+    int pal12_layers_loaded = 0;
+    double pal12_read_ms = 0.0;     // cold: BF16 GDP reads + warm: sidecar read/verify
+    double pal12_pack_ms = 0.0;     // cold: CPU pack
+    double pal12_upload_ms = 0.0;   // H2D of the arenas
+    double pal12_write_ms = 0.0;    // cold: sidecar write
+    double ld_quant_read_ms = 0.0;  // startup: BF16 read of the MXFP8-quantized tensors
+    double ld_quant_conv_ms = 0.0;  // startup: BF16+qscale -> MXFP8 conversion
+    double ld_q_prep_ms = 0.0;      // startup: qscale read + output buffer allocation (inside the conv span)
+    double ld_quant_up_ms = 0.0;    // startup: MXFP8 H2D upload
+    double ld_plain_ms = 0.0;       // startup: plain BF16 linear reads + uploads
+    double ld_ck_open_ms = 0.0;     // startup: checkpoint index + shard header open
+    double open_pre_ms = 0.0;       // startup: everything in open() before load_weights
+    // Phase 3B.5a Task 2: prefill-guided domain-warm VRAM seeding + per-layer RAM retention.
+    //   SLENDER_NC_PREFILL_VRAM_SEED=0 opts out for clean A/B.  `prefill_expert_counts` accumulates exact per
+    //   (MoE ordinal, expert) activation counts across the prompt; the epilogue after the borrowed VRAM tail is
+    //   released pins the top experts of every layer in RAM, then bulk-seeds the top `vram_slots` experts into VRAM.
+    bool prefill_seed_enabled = false;
+    std::vector<uint32_t> prefill_expert_counts;   // [n_moe_blocks * num_experts]
+    bool prefill_counts_dirty = false;
+    bool prefill_seeded = false;
+    bool prefill_borrowed_tail = false;   // set when a prefill chunk borrowed the VRAM tail (C > 512)
+    double prefill_seed_ms = 0.0;
+    uint64_t prefill_seed_h2d_bytes = 0;
+    uint64_t prefill_seed_from_ram = 0;
+    uint64_t prefill_seed_from_ssd = 0;
+    uint64_t prefill_seed_nvme = 0;
+    int seed_recent = 0;                  // SLENDER_NC_SEED_RECENT: recency window (tokens); 0 = whole prompt only
+    int seed_recent_w = 1;                // SLENDER_NC_SEED_RECENT_W: blend weight of the recency-window rate
+    std::vector<uint32_t> recent_expert_counts;   // [n_moe_blocks * num_experts] counts over the last seed_recent tokens
+    uint64_t prefill_tokens_counted = 0;  // prompt tokens counted into prefill_expert_counts (for rate normalisation)
+    std::vector<uint32_t> decode_expert_counts;   // [n_moe_blocks * num_experts] decode routing stats (reporting only)
+    uint64_t decode_requests = 0;
+    uint64_t decode_vram_hits_base = 0;   // pager.vram_hits() at the end of the prefill seed epilogue
     // Phase 3A.7: decode-only fused elementwise kernels (embed+3 copies, post-mixer write+FFN RMSNorm,
     // post-FFN write+next mixer RMSNorm, moe_tail copy+scale_add). SLENDER_NC_FUSED_MISC=0 disables them
     // for A/B measurement or parity bisection; default ON.
@@ -692,6 +834,23 @@ struct NcEngine::Impl {
                          (double) dp_graph_kernels * inv,
                          (double) dp_syncs * inv);
         }
+        // Phase 3B.5a reporting: actual decode VRAM hit rate of the prefill seed vs. the oracle coverage of the same
+        // VRAM slot budget over the experts decode actually chose.
+        if (prefill_seed_enabled && decode_requests > 0 && pager.is_open() &&
+            (int) decode_expert_counts.size() == cfg.n_moe_blocks * cfg.num_experts) {
+            const uint64_t dhits = pager.vram_hits() - decode_vram_hits_base;
+            const NcPrefillSeedPlan dp = nc_build_prefill_seed_plan(decode_expert_counts.data(), cfg.n_moe_blocks,
+                                                                    cfg.num_experts, pager.vram_slots(),
+                                                                    (int) pager.ram_slots());
+            const double actual = 100.0 * (double) dhits / (double) decode_requests;
+            const double oracle =
+                dp.total_counts > 0 ? 100.0 * (double) dp.vram_predicted_hits / (double) dp.total_counts : 0.0;
+            std::fprintf(stderr,
+                         "nemochonk: decode routing: vram hits %llu/%llu = %.1f%%; oracle top-%d coverage %.1f%%; "
+                         "seed-recent=%d\n",
+                         (unsigned long long) dhits, (unsigned long long) decode_requests, actual, pager.vram_slots(),
+                         oracle, seed_recent);
+        }
         for (DecodeProfSpan& sp : dp_spans) {
             if (sp.ev0) cudaEventDestroy(sp.ev0);
             if (sp.ev1) cudaEventDestroy(sp.ev1);
@@ -766,16 +925,20 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool upload_u8(const std::vector<uint8_t>& host, uint8_t** out, std::string& err) {
-        if (!alloc_u8(host.size(), out, err)) return false;
-        if (!host.empty()) {
-            const cudaError_t e = cudaMemcpy(*out, host.data(), host.size(), cudaMemcpyHostToDevice);
+    bool upload_u8_raw(const uint8_t* data, size_t n, uint8_t** out, std::string& err) {
+        if (!alloc_u8(n, out, err)) return false;
+        if (n != 0) {
+            const cudaError_t e = cudaMemcpy(*out, data, n, cudaMemcpyHostToDevice);
             if (e != cudaSuccess) {
                 err = std::string("NEMOCHONK: weight upload failed: ") + cudaGetErrorString(e);
                 return false;
             }
         }
         return true;
+    }
+
+    bool upload_u8(const std::vector<uint8_t>& host, uint8_t** out, std::string& err) {
+        return upload_u8_raw(host.data(), host.size(), out, err);
     }
 
     bool alloc_u16(size_t n, uint16_t** out, std::string& err) {
@@ -863,14 +1026,16 @@ struct NcEngine::Impl {
 
     bool read_upload_gdp_layer(const NemochonkCheckpoint& ck, const std::string& mpre, int H, int heads, int Hh,
                                GdpW& g, std::string& err) {
+        GdpSpecDims dims[7];
+        gdp_mat_dims(cfg, dims);
         GdpMatSpec specs[7] = {
-            {"attention.wq.weight", g.q_dim, H, &g.wq, &g.wq_pal},
-            {"attention.wk.weight", g.k_dim, H, &g.wk, &g.wk_pal},
-            {"attention.wv.weight", g.v_dim, H, &g.wv, &g.wv_pal},
-            {"attention.wo_gate.weight", g.out_dim, H, &g.wo_gate, &g.wo_gate_pal},
-            {"attention.wo.weight", H, g.out_dim, &g.wo, &g.wo_pal},
-            {"attention.w_decay.weight", heads, H, &g.w_decay, &g.w_decay_pal},
-            {"attention.w_beta.weight", heads * Hh, H, &g.w_beta, &g.w_beta_pal},
+            {dims[0].suffix, dims[0].out_dim, dims[0].in_dim, &g.wq, &g.wq_pal},
+            {dims[1].suffix, dims[1].out_dim, dims[1].in_dim, &g.wk, &g.wk_pal},
+            {dims[2].suffix, dims[2].out_dim, dims[2].in_dim, &g.wv, &g.wv_pal},
+            {dims[3].suffix, dims[3].out_dim, dims[3].in_dim, &g.wo_gate, &g.wo_gate_pal},
+            {dims[4].suffix, dims[4].out_dim, dims[4].in_dim, &g.wo, &g.wo_pal},
+            {dims[5].suffix, dims[5].out_dim, dims[5].in_dim, &g.w_decay, &g.w_decay_pal},
+            {dims[6].suffix, dims[6].out_dim, dims[6].in_dim, &g.w_beta, &g.w_beta_pal},
         };
         bool all_pal = use_pal12;
         for (const GdpMatSpec& s : specs) all_pal = all_pal && ((s.in_dim % 16) == 0);
@@ -881,14 +1046,72 @@ struct NcEngine::Impl {
             }
             return true;
         }
+        auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        // ---- Phase 3B.5a warm path: upload the validated sidecar arena directly (bitwise identical to the cold
+        // pack; the payload checksum was verified in load_weights before any layer is reached). ----
+        if (pal12_cache_hit && pal12_reader != nullptr) {
+            const uint32_t li = pal12_layer_cursor;
+            if (li >= pal12_reader->layers()) {
+                err = "NEMOCHONK: PAL12 sidecar cache has too few layers";
+                return false;
+            }
+            const NcPal12LayerMeta& lm = pal12_reader->layer(li);
+            if (lm.mats.size() != 7 || lm.arena_bytes == 0) {
+                err = "NEMOCHONK: PAL12 sidecar cache layer metadata invalid";
+                return false;
+            }
+            for (int i = 0; i < 7; ++i) {
+                if (lm.mats[(size_t) i].in != specs[i].in_dim || lm.mats[(size_t) i].out != specs[i].out_dim) {
+                    err = "NEMOCHONK: PAL12 sidecar cache shape mismatch";
+                    return false;
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            void* arena = nullptr;
+            if (cudaMalloc(&arena, (size_t) lm.arena_bytes) != cudaSuccess) {
+                err = "NEMOCHONK: cudaMalloc failed (pal12 layer arena)";
+                return false;
+            }
+            allocs.push_back(arena);
+            if (cudaMemcpy(arena, pal12_reader->layer_arena(li), (size_t) lm.arena_bytes, cudaMemcpyHostToDevice) !=
+                cudaSuccess) {
+                err = "NEMOCHONK: pal12 layer arena upload failed";
+                return false;
+            }
+            uint8_t* base = static_cast<uint8_t*>(arena);
+            for (int i = 0; i < 7; ++i) {
+                const NcPal12MatMeta& mm = lm.mats[(size_t) i];
+                NcPal12Dev& d = *specs[i].pal;
+                d = NcPal12Dev{};
+                d.in = mm.in;
+                d.out = mm.out;
+                d.sm = base + mm.sm_off;
+                d.e4 = base + mm.e4_off;
+                d.pal32 = reinterpret_cast<uint32_t*>(base + mm.pal_off);
+                d.esc_off = reinterpret_cast<uint32_t*>(base + mm.off_off);
+                d.esc_col = mm.esc_col_count ? reinterpret_cast<uint32_t*>(base + mm.col_off) : nullptr;
+                d.esc_exp = mm.esc_exp_count ? (base + mm.exp_off) : nullptr;
+            }
+            pal12_upload_ms += ms_since(t0);
+            ++pal12_layer_cursor;
+            ++pal12_layers_loaded;
+            return true;
+        }
+        // ---- cold path: read the 7 BF16 matrices, pack, assemble the coalesced arena, upload, write the sidecar ----
         constexpr size_t kSubAlign = 256;
         auto up = [](size_t v) { return (v + kSubAlign - 1) & ~(kSubAlign - 1); };
         std::vector<NcPal12Host> hp(7);
         for (int i = 0; i < 7; ++i) {
+            const auto tr0 = std::chrono::steady_clock::now();
             std::vector<uint16_t> host;
             if (!read_host_bf16_bits(ck, mpre + specs[i].suffix, {specs[i].out_dim, specs[i].in_dim}, host, err))
                 return false;
+            const auto tr1 = std::chrono::steady_clock::now();
             if (!nc_pal12_pack(host.data(), specs[i].in_dim, specs[i].out_dim, hp[(size_t) i], err)) return false;
+            pal12_read_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+            pal12_pack_ms += ms_since(tr1);
         }
         struct Slice {
             size_t sm = 0, e4 = 0, pal = 0, off = 0, col = 0, exp = 0;
@@ -912,17 +1135,33 @@ struct NcEngine::Impl {
             s.exp = cursor;
             cursor = up(cursor + h.esc_exp.size());
         }
+        // Assemble the exact arena bytes in host memory: one H2D, and the sidecar stores these same bytes.
+        std::vector<uint8_t> arena_host(cursor, 0);
+        for (int i = 0; i < 7; ++i) {
+            const NcPal12Host& h = hp[(size_t) i];
+            const Slice& s = sl[i];
+            auto put = [&](size_t off, const void* src, size_t bytes) {
+                if (bytes != 0) std::memcpy(arena_host.data() + off, src, bytes);
+            };
+            put(s.sm, h.sm.data(), h.sm.size());
+            put(s.e4, h.e4.data(), h.e4.size());
+            put(s.pal, h.pal32, 16 * sizeof(uint32_t));
+            put(s.off, h.esc_off.data(), h.esc_off.size() * sizeof(uint32_t));
+            put(s.col, h.esc_col.data(), h.esc_col.size() * sizeof(uint32_t));
+            put(s.exp, h.esc_exp.data(), h.esc_exp.size());
+        }
+        const auto tu0 = std::chrono::steady_clock::now();
         void* arena = nullptr;
         if (cursor == 0 || cudaMalloc(&arena, cursor) != cudaSuccess) {
             err = "NEMOCHONK: cudaMalloc failed (pal12 layer arena)";
             return false;
         }
         allocs.push_back(arena);
+        if (cudaMemcpy(arena, arena_host.data(), cursor, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "NEMOCHONK: pal12 layer arena upload failed";
+            return false;
+        }
         uint8_t* base = static_cast<uint8_t*>(arena);
-        auto upload = [&](const void* src, size_t bytes, size_t off) -> bool {
-            if (bytes == 0) return true;
-            return cudaMemcpy(base + off, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-        };
         for (int i = 0; i < 7; ++i) {
             const NcPal12Host& h = hp[(size_t) i];
             const Slice& s = sl[i];
@@ -936,15 +1175,185 @@ struct NcEngine::Impl {
             d.esc_off = reinterpret_cast<uint32_t*>(base + s.off);
             d.esc_col = h.esc_col.empty() ? nullptr : reinterpret_cast<uint32_t*>(base + s.col);
             d.esc_exp = h.esc_exp.empty() ? nullptr : (base + s.exp);
-            if (!upload(h.sm.data(), h.sm.size(), s.sm) || !upload(h.e4.data(), h.e4.size(), s.e4) ||
-                !upload(h.pal32, 16 * sizeof(uint32_t), s.pal) ||
-                !upload(h.esc_off.data(), h.esc_off.size() * sizeof(uint32_t), s.off) ||
-                !upload(h.esc_col.data(), h.esc_col.size() * sizeof(uint32_t), s.col) ||
-                !upload(h.esc_exp.data(), h.esc_exp.size(), s.exp)) {
-                err = "NEMOCHONK: pal12 layer arena upload failed";
-                return false;
+        }
+        pal12_upload_ms += ms_since(tu0);
+        if (pal12_writer != nullptr) {
+            NcPal12LayerMeta lm;
+            lm.arena_bytes = (uint64_t) cursor;
+            lm.mats.resize(7);
+            for (int i = 0; i < 7; ++i) {
+                const NcPal12Host& h = hp[(size_t) i];
+                const Slice& s = sl[i];
+                NcPal12MatMeta& mm = lm.mats[(size_t) i];
+                mm.in = h.in;
+                mm.out = h.out;
+                std::memcpy(mm.pal32, h.pal32, sizeof(mm.pal32));
+                mm.sm_off = s.sm;
+                mm.e4_off = s.e4;
+                mm.pal_off = s.pal;
+                mm.off_off = s.off;
+                mm.col_off = s.col;
+                mm.exp_off = s.exp;
+                mm.esc_col_count = (uint64_t) h.esc_col.size();
+                mm.esc_exp_count = (uint64_t) h.esc_exp.size();
+            }
+            std::string werr;
+            if (!pal12_writer->add_layer(lm, arena_host.data(), cursor, werr)) {
+                std::fprintf(stderr, "nemochonk: PAL12 sidecar cache write skipped: %s\n", werr.c_str());
+                pal12_writer->abandon();
+                pal12_writer.reset();
             }
         }
+        ++pal12_layer_cursor;
+        ++pal12_layers_loaded;
+        return true;
+    }
+
+    // Phase 3B.5a Task 2 helpers -----------------------------------------------------------------------------------
+    // Top-`retain` experts of one MoE layer from the cumulative prefill counts (count desc, expert id asc), pinned in
+    // the RAM cache as sticky so later layers' streaming cannot evict them.  Called at the end of each MoE layer's
+    // prefill stage, when every expert this layer used is still RAM-resident, so no SSD read is issued.
+    bool pin_prefill_ram_layer(int ordinal, std::string& err) {
+        if (!prefill_seed_enabled || ordinal < 0 || ordinal >= cfg.n_moe_blocks || pager.ram_slots() == 0) return true;
+        const int E = cfg.num_experts;
+        int retain = 0;
+        nc_prefill_seed_quota(cfg.n_moe_blocks, E, (int) pager.ram_slots(), nullptr, &retain);
+        if (retain <= 0) return true;
+        const uint32_t* row = prefill_expert_counts.data() + (size_t) ordinal * (size_t) E;
+        std::vector<int> ids;
+        ids.reserve((size_t) E);
+        for (int e = 0; e < E; ++e) {
+            if (row[e] > 0) ids.push_back(e);
+        }
+        if (ids.empty()) return true;
+        std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+            if (row[a] != row[b]) return row[a] > row[b];
+            return a < b;
+        });
+        if ((int) ids.size() > retain) ids.resize((size_t) retain);
+        std::vector<int32_t> blocks(ids.size(), (int32_t) ordinal);
+        std::vector<int32_t> experts(ids.begin(), ids.end());
+        int resident = 0;
+        if (!pager.pin_ram_retained(blocks.data(), experts.data(), (int) blocks.size(), /*load_missing=*/false,
+                                    &resident, err))
+            return false;
+        return true;
+    }
+
+    // Epilogue after the borrowed VRAM tail is released: pin the per-layer RAM retention set (loading anything
+    // still missing), then bulk-seed the VRAM seed set from pinned RAM in one async H2D pass.  Call only when no GPU
+    // work is in flight using the VRAM/RAM caches (right after the prefill stream sync, before decode).
+    bool finish_prefill_seed(std::string& err) {
+        if (!prefill_seed_enabled || !prefill_counts_dirty) return true;
+        if (all_vram_preloaded || pager.ram_slots() == 0 || pager.vram_slots() <= 0) return true;
+        if (!prefill_borrowed_tail) {
+            // C <= 512: the prefill did not borrow the VRAM tail, so the normal prefill fetch path already populated
+            // the VRAM cache from the prompt itself and the tiny prefill cannot evict far-layer RAM records.  Keep
+            // that state (measured at ctx=32: 44.6% natural VRAM hits vs 25.9% for a count-ranked re-seed whose
+            // top-46/layer is tie-biased at 32 prompt tokens) and drop the speculative sticky pins.
+            pager.clear_ram_retained();
+            prefill_counts_dirty = false;
+            prefill_seeded = false;
+            decode_vram_hits_base = pager.vram_hits();
+            return true;
+        }
+        const int n_layers = cfg.n_moe_blocks;
+        const int E = cfg.num_experts;
+        if ((int) prefill_expert_counts.size() != n_layers * E) return true;
+        const int vram_slots = pager.vram_slots();
+        const int ram_slots = (int) pager.ram_slots();
+        // MRC-aware selection score: per-token expert rate over the whole prompt, plus (when a recency window is
+        // configured) `seed_recent_w` times the per-token rate over the prompt tail (domain drift hedge: the prompt
+        // average and the state near the decode boundary are both evidence).  seed_recent==0 = whole prompt only.
+        std::vector<uint32_t> scores = prefill_expert_counts;
+        if (seed_recent > 0 && seed_recent_w > 0 && prefill_tokens_counted > 0 &&
+            recent_expert_counts.size() == prefill_expert_counts.size()) {
+            const uint64_t full_n = prefill_tokens_counted;
+            const uint64_t rec_n = std::min<uint64_t>((uint64_t) seed_recent, full_n);
+            for (size_t i = 0; i < scores.size(); ++i) {
+                const uint64_t a = (uint64_t) prefill_expert_counts[i] * 4096ULL / full_n;
+                const uint64_t b = (uint64_t) recent_expert_counts[i] * 4096ULL / rec_n;
+                scores[i] = (uint32_t) std::min<uint64_t>(0xFFFFFFFFULL, a + (uint64_t) seed_recent_w * b);
+            }
+        }
+        const NcPrefillSeedPlan plan = nc_build_prefill_seed_plan(scores.data(), n_layers, E, vram_slots, ram_slots);
+        if (plan.total_counts == 0 || plan.vram_blocks.empty()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        // RAM retention: the per-layer top-V experts are seeded into VRAM (resident across all 28 layers); retain the
+        // next `retain_extra` ranked experts of every layer in pinned RAM (sticky) so prefill can never leave a
+        // layer's top-ranked experts evicted, and leave the rest of the 10 GiB cache to the decode streaming /
+        // lookahead working set.  Measured: pinning the whole top-retain quota (91/layer = 2548 slots) left only 663
+        // streaming slots and roughly doubled 32K / ctx32 decode time, because the synthetic prompt's routing and
+        // the decode attractor differ (prompt-top ranks V..91 add little decode coverage).  The prefill phase pins
+        // top-retain per layer while it is hot (pin_prefill_ram_layer), so the kept keys are already RAM-resident.
+        constexpr int kRetainExtraPerLayer = 8;
+        std::vector<uint8_t> in_vram((size_t) n_layers * (size_t) E, 0u);
+        for (size_t i = 0; i < plan.vram_blocks.size(); ++i) {
+            in_vram[(size_t) plan.vram_blocks[i] * (size_t) E + (size_t) plan.vram_experts[i]] = 1u;
+        }
+        std::vector<int> keep_mb;
+        std::vector<int> keep_e;
+        int kept_per_layer = 0;
+        int cur_layer = -1;
+        for (size_t i = 0; i < plan.ram_blocks.size(); ++i) {
+            const int mb = plan.ram_blocks[i];
+            const int e = plan.ram_experts[i];
+            if (mb != cur_layer) {
+                cur_layer = mb;
+                kept_per_layer = 0;
+            }
+            if (kept_per_layer >= kRetainExtraPerLayer) continue;
+            if (in_vram[(size_t) mb * (size_t) E + (size_t) e] != 0u) continue;
+            keep_mb.push_back(mb);
+            keep_e.push_back(e);
+            ++kept_per_layer;
+        }
+        int resident = 0;
+        pager.clear_ram_retained();
+        if (!keep_mb.empty()) {
+            if (!pager.pin_ram_retained(keep_mb.data(), keep_e.data(), (int) keep_mb.size(), /*load_missing=*/false,
+                                        &resident, err))
+                return false;
+        }
+        const uint64_t nvme_before = pager.nvme_reads();
+        uint64_t h2d_bytes = 0;
+        int from_ram = 0;
+        int from_ssd = 0;
+        if (!pager.seed_vram_from_ram(plan.vram_blocks.data(), plan.vram_experts.data(),
+                                      (int) plan.vram_blocks.size(), err, stream, &h2d_bytes, &from_ram, &from_ssd))
+            return false;
+        const double seed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        prefill_seed_ms += seed_ms;
+        prefill_seed_h2d_bytes += h2d_bytes;
+        prefill_seed_from_ram += (uint64_t) from_ram;
+        prefill_seed_from_ssd += (uint64_t) from_ssd;
+        prefill_seed_nvme += pager.nvme_reads() - nvme_before;
+        prefill_seeded = true;
+        prefill_counts_dirty = false;
+        decode_vram_hits_base = pager.vram_hits();
+        // Prompt coverage of the selected set under the raw whole-prompt counts (the domain-warm prediction) and the
+        // oracle coverage of the same slot budget over the raw prompt counts.
+        uint64_t raw_total = 0, raw_hits = 0, oracle_hits = 0;
+        {
+            const NcPrefillSeedPlan raw_plan =
+                nc_build_prefill_seed_plan(prefill_expert_counts.data(), n_layers, E, vram_slots, ram_slots);
+            raw_total = raw_plan.total_counts;
+            oracle_hits = raw_plan.vram_predicted_hits;
+            for (size_t i = 0; i < plan.vram_blocks.size(); ++i) {
+                raw_hits += prefill_expert_counts[(size_t) plan.vram_blocks[i] * (size_t) E +
+                                                   (size_t) plan.vram_experts[i]];
+            }
+        }
+        const double hit_pct = raw_total > 0 ? 100.0 * (double) raw_hits / (double) raw_total : 0.0;
+        std::fprintf(stderr,
+                     "nemochonk: prefill seed: vram %zu/%d slots in %.1f ms (%d from RAM, %d from SSD, %.2f GiB H2D, "
+                     "nvme+%llu); ram retained %d keys (%d non-VRAM/layer + top-V in VRAM); prompt coverage %.1f%% "
+                     "(oracle prompt %.1f%%, recent=%d w=%d)\n",
+                     plan.vram_blocks.size(), vram_slots, seed_ms, from_ram, from_ssd,
+                     (double) h2d_bytes / (1024.0 * 1024.0 * 1024.0), (unsigned long long) prefill_seed_nvme, resident,
+                     kRetainExtraPerLayer, hit_pct,
+                     raw_total > 0 ? 100.0 * (double) oracle_hits / (double) raw_total : 0.0, seed_recent,
+                     seed_recent_w);
         return true;
     }
 
@@ -1071,7 +1480,10 @@ struct NcEngine::Impl {
         }
         const int64_t n = t->elements();
         out.resize((size_t) n);
-        std::memcpy(out.data(), data, (size_t) n * 2);
+        // Phase 3B.5a: large BF16 copies (embedding table, output head, quantized linear weights) are page-faulted
+        // from the mmapped checkpoint in parallel; the bytes are identical to a serial memcpy.
+        if ((size_t) n * 2 >= (2u << 20)) nc_parallel_copy(out.data(), data, (size_t) n * 2);
+        else std::memcpy(out.data(), data, (size_t) n * 2);
         return true;
     }
 
@@ -1090,21 +1502,47 @@ struct NcEngine::Impl {
         const std::string wname = base + ".weight";
         const std::string qname = base + ".qscale_weight";
         const bool has_qscale = ck.weight_map().count(qname) != 0;
+        const auto tl0 = std::chrono::steady_clock::now();
         if (!force_plain && has_qscale) {
-            std::vector<uint16_t> bits;
-            if (!read_host_bf16_bits(ck, wname, {out_dim, in_dim}, bits, err)) return false;
+            // Phase 3B.5a: convert straight from the mmapped checkpoint (the worker threads page the weights in in
+            // parallel while converting); only a tensor whose mapping is not 2-byte aligned is copied first.  The
+            // output buffers are left uninitialized (every byte is written by the converter).
+            const auto tr0 = std::chrono::steady_clock::now();
+            const slender::StTensor* wt = nullptr;
+            const uint8_t* wdata = ck.tensor_bytes(wname, &wt, err);
+            if (wdata == nullptr) return false;
+            if (wt->shape != std::vector<int64_t>{out_dim, in_dim} || wt->dtype != StDtype::BF16) {
+                err = "NEMOCHONK weights: shape or dtype mismatch for " + wname;
+                return false;
+            }
+            std::vector<uint16_t> wcopy;
+            const uint16_t* wbits = nullptr;
+            if ((reinterpret_cast<uintptr_t>(wdata) & 1u) == 0) {
+                wbits = reinterpret_cast<const uint16_t*>(wdata);
+            } else {
+                wcopy.resize((size_t) out_dim * (size_t) in_dim);
+                std::memcpy(wcopy.data(), wdata, wcopy.size() * sizeof(uint16_t));
+                wbits = wcopy.data();
+            }
             std::vector<float> qscale;
             if (!read_host_f32(ck, qname, {out_dim, in_dim / 32}, qscale, err)) return false;
-            std::vector<uint8_t> fp8((size_t) out_dim * (size_t) in_dim);
-            std::vector<uint8_t> e8((size_t) out_dim * (size_t) (in_dim / 32));
-            if (!convert_bf16_qscale_to_mxfp8(bits.data(), qscale.data(), out_dim, in_dim, fp8.data(), e8.data(), err))
+            std::unique_ptr<uint8_t[]> fp8(new uint8_t[(size_t) out_dim * (size_t) in_dim]);
+            std::unique_ptr<uint8_t[]> e8(new uint8_t[(size_t) out_dim * (size_t) (in_dim / 32)]);
+            const auto tr1 = std::chrono::steady_clock::now();
+            ld_q_prep_ms += std::chrono::duration<double, std::milli>(tr1 - tl0).count();
+            (void) tr0;
+            if (!convert_bf16_qscale_to_mxfp8(wbits, qscale.data(), out_dim, in_dim, fp8.get(), e8.get(), err))
                 return false;
-            if (!upload_u8(fp8, &L.wq, err)) return false;
-            if (!upload_u8(e8, &L.ws, err)) return false;
+            const auto tr2 = std::chrono::steady_clock::now();
+            ld_quant_conv_ms += std::chrono::duration<double, std::milli>(tr2 - tr1).count();
+            if (!upload_u8_raw(fp8.get(), (size_t) out_dim * (size_t) in_dim, &L.wq, err)) return false;
+            if (!upload_u8_raw(e8.get(), (size_t) out_dim * (size_t) (in_dim / 32), &L.ws, err)) return false;
+            ld_quant_up_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr2).count();
             L.mxfp8 = true;
             return true;
         }
         if (!read_upload_bf16(ck, wname, {out_dim, in_dim}, &L.w, err)) return false;
+        ld_plain_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         L.mxfp8 = false;
         return true;
     }
@@ -1115,8 +1553,60 @@ struct NcEngine::Impl {
         // the pager allocates the pinned RAM cache.  Keeping the mappings alive past load made ~9.8 GiB of
         // file-backed shard pages overlap the 8 GiB cache allocation in the process working set.
         NemochonkCheckpoint ck;
+        const auto t_ck0 = std::chrono::steady_clock::now();
         if (!ck.open_dir(model_dir, err)) return false;
+        ld_ck_open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ck0).count();
+        const auto t_start = std::chrono::steady_clock::now();
+        auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
         const int H = cfg.hidden_size;
+        // Phase 3B.5a: open the PAL12 sidecar cache (if enabled and every GDP matrix is PAL12-eligible).  A hit reads
+        // and checksum-verifies the whole packed payload up front; a miss/stale/corrupt file falls back to the cold
+        // pack and is rewritten at the end of load_weights.
+        pal12_cache_hit = false;
+        pal12_layer_cursor = 0;
+        pal12_layers_loaded = 0;
+        pal12_read_ms = pal12_pack_ms = pal12_upload_ms = pal12_write_ms = 0.0;
+        {
+            GdpSpecDims dims[7];
+            gdp_mat_dims(cfg, dims);
+            bool all_pal = use_pal12;
+            for (int i = 0; i < 7; ++i) all_pal = all_pal && ((dims[i].in_dim % 16) == 0);
+            pal12_expected_layers = all_pal ? (uint32_t) cfg.n_gdp_blocks : 0u;
+            if (pal12_cache_enabled && pal12_expected_layers > 0) {
+                const std::vector<uint8_t> key = build_pal12_cache_key(cfg, ck, model_dir);
+                const auto tc0 = std::chrono::steady_clock::now();
+                auto rd = std::make_unique<NcPal12CacheReader>();
+                std::string rerr;
+                if (rd->open(pal12_cache_path, key, pal12_expected_layers, rerr) && rd->load_payload(rerr)) {
+                    const uint64_t pbytes = rd->payload_bytes();
+                    pal12_reader = std::move(rd);
+                    pal12_cache_hit = true;
+                    pal12_read_ms += ms_since(tc0);
+                    std::fprintf(stderr,
+                                 "nemochonk: PAL12 sidecar cache HIT: %s (%u layers, %.2f GiB payload verified in "
+                                 "%.1f ms)\n",
+                                 pal12_cache_path.c_str(), pal12_expected_layers,
+                                 (double) pbytes / (1024.0 * 1024.0 * 1024.0), ms_since(tc0));
+                } else {
+                    pal12_read_ms += ms_since(tc0);
+                    if (rerr.empty()) rerr = "not found";
+                    std::fprintf(stderr,
+                                 "nemochonk: PAL12 sidecar cache MISS (%s): packing %u layers from the checkpoint\n",
+                                 rerr.c_str(), pal12_expected_layers);
+                    auto wr = std::make_unique<NcPal12CacheWriter>();
+                    std::string werr;
+                    if (wr->open(pal12_cache_path, key, pal12_expected_layers, werr)) {
+                        pal12_writer = std::move(wr);
+                    } else {
+                        std::fprintf(stderr, "nemochonk: PAL12 sidecar cache write disabled for this run: %s\n",
+                                     werr.c_str());
+                    }
+                }
+            }
+        }
+        const auto t_embed0 = std::chrono::steady_clock::now();
         std::vector<float> tmp;
         if (host_embed) {
             if (!read_host_bf16_bits(ck, "tok_embeddings.weight", {cfg.vocab_size, H}, embed_host, err)) return false;
@@ -1124,7 +1614,10 @@ struct NcEngine::Impl {
         } else {
             if (!read_upload_bf16(ck, "tok_embeddings.weight", {cfg.vocab_size, H}, &embed, err)) return false;
         }
+        const double t_embed_ms = ms_since(t_embed0);
+        const auto t_out0 = std::chrono::steady_clock::now();
         if (!read_upload_bf16(ck, "output.weight", {cfg.vocab_size, H}, &output_w, err)) return false;
+        const double t_out_ms = ms_since(t_out0);
         if (!read_upload_bf16(ck, "norm.weight", {H}, &final_norm, err)) return false;
         if (!read_host_f32(ck, "wide_residual_readout.read_logit", {3}, tmp, err)) return false;
         for (int s = 0; s < 3; ++s) readout_f[s] = host_sigmoid(tmp[(size_t) s]);
@@ -1260,6 +1753,34 @@ struct NcEngine::Impl {
             }
         }
         (void) moe_ordinal;
+        // Phase 3B.5a: finish the sidecar cache write (atomic rename at the end) and print the startup breakdown.
+        if (pal12_writer != nullptr) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            const uint64_t pbytes = pal12_writer->payload_bytes();
+            std::string werr;
+            if (pal12_writer->finish(werr)) {
+                pal12_write_ms += ms_since(tw0);
+                std::fprintf(stderr, "nemochonk: PAL12 sidecar cache wrote %s (%d layers, %.2f GiB in %.1f ms)\n",
+                             pal12_cache_path.c_str(), pal12_layers_loaded,
+                             (double) pbytes / (1024.0 * 1024.0 * 1024.0), pal12_write_ms);
+            } else {
+                std::fprintf(stderr, "nemochonk: PAL12 sidecar cache write failed: %s\n", werr.c_str());
+            }
+            pal12_writer.reset();
+        }
+        {
+            const double total_ms = ms_since(t_start);
+            const double gdp_ms = pal12_read_ms + pal12_pack_ms + pal12_upload_ms;
+            const double quant_ms = ld_quant_read_ms + ld_quant_conv_ms + ld_quant_up_ms;
+            const double other_ms = total_ms - t_embed_ms - t_out_ms - gdp_ms;
+            std::fprintf(stderr,
+                         "nemochonk: load_weights %.1f ms (embed %.1f, output %.1f, PAL12-gdp %.1f [read %.1f, pack "
+                         "%.1f, upload %.1f], quant %.1f [read %.1f, conv %.1f (prep %.1f), upload %.1f], plain %.1f, "
+                         "rest %.1f)\n",
+                         total_ms, t_embed_ms, t_out_ms, gdp_ms, pal12_read_ms, pal12_pack_ms, pal12_upload_ms,
+                         quant_ms, ld_quant_read_ms, ld_quant_conv_ms, ld_q_prep_ms, ld_quant_up_ms, ld_plain_ms,
+                         other_ms - quant_ms - ld_plain_ms);
+        }
         return true;
     }
 
@@ -2528,6 +3049,15 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                             ++n_cpu;
                         }
                     }
+                    // Reporting only: decode-side routing histogram, so the prefill seed's actual hit rate and the
+                    // oracle coverage of the same VRAM slot budget can be reported at exit.
+                    if (prefill_seed_enabled &&
+                        (int) decode_expert_counts.size() == cfg.n_moe_blocks * cfg.num_experts) {
+                        for (int k = 0; k < cfg.top_k; ++k) {
+                            ++decode_expert_counts[(size_t) m.ordinal * (size_t) cfg.num_experts + (size_t) ids_ptr[k]];
+                        }
+                        decode_requests += (uint64_t) cfg.top_k;
+                    }
                     const bool had_hot = batch.top_k > 0;
                     if (const char* ncdbg = std::getenv("SLENDER_NC_NC4_DEBUG"); ncdbg != nullptr && ncdbg[0] == '1') {
                         std::fprintf(stderr, "[NC4] tok_pos=%d blk=%d ord=%d hot=%d cpu=%d pager_vram_hits=%llu ram_hits=%llu nvme=%llu\n",
@@ -2840,6 +3370,11 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         return nullptr;
     }
     auto impl = std::make_unique<Impl>();
+    const auto t_open0 = std::chrono::steady_clock::now();
+    auto open_ms = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    double t_load_ms = 0.0, t_state_ms = 0.0, t_pager_ms = 0.0, t_pool_ms = 0.0, t_la_ms = 0.0;
     if (!load_nemochonk_params(opts.model_dir + "/params.json", impl->cfg, err)) return nullptr;
     const char* bf = std::getenv("SLENDER_NC_BF16_TRUNK");
     impl->bf16_trunk = (bf != nullptr && bf[0] == '1');
@@ -2890,11 +3425,38 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     // --host-embed/--no-host-embed, else explicit SLENDER_NC_HOST_EMBED, else free VRAM < 10.5 GiB -> host RAM.
     // It only changes where the BF16 embedding table lives; the forward math and outputs are identical either way.
     resolve_host_embed(opts.host_embed, impl->host_embed);
+    // Phase 3B.5a: resolve the PAL12 sidecar cache path before load_weights.  SLENDER_NC_PAL12_CACHE=0 disables it;
+    // an explicit path (a file, or a directory that holds nc_pal12_cache.bin) overrides the default beside the bank.
+    {
+        bool enabled = impl->use_pal12;
+        std::string path;
+        const char* pc = std::getenv("SLENDER_NC_PAL12_CACHE");
+        std::error_code ec;
+        if (pc != nullptr && std::strcmp(pc, "0") == 0) {
+            enabled = false;
+        } else if (pc != nullptr && pc[0] != '\0') {
+            if (std::filesystem::is_directory(pc, ec)) {
+                path = (std::filesystem::path(pc) / "nc_pal12_cache.bin").string();
+            } else {
+                path = pc;
+            }
+        } else {
+            const std::filesystem::path bank_path(resolve_bank_path(opts));
+            std::filesystem::path dir = bank_path.parent_path();
+            if (dir.empty()) dir = ".";
+            path = (dir / "nc_pal12_cache.bin").string();
+        }
+        impl->pal12_cache_enabled = enabled && !path.empty();
+        impl->pal12_cache_path = path;
+    }
     // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
     // upload + host-embed copy finish — before the pager allocates the RAM cache and before inference begins.
+    impl->open_pre_ms = open_ms(t_open0);
     if (!impl->load_weights(opts.model_dir, err)) return nullptr;
+    t_load_ms = open_ms(t_open0);
 
     if (!impl->alloc_state(opts.max_context, err)) return nullptr;
+    t_state_ms = open_ms(t_open0);
     impl->gdp_graphs.assign(impl->blocks.size(), nullptr);
     impl->ffn_graphs.assign(impl->blocks.size(), nullptr);
 
@@ -2902,12 +3464,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         impl->expert_layout = make_expert_layout(impl->cfg);
         // Bank paths: explicit --ssd/--bank (and --ssd2/--bank2), else SLENDER_NC_BANK (and SLENDER_NC_BANK2), else
         // <model_dir>/nc_experts.bank (single drive).  An empty bank2 means one drive; it is never guessed.
-        std::string bank = opts.bank_path;
-        if (bank.empty()) {
-            const char* env_bank = std::getenv("SLENDER_NC_BANK");
-            if (env_bank != nullptr && env_bank[0] != '\0') bank = env_bank;
-        }
-        if (bank.empty()) bank = opts.model_dir + "/nc_experts.bank";
+        std::string bank = resolve_bank_path(opts);
         std::string bank2 = opts.bank_path2;
         if (bank2.empty()) {
             const char* env_bank2 = std::getenv("SLENDER_NC_BANK2");
@@ -2986,6 +3543,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             }
             return nullptr;
         }
+        t_pager_ms = open_ms(t_open0);
         // Phase 3A.7: all-VRAM zero-sync expert mode now also covers raw banks (local synth full-graph);
         // real 95B uses col4 and is unchanged. Raw all-VRAM is skipped when CodeStrips MXFP4 is enabled
         // (that opt-in path expects the host-record flow), and can be disabled with SLENDER_NC_RAW_ALLVRAM=0
@@ -3051,6 +3609,7 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                              !impl->bank_is_col4 ? "bank is not Col4Interleaved"
                                                  : "no pinned RAM cache (--ram-cache-gib 0)");
             }
+            t_pool_ms = open_ms(t_open0);
             if (want_la) {
                 if (impl->h_streams_pinned == nullptr) {
                     if (cudaHostAlloc(reinterpret_cast<void**>(&impl->h_streams_pinned),
@@ -3095,7 +3654,52 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                     std::fprintf(stderr, "nemochonk: NC-4 lookahead OFF (incomplete MoE gate/norm tables)\n");
                 }
             }
+            t_la_ms = open_ms(t_open0);
         }
+    }
+    // Phase 3B.5a: prefill-guided domain-warm seeding is active for the streamed col4 pager with a pinned RAM cache
+    // (the all-VRAM synth mode already preloads every record).  SLENDER_NC_PREFILL_VRAM_SEED=0 opts out for clean A/B.
+    {
+        const char* sv = std::getenv("SLENDER_NC_PREFILL_VRAM_SEED");
+        const bool want = !(sv != nullptr && sv[0] == '0');
+        impl->prefill_seed_enabled = want && !impl->all_vram_preloaded && impl->bank_is_col4 &&
+                                     impl->pager.is_open() && impl->pager.ram_slots() > 0 &&
+                                     impl->cfg.n_moe_blocks > 0 && impl->cfg.num_experts > 0;
+        if (impl->prefill_seed_enabled) {
+            impl->prefill_expert_counts.assign((size_t) impl->cfg.n_moe_blocks * (size_t) impl->cfg.num_experts, 0u);
+            impl->decode_expert_counts.assign((size_t) impl->cfg.n_moe_blocks * (size_t) impl->cfg.num_experts, 0u);
+            impl->recent_expert_counts.assign((size_t) impl->cfg.n_moe_blocks * (size_t) impl->cfg.num_experts, 0u);
+            impl->prefill_tokens_counted = 0;
+            impl->decode_requests = 0;
+            impl->decode_vram_hits_base = 0;
+            impl->seed_recent_w = 1;
+            if (const char* rec_env = std::getenv("SLENDER_NC_SEED_RECENT")) {
+                impl->seed_recent = std::atoi(rec_env);
+                if (impl->seed_recent < 0) impl->seed_recent = 0;
+            }
+            if (const char* rw_env = std::getenv("SLENDER_NC_SEED_RECENT_W")) {
+                impl->seed_recent_w = std::atoi(rw_env);
+                if (impl->seed_recent_w < 0) impl->seed_recent_w = 0;
+            }
+            impl->prefill_counts_dirty = false;
+            impl->prefill_seeded = false;
+            std::fprintf(stderr,
+                         "nemochonk: prefill VRAM seed ON: top-%d VRAM slots + per-layer RAM retention "
+                         "(SLENDER_NC_PREFILL_VRAM_SEED=0 disables)\n",
+                         impl->pager.vram_slots());
+        } else {
+            std::fprintf(stderr, "nemochonk: prefill VRAM seed OFF\n");
+        }
+    }
+    {
+        const double total = open_ms(t_open0);
+        std::fprintf(stderr,
+                     "nemochonk: open %.1f ms (pre %.1f, ck_open %.1f, load_body %.1f, alloc_state %.1f, "
+                     "pager_open %.1f, cpu_pool %.1f, lookahead %.1f, misc %.1f)\n",
+                     total, impl->open_pre_ms, impl->ld_ck_open_ms, t_load_ms - impl->open_pre_ms - impl->ld_ck_open_ms,
+                     t_state_ms - t_load_ms, t_pager_ms - t_state_ms,
+                     t_pool_ms > 0.0 ? t_pool_ms - t_pager_ms : 0.0, t_la_ms > 0.0 ? t_la_ms - t_pool_ms : 0.0,
+                     total - (t_la_ms > 0.0 ? t_la_ms : t_pager_ms));
     }
     impl->dump.open_from_env();
     if (impl->dump.fail_if(err)) return nullptr;
@@ -3140,6 +3744,21 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     const int vd = cfg.gdp_v_head_dim;
     const int kv_block = cfg.kv_block_size();
     const int base_pos = (int) position_val;
+    // Phase 3B.5a: a new prompt restarts the prefill frequency totals; a continuation chunk keeps accumulating.
+    // Any retained RAM marks from an earlier chunk are released here so this chunk's streaming has the full cache,
+    // and are re-established per layer from the cumulative counts.
+    if (prefill_seed_enabled) {
+        if (base_pos == 0) {
+            std::fill(prefill_expert_counts.begin(), prefill_expert_counts.end(), 0u);
+            std::fill(recent_expert_counts.begin(), recent_expert_counts.end(), 0u);
+            prefill_tokens_counted = 0;
+            prefill_counts_dirty = false;
+            prefill_seeded = false;
+            prefill_borrowed_tail = false;
+        }
+        prefill_tokens_counted += (uint64_t) C;
+        pager.clear_ram_retained();
+    }
     const char* prof_env = std::getenv("SLENDER_NC_PROFILE");
     const bool do_prof = (prof_env != nullptr && prof_env[0] == '1');
     double t_gdp = 0.0, t_attn = 0.0, t_dense = 0.0, t_moe_pref = 0.0, t_moe_comp = 0.0, t_lmhead = 0.0;
@@ -3224,6 +3843,7 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
         std::string berr;
         if (pager.borrow_tail_vram(calc_dev_bytes(want_cap), &borrow_ptr, &borrow_bytes, berr, stream)) {
             borrow_guard.active = true;
+            prefill_borrowed_tail = true;
         }
     }
 
@@ -3435,6 +4055,18 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                     break;
                 }
                 ++exp_counts[(size_t) eid];
+                if (prefill_seed_enabled) {
+                    ++prefill_expert_counts[(size_t) m.ordinal * (size_t) E + (size_t) eid];
+                    prefill_counts_dirty = true;
+                }
+            }
+            if (prefill_seed_enabled && seed_recent > 0) {
+                // Recency window: the last `seed_recent` tokens of this chunk (the prompt tail for single-chunk).
+                const int t_lo = C > seed_recent ? C - seed_recent : 0;
+                for (size_t idx = (size_t) t_lo * (size_t) TK; idx < total_assign; ++idx) {
+                    const int32_t eid = a.h_rids[idx];
+                    ++recent_expert_counts[(size_t) m.ordinal * (size_t) E + (size_t) eid];
+                }
             }
             if (!ok) break;
             unique_experts.clear();
@@ -3840,6 +4472,10 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                             break;
                         }
                         ++exp_counts[(size_t) eid];
+                        if (prefill_seed_enabled) {
+                            ++prefill_expert_counts[(size_t) m.ordinal * (size_t) E + (size_t) eid];
+                            prefill_counts_dirty = true;
+                        }
                     }
                     if (!ok) break;
                     unique_experts.clear();
@@ -4224,6 +4860,15 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
                 }
                 if (do_prof) prof_add(t_moe_shared, _ms0, prof_stamp());
                 if (do_prof) prof_add(t_moe_comp, _mc0, prof_stamp());
+                // Phase 3B.5a: retain this layer's top-ranked experts in pinned RAM (sticky) so late layers'
+                // streaming cannot evict early layers before the post-prefill seed.  All experts this layer used
+                // are still RAM-resident here, so this is a pure mark (no SSD read).
+                if (ok && prefill_seed_enabled && !all_vram_preloaded) {
+                    if (!pin_prefill_ram_layer(m.ordinal, err)) {
+                        ok = false;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -4313,6 +4958,9 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
             }
             done += step;
         }
+        // Phase 3B.5a: the borrowed VRAM tail has been released by forward_chunk_batched (BorrowGuard); with the
+        // prefill stream synced, pin the per-layer RAM retention set and bulk-seed the VRAM cache from it.
+        if (impl_->prefill_seed_enabled && !impl_->finish_prefill_seed(err)) return false;
         return true;
     }
     for (int i = 0; i < n; ++i) {
@@ -4329,6 +4977,16 @@ bool NcEngine::reset(std::string& err) {
     impl_->position_val = 0;
     impl_->prev_argmax = 0;
     std::fill(impl_->logits_host.begin(), impl_->logits_host.end(), 0.0f);
+    // Phase 3B.5a: a fresh sequence starts a fresh prefill frequency count and releases retained RAM marks.
+    if (impl_->prefill_seed_enabled) {
+        std::fill(impl_->prefill_expert_counts.begin(), impl_->prefill_expert_counts.end(), 0u);
+        std::fill(impl_->recent_expert_counts.begin(), impl_->recent_expert_counts.end(), 0u);
+        impl_->prefill_tokens_counted = 0;
+        impl_->prefill_counts_dirty = false;
+        impl_->prefill_seeded = false;
+        impl_->prefill_borrowed_tail = false;
+        impl_->pager.clear_ram_retained();
+    }
     return true;
 }
 uint64_t NcEngine::nvme_reads() const { return impl_ ? impl_->pager.nvme_reads() : 0; }

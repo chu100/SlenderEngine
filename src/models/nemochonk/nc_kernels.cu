@@ -2477,65 +2477,8 @@ k_pal12_unpack_to_bf16(const uint8_t* __restrict__ sm,
 
 }  // namespace
 
-bool nc_pal12_pack(const uint16_t* w_bf16, int in, int out, NcPal12Host& dst, std::string& err) {
-    if (w_bf16 == nullptr || in <= 0 || out <= 0 || (in % 16) != 0) {
-        err = "NEMOCHONK pal12_pack: invalid shape (in must be a positive multiple of 16)";
-        return false;
-    }
-    const size_t n = (size_t) in * (size_t) out;
-    // 1. Histogram all 256 exponents.
-    int64_t hist[256] = {};
-    for (size_t i = 0; i < n; ++i) {
-        ++hist[(w_bf16[i] >> 7) & 0xFFu];
-    }
-    // 2. Pick top-15 exponents.
-    int order[256];
-    for (int e = 0; e < 256; ++e) order[e] = e;
-    std::partial_sort(order, order + 15, order + 256,
-                      [&](int a, int b) { return hist[a] != hist[b] ? hist[a] > hist[b] : a < b; });
-    uint8_t exp_to_code[256];
-    std::memset(exp_to_code, 15, sizeof(exp_to_code));
-    std::memset(dst.pal32, 0, sizeof(dst.pal32));
-    for (int c = 0; c < 15; ++c) {
-        const uint8_t e = (uint8_t) order[c];
-        exp_to_code[e] = (uint8_t) c;
-        dst.pal32[c] = ((uint32_t) e) << 23;
-    }
-    // 3. Encode sm, e4, and sparse CSR escapes.
-    dst.in = in;
-    dst.out = out;
-    dst.sm.resize(n);
-    dst.e4.assign(n >> 1, 0u);
-    dst.esc_off.assign((size_t) out + 1, 0u);
-    dst.esc_col.clear();
-    dst.esc_exp.clear();
-    for (int r = 0; r < out; ++r) {
-        dst.esc_off[(size_t) r] = (uint32_t) dst.esc_col.size();
-        const size_t row_off = (size_t) r * (size_t) in;
-        for (int c = 0; c < in; ++c) {
-            const uint16_t b = w_bf16[row_off + (size_t) c];
-            const uint8_t exp8 = (uint8_t) ((b >> 7) & 0xFFu);
-            const uint8_t smb = (uint8_t) (((b >> 8) & 0x80u) | (b & 0x7Fu));
-            dst.sm[row_off + (size_t) c] = smb;
-            const uint8_t code = exp_to_code[exp8];
-            if ((c & 1) == 0) {
-                dst.e4[(row_off + (size_t) c) >> 1] = code;
-            } else {
-                dst.e4[(row_off + (size_t) c) >> 1] |= (uint8_t) (code << 4);
-            }
-            if (code == 15u) {
-                // Sorted-by-column invariant: rows are scanned with c ascending, so each row's
-                // esc_col[esc_off[r]..esc_off[r+1]) slice is strictly increasing. The device-side
-                // escape lookups (esc_lower_bound in pal12_dot8 / k_pal12_unpack_to_bf16) binary
-                // search it and rely on this ordering.
-                dst.esc_col.push_back((uint32_t) c);
-                dst.esc_exp.push_back(exp8);
-            }
-        }
-    }
-    dst.esc_off[(size_t) out] = (uint32_t) dst.esc_col.size();
-    return true;
-}
+// Phase 3B.5a: `nc_pal12_pack` now lives in nc_pal12_cache.cpp as a row-parallel CPU encoder (bitwise identical
+// output; declared in nc_kernels.hpp so existing callers are unchanged).
 
 bool nc_linear_pal12(const float* x, const NcPal12Dev& W, float* y, std::string& err, void* stream) {
     if (!W.valid() || W.in <= 0 || W.out <= 0 || (W.in % 16) != 0) {
@@ -4766,50 +4709,32 @@ k_dsa_topk_radix_2pass_batched(const float* __restrict__ scores_tile, int ld_sco
     const uint32_t thresh = s_prefix;
     const uint32_t k_mask = s_need_refine ? 0xFFFFFFFFu : 0xFFFF0000u;
 
-    // Single coalesced float4 pass writing all strictly-greater indices via warp-aggregated atomicAdd.
-    const unsigned mask_all = 0xFFFFFFFFu;
-    auto emit_gt = [&](int idx, uint32_t key) {
-        const bool gt = (key & k_mask) > thresh;
-        const unsigned ball = __ballot_sync(mask_all, gt);
-        const int lane = tid & 31;
-        if (ball != 0u) {
-            int base_out = 0;
-            if (lane == 0) base_out = atomicAdd(&s_gt_pos, __popc(ball));
-            base_out = __shfl_sync(mask_all, base_out, 0);
-            if (gt) {
-                const int pos = base_out + __popc(ball & ((1u << lane) - 1u));
-                if (pos < kk) out_ids[pos] = (int32_t) idx;
-            }
-        }
-    };
-    for (int i = tid; i < vec_lo; i += 512) {
-        const uint32_t key = f32_to_desc_key(__ldg(scores + i));
-        if ((key & k_mask) > thresh) {
-            const int p = atomicAdd(&s_gt_pos, 1);
-            if (p < kk) out_ids[p] = (int32_t) i;
-        }
+    // Phase 3B.5a determinism fix: the selected set was already deterministic, but the previous single-pass
+    // atomicAdd emit assigned the output positions in arbitrary thread order.  Sparse attention sums over the
+    // selected keys in output order, so the FP32 accumulation order (and hence the last-token logits) varied run
+    // to run at long context (32K first argmax 27888 vs 65177).  Compact strictly-greater indices in deterministic
+    // ascending index order, then equal-threshold ties in ascending index order, like k_dsa_topk_radix.
+    const int chunk_lo = (int) (((int64_t) tid * n) / 512);
+    const int chunk_hi = (int) (((int64_t) (tid + 1) * n) / 512);
+    uint32_t local_gt = 0u;
+    for (int i = chunk_lo; i < chunk_hi; ++i) {
+        if ((f32_to_desc_key(__ldg(scores + i)) & k_mask) > thresh) ++local_gt;
     }
-    const int nvec_round = (nvec + 31) & ~31;
-    for (int vi = tid; vi < nvec_round; vi += 512) {
-        if (vi < nvec) {
-            const float4 v = __ldg(s4 + vi);
-            const int b = vec_lo + (vi << 2);
-            emit_gt(b + 0, f32_to_desc_key(v.x));
-            emit_gt(b + 1, f32_to_desc_key(v.y));
-            emit_gt(b + 2, f32_to_desc_key(v.z));
-            emit_gt(b + 3, f32_to_desc_key(v.w));
-        } else {
-            emit_gt(0, 0u);
-            emit_gt(0, 0u);
-            emit_gt(0, 0u);
-            emit_gt(0, 0u);
+    s_cnt[tid] = local_gt;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        for (int t = 0; t < 512; ++t) {
+            s_off[t] = acc;
+            acc += s_cnt[t];
         }
+        s_gt_pos = (int32_t) acc;
     }
-    for (int i = vec_hi + tid; i < n; i += 512) {
-        const uint32_t key = f32_to_desc_key(__ldg(scores + i));
-        if ((key & k_mask) > thresh) {
-            const int p = atomicAdd(&s_gt_pos, 1);
-            if (p < kk) out_ids[p] = (int32_t) i;
+    __syncthreads();
+    int pos_gt = (int) s_off[tid];
+    for (int i = chunk_lo; i < chunk_hi; ++i) {
+        if ((f32_to_desc_key(__ldg(scores + i)) & k_mask) > thresh) {
+            if (pos_gt < kk) out_ids[pos_gt++] = (int32_t) i;
         }
     }
     __syncthreads();
@@ -4817,8 +4742,6 @@ k_dsa_topk_radix_2pass_batched(const float* __restrict__ scores_tile, int ld_sco
     // Deterministic ascending-index compaction for equal-threshold ties if any remain.
     const int gt_count = s_gt_pos;
     if (gt_count < kk) {
-        const int chunk_lo = (int) (((int64_t) tid * n) / 512);
-        const int chunk_hi = (int) (((int64_t) (tid + 1) * n) / 512);
         uint32_t local_eq = 0u;
         for (int i = chunk_lo; i < chunk_hi; ++i) {
             if ((f32_to_desc_key(__ldg(scores + i)) & k_mask) == thresh) ++local_eq;

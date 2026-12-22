@@ -1404,6 +1404,8 @@ if(SLENDER_ENABLE_CUDA OR SLENDER_ENABLE_HIP)
                                       src/models/nemochonk/nc_weights.cpp
                                       src/models/nemochonk/nc_expert_bank.cpp
                                       src/models/nemochonk/nc_cpu_expert.cpp
+                                      src/models/nemochonk/nc_pal12_cache.cpp
+                                      src/models/nemochonk/nc_prefill_seed.cpp
                                       src/platform/direct_file.cpp
                                       src/models/nemochonk/nc_pager.cu
                                       src/models/nemochonk/nc_kernels.cu

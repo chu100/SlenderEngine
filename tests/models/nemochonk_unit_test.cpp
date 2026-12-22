@@ -9,6 +9,8 @@
 #include "models/nemochonk/nc_forward.hpp"
 #include "models/nemochonk/nc_kernels.hpp"
 #include "models/nemochonk/nc_pager.hpp"
+#include "models/nemochonk/nc_pal12_cache.hpp"
+#include "models/nemochonk/nc_prefill_seed.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 #include "slender/artifact/native_probe.hpp"
 #include "slender/kernels/code_strips.hpp"
@@ -1944,6 +1946,454 @@ void test_lookahead() {
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// Phase 3B.5a: PAL12 host pack round-trip, validated sidecar cache, fast E4M3 equivalence, prefill seed selector
+// ----------------------------------------------------------------------------------------------------------------
+
+// Exact copy of the pre-3B.5a reference FP32 -> E4M3FN conversion (double/ilogb/ldexp); the fast path must match it
+// for every input.
+int ref_round_to_even(double v) {
+    const double f = std::floor(v);
+    const double frac = v - f;
+    if (frac > 0.5) return (int) f + 1;
+    if (frac < 0.5) return (int) f;
+    return ((int) f & 1) ? (int) f + 1 : (int) f;
+}
+
+uint8_t ref_float_to_e4m3fn(float value) {
+    if (std::isnan(value)) return 0x7F;
+    const uint8_t sign = std::signbit(value) ? 0x80u : 0x00u;
+    double a = std::fabs((double) value);
+    if (a > 448.0) a = 448.0;
+    if (a == 0.0) return sign;
+    if (a < std::ldexp(1.0, -6)) {
+        const int m = ref_round_to_even(a * 512.0);
+        if (m >= 8) return (uint8_t) (sign | 0x08u);
+        return (uint8_t) (sign | (uint8_t) m);
+    }
+    int e = std::ilogb(a);
+    const double scaled = std::ldexp(a, 3 - e);
+    int m = ref_round_to_even(scaled);
+    if (m == 16) {
+        m = 8;
+        ++e;
+    }
+    int exp_field = e + 7;
+    int mant = m - 8;
+    if (exp_field < 0) {
+        exp_field = 0;
+        mant = 0;
+    }
+    if (exp_field >= 15 && (exp_field > 15 || mant > 6)) return (uint8_t) (sign | 0x7Eu);
+    return (uint8_t) (sign | (uint8_t) ((exp_field << 3) | mant));
+}
+
+void test_e4m3_fast() {
+    // Exhaustive over all 65536 BF16 bit patterns x the E8M0 block scales the model uses (the MLP/GDP range plus
+    // subnormal/overflow corners), then random FP32 bit patterns.
+    const int e8s[] = {0, 1, 100, 118, 120, 124, 127, 130, 135, 150, 200, 253, 254};
+    int mism = 0;
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        const uint16_t bf = (uint16_t) b;
+        const float w = slender::nemochonk::bf16_to_float(bf);
+        for (int e8 : e8s) {
+            // e8m0 byte -> scale = 2^(max(e8,1)-127) (0 is the 2^-127 subnormal scale, as e8m0_to_float defines it).
+            const float inv = std::ldexp(1.0f, 127 - (e8 == 0 ? 1 : e8));
+            const float scale = std::ldexp(1.0f, (e8 == 0 ? 1 : e8) - 127);
+            const uint8_t got = slender::nemochonk::float_to_e4m3fn(w * inv);
+            const uint8_t want = ref_float_to_e4m3fn(w / scale);
+            if (got != want) ++mism;
+        }
+    }
+    check(mism == 0, "fast E4M3FN matches the reference for every BF16 weight x E8M0 scale");
+    uint64_t rng = 0x123456789ABCDEFULL;
+    int rmism = 0;
+    for (int i = 0; i < 300000; ++i) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t bits = (uint32_t) (rng >> 32);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        if (slender::nemochonk::float_to_e4m3fn(f) != ref_float_to_e4m3fn(f)) ++rmism;
+    }
+    check(rmism == 0, "fast E4M3FN matches the reference on 300k random FP32 bit patterns (incl. NaN/Inf/subnormal)");
+    const float edges[] = {0.0f, -0.0f, 1.0f, -1.0f, 1.0625f, 1.1875f, 448.0f, -448.0f, 448.5f, 500.0f, -500.0f,
+                           std::ldexp(1.0f, -9), std::ldexp(1.0f, -10), std::ldexp(2.5f, -9),
+                           std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                           std::numeric_limits<float>::quiet_NaN(), 0x1.fffffep127f};
+    bool edge_ok = true;
+    for (float f : edges) edge_ok = edge_ok && (slender::nemochonk::float_to_e4m3fn(f) == ref_float_to_e4m3fn(f));
+    check(edge_ok, "fast E4M3FN matches the reference on edge values");
+}
+
+// Builds the coalesced PAL12 arena exactly as read_upload_gdp_layer does (256-byte aligned sub-buffers).
+void make_pal12_arena(const std::vector<slender::nemochonk::NcPal12Host>& hp,
+                      std::vector<slender::nemochonk::NcPal12MatMeta>& mats, std::vector<uint8_t>& arena) {
+    constexpr size_t kAlign = 256;
+    auto up = [](size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
+    struct S {
+        size_t sm = 0, e4 = 0, pal = 0, off = 0, col = 0, exp = 0;
+    };
+    std::vector<S> sl(hp.size());
+    size_t cursor = 0;
+    for (size_t i = 0; i < hp.size(); ++i) {
+        const auto& h = hp[i];
+        S& s = sl[i];
+        cursor = up(cursor);
+        s.sm = cursor;
+        cursor = up(cursor + h.sm.size());
+        s.e4 = cursor;
+        cursor = up(cursor + h.e4.size());
+        s.pal = cursor;
+        cursor = up(cursor + 16 * sizeof(uint32_t));
+        s.off = cursor;
+        cursor = up(cursor + h.esc_off.size() * sizeof(uint32_t));
+        s.col = cursor;
+        cursor = up(cursor + h.esc_col.size() * sizeof(uint32_t));
+        s.exp = cursor;
+        cursor = up(cursor + h.esc_exp.size());
+    }
+    arena.assign(cursor, 0);
+    mats.resize(hp.size());
+    for (size_t i = 0; i < hp.size(); ++i) {
+        const auto& h = hp[i];
+        const S& s = sl[i];
+        auto put = [&](size_t off, const void* src, size_t bytes) {
+            if (bytes != 0) std::memcpy(arena.data() + off, src, bytes);
+        };
+        put(s.sm, h.sm.data(), h.sm.size());
+        put(s.e4, h.e4.data(), h.e4.size());
+        put(s.pal, h.pal32, 16 * sizeof(uint32_t));
+        put(s.off, h.esc_off.data(), h.esc_off.size() * sizeof(uint32_t));
+        put(s.col, h.esc_col.data(), h.esc_col.size() * sizeof(uint32_t));
+        put(s.exp, h.esc_exp.data(), h.esc_exp.size());
+        auto& m = mats[i];
+        m.in = h.in;
+        m.out = h.out;
+        std::memcpy(m.pal32, h.pal32, sizeof(m.pal32));
+        m.sm_off = s.sm;
+        m.e4_off = s.e4;
+        m.pal_off = s.pal;
+        m.off_off = s.off;
+        m.col_off = s.col;
+        m.exp_off = s.exp;
+        m.esc_col_count = h.esc_col.size();
+        m.esc_exp_count = h.esc_exp.size();
+    }
+}
+
+void test_pal12_cache(const std::filesystem::path& work) {
+    using namespace slender::nemochonk;
+    // 1) Pack round-trip: random BF16 bits (many exponents -> guaranteed code-15 escapes) + repeated-exponent rows.
+    uint64_t rng = 0xC0FFEE123456789ULL;
+    auto next = [&]() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (uint32_t) (rng >> 32);
+    };
+    const int in = 64, out = 48;
+    std::vector<uint16_t> w((size_t) in * (size_t) out);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = (uint16_t) (next() & 0xFFFFu);
+    // row 1: all exponent 120 (top palette), row 2: all 16 distinct exponents (15 in palette, 1 escaped)
+    for (int c = 0; c < in; ++c) {
+        w[(size_t) 1 * in + c] = (uint16_t) ((120u << 7) | (uint32_t) (c & 0x7F));
+        w[(size_t) 2 * in + c] = (uint16_t) (((uint32_t) (100 + (c % 16)) << 7) | (uint32_t) (c & 0x7F));
+    }
+    NcPal12Host hp;
+    std::string err;
+    check(nc_pal12_pack(w.data(), in, out, hp, err), "PAL12 pack succeeds on a 48x64 mixed-exponent matrix");
+    check(hp.in == in && hp.out == out && hp.sm.size() == w.size() && hp.e4.size() == w.size() / 2,
+          "PAL12 pack shapes match the input matrix");
+    bool recon_ok = true;
+    bool esc_sorted = true;
+    for (int r = 0; r < out && recon_ok; ++r) {
+        uint32_t prev = 0;
+        bool first = true;
+        uint32_t e = hp.esc_off[(size_t) r];
+        const uint32_t e_end = hp.esc_off[(size_t) r + 1];
+        for (int c = 0; c < in; ++c) {
+            const size_t idx = (size_t) r * (size_t) in + (size_t) c;
+            const uint8_t smb = hp.sm[idx];
+            const uint8_t code = (uint8_t) ((hp.e4[idx >> 1] >> ((idx & 1u) * 4u)) & 0x0Fu);
+            uint8_t exp8 = 0;
+            if (code < 15u) {
+                exp8 = (uint8_t) (hp.pal32[code] >> 23);
+            } else {
+                if (e >= e_end) {
+                    recon_ok = false;
+                    break;
+                }
+                if (!first && hp.esc_col[e] <= prev) esc_sorted = false;
+                prev = hp.esc_col[e];
+                first = false;
+                if (hp.esc_col[e] != (uint32_t) c) {
+                    recon_ok = false;
+                    break;
+                }
+                exp8 = hp.esc_exp[e];
+                ++e;
+            }
+            const uint16_t b = (uint16_t) ((((uint16_t) (smb & 0x80u)) << 8) | ((uint16_t) exp8 << 7) | (smb & 0x7Fu));
+            if (b != w[idx]) {
+                recon_ok = false;
+                break;
+            }
+        }
+        if (e != e_end) recon_ok = false;
+    }
+    check(recon_ok, "PAL12 host representation reconstructs every BF16 weight bit-exactly (incl. escapes)");
+    check(esc_sorted && hp.esc_off.size() == (size_t) out + 1 && hp.esc_off[0] == 0 &&
+              hp.esc_off[(size_t) out] == hp.esc_col.size() && hp.esc_col.size() == hp.esc_exp.size(),
+          "PAL12 escape list is sorted by column and esc_off is consistent");
+    check(hp.esc_col.size() > 0, "PAL12 mixed-exponent matrix actually exercised code-15 escapes");
+    {
+        NcPal12Host hp2;
+        check(nc_pal12_pack(w.data(), in, out, hp2, err) && hp2.sm == hp.sm && hp2.e4 == hp.e4 &&
+                  hp2.esc_col == hp.esc_col && hp2.esc_exp == hp.esc_exp &&
+                  std::memcmp(hp2.pal32, hp.pal32, sizeof(hp.pal32)) == 0,
+              "PAL12 pack is deterministic across repeated calls");
+    }
+    // 2) Sidecar cache round-trip: two layers, multi-matrix each.
+    const int in2 = 32, out2 = 16;
+    std::vector<uint16_t> w2((size_t) in2 * (size_t) out2);
+    for (size_t i = 0; i < w2.size(); ++i) w2[i] = (uint16_t) (next() & 0xFFFFu);
+    NcPal12Host hp_b;
+    check(nc_pal12_pack(w2.data(), in2, out2, hp_b, err), "PAL12 pack succeeds on the second matrix");
+    std::vector<NcPal12LayerMeta> metas(2);
+    std::vector<std::vector<uint8_t>> arenas(2);
+    {
+        std::vector<NcPal12MatMeta> m0;
+        make_pal12_arena({hp, hp_b}, m0, arenas[0]);
+        metas[0].arena_bytes = arenas[0].size();
+        metas[0].mats = m0;
+        std::vector<NcPal12MatMeta> m1;
+        make_pal12_arena({hp_b}, m1, arenas[1]);
+        metas[1].arena_bytes = arenas[1].size();
+        metas[1].mats = m1;
+    }
+    const std::filesystem::path cache_path = work / "nc_unit_pal12_cache.bin";
+    const std::filesystem::path bad_path = work / "nc_unit_pal12_cache_bad.bin";
+    std::error_code ec;
+    std::filesystem::remove(cache_path, ec);
+    std::filesystem::remove(bad_path, ec);
+    const std::vector<uint8_t> key = {'N', 'C', 'P', 'A', 'L', '1', '2', 'K', 7, 0, 0, 0};
+    {
+        NcPal12CacheWriter wr;
+        check(wr.open(cache_path.string(), key, 2, err), "PAL12 cache writer opens");
+        check(wr.add_layer(metas[0], arenas[0].data(), arenas[0].size(), err), "PAL12 cache writer adds layer 0");
+        check(wr.add_layer(metas[1], arenas[1].data(), arenas[1].size(), err), "PAL12 cache writer adds layer 1");
+        check(wr.finish(err), "PAL12 cache writer finishes and renames the sidecar");
+    }
+    check(std::filesystem::exists(cache_path) && !std::filesystem::exists(cache_path.string() + ".tmp"),
+          "PAL12 sidecar exists and no temp file is left behind");
+    uint64_t payload_hash = 0;
+    uint64_t payload_bytes = 0;
+    {
+        NcPal12CacheReader rd;
+        check(rd.open(cache_path.string(), key, 2, err), "PAL12 cache reader accepts a fresh sidecar");
+        check(rd.layers() == 2, "PAL12 cache reader reports 2 layers");
+        const bool payload_ok = rd.load_payload(err);
+        if (!payload_ok) std::fprintf(stderr, "  PAL12 cache load_payload: %s\n", err.c_str());
+        check(payload_ok, "PAL12 cache payload checksum verifies");
+        payload_hash = rd.payload_hash();
+        payload_bytes = rd.payload_bytes();
+        bool same = rd.layers() == 2;
+        for (uint32_t i = 0; i < 2 && same; ++i) {
+            const NcPal12LayerMeta& lm = rd.layer(i);
+            same = same && lm.arena_bytes == metas[i].arena_bytes && lm.mats.size() == metas[i].mats.size() &&
+                   std::memcmp(rd.layer_arena(i), arenas[i].data(), arenas[i].size()) == 0;
+            for (size_t j = 0; j < lm.mats.size() && same; ++j) {
+                same = same && lm.mats[j].in == metas[i].mats[j].in && lm.mats[j].out == metas[i].mats[j].out &&
+                       lm.mats[j].sm_off == metas[i].mats[j].sm_off &&
+                       lm.mats[j].e4_off == metas[i].mats[j].e4_off &&
+                       lm.mats[j].pal_off == metas[i].mats[j].pal_off &&
+                       lm.mats[j].off_off == metas[i].mats[j].off_off &&
+                       lm.mats[j].col_off == metas[i].mats[j].col_off &&
+                       lm.mats[j].exp_off == metas[i].mats[j].exp_off &&
+                       lm.mats[j].esc_col_count == metas[i].mats[j].esc_col_count;
+            }
+        }
+        check(same, "PAL12 sidecar round-trip returns bitwise-identical arena bytes and metadata");
+    }
+    // A second writer run must atomically replace the existing sidecar.
+    {
+        NcPal12CacheWriter wr;
+        check(wr.open(cache_path.string(), key, 1, err) && wr.add_layer(metas[0], arenas[0].data(), arenas[0].size(), err) &&
+                  wr.finish(err),
+              "PAL12 cache writer overwrites an existing sidecar");
+        NcPal12CacheReader rd;
+        check(rd.open(cache_path.string(), key, 1, err) && rd.load_payload(err) && rd.layers() == 1,
+              "overwritten PAL12 sidecar reads back with 1 layer");
+    }
+    // Rebuild the 2-layer file for the negative tests.
+    {
+        NcPal12CacheWriter wr;
+        check(wr.open(cache_path.string(), key, 2, err) && wr.add_layer(metas[0], arenas[0].data(), arenas[0].size(), err) &&
+                  wr.add_layer(metas[1], arenas[1].data(), arenas[1].size(), err) && wr.finish(err),
+              "PAL12 cache writer rebuilds the 2-layer sidecar");
+    }
+    auto read_file = [](const std::filesystem::path& p, std::vector<uint8_t>& out) {
+        std::ifstream f(p, std::ios::binary);
+        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        return !out.empty();
+    };
+    auto write_file = [](const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize) bytes.size());
+        return (bool) f;
+    };
+    std::vector<uint8_t> bytes;
+    check(read_file(cache_path, bytes), "PAL12 sidecar file is readable");
+    // Wrong key / wrong layer count -> rejected at open.
+    {
+        NcPal12CacheReader rd;
+        std::vector<uint8_t> bad_key = key;
+        bad_key[8] ^= 0xFFu;
+        check(!rd.open(cache_path.string(), bad_key, 2, err), "PAL12 cache rejects a stale key");
+        check(!rd.open(cache_path.string(), key, 3, err), "PAL12 cache rejects a layer-count mismatch");
+        NcPal12CacheReader rd2;
+        check(!rd2.open(bad_path.string(), key, 2, err), "PAL12 cache reports a missing sidecar");
+    }
+    // Corrupt one payload byte -> open succeeds (header/index fine) but load_payload rejects the checksum.
+    {
+        std::vector<uint8_t> bad = bytes;
+        const size_t payload_off = 128 + key.size();
+        check(payload_off + 5 < bad.size(), "PAL12 sidecar has payload bytes to corrupt");
+        bad[payload_off + 5] ^= 0x01u;
+        check(write_file(bad_path, bad), "wrote corrupt PAL12 sidecar fixture");
+        NcPal12CacheReader rd;
+        const bool opened = rd.open(bad_path.string(), key, 2, err);
+        check(opened && !rd.load_payload(err), "PAL12 cache rejects a corrupted payload checksum");
+    }
+    // Truncated file / bad magic -> rejected at open.
+    {
+        std::vector<uint8_t> bad = bytes;
+        bad[3] = 'X';
+        check(write_file(bad_path, bad), "wrote bad-magic PAL12 sidecar fixture");
+        NcPal12CacheReader rd;
+        check(!rd.open(bad_path.string(), key, 2, err), "PAL12 cache rejects a bad magic");
+        std::vector<uint8_t> cut(bytes.begin(), bytes.begin() + (std::ptrdiff_t) (bytes.size() / 2));
+        check(write_file(bad_path, cut), "wrote truncated PAL12 sidecar fixture");
+        NcPal12CacheReader rd2;
+        check(!rd2.open(bad_path.string(), key, 2, err), "PAL12 cache rejects a truncated sidecar");
+    }
+    // The layer index carries the layer arena size; a payload-byte flip is the only corruption load_payload checks,
+    // so also verify that the measured payload hash covers every byte of both layers.
+    check(payload_bytes == arenas[0].size() + arenas[1].size() && payload_hash != 0,
+          "PAL12 cache payload hash covers both layer arenas");
+    std::filesystem::remove(cache_path, ec);
+    std::filesystem::remove(bad_path, ec);
+}
+
+void test_prefill_seed_plan() {
+    using namespace slender::nemochonk;
+    // Quota derivation: 28 MoE layers, 512 experts, 10 GiB RAM cache (3211 logical slots).
+    int reserve = 0, retain = 0;
+    nc_prefill_seed_quota(28, 512, 3211, &reserve, &retain);
+    check(reserve == 642 && retain == 91, "seed quota: 3211 RAM slots -> reserve 642, retain 91/layer");
+    nc_prefill_seed_quota(28, 512, 642, &reserve, &retain);
+    check(reserve == 512 && retain == 4, "seed quota: 642 RAM slots -> reserve 512, retain 4/layer");
+    nc_prefill_seed_quota(28, 512, 0, &reserve, &retain);
+    check(reserve == 0 && retain == 0, "seed quota: no RAM cache -> no retention");
+
+    // Synthetic 4-layer x 8-expert counts with deliberate ties.
+    const int L = 4, E = 8;
+    std::vector<uint32_t> counts((size_t) L * (size_t) E, 0);
+    auto set = [&](int l, int e, uint32_t v) { counts[(size_t) l * E + (size_t) e] = v; };
+    for (int e = 0; e < E; ++e) set(0, e, (uint32_t) (100 - 10 * e));        // 100..30
+    set(1, 0, 95); set(1, 1, 85); set(1, 2, 75); set(1, 3, 65);              // 4 used
+    set(2, 0, 10); set(2, 1, 10); set(2, 2, 10);                             // 3 used, tied
+    for (int e = 0; e < E; ++e) set(3, e, 100);                              // all tied at 100
+    // vram_slots=6, ram_slots=40 -> reserve 8, retain 8, floor 1, per-layer cap 8.
+    const NcPrefillSeedPlan p = nc_build_prefill_seed_plan(counts.data(), L, E, 6, 40);
+    check(p.retain_per_layer == 8 && p.vram_floor_per_layer == 1, "seed plan: quota fields for the synthetic case");
+    check(p.total_counts == 1670, "seed plan: total counts sum");
+    check(p.vram_blocks.size() == 6 && p.vram_experts.size() == 6, "seed plan: exactly vram_slots keys selected");
+    // Floor 1 per layer = {(0,0),(1,0),(2,0),(3,0)}; global fill by count desc / layer asc / expert asc = (3,1),(3,2).
+    // The plan lists the floor picks in global count order first ((0,0) count 100, (3,0) count 100, (1,0) count 95,
+    // (2,0) count 10), then the fill keys.
+    const int expect_b[6] = {0, 3, 1, 2, 3, 3};
+    const int expect_e[6] = {0, 0, 0, 0, 1, 2};
+    bool vram_ok = true;
+    for (int i = 0; i < 6; ++i)
+        vram_ok = vram_ok && p.vram_blocks[(size_t) i] == expect_b[i] && p.vram_experts[(size_t) i] == expect_e[i];
+    check(vram_ok, "seed plan: per-layer floor + deterministic global frequency fill order");
+    check(p.vram_predicted_hits == 505, "seed plan: predicted VRAM hits over the seed set");
+    check(p.ram_blocks.size() == 23 && p.ram_experts.size() == 23,
+          "seed plan: RAM retention = min(retain, used) per layer (8+4+3+8)");
+    // Every VRAM seed must be part of the RAM-retained set (pure H2D seed, no SSD read).
+    bool subset = true;
+    for (size_t i = 0; i < p.vram_blocks.size() && subset; ++i) {
+        bool found = false;
+        for (size_t j = 0; j < p.ram_blocks.size() && !found; ++j)
+            found = p.ram_blocks[j] == p.vram_blocks[i] && p.ram_experts[j] == p.vram_experts[i];
+        subset = found;
+    }
+    check(subset, "seed plan: VRAM seed set is a subset of the RAM retention set");
+    // No duplicate keys anywhere.
+    auto uniq = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+        std::vector<std::pair<int32_t, int32_t>> v;
+        for (size_t i = 0; i < a.size(); ++i) v.emplace_back(a[i], b[i]);
+        std::sort(v.begin(), v.end());
+        return std::adjacent_find(v.begin(), v.end()) == v.end();
+    };
+    check(uniq(p.vram_blocks, p.vram_experts) && uniq(p.ram_blocks, p.ram_experts), "seed plan: no duplicate keys");
+    // The global fill never picks a key outside the per-layer retention cap.
+    bool capped = p.vram_blocks.size() == 6;
+    for (size_t i = 0; i < p.vram_blocks.size() && capped; ++i) {
+        int idx = -1;
+        for (size_t j = 0; j < p.ram_blocks.size(); ++j)
+            if (p.ram_blocks[j] == p.vram_blocks[i] && p.ram_experts[j] == p.vram_experts[i]) idx = (int) j;
+        capped = idx >= 0;
+    }
+    check(capped, "seed plan: every VRAM key is capped by the per-layer retention quota");
+    // Empty counts -> empty plan; a single hot layer still gets only its floor + fill.
+    std::vector<uint32_t> zero((size_t) L * E, 0);
+    const NcPrefillSeedPlan pz = nc_build_prefill_seed_plan(zero.data(), L, E, 6, 40);
+    check(pz.vram_blocks.empty() && pz.ram_blocks.empty() && pz.total_counts == 0,
+          "seed plan: zero counts produce an empty plan");
+    // Real geometry: every layer gets at least the floor, total = vram_slots, all keys used.
+    {
+        const int RL = 28, RE = 512;
+        std::vector<uint32_t> rc((size_t) RL * RE, 0);
+        uint64_t rng = 0xFEEDFACE1234ULL;
+        for (int l = 0; l < RL; ++l) {
+            for (int e = 0; e < RE; ++e) {
+                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                if ((rng >> 33) % 5 == 0) continue;   // ~80% of experts used
+                rc[(size_t) l * RE + e] = (uint32_t) (1 + ((rng >> 20) % 200));
+            }
+        }
+        const NcPrefillSeedPlan rp = nc_build_prefill_seed_plan(rc.data(), RL, RE, 1237, 3211);
+        check(rp.vram_blocks.size() == 1237, "seed plan (28x512): fills exactly 1237 VRAM slots");
+        check(rp.retain_per_layer == 91 && rp.ram_blocks.size() == 28u * 91u,
+              "seed plan (28x512): RAM retention is 91 per layer across all 28 layers");
+        int min_per_layer = 1237;
+        std::vector<int> per_layer((size_t) RL, 0);
+        for (size_t i = 0; i < rp.vram_blocks.size(); ++i) ++per_layer[(size_t) rp.vram_blocks[i]];
+        for (int l = 0; l < RL; ++l) min_per_layer = std::min(min_per_layer, per_layer[(size_t) l]);
+        check(min_per_layer >= rp.vram_floor_per_layer && rp.vram_floor_per_layer == 22,
+              "seed plan (28x512): every layer gets at least its 22-slot floor (no late-layer starvation)");
+        bool all_used = true;
+        for (size_t i = 0; i < rp.vram_blocks.size(); ++i)
+            all_used = all_used && rc[(size_t) rp.vram_blocks[i] * RE + (size_t) rp.vram_experts[i]] > 0;
+        check(all_used, "seed plan (28x512): only experts with prompt traffic are seeded");
+        bool rsub = true;
+        for (size_t i = 0; i < rp.vram_blocks.size() && rsub; ++i) {
+            // rank of this expert within its layer under count desc / id asc must be < retain
+            const int l = rp.vram_blocks[i];
+            const int e = rp.vram_experts[i];
+            const uint32_t c = rc[(size_t) l * RE + (size_t) e];
+            int rank = 0;
+            for (int x = 0; x < RE; ++x) {
+                const uint32_t cx = rc[(size_t) l * RE + (size_t) x];
+                if (x == e) continue;
+                if (cx > c || (cx == c && x < e)) ++rank;
+            }
+            rsub = rank < rp.retain_per_layer;
+        }
+        check(rsub, "seed plan (28x512): each VRAM key is within its layer's top-91 RAM retention set");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1957,6 +2407,9 @@ int main(int argc, char** argv) {
     test_weight_map(cfg);
     test_mxfp4();
     test_mxfp8();
+    test_e4m3_fast();
+    test_pal12_cache(work);
+    test_prefill_seed_plan();
     test_expert_bank(work);
     test_parse_args();
     test_dual_ssd_pager(work);
