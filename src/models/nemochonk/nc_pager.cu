@@ -307,6 +307,7 @@ struct NcExpertPager::Impl {
     uint8_t* vram_base = nullptr;
     int vram_slots = 0;
     int full_vram_slots = 0;
+    int vram_reserved_slots = 0;  // Phase 3B.5c Task 3: persistent tail reservation (RAM-KV prefill mirror, carved in-block)
     bool vram_borrowed = false;
     SlruCache vram_cache;
 
@@ -376,7 +377,11 @@ struct NcExpertPager::Impl {
         std::vector<slender::platform::Completion> comps(n_expected);
         size_t got_total = 0;
         while (got_total < n_expected) {
-            const int got = src.wait(comps.data(), (int) (n_expected - got_total), -1);
+            int got = 0;
+            {
+                IoWaitTimer wt(this);
+                got = src.wait(comps.data(), (int) (n_expected - got_total), -1);
+            }
             if (got < 0) {
                 err = "NEMOCHONK pager: DirectFile batch wait failed";
                 return false;
@@ -411,6 +416,25 @@ struct NcExpertPager::Impl {
     const uint8_t* last_host_src = nullptr;
     bool open = false;
 
+    // Phase 3B.5c P9: wall time spent blocked on DirectFile/NVMe waits (IOCP waits and cold-path stream syncs)
+    // inside the CPU-expert phase.  Off by default: no clock reads and every counter stays 0 unless the engine
+    // enables it (SLENDER_NC_CPU_PROF=1 or SLENDER_NC_DECODE_PROFILE=1).
+    bool io_timing = false;
+    uint64_t io_wait_ns = 0;
+    static uint64_t io_now_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    struct IoWaitTimer {
+        Impl* m;
+        uint64_t t0;
+        explicit IoWaitTimer(Impl* im) : m(im), t0(im->io_timing ? io_now_ns() : 0) {}
+        ~IoWaitTimer() {
+            if (m->io_timing && t0 != 0) m->io_wait_ns += io_now_ns() - t0;
+        }
+    };
+
     /// Reads `record` into `dst`, choosing the drive from `expert`: even expert ids -> first bank (drive 0), odd
     /// expert ids -> second bank (drive 1) when dual-drive is configured.  Both banks share the same layout and
     /// byte offsets, so the offset is identical on either drive.
@@ -420,7 +444,11 @@ struct NcExpertPager::Impl {
         if (!src.submit(offset, dst, (uint32_t) layout.record_bytes, 0, err)) return false;
         slender::platform::Completion c;
         while (true) {
-            const int got = src.wait(&c, 1, -1);
+            int got = 0;
+            {
+                IoWaitTimer wt(this);
+                got = src.wait(&c, 1, -1);
+            }
             if (got > 0) break;
             if (got < 0) {
                 err = "NEMOCHONK pager: DirectFile wait failed";
@@ -463,6 +491,7 @@ struct NcExpertPager::Impl {
         ram_cache.clear();
         vram_slots = 0;
         full_vram_slots = 0;
+        vram_reserved_slots = 0;
         vram_borrowed = false;
         pending_async0 = 0;
         pending_async1 = 0;
@@ -692,7 +721,11 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
             return false;
         }
         if (ram_reused && !synced_for_reuse && s != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(s);
+            cudaError_t se = cudaSuccess;
+            {
+                Impl::IoWaitTimer wt(&m);
+                se = cudaStreamSynchronize(s);
+            }
             if (se != cudaSuccess) {
                 err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
                 return false;
@@ -713,7 +746,11 @@ bool NcExpertPager::prefetch(int moe_block, const int* experts, int count, std::
         std::vector<slender::platform::Completion> comps(n_expected);
         size_t got_total = 0;
         while (got_total < n_expected) {
-            const int got = src.wait(comps.data(), (int) (n_expected - got_total), -1);
+            int got = 0;
+            {
+                Impl::IoWaitTimer wt(&m);
+                got = src.wait(comps.data(), (int) (n_expected - got_total), -1);
+            }
             if (got < 0) {
                 err = "NEMOCHONK pager: DirectFile batch wait failed";
                 return false;
@@ -891,6 +928,14 @@ bool NcExpertPager::is_vram_resident(int moe_block, int expert) const {
     return vs >= 0 && !impl_->vram_cache.nodes[(size_t) vs].pending;
 }
 
+bool NcExpertPager::is_ram_resident(int moe_block, int expert) const {
+    if (!impl_ || !impl_->open || impl_->ram_slots <= 0) return false;
+    if (moe_block < 0 || moe_block >= impl_->num_moe_blocks || expert < 0 || expert >= impl_->layout.num_experts)
+        return false;
+    const int64_t key = (int64_t) moe_block * impl_->layout.num_experts + expert;
+    return impl_->ram_cache.find(key) >= 0;
+}
+
 bool NcExpertPager::fetch_vram_hit(int moe_block, int expert, const uint8_t** device_record, std::string& err) {
     if (!impl_ || !impl_->open) {
         err = "NEMOCHONK pager: not open";
@@ -949,7 +994,11 @@ bool NcExpertPager::fetch_host(int moe_block, int expert, const uint8_t** host_r
     }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (ram_reused && s != nullptr) {
-        const cudaError_t se = cudaStreamSynchronize(s);
+        cudaError_t se = cudaSuccess;
+        {
+            Impl::IoWaitTimer wt(&m);
+            se = cudaStreamSynchronize(s);
+        }
         if (se != cudaSuccess) {
             err = std::string("NEMOCHONK pager: cudaStreamSynchronize failed: ") + cudaGetErrorString(se);
             return false;
@@ -979,7 +1028,9 @@ bool NcExpertPager::borrow_tail_vram(size_t min_bytes, uint8_t** out_ptr, size_t
     if (!m.drain_async(err)) return false;
     const size_t rec_b = (size_t) m.layout.record_bytes;
     const size_t borrow_slots = (min_bytes + rec_b - 1) / rec_b;
-    const int keep_slots = m.full_vram_slots - (int) borrow_slots;
+    // Phase 3B.5c Task 3: a persistent tail reservation (RAM-KV prefill mirror) sits above the usable/borrowed region;
+    // the borrowed arena is carved below it, so it can never overwrite the reserved mirror.
+    const int keep_slots = m.full_vram_slots - m.vram_reserved_slots - (int) borrow_slots;
     if (borrow_slots == 0 || keep_slots < 16) {
         return false;  // not enough spare VRAM cache slots to borrow safely
     }
@@ -1001,10 +1052,65 @@ bool NcExpertPager::borrow_tail_vram(size_t min_bytes, uint8_t** out_ptr, size_t
 void NcExpertPager::restore_tail_vram() {
     if (!impl_ || !impl_->open || !impl_->vram_borrowed) return;
     Impl& m = *impl_;
-    m.vram_slots = m.full_vram_slots;
+    m.vram_slots = m.full_vram_slots - m.vram_reserved_slots;
     m.vram_borrowed = false;
-    m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+    m.vram_cache.reset(m.vram_slots, (size_t) m.total_records);
 }
+
+bool NcExpertPager::reserve_tail_vram(size_t want_bytes, uint8_t** out_ptr, size_t* out_slots, size_t* out_bytes,
+                                      std::string& err) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (m.vram_reserved_slots != 0) {
+        err = "NEMOCHONK pager: VRAM tail already reserved";
+        return false;
+    }
+    if (m.vram_borrowed) {
+        err = "NEMOCHONK pager: cannot reserve the VRAM tail while it is borrowed";
+        return false;
+    }
+    if (want_bytes == 0) {
+        if (out_ptr) *out_ptr = nullptr;
+        if (out_slots) *out_slots = 0;
+        if (out_bytes) *out_bytes = 0;
+        return true;
+    }
+    const size_t rec_b = (size_t) m.layout.record_bytes;
+    if (rec_b == 0) {
+        err = "NEMOCHONK pager: invalid record size for VRAM tail reservation";
+        return false;
+    }
+    const int reserved = (int) ((want_bytes + rec_b - 1) / rec_b);
+    if (reserved <= 0 || reserved > m.full_vram_slots - 16) {
+        err = "NEMOCHONK pager: VRAM tail reservation of " + std::to_string(reserved) + " slots leaves fewer than 16 usable slots (" +
+              std::to_string(m.full_vram_slots) + " total)";
+        return false;
+    }
+    if (!m.drain_async(err)) return false;
+    m.vram_reserved_slots = reserved;
+    m.vram_slots = m.full_vram_slots - reserved;
+    m.vram_cache.reset(m.vram_slots, (size_t) m.total_records);
+    if (out_ptr) *out_ptr = m.vram_base + (size_t) m.vram_slots * rec_b;
+    if (out_slots) *out_slots = (size_t) reserved;
+    if (out_bytes) *out_bytes = (size_t) reserved * rec_b;
+    return true;
+}
+
+void NcExpertPager::release_tail_reservation() {
+    if (!impl_ || !impl_->open) return;
+    Impl& m = *impl_;
+    if (m.vram_reserved_slots == 0) return;
+    m.vram_reserved_slots = 0;
+    if (!m.vram_borrowed) {
+        m.vram_slots = m.full_vram_slots;
+        m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+    }
+}
+
+int NcExpertPager::reserved_tail_slots() const { return (impl_ && impl_->open) ? impl_->vram_reserved_slots : 0; }
 
 void NcExpertPager::set_streaming_no_d2h(bool enable) {
     if (impl_) impl_->streaming_no_d2h = enable;
@@ -1040,14 +1146,22 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
         if (rslot < 0) break;  // every RAM slot is pinned / in flight: skip the rest
         if (ram_reused && !synced_for_reuse) {
             if (m.copy_st != nullptr) {
-                const cudaError_t cse = cudaStreamSynchronize(m.copy_st);
+                cudaError_t cse = cudaSuccess;
+                {
+                    Impl::IoWaitTimer wt(&m);
+                    cse = cudaStreamSynchronize(m.copy_st);
+                }
                 if (cse != cudaSuccess) {
                     err = std::string("NEMOCHONK pager: copy_stream sync failed: ") + cudaGetErrorString(cse);
                     return false;
                 }
             }
             if (s != nullptr) {
-                const cudaError_t se = cudaStreamSynchronize(s);
+                cudaError_t se = cudaSuccess;
+                {
+                    Impl::IoWaitTimer wt(&m);
+                    se = cudaStreamSynchronize(s);
+                }
                 if (se != cudaSuccess) {
                     err = std::string("NEMOCHONK pager: async prefetch sync failed: ") + cudaGetErrorString(se);
                     return false;
@@ -1069,6 +1183,53 @@ bool NcExpertPager::submit_prefetch_async(int moe_block, const int* experts, int
 bool NcExpertPager::wait_prefetch_async(std::string& err) {
     if (!impl_ || !impl_->open) return true;
     return impl_->drain_async(err);
+}
+
+bool NcExpertPager::submit_cold_async(int moe_block, const int* experts, int count, std::string& err) {
+    if (!impl_ || !impl_->open) {
+        err = "NEMOCHONK pager: not open";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (moe_block < 0 || moe_block >= m.num_moe_blocks) {
+        err = "NEMOCHONK pager: cold prefetch block out of range";
+        return false;
+    }
+    // A prior async batch (the previous layer's lookahead) must complete before new tags/counts are mixed in; this
+    // is the same drain the old blocking prefetch did and counts as NVMe wait in P9.
+    if (!m.drain_async(err)) return false;
+    if (m.ram_slots <= 0 || experts == nullptr || count <= 0) return true;
+    for (int i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (expert < 0 || expert >= m.layout.num_experts) {
+            err = "NEMOCHONK pager: expert index out of range";
+            return false;
+        }
+        const int64_t key = (int64_t) moe_block * m.layout.num_experts + expert;
+        if (m.vram_cache.find(key) >= 0) continue;
+        const int rhit = m.ram_cache.find(key);
+        if (rhit >= 0) {
+            m.ram_cache.touch(rhit, m.layer_epoch);  // protect against eviction by sibling cold reads
+            continue;
+        }
+        bool ram_reused = false;
+        // Exact current-layer read: pin at the current layer epoch (the old prefetch's pin), so note_decode_layer's
+        // strict promotion victim scan and this layer's other reads never evict it before the cold wave consumes it.
+        const int rslot = m.ram_cache.acquire(key, m.layer_epoch, ram_reused);
+        if (rslot < 0) {
+            err = "NEMOCHONK pager: no evictable RAM slot";
+            return false;
+        }
+        (void) ram_reused;
+        uint8_t* dst = m.ram_buf_ptr(rslot);
+        slender::platform::DirectFile& src = (m.dual && (expert & 1) != 0) ? m.file2 : m.file;
+        const uint64_t offset = (uint64_t) key * m.layout.record_bytes;
+        const uint64_t tag = (uint64_t) (i + 1);
+        if (!src.submit(offset, dst, (uint32_t) m.layout.record_bytes, tag, err)) return false;
+        if (m.dual && (expert & 1) != 0) ++m.pending_async1;
+        else ++m.pending_async0;
+    }
+    return true;
 }
 
 bool NcExpertPager::submit_lookahead_async(int moe_block, const int* experts, int count, std::string& err,
@@ -1299,18 +1460,19 @@ bool NcExpertPager::seed_vram_from_ram(const int* moe_blocks, const int* experts
         if (m.copy_st != nullptr) cudaStreamSynchronize(m.copy_st);
         m.drop_all_promotions();
     }
-    // Fresh VRAM cache at full capacity.  Keys are inserted in REVERSE plan order (worst-ranked first, best-ranked
-    // last) so the fresh SLRU list has the best-ranked seed at its MRU head and the lowest-ranked seed at its LRU
-    // tail: a later LRU eviction (GPU-expert fetch, or a 3B.5b async promotion choosing a cold victim) drops the
-    // lowest-ranked seeds first.  (Inserting in plan order put the best seed at the LRU tail instead.)
-    m.vram_cache.reset(m.full_vram_slots, (size_t) m.total_records);
+    // Fresh VRAM cache at the current usable capacity (full slots, or full - reserved tail while the RAM-KV prefill
+    // mirror occupies the top of the slot block).  Keys are inserted in REVERSE plan order (worst-ranked first,
+    // best-ranked last) so the fresh SLRU list has the best-ranked seed at its MRU head and the lowest-ranked seed at
+    // its LRU tail: a later LRU eviction (GPU-expert fetch, or a 3B.5b async promotion choosing a cold victim) drops
+    // the lowest-ranked seeds first.  (Inserting in plan order put the best seed at the LRU tail instead.)
+    m.vram_cache.reset(m.vram_slots, (size_t) m.total_records);
     int from_ram = 0;
     int from_ssd = 0;
     uint64_t h2d_bytes = 0;
-    const int n = count;  // slot assignment is sequential over actually-seeded keys; never exceeds full_vram_slots
+    const int n = count;  // slot assignment is sequential over actually-seeded keys; never exceeds the usable slots
     int used_slots = 0;
     for (int i = n - 1; i >= 0; --i) {
-        if (used_slots >= m.full_vram_slots) break;
+        if (used_slots >= m.vram_slots) break;
         const int mb = moe_blocks[i];
         const int e = experts[i];
         if (mb < 0 || mb >= m.num_moe_blocks || e < 0 || e >= m.layout.num_experts) {
@@ -1522,6 +1684,10 @@ bool NcExpertPager::preload_all_to_vram(std::string& err, void* stream) {
     return true;
 }
 uint64_t NcExpertPager::nvme_reads() const { return impl_ ? impl_->nvme_reads : 0; }
+void NcExpertPager::set_io_timing(bool enable) {
+    if (impl_) impl_->io_timing = enable;
+}
+uint64_t NcExpertPager::io_wait_ns() const { return impl_ ? impl_->io_wait_ns : 0; }
 uint64_t NcExpertPager::ram_hits() const { return impl_ ? impl_->ram_hits : 0; }
 uint64_t NcExpertPager::vram_hits() const { return impl_ ? impl_->vram_hits : 0; }
 uint64_t NcExpertPager::records_fetched() const { return impl_ ? impl_->records_fetched : 0; }

@@ -19,6 +19,7 @@
 #include "slender/runtime/registry.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -1843,6 +1845,207 @@ void test_cpu_expert() {
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// Phase 3B.5c: wave/subset parity, spin/park, primary-first thread selection, P9 counters + residual helper
+// ----------------------------------------------------------------------------------------------------------------
+void test_cpu_pool_wave_park_topology() {
+    using slender::nemochonk::NcCpuExpertJob;
+    using slender::nemochonk::NcCpuExpertPool;
+    using slender::nemochonk::NcCpuPoolProf;
+    using slender::nemochonk::nc_cpu_detect_p_core_groups;
+    using slender::nemochonk::nc_cpu_order_primary_first;
+    using slender::nemochonk::nc_cpu_pool_cpus;
+    using slender::nemochonk::nc_p9_bucket_residual_pct;
+    using slender::nemochonk::nc_p9_bucket_residual_us;
+
+    // ---- primary-first topology policy ----
+    {
+        const std::vector<int> expect = {0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15};
+        const std::vector<std::vector<int>> pairs = {{0, 1}, {2, 3}, {4, 5}, {6, 7},
+                                                     {8, 9}, {10, 11}, {12, 13}, {14, 15}};
+        check(nc_cpu_order_primary_first(pairs) == expect,
+              "NC-4 topology: primary-first order of 8 SMT-pair cores is evens then odds (8T = one thread per core)");
+        check(nc_cpu_order_primary_first({{0, 1}, {2}, {3, 4}}) == std::vector<int>({0, 2, 3, 1, 4}),
+              "NC-4 topology: primary-first order handles mixed SMT/uniform core groups");
+        const std::vector<std::vector<int>> groups = nc_cpu_detect_p_core_groups();
+        const std::vector<int> order = nc_cpu_order_primary_first(groups);
+        check(!groups.empty() && !order.empty(), "NC-4 topology: P-core groups detected on this machine");
+        bool firsts = order.size() >= groups.size();
+        for (size_t k = 0; firsts && k < groups.size(); ++k) firsts = (order[k] == groups[k].front());
+        check(firsts, "NC-4 topology: first P-core-group-count CPUs are the primaries (one per physical core)");
+        // 8T policy: the first 8 CPUs must be one per physical core (distinct core groups) on this machine.
+        const std::vector<int> p8 = nc_cpu_pool_cpus(8);
+        const size_t want8 = std::min<size_t>(8, order.size());
+        check(p8.size() == want8 && std::equal(p8.begin(), p8.end(), order.begin()),
+              "NC-4 topology: pool cpu list = primary-first order truncated to the thread count");
+        std::vector<int> group_of(64, -1);
+        for (size_t g = 0; g < groups.size(); ++g)
+            for (int id : groups[g])
+                if (id >= 0 && id < 64) group_of[(size_t) id] = (int) g;
+        bool distinct = true;
+        for (size_t i = 0; i < p8.size() && distinct; ++i) {
+            if (group_of[(size_t) p8[i]] < 0) {
+                distinct = false;
+                break;
+            }
+            for (size_t j = 0; j < i; ++j)
+                if (group_of[(size_t) p8[j]] == group_of[(size_t) p8[i]]) distinct = false;
+        }
+        check(distinct, "NC-4 topology: an 8-thread pool takes 8 distinct physical P-cores (not 4 cores x HT)");
+        const std::vector<int> auto_cpus = nc_cpu_pool_cpus(0);
+        const size_t want_auto = std::min(groups.size(), order.size());
+        check(auto_cpus.size() == want_auto && std::equal(auto_cpus.begin(), auto_cpus.end(), order.begin()),
+              "NC-4 topology: num_threads=0 (auto) takes one CPU per physical P-core, primary-first");
+        check(nc_cpu_pool_cpus(9999).size() == order.size(),
+              "NC-4 topology: explicit thread count clamps to the available P-core logical CPUs");
+        if (order.size() >= 16)
+            check(nc_cpu_pool_cpus(16) == order,
+                  "NC-4 topology: explicit 16 selects all P-core logical CPUs (8 cores x HT)");
+    }
+
+    // ---- records + inputs ----
+    CpuSynthRecord ra, rb, rc, rd;
+    cpu_build_synth_record(ra, kCpuEh, kCpuLh, 118, 121, 0x4E433441u);
+    cpu_build_synth_record(rb, kCpuEh, kCpuLh, 118, 121, 0x4E433442u);
+    cpu_build_synth_record(rc, kCpuEh, kCpuLh, 118, 121, 0x4E433443u);
+    cpu_build_synth_record(rd, kCpuEh, kCpuLh, 118, 121, 0x4E433444u);
+    std::mt19937 rng(0xB5C0FFEEu);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    std::vector<float> x((size_t) kCpuLh);
+    for (auto& v : x) v = uni(rng);
+    const uint8_t* recs[4] = {ra.rec.data(), rb.rec.data(), rc.rec.data(), rd.rec.data()};
+    const float wts[4] = {0.5f, 1.25f, 2.0f, 0.75f};
+    NcCpuExpertJob jobs[4];
+    for (int j = 0; j < 4; ++j) {
+        jobs[j].rec = recs[j];
+        jobs[j].route_weight = wts[j];
+    }
+
+    // ---- full layer (reference) on a default-options profiled pool ----
+    NcCpuExpertPool::Options base;
+    base.num_threads = 0;
+    base.spin_us = 3000;
+    base.small_batch_threads = 0;
+    base.small_batch_max = 3;
+    base.prof = true;
+    std::vector<float> full((size_t) kCpuLh, 0.0f);
+    {
+        NcCpuExpertPool pool(base);
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, full.data());
+        const NcCpuPoolProf pr = pool.prof();
+        check(pr.waves == 1, "NC-4 pool P9: one dispatch = one wave counted");
+        check(pr.pure_ns > 0 && pr.quant_ns > 0 && pr.sum_ns > 0,
+              "NC-4 pool P9: pure/quant/sum counters advance");
+        check(pr.last_active == pool.num_threads(), "NC-4 pool P9: small-batch off uses the full pool");
+        check(pr.last_active >= 1 && pr.last_active <= pool.num_threads(),
+              "NC-4 pool P9: dispatched active workers in [1, nt]");
+
+        // wave parity: split into two non-contiguous subsets, same job slots / per-job arithmetic / ordered sum
+        const int ready_idx[2] = {0, 2};
+        const int cold_idx[2] = {1, 3};
+        std::vector<float> wave((size_t) kCpuLh, 0.0f);
+        pool.run_jobs_col4_vpdpwssd(jobs, 4, ready_idx, 2, ra.w1_layout, ra.w2_layout, x.data(), true, true);
+        pool.run_jobs_col4_vpdpwssd(jobs, 4, cold_idx, 2, ra.w1_layout, ra.w2_layout, x.data(), true, false);
+        pool.sum_jobs_col4(4, kCpuLh, wave.data());
+        check(std::memcmp(wave.data(), full.data(), (size_t) kCpuLh * sizeof(float)) == 0,
+              "NC-4 wave split: ready {0,2} + cold {1,3} waves + ordered sum are bit-identical to the full layer");
+        // second partition: cold-first (single job) + 3-job wave, both quantising; same ordered sum
+        const int a_idx[3] = {3, 0, 1};
+        const int b_idx[1] = {2};
+        std::vector<float> wave2((size_t) kCpuLh, 0.0f);
+        pool.run_jobs_col4_vpdpwssd(jobs, 4, b_idx, 1, ra.w1_layout, ra.w2_layout, x.data(), true, true);
+        pool.run_jobs_col4_vpdpwssd(jobs, 4, a_idx, 3, ra.w1_layout, ra.w2_layout, x.data(), true, true);
+        pool.sum_jobs_col4(4, kCpuLh, wave2.data());
+        check(std::memcmp(wave2.data(), full.data(), (size_t) kCpuLh * sizeof(float)) == 0,
+              "NC-4 wave split: cold wave first + 3-job wave (both quantizing) is bit-identical to the full layer");
+        const NcCpuPoolProf pr2 = pool.prof();
+        check(pr2.waves == 5, "NC-4 pool P9: wave API counts every run_jobs dispatch (1 + 2 + 2)");
+    }
+
+    // ---- small-batch active thread policy (per-dispatch on the TOTAL job count) ----
+    {
+        NcCpuExpertPool::Options sb = base;
+        sb.num_threads = 16;  // full P-core logical CPUs (HT) so the 8-thread small-batch rule is observable
+        sb.small_batch_threads = 8;
+        sb.small_batch_max = 3;
+        NcCpuExpertPool pool(sb);
+        const int nt = pool.num_threads();
+        NcCpuExpertJob two[2] = {jobs[0], jobs[3]};
+        std::vector<float> out2((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(two, 2, ra.w1_layout, ra.w2_layout, x.data(), true, out2.data());
+        const int expect_sb = std::min(8, nt);
+        check(pool.prof().last_active == expect_sb,
+              "NC-4 small-batch: 2 CPU jobs use SLENDER_NC_CPU_SMALL_BATCH_THREADS (clamped to the pool)");
+        std::vector<float> out4((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, out4.data());
+        check(pool.prof().last_active == nt, "NC-4 small-batch: >SMALL_BATCH_MAX jobs use the full pool");
+        check(std::memcmp(out4.data(), full.data(), (size_t) kCpuLh * sizeof(float)) == 0,
+              "NC-4 small-batch: subset policy (small-batch threads for 2 jobs, full for 4) is bit-identical to full");
+        if (nt > 8) check(expect_sb == 8, "NC-4 small-batch: 8 configured small-batch threads are honoured on a 16T pool");
+    }
+
+    // ---- bounded spin / OS park: spin 0 vs spin 3000, dispatch after the workers have parked; clean shutdown ----
+    auto same_as_full = [&](const std::vector<float>& v) {
+        return std::memcmp(v.data(), full.data(), (size_t) kCpuLh * sizeof(float)) == 0;
+    };
+    {
+        NcCpuExpertPool::Options o0 = base;
+        o0.num_threads = 8;
+        o0.spin_us = 0;
+        NcCpuExpertPool pool(o0);
+        std::vector<float> a((size_t) kCpuLh, 0.0f), b((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, a.data());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // spin 0: workers park in WaitOnAddress
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, b.data());
+        check(std::memcmp(a.data(), b.data(), (size_t) kCpuLh * sizeof(float)) == 0 && same_as_full(b),
+              "NC-4 spin/park: spin_us=0 warm and post-park dispatches are bit-identical to the full-layer output");
+        check(pool.prof().waves == 2, "NC-4 spin/park: spin_us=0 pool dispatched twice (no lost wake / no hang)");
+        // pool destructor runs here: parked workers must wake and join cleanly.
+    }
+    {
+        NcCpuExpertPool::Options o3 = base;
+        o3.num_threads = 8;
+        o3.spin_us = 3000;
+        NcCpuExpertPool pool(o3);
+        std::vector<float> a((size_t) kCpuLh, 0.0f), b((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, a.data());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // > 3 ms spin: workers park in WaitOnAddress
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, b.data());
+        check(std::memcmp(a.data(), b.data(), (size_t) kCpuLh * sizeof(float)) == 0 && same_as_full(b),
+              "NC-4 spin/park: spin_us=3000 warm and post-timeout dispatches are bit-identical to the full-layer output");
+    }
+    {
+        // default-constructed pool: primary-first P-core count, no main pin unless requested, default spin 3000.
+        NcCpuExpertPool pool;
+        check(pool.num_threads() >= 1, "NC-4 pool default: at least one thread");
+        check(pool.num_threads() == (int) nc_cpu_pool_cpus(0).size(),
+              "NC-4 pool default: thread count = primary-first P-core count");
+        check(!pool.main_pinned(), "NC-4 pool default: main thread is NOT pinned unless pin_main() is requested");
+        pool.pin_main();
+        check(pool.main_pinned(), "NC-4 pool pin_main(): main thread pinned on request");
+        pool.unpin_main();
+        check(!pool.main_pinned(), "NC-4 pool unpin_main(): main thread affinity restored");
+        std::vector<float> a((size_t) kCpuLh, 0.0f), b((size_t) kCpuLh, 0.0f);
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, a.data());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        pool.run_layer_col4_vpdpwssd(jobs, 4, ra.w1_layout, ra.w2_layout, x.data(), true, b.data());
+        check(std::memcmp(a.data(), b.data(), (size_t) kCpuLh * sizeof(float)) == 0 && same_as_full(b),
+              "NC-4 pool default spin=3000: post-park dispatch is bit-identical to the full-layer output");
+    }
+
+    // ---- P9 bucket accounting identity (residual helper) ----
+    {
+        const double phase = 1000.0, wait_h = 100.0, wake = 50.0, pure = 300.0, nvme = 400.0, misc = 150.0;
+        check(nc_p9_bucket_residual_us(phase, wait_h, wake, pure, nvme, misc) == 0.0 &&
+                  nc_p9_bucket_residual_pct(phase, wait_h, wake, pure, nvme, misc) == 0.0,
+              "NC-4 P9 residual helper: wait_h + wake + pure + nvme + misc sums exactly to phase (0 residual)");
+        check(nc_p9_bucket_residual_us(phase, wait_h, wake, pure, nvme, misc - 10.0) == 10.0,
+              "NC-4 P9 residual helper: an unbalanced bucket shows +10 us residual");
+        check(std::fabs(nc_p9_bucket_residual_pct(phase, wait_h, wake, pure, nvme, misc - 10.0) - 1.0) < 1e-12,
+              "NC-4 P9 residual helper: residual percent is relative to phase");
+    }
+}
+
 void test_lookahead() {
     using slender::nemochonk::nc_lookahead_topk_bf16;
 
@@ -2764,7 +2967,7 @@ void test_sparse_dev_parity() {
         check(same(sh.data(), sd.data(), sh.size() * sizeof(float)),
               "3B.5b sparse dev parity: device-position indexer scores match the host-position scores bitwise");
         check(nc_dsa_topk_gpu(scores, pos + 1, dsa_topk, ids_h, le), "sparse dev parity: host top-k");
-        check(nc_dsa_topk_gpu_dev(scores, d_pos, dsa_topk, ids_d, le), "sparse dev parity: device top-k");
+        check(nc_dsa_topk_gpu_dev(scores, d_pos, dsa_topk, 4096, ids_d, le), "sparse dev parity: device top-k");
         ck(cudaDeviceSynchronize(), "sparse dev parity sync");
         std::vector<int32_t> ih((size_t) dsa_topk), idd((size_t) dsa_topk);
         ck(cudaMemcpy(ih.data(), ids_h, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "sparse dev parity");
@@ -2790,6 +2993,446 @@ void test_sparse_dev_parity() {
     cudaFree(q); cudaFree(out_h); cudaFree(out_d); cudaFree(split);
     cudaFree(d_kvec); cudaFree(d_vvec); cudaFree(d_kraw); cudaFree(d_pos); cudaFree(iota);
     cudaFree(ids_h); cudaFree(ids_d); cudaFree(ln_w); cudaFree(ln_b);
+}
+
+// ---- Phase 3B.5c: host references for the vectorized indexer scorer and streamlined radix top-k ---------------
+// E4M3FN -> FP32 (exact for every finite code; same table the device software e4m3_to_f32 computes).
+float ref_e4m3_value(uint8_t code) {
+    const int sign = (code >> 7) & 1;
+    const int exp = (code >> 3) & 0x0F;
+    const int mant = code & 0x07;
+    if (exp == 15 && mant == 7) return std::numeric_limits<float>::quiet_NaN();
+    float v;
+    if (exp == 0) v = std::ldexp((float) mant, -9);
+    else v = std::ldexp(1.0f + (float) mant / 8.0f, exp - 7);
+    return sign ? -v : v;
+}
+
+// Pre-3B.5c warp scorer reduction: lane i (0..31) fmaf chain over d=4i+128k (4 dims per step), then the
+// shfl_down(off=16,8,4,2,1) tree (out-of-range lanes re-add their own value, which never reaches lane 0), then
+// `if (dot > 0) sum = fmaf(wprime[h], dot, sum)` per head and `scores = kscales * sum`.
+void ref_indexer_scores_old_order(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim,
+                                  const uint8_t* kcache, const float* kscales, int n, float* out) {
+    for (int s = 0; s < n; ++s) {
+        const uint8_t* krow = kcache + (size_t) s * (size_t) idx_dim;
+        float sum = 0.0f;
+        for (int h = 0; h < heads; ++h) {
+            const uint8_t* qrow = qbytes + (size_t) h * (size_t) idx_dim;
+            float v[32];
+            for (int i = 0; i < 32; ++i) {
+                float dot = 0.0f;
+                for (int d = i * 4; d < idx_dim; d += 128) {
+                    for (int t = 0; t < 4; ++t) {
+                        const float qf = ref_e4m3_value(qrow[d + t]);
+                        const float kf = ref_e4m3_value(krow[d + t]);
+                        dot = std::fmaf(qf, kf, dot);
+                    }
+                }
+                v[i] = dot;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float w[32];
+                for (int i = 0; i < 32; ++i) w[i] = v[i] + ((i + off < 32) ? v[i + off] : v[i]);
+                for (int i = 0; i < 32; ++i) v[i] = w[i];
+            }
+            const float dot = v[0];
+            if (dot > 0.0f) sum = std::fmaf(wprime[h], dot, sum);
+        }
+        out[s] = kscales[s] * sum;
+    }
+}
+
+// Scalar fallback (k_indexer_scores) order: per head d=0..idx_dim-1; groups of 4 via fmaf, then scalar tail.
+void ref_indexer_scores_scalar_order(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim,
+                                     const uint8_t* kcache, const float* kscales, int n, float* out) {
+    for (int s = 0; s < n; ++s) {
+        const uint8_t* krow = kcache + (size_t) s * (size_t) idx_dim;
+        float sum = 0.0f;
+        for (int h = 0; h < heads; ++h) {
+            const uint8_t* qrow = qbytes + (size_t) h * (size_t) idx_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < idx_dim; ++d)
+                dot = std::fmaf(ref_e4m3_value(qrow[d]), ref_e4m3_value(krow[d]), dot);
+            if (dot > 0.0f) sum = std::fmaf(wprime[h], dot, sum);
+        }
+        out[s] = kscales[s] * sum;
+    }
+}
+
+uint32_t ref_desc_key(float f) {
+    if (std::isnan(f)) return 0u;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return bits ^ mask;
+}
+
+// Exact top-k contract: kk = min(k, n) largest keys; emit every key > thresh in ascending index order, then every
+// key == thresh in ascending index order, capped at kk.  (Note: when n <= k the kk-th key is still treated as the
+// threshold tie group, so the minimum-key index comes last; the old radix kernel did the same.)
+std::vector<int32_t> ref_topk_ids(const float* scores, int n, int k) {
+    const int kk = (k < n) ? k : n;
+    std::vector<uint32_t> keys((size_t) n);
+    for (int i = 0; i < n; ++i) keys[(size_t) i] = ref_desc_key(scores[i]);
+    std::vector<uint32_t> sorted = keys;
+    std::nth_element(sorted.begin(), sorted.begin() + (kk - 1), sorted.end(), [](uint32_t a, uint32_t b) { return a > b; });
+    const uint32_t thresh = sorted[(size_t) (kk - 1)];
+    std::vector<int32_t> out;
+    out.reserve((size_t) kk);
+    for (int i = 0; i < n && (int) out.size() < kk; ++i)
+        if (keys[(size_t) i] > thresh) out.push_back((int32_t) i);
+    for (int i = 0; i < n && (int) out.size() < kk; ++i)
+        if (keys[(size_t) i] == thresh) out.push_back((int32_t) i);
+    return out;
+}
+
+// Phase 3B.5c: 32K/150K vectorized scorer and streamlined radix top-k bitwise checks + microbench (host-pos and
+// dev-pos), long-length mcta top-k vs the same reference, forced ties at the threshold, -0.0/+0.0, NaN, n<k / n==k,
+// and the synth (idx_dim=16) / non-multiple-of-16 fallback geometries.
+void test_sparse_indexer_vec_long() {
+    using namespace slender::nemochonk;
+    std::string e;
+    auto ck = [&](cudaError_t ce, const char* what) { check(ce == cudaSuccess, what); };
+    auto same = [](const void* a, const void* b, size_t n) { return std::memcmp(a, b, n) == 0; };
+    std::mt19937 rng(0x3B5C2026u);
+    auto u01 = [&]() { return (float) (rng() & 0xFFFFFFu) / (float) 0x1000000u; };
+    auto rand_e4m3 = [&]() -> uint8_t { return (uint8_t) (((rng() & 1u) << 7) | (rng() % 127u)); };
+
+    // ---- A) geometry sweep: host-pos and dev-pos scores vs the old reduction-order reference.
+    struct Geo {
+        int heads, idx_dim, n;
+        bool scalar_order;
+    };
+    const Geo geos[] = {
+        {4, 128, 37, false},  {4, 128, 129, false}, {2, 16, 37, false}, {4, 256, 53, false},
+        {8, 64, 71, false},   {3, 144, 29, false},  {16, 128, 17, false}, {2, 20, 33, true},
+        {1, 8, 19, true},
+    };
+    for (const Geo& g : geos) {
+        const int n = g.n;
+        std::vector<uint8_t> kc((size_t) n * (size_t) g.idx_dim), qb((size_t) g.heads * (size_t) g.idx_dim);
+        for (uint8_t& b : kc) b = rand_e4m3();
+        for (uint8_t& b : qb) b = rand_e4m3();
+        std::vector<float> wp((size_t) g.heads), ks((size_t) n);
+        for (float& w : wp) w = -0.2f + 1.4f * u01();  // mixed sign
+        for (int s = 0; s < n; ++s) ks[(size_t) s] = std::ldexp(1.0f, (int) (rng() % 7u) - 3);
+        std::vector<float> ref((size_t) n);
+        if (g.scalar_order)
+            ref_indexer_scores_scalar_order(qb.data(), wp.data(), g.heads, g.idx_dim, kc.data(), ks.data(), n, ref.data());
+        else
+            ref_indexer_scores_old_order(qb.data(), wp.data(), g.heads, g.idx_dim, kc.data(), ks.data(), n, ref.data());
+        uint8_t *d_kc = nullptr, *d_qb = nullptr;
+        float *d_wp = nullptr, *d_ks = nullptr, *d_sh = nullptr, *d_sd = nullptr;
+        int32_t* d_pos = nullptr;
+        ck(cudaMalloc(&d_kc, kc.size()), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_qb, qb.size()), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_wp, wp.size() * sizeof(float)), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_ks, ks.size() * sizeof(float)), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_sh, (size_t) n * sizeof(float)), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_sd, (size_t) n * sizeof(float)), "3B.5c indexer alloc");
+        ck(cudaMalloc(&d_pos, sizeof(int32_t)), "3B.5c indexer alloc");
+        ck(cudaMemcpy(d_kc, kc.data(), kc.size(), cudaMemcpyHostToDevice), "3B.5c indexer copy");
+        ck(cudaMemcpy(d_qb, qb.data(), qb.size(), cudaMemcpyHostToDevice), "3B.5c indexer copy");
+        ck(cudaMemcpy(d_wp, wp.data(), wp.size() * sizeof(float), cudaMemcpyHostToDevice), "3B.5c indexer copy");
+        ck(cudaMemcpy(d_ks, ks.data(), ks.size() * sizeof(float), cudaMemcpyHostToDevice), "3B.5c indexer copy");
+        const int32_t pos = n - 1;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c indexer copy");
+        check(nc_indexer_scores(d_qb, d_wp, g.heads, g.idx_dim, d_kc, d_ks, n, d_sh, e),
+              "3B.5c indexer: host-pos launch");
+        check(nc_indexer_scores_dev(d_qb, d_wp, g.heads, g.idx_dim, d_kc, d_ks, d_pos, n, d_sd, e),
+              "3B.5c indexer: dev-pos launch");
+        ck(cudaDeviceSynchronize(), "3B.5c indexer sync");
+        std::vector<float> sh((size_t) n), sd((size_t) n);
+        ck(cudaMemcpy(sh.data(), d_sh, sh.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c indexer copy");
+        ck(cudaMemcpy(sd.data(), d_sd, sd.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c indexer copy");
+        char what[200];
+        std::snprintf(what, sizeof(what),
+                      "3B.5c indexer scores (heads=%d idx_dim=%d n=%d): host-pos matches the old reduction order bitwise",
+                      g.heads, g.idx_dim, n);
+        check(same(sh.data(), ref.data(), ref.size() * sizeof(float)), what);
+        std::snprintf(what, sizeof(what),
+                      "3B.5c indexer scores (heads=%d idx_dim=%d n=%d): dev-pos matches the old reduction order bitwise",
+                      g.heads, g.idx_dim, n);
+        check(same(sd.data(), ref.data(), ref.size() * sizeof(float)), what);
+        cudaFree(d_kc); cudaFree(d_qb); cudaFree(d_wp); cudaFree(d_ks); cudaFree(d_sh); cudaFree(d_sd);
+        cudaFree(d_pos);
+    }
+    check(true, "3B.5c indexer: geometry sweep (incl. idx_dim=16 synth, idx_dim=256, idx_dim=144 partial lane, "
+                "idx_dim=64, 16 heads, and idx_dim=8/20 scalar fallback) completed");
+
+    // ---- B) Long-length tests: 32K (32769, bucket max_n=36864) and 150K (150001, bucket max_n=163840).
+    const int long_max = 163840;  // 150K local-graph bucket (sp_gmax at ctx 155648)
+    const int n32 = 32769, n150 = 150001, kk = 2048, heads = 4, idx_dim = 128;
+    std::vector<uint8_t> kc_h((size_t) n150 * idx_dim), qb_h((size_t) heads * idx_dim);
+    for (uint8_t& b : kc_h) b = rand_e4m3();
+    for (uint8_t& b : qb_h) b = rand_e4m3();
+    std::vector<float> wp_h((size_t) heads), ks_h((size_t) long_max);
+    for (float& w : wp_h) w = -0.2f + 1.4f * u01();
+    for (int s = 0; s < long_max; ++s) ks_h[(size_t) s] = std::ldexp(1.0f, (int) (rng() % 7u) - 3);
+    std::vector<float> ref32((size_t) n32), ref150((size_t) n150);
+    ref_indexer_scores_old_order(qb_h.data(), wp_h.data(), heads, idx_dim, kc_h.data(), ks_h.data(), n32, ref32.data());
+    ref_indexer_scores_old_order(qb_h.data(), wp_h.data(), heads, idx_dim, kc_h.data(), ks_h.data(), n150, ref150.data());
+
+    uint8_t *d_kc = nullptr, *d_qb = nullptr;
+    float *d_wp = nullptr, *d_ks = nullptr, *d_sh = nullptr, *d_sd = nullptr;
+    int32_t *d_pos = nullptr, *d_ids_h = nullptr, *d_ids_d = nullptr, *d_ids_m = nullptr;
+    ck(cudaMalloc(&d_kc, (size_t) long_max * idx_dim), "3B.5c long alloc");
+    ck(cudaMalloc(&d_qb, qb_h.size()), "3B.5c long alloc");
+    ck(cudaMalloc(&d_wp, wp_h.size() * sizeof(float)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_ks, ks_h.size() * sizeof(float)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_sh, (size_t) long_max * sizeof(float)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_sd, (size_t) long_max * sizeof(float)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_pos, sizeof(int32_t)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_ids_h, (size_t) kk * sizeof(int32_t)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_ids_d, (size_t) kk * sizeof(int32_t)), "3B.5c long alloc");
+    ck(cudaMalloc(&d_ids_m, (size_t) kk * sizeof(int32_t)), "3B.5c long alloc");
+    ck(cudaMemcpy(d_kc, kc_h.data(), kc_h.size(), cudaMemcpyHostToDevice), "3B.5c long copy");
+    ck(cudaMemcpy(d_qb, qb_h.data(), qb_h.size(), cudaMemcpyHostToDevice), "3B.5c long copy");
+    ck(cudaMemcpy(d_wp, wp_h.data(), wp_h.size() * sizeof(float), cudaMemcpyHostToDevice), "3B.5c long copy");
+    ck(cudaMemcpy(d_ks, ks_h.data(), ks_h.size() * sizeof(float), cudaMemcpyHostToDevice), "3B.5c long copy");
+
+    // 32K: dev-pos uses the 36864 bucket with d_pos=32768; the tail [n32, 36864) must stay untouched.
+    {
+        const int bucket = 36864;
+        const int32_t pos = n32 - 1;
+        std::vector<float> sentinel((size_t) bucket, 12345.0f);
+        ck(cudaMemcpy(d_sd, sentinel.data(), (size_t) bucket * sizeof(float), cudaMemcpyHostToDevice), "3B.5c 32k init");
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c 32k pos");
+        check(nc_indexer_scores(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, n32, d_sh, e), "3B.5c 32K host scores launch");
+        check(nc_indexer_scores_dev(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, d_pos, bucket, d_sd, e),
+              "3B.5c 32K dev scores launch");
+        ck(cudaDeviceSynchronize(), "3B.5c 32K sync");
+        std::vector<float> sh((size_t) n32), sd((size_t) bucket);
+        ck(cudaMemcpy(sh.data(), d_sh, sh.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c 32K copy");
+        ck(cudaMemcpy(sd.data(), d_sd, sd.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c 32K copy");
+        check(same(sh.data(), ref32.data(), ref32.size() * sizeof(float)),
+              "3B.5c 32K (n=32769) host-pos vectorized scores match the old reduction order bitwise");
+        check(same(sd.data(), ref32.data(), ref32.size() * sizeof(float)),
+              "3B.5c 32K (n=32769) dev-pos vectorized scores match the old reduction order bitwise");
+        check(same(sd.data() + n32, sentinel.data() + n32, (size_t) (bucket - n32) * sizeof(float)),
+              "3B.5c 32K dev-pos scores leave positions >= n untouched (bucket-sized grid)");
+        // top-k: host-pos, dev-pos, and the reference.
+        const std::vector<int32_t> rid = ref_topk_ids(ref32.data(), n32, kk);
+        std::vector<int32_t> ih((size_t) kk), idd((size_t) kk);
+        check(nc_dsa_topk_gpu(d_sh, n32, kk, d_ids_h, e), "3B.5c 32K host top-k launch");
+        check(nc_dsa_topk_gpu_dev(d_sd, d_pos, kk, bucket, d_ids_d, e), "3B.5c 32K dev top-k launch");
+        ck(cudaDeviceSynchronize(), "3B.5c 32K topk sync");
+        ck(cudaMemcpy(ih.data(), d_ids_h, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c 32K topk copy");
+        ck(cudaMemcpy(idd.data(), d_ids_d, idd.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c 32K topk copy");
+        check(ih == rid, "3B.5c 32K top-2048 host-pos ids match the exact threshold/ascending-index reference");
+        check(idd == rid, "3B.5c 32K top-2048 dev-pos ids match the exact threshold/ascending-index reference");
+        check(ih == idd, "3B.5c 32K top-2048 host-pos and dev-pos ids are identical");
+    }
+
+    // 150K: dev-pos uses the 163840 bucket with d_pos=150000; host-pos, dev-pos and the existing mcta path must
+    // all equal the reference (and each other).
+    {
+        const int bucket = long_max;
+        const int32_t pos = n150 - 1;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c 150k pos");
+        check(nc_indexer_scores(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, n150, d_sh, e), "3B.5c 150K host scores launch");
+        check(nc_indexer_scores_dev(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, d_pos, bucket, d_sd, e),
+              "3B.5c 150K dev scores launch");
+        ck(cudaDeviceSynchronize(), "3B.5c 150K sync");
+        std::vector<float> sh((size_t) n150), sd((size_t) n150);
+        ck(cudaMemcpy(sh.data(), d_sh, sh.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c 150K copy");
+        ck(cudaMemcpy(sd.data(), d_sd, sd.size() * sizeof(float), cudaMemcpyDeviceToHost), "3B.5c 150K copy");
+        check(same(sh.data(), ref150.data(), ref150.size() * sizeof(float)),
+              "3B.5c 150K (n=150001) host-pos vectorized scores match the old reduction order bitwise");
+        check(same(sd.data(), ref150.data(), ref150.size() * sizeof(float)),
+              "3B.5c 150K (n=150001) dev-pos vectorized scores match the old reduction order bitwise");
+        const std::vector<int32_t> rid = ref_topk_ids(ref150.data(), n150, kk);
+        std::vector<int32_t> ih((size_t) kk), idd((size_t) kk), im((size_t) kk);
+        check(nc_dsa_topk_gpu(d_sh, n150, kk, d_ids_h, e), "3B.5c 150K host top-k launch");
+        check(nc_dsa_topk_gpu_dev(d_sd, d_pos, kk, bucket, d_ids_d, e), "3B.5c 150K dev top-k launch");
+        check(nc_dsa_topk_gpu_batched(d_sh, n150, /*tq=*/1, /*base_pos=*/n150 - 1, kk, d_ids_m, e),
+              "3B.5c 150K mcta top-k launch");
+        ck(cudaDeviceSynchronize(), "3B.5c 150K topk sync");
+        ck(cudaMemcpy(ih.data(), d_ids_h, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c 150K topk copy");
+        ck(cudaMemcpy(idd.data(), d_ids_d, idd.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c 150K topk copy");
+        ck(cudaMemcpy(im.data(), d_ids_m, im.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c 150K topk copy");
+        check(ih == rid, "3B.5c 150K top-2048 host-pos ids match the exact threshold/ascending-index reference");
+        check(idd == rid, "3B.5c 150K top-2048 dev-pos ids match the exact threshold/ascending-index reference");
+        check(im == rid, "3B.5c 150K top-2048 mcta (tq=1) ids match the exact threshold/ascending-index reference");
+        check(ih == idd && ih == im, "3B.5c 150K top-2048 ids identical across host-pos, dev-pos and mcta");
+
+        // Microbench: per-call means on a non-blocking stream (like the engine's decode stream) so the measured
+        // time is GPU work + real launch gaps.  Prints only; no pass/fail on timing.
+        cudaStream_t bs = nullptr;
+        ck(cudaStreamCreateWithFlags(&bs, cudaStreamNonBlocking), "3B.5c bench stream");
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        ck(cudaEventCreate(&ev0), "3B.5c bench event");
+        ck(cudaEventCreate(&ev1), "3B.5c bench event");
+        auto time_us = [&](auto&& fn, int reps) -> double {
+            ck(cudaStreamSynchronize(bs), "3B.5c bench pre-sync");
+            cudaEventRecord(ev0, bs);
+            for (int i = 0; i < reps; ++i) fn();
+            cudaEventRecord(ev1, bs);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            return (double) ms * 1000.0 / (double) reps;
+        };
+        const int32_t pos32 = n32 - 1;
+        ck(cudaMemcpyAsync(d_pos, &pos32, sizeof(int32_t), cudaMemcpyHostToDevice, bs), "3B.5c bench pos");
+        ck(cudaStreamSynchronize(bs), "3B.5c bench sync");
+        const double s32h = time_us([&] { (void) nc_indexer_scores(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, n32, d_sh, e, bs); }, 200);
+        const double s32d = time_us([&] { (void) nc_indexer_scores_dev(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, d_pos, 36864, d_sd, e, bs); }, 200);
+        const double t32h = time_us([&] { (void) nc_dsa_topk_gpu(d_sh, n32, kk, d_ids_h, e, bs); }, 200);
+        const double t32d = time_us([&] { (void) nc_dsa_topk_gpu_dev(d_sd, d_pos, kk, 36864, d_ids_d, e, bs); }, 200);
+        const int32_t pos150 = n150 - 1;
+        ck(cudaMemcpyAsync(d_pos, &pos150, sizeof(int32_t), cudaMemcpyHostToDevice, bs), "3B.5c bench pos");
+        ck(cudaStreamSynchronize(bs), "3B.5c bench sync");
+        const double s150h = time_us([&] { (void) nc_indexer_scores(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, n150, d_sh, e, bs); }, 100);
+        const double s150d = time_us([&] { (void) nc_indexer_scores_dev(d_qb, d_wp, heads, idx_dim, d_kc, d_ks, d_pos, bucket, d_sd, e, bs); }, 100);
+        const double t150h = time_us([&] { (void) nc_dsa_topk_gpu(d_sh, n150, kk, d_ids_h, e, bs); }, 100);
+        const double t150d = time_us([&] { (void) nc_dsa_topk_gpu_dev(d_sd, d_pos, kk, bucket, d_ids_d, e, bs); }, 100);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        ck(cudaDeviceSynchronize(), "3B.5c bench sync");
+        ck(cudaStreamDestroy(bs), "3B.5c bench stream destroy");
+        std::fprintf(stderr,
+                     "[3B.5c bench] per call on non-blocking stream: 32K scores host=%.2fus dev=%.2fus topk host=%.2fus "
+                     "dev=%.2fus | 150K scores host=%.2fus dev=%.2fus topk(host route)=%.2fus topk(dev route)=%.2fus\n",
+                     s32h, s32d, t32h, t32d, s150h, s150d, t150h, t150d);
+        ck(cudaMemcpy(d_pos, &pos150, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c bench restore pos");
+    }
+
+    // ---- C) tie/boundary top-k cases (small n + one long forced-tie case at 150K).
+    {
+        struct TopkCase {
+            const char* name;
+            std::vector<float> v;
+            int k;
+        };
+        std::vector<TopkCase> cases;
+        {
+            // n < k: duplicates, NaNs, +0.0/-0.0 (kk = min(k, n) = n; the minimum-key tie group still goes last).
+            std::vector<float> v(100);
+            for (int i = 0; i < 100; ++i) v[(size_t) i] = -1.0f + 2.0f * u01();
+            for (int i = 0; i < 100; i += 7) v[(size_t) i] = 2.0f;
+            for (int i = 3; i < 100; i += 19) v[(size_t) i] = std::numeric_limits<float>::quiet_NaN();
+            for (int i = 5; i < 100; i += 13) v[(size_t) i] = 0.0f;
+            for (int i = 9; i < 100; i += 17) v[(size_t) i] = -0.0f;
+            cases.push_back({"n<k (n=100,k=2048) with ties/NaN/zeros", std::move(v), 2048});
+        }
+        {
+            // n == k+ties: three-way tie at the minimum (the kk-th key is that tie group).
+            std::vector<float> v(2051);
+            for (int i = 0; i < 2051; ++i) v[(size_t) i] = 100.0f - 0.01f * (float) i + 0.001f * u01();
+            v[2048] = -50.0f; v[2049] = -50.0f; v[2050] = -50.0f;
+            cases.push_back({"n==k with a three-way tie at the minimum", std::move(v), 2051});
+        }
+        {
+            // n == k exactly with all-distinct keys: the unique minimum key is still the threshold tie group.
+            std::vector<float> v(2048);
+            for (int i = 0; i < 2048; ++i) v[(size_t) i] = (float) (2048 - i) * 0.5f;
+            cases.push_back({"n==k all distinct", std::move(v), 2048});
+        }
+        {
+            // Forced ties at the threshold: 90 x 5.0 then 200 x 3.0; top-100 takes all 90 and the first 10 of the ties.
+            std::vector<float> v(5000);
+            for (int i = 0; i < 5000; ++i) v[(size_t) i] = -1.0f + 0.5f * u01();
+            for (int i = 300; i < 390; ++i) v[(size_t) i] = 5.0f;
+            for (int i = 400; i < 600; ++i) v[(size_t) i] = 3.0f;
+            v[77] = std::numeric_limits<float>::infinity();
+            v[88] = -std::numeric_limits<float>::infinity();
+            v[99] = std::numeric_limits<float>::quiet_NaN();
+            cases.push_back({"forced ties at threshold", std::move(v), 100});
+        }
+        {
+            // -0.0 / +0.0 ordering and NaN exclusion: +0.0 sorts above -0.0; NaN never selected.
+            std::vector<float> v = {0.0f, -0.0f, 1.0f, -1.0f, 0.0f, 0.0f, -0.0f, std::numeric_limits<float>::quiet_NaN(),
+                                    -0.0f, 2.0f};
+            cases.push_back({"signed zeros + NaN", std::move(v), 5});
+        }
+        {
+            // More NaNs (1500) than free slots: the 100 selected ids must all be finite, plus a tie block at the top.
+            std::vector<float> v(3000);
+            for (int i = 0; i < 3000; ++i) v[(size_t) i] = -2.0f + 4.0f * u01();
+            for (int i = 0; i < 3000; i += 2) v[(size_t) i] = std::numeric_limits<float>::quiet_NaN();
+            for (int i = 1; i < 300; i += 4) v[(size_t) i] = 7.0f;
+            cases.push_back({"many NaNs + top tie block", std::move(v), 100});
+        }
+        int case_idx = 0;
+        for (const TopkCase& tc : cases) {
+            const int n = (int) tc.v.size();
+            const int k = tc.k;
+            const int nid = std::min(k, n);
+            const std::vector<int32_t> rid = ref_topk_ids(tc.v.data(), n, k);
+            float* d_sc = nullptr;
+            int32_t *d_ids = nullptr, *d_ids2 = nullptr, *d_p = nullptr;
+            ck(cudaMalloc(&d_sc, (size_t) n * sizeof(float)), "3B.5c tie alloc");
+            ck(cudaMalloc(&d_ids, (size_t) nid * sizeof(int32_t)), "3B.5c tie alloc");
+            ck(cudaMalloc(&d_ids2, (size_t) nid * sizeof(int32_t)), "3B.5c tie alloc");
+            ck(cudaMalloc(&d_p, sizeof(int32_t)), "3B.5c tie alloc");
+            ck(cudaMemcpy(d_sc, tc.v.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "3B.5c tie copy");
+            const int32_t pos = n - 1;
+            ck(cudaMemcpy(d_p, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c tie copy");
+            std::vector<int32_t> ih((size_t) nid), idd((size_t) nid);
+            check(nc_dsa_topk_gpu(d_sc, n, k, d_ids, e), "3B.5c tie: host top-k launch");
+            check(nc_dsa_topk_gpu_dev(d_sc, d_p, k, n, d_ids2, e), "3B.5c tie: dev top-k launch");
+            ck(cudaDeviceSynchronize(), "3B.5c tie sync");
+            ck(cudaMemcpy(ih.data(), d_ids, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c tie copy");
+            ck(cudaMemcpy(idd.data(), d_ids2, idd.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c tie copy");
+            char what[220];
+            std::snprintf(what, sizeof(what), "3B.5c top-k tie case %d (%s): host-pos ids match the reference", case_idx,
+                          tc.name);
+            check(ih == rid, what);
+            std::snprintf(what, sizeof(what), "3B.5c top-k tie case %d (%s): dev-pos ids match the reference", case_idx,
+                          tc.name);
+            check(idd == rid, what);
+            ++case_idx;
+            cudaFree(d_sc); cudaFree(d_ids); cudaFree(d_ids2); cudaFree(d_p);
+        }
+
+        // Long forced-tie case at 150K: 1500 values equal the threshold target, rest below; top-2048 spans the tie
+        // block (700 strictly above, then 1348 of the equal group in ascending index order).
+        std::vector<float> lv((size_t) n150);
+        for (int i = 0; i < n150; ++i) lv[(size_t) i] = -1.0f + 0.5f * u01();
+        for (int i = 0; i < 700; ++i) lv[(size_t) (i * 7)] = 6.0f;
+        for (int i = 0; i < 1500; ++i) lv[(size_t) (i * 11 + 3)] = 4.0f;
+        const std::vector<int32_t> rid = ref_topk_ids(lv.data(), n150, kk);
+        ck(cudaMemcpy(d_sh, lv.data(), (size_t) n150 * sizeof(float), cudaMemcpyHostToDevice), "3B.5c long tie copy");
+        const int32_t pos = n150 - 1;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "3B.5c long tie pos");
+        std::vector<int32_t> ih((size_t) kk), idd((size_t) kk), im((size_t) kk);
+        check(nc_dsa_topk_gpu(d_sh, n150, kk, d_ids_h, e), "3B.5c long tie: host top-k launch");
+        check(nc_dsa_topk_gpu_dev(d_sh, d_pos, kk, n150, d_ids_d, e), "3B.5c long tie: dev top-k launch");
+        check(nc_dsa_topk_gpu_batched(d_sh, n150, 1, n150 - 1, kk, d_ids_m, e), "3B.5c long tie: mcta top-k launch");
+        ck(cudaDeviceSynchronize(), "3B.5c long tie sync");
+        ck(cudaMemcpy(ih.data(), d_ids_h, ih.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c long tie copy");
+        ck(cudaMemcpy(idd.data(), d_ids_d, idd.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c long tie copy");
+        ck(cudaMemcpy(im.data(), d_ids_m, im.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "3B.5c long tie copy");
+        check(ih == rid, "3B.5c 150K forced-tie top-2048 host-pos ids match the reference (ties at threshold)");
+        check(idd == rid, "3B.5c 150K forced-tie top-2048 dev-pos ids match the reference (ties at threshold)");
+        check(im == rid, "3B.5c 150K forced-tie top-2048 mcta ids match the reference (ties at threshold)");
+    }
+
+    cudaFree(d_kc); cudaFree(d_qb); cudaFree(d_wp); cudaFree(d_ks); cudaFree(d_sh); cudaFree(d_sd);
+    cudaFree(d_pos); cudaFree(d_ids_h); cudaFree(d_ids_d); cudaFree(d_ids_m);
+}
+
+// Phase 3B.5c: decode-promotion layer gate policy (early/mid MoE layers only; never the last 4).
+void test_vram_promote_gate_policy() {
+    using namespace slender::nemochonk;
+    bool ok28 = true;
+    for (int o = 0; o < 28; ++o)
+        if (nc_vram_promote_layer_allowed(o, 28) != (o < 24)) ok28 = false;
+    check(ok28, "3B.5c promotion gate: 28-block model allows ord 0..23 only (no promotion in the last 4 MoE layers)");
+    check(nc_vram_promote_layer_allowed(23, 28) && !nc_vram_promote_layer_allowed(24, 28) &&
+              !nc_vram_promote_layer_allowed(27, 28),
+          "3B.5c promotion gate: boundary is n_moe_blocks-4");
+    check(!nc_vram_promote_layer_allowed(-1, 28) && !nc_vram_promote_layer_allowed(0, 0) &&
+              !nc_vram_promote_layer_allowed(0, 3) && !nc_vram_promote_layer_allowed(0, 4),
+          "3B.5c promotion gate: invalid ordinal or <= 4 MoE blocks -> never promote");
+    bool ok8 = true;
+    for (int o = 0; o < 8; ++o)
+        if (nc_vram_promote_layer_allowed(o, 8) != (o < 4)) ok8 = false;
+    check(ok8, "3B.5c promotion gate: generic 8-block model allows ord 0..3 only");
+    check(nc_vram_promote_layer_allowed(0, 5) && !nc_vram_promote_layer_allowed(1, 5) &&
+              !nc_vram_promote_layer_allowed(4, 5),
+          "3B.5c promotion gate: 5-block model allows ord 0 only");
 }
 
 void test_prefill_seed_plan() {
@@ -2903,10 +3546,562 @@ void test_prefill_seed_plan() {
     }
 }
 
+// ---- Phase 3B.5c Task 3: pinned-RAM FP8 KV policy / layout / auto-slot helpers (CPU only) ----------------------
+void test_ram_kv_policy_and_layout() {
+    using namespace slender::nemochonk;
+    // Policy: env unset/empty -> auto ON iff effective ctx > 36,864; =1 forces ON; =0 forces OFF; invalid -> auto.
+    {
+        const NcRamKvPolicy p8192 = nc_ram_kv_policy(nullptr, 8192);
+        check(!p8192.enabled && !p8192.auto_on && !p8192.forced && !p8192.explicit_off && !p8192.invalid_env,
+              "RAMKV policy: unset @8192 -> auto OFF");
+        check(!nc_ram_kv_policy("", 36864).enabled && !nc_ram_kv_policy(nullptr, 36864).enabled,
+              "RAMKV policy: unset/empty @36864 -> auto OFF (32K run uses --ctx 36864)");
+        const NcRamKvPolicy p36865 = nc_ram_kv_policy(nullptr, 36865);
+        check(p36865.enabled && p36865.auto_on && !p36865.forced, "RAMKV policy: unset @36865 -> auto ON");
+        check(nc_ram_kv_policy(nullptr, 153600).enabled && nc_ram_kv_policy(nullptr, 155648).enabled,
+              "RAMKV policy: unset @153600/@155648 -> auto ON");
+        const NcRamKvPolicy f1 = nc_ram_kv_policy("1", 8192);
+        check(f1.enabled && f1.forced && !f1.auto_on, "RAMKV policy: =1 forces ON at short ctx");
+        check(nc_ram_kv_policy("1", 36864).enabled, "RAMKV policy: =1 forces ON at 36864");
+        const NcRamKvPolicy f0long = nc_ram_kv_policy("0", 155648);
+        check(!f0long.enabled && f0long.explicit_off && f0long.auto_on, "RAMKV policy: =0 forces OFF at long ctx");
+        const NcRamKvPolicy f0short = nc_ram_kv_policy("0", 8192);
+        check(!f0short.enabled && f0short.explicit_off, "RAMKV policy: =0 forces OFF at short ctx");
+        const NcRamKvPolicy invLong = nc_ram_kv_policy("yes", 155648);
+        check(invLong.invalid_env && !invLong.forced && !invLong.explicit_off && invLong.enabled,
+              "RAMKV policy: invalid value at long ctx warns and falls back to auto ON");
+        const NcRamKvPolicy invShort = nc_ram_kv_policy("2", 8192);
+        check(invShort.invalid_env && !invShort.enabled, "RAMKV policy: invalid value at short ctx -> auto OFF");
+        const NcRamKvPolicy gated = nc_ram_kv_policy("1", 155648, /*geometry_ok=*/false);
+        check(!gated.enabled && gated.forced, "RAMKV policy: geometry/dump gate forces OFF even when =1");
+    }
+    // Geometry: exact bytes at 155,648 and 153,600 (8 sparse layers, 256-d KV, 2 FP32 scales/row).
+    {
+        const NcRamKvGeometry g = nc_ram_kv_geometry(155648, 8, 256, 128, 128, 2048);
+        check(g.nblocks == 2 && g.kv_per_tok_per_layer == 528 && g.kv_per_tok == 4224,
+              "RAMKV geometry: 528 B/row/layer and 4,224 B/tok for 8 sparse layers");
+        check(g.idx_per_tok == 1056 && g.idx_total_bytes == 155648LL * 1056,
+              "RAMKV geometry: indexer K 1,056 B/tok (156.75 MiB @155,648), stays VRAM");
+        check(g.layer_bytes == 155648LL * 528 && g.pinned_kv_bytes == 155648LL * 4224 &&
+                  g.pinned_kv_bytes == 657457152LL && g.mirror_bytes == g.pinned_kv_bytes,
+              "RAMKV geometry: pinned/mirror 627.00 MiB @155,648 (657,457,152 B)");
+        check(g.st_off_k == 0 && g.st_off_v == 524288 && g.st_off_ksc == 1048576 && g.st_off_vsc == 1064960 &&
+                  g.stage_bytes == 1081344,
+              "RAMKV geometry: 4-region staging 1,081,344 B at 0/524288/1048576/1064960");
+        check((g.st_off_k % 256) == 0 && (g.st_off_v % 256) == 0 && (g.st_off_ksc % 256) == 0 &&
+                  (g.st_off_vsc % 256) == 0 && (g.stage_bytes % 256) == 0 && (g.off_k % 256) == 0 &&
+                  (g.off_v % 256) == 0 && (g.off_ksc % 256) == 0 && (g.off_vsc % 256) == 0 &&
+                  (g.layer_bytes % 256) == 0,
+              "RAMKV geometry: every region offset 256-B aligned");
+        check(g.sel_bytes == 8192 && g.pinned_total_bytes == g.pinned_kv_bytes + g.stage_bytes + 8192 &&
+                  g.pinned_total_bytes == 658546688LL,
+              "RAMKV geometry: 8 KiB selected; extra pinned = KV + staging + selected (658,546,688 B)");
+        const NcRamKvGeometry g153 = nc_ram_kv_geometry(153600, 8, 256, 128, 128, 2048);
+        check(g153.pinned_kv_bytes == 153600LL * 4224 && g153.pinned_kv_bytes == 648806400LL &&
+                  g153.pinned_kv_bytes == 618LL * 1024 * 1024 + 768 * 1024,
+              "RAMKV geometry: 618.75 MiB @153,600 (648,806,400 B)");
+        check(g153.idx_total_bytes == 153600LL * 1056, "RAMKV geometry: indexer K 154.69 MiB @153,600");
+        // Generic geometry: aligned padding for a non-multiple-of-32 cap; staging rows = dsa_topk.
+        const NcRamKvGeometry gs = nc_ram_kv_geometry(2300, 2, 128, 64, 128, 64);
+        check(gs.off_v == 2300 * 128 && gs.off_ksc == 2 * 2300 * 128 && gs.st_off_v == 64 * 128 &&
+                  gs.st_off_ksc == 2 * 64 * 128 && gs.stage_bytes == 2 * 64 * 128 + 2 * 64 * 2 * 4 &&
+                  (gs.layer_bytes % 256) == 0 && gs.layer_bytes >= 2300 * (2 * 128 + 2 * 2 * 4),
+              "RAMKV geometry: generic layout offsets + 256-B layer padding");
+    }
+    // Budget adjustment: +scratch/iota always; short ctx additionally subtracts the removed native main KV.
+    {
+        const NcRamKvGeometry g = nc_ram_kv_geometry(155648, 8, 256, 128, 128, 2048);
+        const NcRamKvGeometry g4 = nc_ram_kv_geometry(8192, 8, 256, 128, 128, 2048);
+        const NcRamKvGeometry g32 = nc_ram_kv_geometry(36864, 8, 256, 128, 128, 2048);
+        const int64_t extra = 1081344 + 8192;  // 4-region scratch + static iota
+        check(nc_ram_kv_slot_budget_adjust_bytes(g, false, 155648) == 0,
+              "RAMKV slots: no budget adjustment when RAM-KV is off");
+        check(nc_ram_kv_slot_budget_adjust_bytes(g, true, 155648) == extra &&
+                  nc_ram_kv_slot_budget_adjust_bytes(g, true, 36865) == extra,
+              "RAMKV slots: long ctx adds back scratch+iota only (1,089,536 B); no mirror add-back (in-slot mirror)");
+        const int64_t short_adj = extra - (int64_t) g4.pinned_kv_bytes;
+        check(nc_ram_kv_slot_budget_adjust_bytes(g4, true, 8192) == short_adj &&
+                  nc_ram_kv_slot_budget_adjust_bytes(g4, true, 36864) == short_adj,
+              "RAMKV slots: short ctx subtracts native main KV (4,224 B/tok) and adds scratch+iota -> RAM_KV=0 slots");
+        check(nc_ram_kv_mirror_reserved_slots(g, 3342336) == 197 && nc_ram_kv_mirror_reserved_slots(g4, 3342336) == 11 &&
+                  nc_ram_kv_mirror_reserved_slots(g32, 3342336) == 47,
+              "RAMKV slots: mirror reserved tail slots = ceil(mirror/record) (197 @155,648; 47 @32K; 11 @4K)");
+        check(nc_ram_kv_mirror_reserved_slots(g, 3342336) * 3342336LL >= g.mirror_bytes &&
+                  nc_ram_kv_mirror_reserved_slots(g4, 3342336) * 3342336LL >= g4.mirror_bytes,
+              "RAMKV slots: reserved slot bytes cover the mirror");
+        // Auto-slot arithmetic with the mirror inside the slot block (record = 3,342,336 B, reserve = 0.75 GiB).
+        const uint64_t rec = 3342336ull;
+        const uint64_t reserve = 768ull * 1024 * 1024;
+        // 1,056-slot native baseline @155,648: free_before = reserve + 1056*rec + native KV.  With RAM-KV the native
+        // main KV is absent and scratch+iota are present: free = reserve + 1056*rec + 627 MiB - extra.  Budget =
+        // free - reserve + extra -> 1056*rec + 627 MiB -> 1,252 full slots; reserve 197 for the mirror -> 1,055
+        // usable expert slots during prefill; the released reservation restores 1,252 slots for decode.
+        const uint64_t free_ramkv_long = reserve + 1056ull * rec + (uint64_t) g.pinned_kv_bytes - (uint64_t) extra;
+        const uint64_t budget_long = free_ramkv_long - reserve + (uint64_t) nc_ram_kv_slot_budget_adjust_bytes(g, true, 155648);
+        check(budget_long / rec == 1252, "RAMKV slots: long ctx budget -> 1,252 full slots");
+        check((int) (budget_long / rec) - nc_ram_kv_mirror_reserved_slots(g, (int64_t) rec) == 1055,
+              "RAMKV slots: 1,252 full - 197 reserved = 1,055 usable expert slots during prefill");
+        const uint64_t free_ramkv_4k = reserve + 1292ull * rec + (uint64_t) g4.pinned_kv_bytes - (uint64_t) extra;
+        const uint64_t budget_4k = free_ramkv_4k - reserve + (uint64_t) nc_ram_kv_slot_budget_adjust_bytes(g4, true, 8192);
+        check(budget_4k / rec == 1292, "RAMKV slots: 4K forced RAM_KV budget equals RAM_KV=0 -> 1,292 slots");
+        const uint64_t free_ramkv_32k = reserve + 1237ull * rec + (uint64_t) g32.pinned_kv_bytes - (uint64_t) extra;
+        const uint64_t budget_32k = free_ramkv_32k - reserve + (uint64_t) nc_ram_kv_slot_budget_adjust_bytes(g32, true, 36864);
+        check(budget_32k / rec == 1237, "RAMKV slots: 32K forced RAM_KV budget equals RAM_KV=0 -> 1,237 slots");
+    }
+    // Auto-slot formula: floor((free - reserve + addback) / record), clamped; same as the old rule when addback=0.
+    {
+        const uint64_t rec = 3342336ull;                                       // col4 95B record
+        const uint64_t reserve = 768ull * 1024 * 1024;                         // 0.75 GiB
+        const uint64_t free_b = reserve + 1056ull * rec;                       // baseline 1056-slot free VRAM @155,648
+        check(nc_ram_kv_auto_slots(free_b, reserve, 0, rec, 14336) == 1056,
+              "RAMKV slots: baseline @155,648 (no addback) -> 1056 slots");
+        const uint64_t addback = 657457152ull;  // 627.00 MiB mirror
+        check(nc_ram_kv_auto_slots(free_b, reserve, addback, rec, 14336) == 1056 + 196,
+              "RAMKV slots: long-context mirror add-back -> +196 slots (1252 vs 1056; ~1,246 target)");
+        check(nc_ram_kv_auto_slots(free_b, reserve, 0, rec, 14336) ==
+                  nc_ram_kv_auto_slots(free_b, reserve, 0, rec, 14336),
+              "RAMKV slots: deterministic");
+        check(nc_ram_kv_auto_slots(0, reserve, 0, rec, 14336) == 32 &&
+                  nc_ram_kv_auto_slots(100ull * 1024 * 1024, reserve, 0, rec, 14336) == 32,
+              "RAMKV slots: empty/zero budget falls back to 32");
+        check(nc_ram_kv_auto_slots(reserve + 20000ull * rec, reserve, 0, rec, 14336) == 14336,
+              "RAMKV slots: clamped to max_slots");
+        check(nc_ram_kv_auto_slots(free_b, reserve, addback, rec, 1000) == 1000,
+              "RAMKV slots: add-back still clamped to max_slots");
+        check(nc_ram_kv_auto_slots(free_b, reserve, 0, 0, 14336) == 32,
+              "RAMKV slots: zero record size -> 32 fallback");
+    }
+}
+
+// ---- Phase 3B.5c Task 3: 4-region gather helper + E-core gather pool (CPU) ---------------------------------------
+void test_ram_kv_gather_and_pool() {
+    using namespace slender::nemochonk;
+    const int cap = 2304, hd = 256, nb = 2, sel = 2048;
+    const NcRamKvGeometry geo = nc_ram_kv_geometry(cap, 1, hd, 128, 128, sel);
+    check(geo.pinned_kv_bytes == (int64_t) cap * 528 && geo.stage_bytes == 1081344,
+          "RAMKV gather: synthetic layer bytes + 4-region staging size");
+    std::mt19937 rng(0x3B5C3u);
+    std::vector<uint8_t> k((size_t) cap * hd), v((size_t) cap * hd);
+    std::vector<float> ksc((size_t) cap * nb), vsc((size_t) cap * nb);
+    for (uint8_t& b : k) b = (uint8_t) (rng() & 0xFFu);
+    for (uint8_t& b : v) b = (uint8_t) (rng() & 0xFFu);
+    for (float& f : ksc) f = (float) (rng() & 0xFFu) / 16.0f;
+    for (float& f : vsc) f = (float) (rng() & 0xFFu) / 16.0f;
+    auto stage_direct = [&](const std::vector<int32_t>& ids, int n, std::vector<uint8_t>& out) {
+        out.assign((size_t) geo.stage_bytes, 0xAA);
+        for (int i = 0; i < n; ++i) {
+            const int32_t s = ids[(size_t) i];
+            std::memcpy(out.data() + (size_t) geo.st_off_k + (size_t) i * hd, k.data() + (size_t) s * hd, hd);
+            std::memcpy(out.data() + (size_t) geo.st_off_v + (size_t) i * hd, v.data() + (size_t) s * hd, hd);
+            std::memcpy(out.data() + (size_t) geo.st_off_ksc + (size_t) i * nb * 4,
+                        reinterpret_cast<const uint8_t*>(ksc.data()) + (size_t) s * nb * 4, nb * 4);
+            std::memcpy(out.data() + (size_t) geo.st_off_vsc + (size_t) i * nb * 4,
+                        reinterpret_cast<const uint8_t*>(vsc.data()) + (size_t) s * nb * 4, nb * 4);
+        }
+    };
+    for (int n : {51, 301, 2048}) {
+        std::vector<int32_t> ids((size_t) n);
+        for (int i = 0; i < n; ++i) ids[(size_t) i] = i;
+        std::vector<uint8_t> st((size_t) geo.stage_bytes, 0xAA), ref;
+        nc_ram_kv_gather_rows(k.data(), v.data(), ksc.data(), vsc.data(), ids.data(), n, geo, st.data());
+        stage_direct(ids, n, ref);
+        char what[128];
+        std::snprintf(what, sizeof(what), "RAMKV gather: identity ids n=%d match direct 4-region row copies", n);
+        check(std::memcmp(st.data(), ref.data(), st.size()) == 0, what);
+        std::snprintf(what, sizeof(what), "RAMKV gather: K/V/Ksc/Vsc land in the 4 fixed regions (n=%d)", n);
+        check(std::memcmp(st.data() + geo.st_off_k, ref.data() + geo.st_off_k, (size_t) n * hd) == 0 &&
+                  std::memcmp(st.data() + geo.st_off_v, ref.data() + geo.st_off_v, (size_t) n * hd) == 0 &&
+                  std::memcmp(st.data() + geo.st_off_ksc, ref.data() + geo.st_off_ksc, (size_t) n * nb * 4) == 0 &&
+                  std::memcmp(st.data() + geo.st_off_vsc, ref.data() + geo.st_off_vsc, (size_t) n * nb * 4) == 0,
+              what);
+    }
+    // top-k style ascending random ids (2048 distinct rows out of 2304).
+    std::vector<int32_t> ids_topk((size_t) cap);
+    for (int i = 0; i < cap; ++i) ids_topk[(size_t) i] = i;
+    std::shuffle(ids_topk.begin(), ids_topk.end(), rng);
+    ids_topk.resize((size_t) sel);
+    std::sort(ids_topk.begin(), ids_topk.end());
+    {
+        std::vector<uint8_t> st((size_t) geo.stage_bytes, 0xAA), ref;
+        nc_ram_kv_gather_rows(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), sel, geo, st.data());
+        stage_direct(ids_topk, sel, ref);
+        check(std::memcmp(st.data(), ref.data(), st.size()) == 0,
+              "RAMKV gather: ascending top-k ids match direct 4-region row copies");
+    }
+    // Contiguous worker ranges [i0,i1) compose to the direct copy (E-core pool slicing semantics).
+    {
+        std::vector<uint8_t> st((size_t) geo.stage_bytes, 0xAA), ref;
+        nc_ram_kv_gather_rows_range(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), 0, 400, geo,
+                                    st.data());
+        nc_ram_kv_gather_rows_range(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), 400, 1300, geo,
+                                    st.data());
+        nc_ram_kv_gather_rows_range(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), 1300, sel, geo,
+                                    st.data());
+        stage_direct(ids_topk, sel, ref);
+        check(std::memcmp(st.data(), ref.data(), st.size()) == 0,
+              "RAMKV gather: contiguous worker ranges compose to the direct copy");
+    }
+    // E-core detection + gather pool.
+    {
+        const std::vector<int> ec = nc_cpu_detect_e_cores();
+        NcRamKvGatherPool pool;
+        check(pool.num_threads() >= 1 && pool.num_threads() <= 8, "RAMKV gather pool: 1..8 worker threads");
+        if (!ec.empty()) {
+            check(pool.pinned() && (int) pool.cpus().size() == pool.num_threads(),
+                  "RAMKV gather pool: pinned to E-cores when detected");
+            bool subset = true;
+            for (int c : pool.cpus()) subset = subset && std::find(ec.begin(), ec.end(), c) != ec.end();
+            check(subset, "RAMKV gather pool: worker CPUs are E-cores (never P-cores)");
+            check(std::find(ec.begin(), ec.end(), 0) == ec.end() && std::find(ec.begin(), ec.end(), 1) == ec.end(),
+                  "RAMKV E-cores: i7-14700KF P-cores 0/1 are not E-cores");
+        } else {
+            check(!pool.pinned(), "RAMKV gather pool: no E-cores -> unpinned fallback");
+        }
+        std::vector<uint8_t> st((size_t) geo.stage_bytes, 0xAA), ref;
+        pool.gather(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), sel, geo, st.data());
+        stage_direct(ids_topk, sel, ref);
+        check(std::memcmp(st.data(), ref.data(), st.size()) == 0,
+              "RAMKV gather pool: E-core gather matches direct 4-region row copies (2048 rows)");
+        // A second gather with a different row count reuses the parked workers and reproduces direct copies.
+        std::vector<int32_t> ids301(301);
+        for (int i = 0; i < 301; ++i) ids301[(size_t) i] = i;
+        std::vector<uint8_t> st2((size_t) geo.stage_bytes, 0xAA), ref2;
+        pool.gather(k.data(), v.data(), ksc.data(), vsc.data(), ids301.data(), 301, geo, st2.data());
+        stage_direct(ids301, 301, ref2);
+        check(std::memcmp(st2.data(), ref2.data(), st2.size()) == 0,
+              "RAMKV gather pool: second gather (301 rows) matches direct copies after worker reuse");
+        // Microbench (informational): hot back-to-back and cold (after 20 ms idle -> workers parked) gather latency.
+        {
+            const int reps = 50;
+            std::vector<uint8_t> stb((size_t) geo.stage_bytes, 0);
+            auto now = [] { return std::chrono::steady_clock::now(); };
+            auto ms_since = [&](std::chrono::steady_clock::time_point t) {
+                return std::chrono::duration<double, std::milli>(now() - t).count();
+            };
+            double hot = 0.0;
+            for (int r = 0; r < reps; ++r) {
+                const auto t0 = now();
+                pool.gather(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), sel, geo, stb.data());
+                hot += ms_since(t0);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto tc = now();
+            pool.gather(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), sel, geo, stb.data());
+            const double cold = ms_since(tc);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const auto tw = now();
+            pool.gather(k.data(), v.data(), ksc.data(), vsc.data(), ids_topk.data(), sel, geo, stb.data());
+            const double warm5 = ms_since(tw);
+            std::fprintf(stderr,
+                         "[RAMKV gather] 2048 rows (1,081,344 B): hot=%.3f ms/call (mean of %d), after 5 ms idle=%.3f ms, "
+                         "cold after 20 ms idle=%.3f ms\n",
+                         hot / reps, reps, warm5, cold);
+        }
+    }
+}
+
+// ---- Phase 3B.5c Task 3: KV/indexer stores to mapped pinned host memory + mapped selected publish (GPU) ----------
+void test_ram_kv_stores_and_publish() {
+    using namespace slender::nemochonk;
+    const int head_dim = 256, kv_block = 128, nblocks = 2, cap = 64, idx_dim = 128, idx_heads = 4;
+    auto ck = [&](cudaError_t e, const char* what) { check(e == cudaSuccess, what); };
+    auto same = [](const void* a, const void* b, size_t n) { return std::memcmp(a, b, n) == 0; };
+    std::mt19937 rng(0x3B5C4u);
+    std::uniform_real_distribution<float> uf(-2.0f, 2.0f);
+    const size_t kv_b = (size_t) cap * head_dim, sc_b = (size_t) cap * nblocks * sizeof(float);
+    const size_t idx_b = (size_t) cap * idx_dim, isc_b = (size_t) cap * sizeof(float);
+    uint8_t *vk = nullptr, *vv = nullptr, *vike = nullptr, *vi = nullptr;
+    float *vks = nullptr, *vvs = nullptr, *vis = nullptr;
+    uint8_t *hk_host = nullptr, *hv_host = nullptr, *hike_host = nullptr, *hi_host = nullptr;
+    float *hks_host = nullptr, *hvs_host = nullptr, *his_host = nullptr;
+    uint8_t *dk = nullptr, *dv = nullptr, *dike = nullptr, *di = nullptr;
+    float *dks = nullptr, *dvs = nullptr, *dis = nullptr;
+    auto mapped = [&](size_t bytes, void** host, void** dev, const char* what) {
+        ck(cudaHostAlloc(host, bytes, cudaHostAllocMapped), what);
+        ck(cudaHostGetDevicePointer(dev, *host, 0), what);
+        std::memset(*host, 0, bytes);
+    };
+    ck(cudaMalloc(&vk, kv_b), "RAMKV store: vram alloc");
+    ck(cudaMalloc(&vv, kv_b), "RAMKV store: vram alloc");
+    ck(cudaMalloc(&vks, sc_b), "RAMKV store: vram alloc");
+    ck(cudaMalloc(&vvs, sc_b), "RAMKV store: vram alloc");
+    ck(cudaMalloc(&vike, idx_b), "RAMKV store: vram alloc");
+    ck(cudaMalloc(&vis, isc_b), "RAMKV store: vram alloc");
+    mapped(kv_b, reinterpret_cast<void**>(&hk_host), reinterpret_cast<void**>(&dk), "RAMKV store: mapped KV alloc");
+    mapped(kv_b, reinterpret_cast<void**>(&hv_host), reinterpret_cast<void**>(&dv), "RAMKV store: mapped KV alloc");
+    mapped(sc_b, reinterpret_cast<void**>(&hks_host), reinterpret_cast<void**>(&dks), "RAMKV store: mapped scale alloc");
+    mapped(sc_b, reinterpret_cast<void**>(&hvs_host), reinterpret_cast<void**>(&dvs), "RAMKV store: mapped scale alloc");
+    mapped(idx_b, reinterpret_cast<void**>(&hike_host), reinterpret_cast<void**>(&dike), "RAMKV store: mapped idx alloc");
+    mapped(isc_b, reinterpret_cast<void**>(&his_host), reinterpret_cast<void**>(&dis), "RAMKV store: mapped idx scale alloc");
+    float *kvec = nullptr, *vvec = nullptr, *kraw = nullptr;
+    uint16_t *ln_w = nullptr, *ln_b = nullptr;
+    int32_t *d_pos = nullptr, *iota = nullptr, *ids = nullptr, *hsel = nullptr, *dsel = nullptr;
+    float *scores = nullptr;
+    ck(cudaMalloc(&kvec, (size_t) head_dim * sizeof(float)), "RAMKV store: alloc");
+    ck(cudaMalloc(&vvec, (size_t) head_dim * sizeof(float)), "RAMKV store: alloc");
+    ck(cudaMalloc(&kraw, (size_t) idx_dim * sizeof(float)), "RAMKV store: alloc");
+    ck(cudaMalloc(&ln_w, (size_t) idx_dim * sizeof(uint16_t)), "RAMKV store: alloc");
+    ck(cudaMalloc(&ln_b, (size_t) idx_dim * sizeof(uint16_t)), "RAMKV store: alloc");
+    ck(cudaMalloc(&d_pos, sizeof(int32_t)), "RAMKV store: alloc");
+    ck(cudaMalloc(&iota, (size_t) 512 * sizeof(int32_t)), "RAMKV store: alloc");
+    ck(cudaMalloc(&ids, (size_t) 64 * sizeof(int32_t)), "RAMKV store: alloc");
+    ck(cudaMalloc(&scores, (size_t) 300 * sizeof(float)), "RAMKV store: alloc");
+    mapped((size_t) 64 * sizeof(int32_t), reinterpret_cast<void**>(&hsel), reinterpret_cast<void**>(&dsel),
+           "RAMKV store: mapped selected alloc");
+    std::vector<uint16_t> lnw_h((size_t) idx_dim), lnb_h((size_t) idx_dim);
+    for (int d = 0; d < idx_dim; ++d) {
+        lnw_h[(size_t) d] = bf16_bits(0.5f + 0.25f * uf(rng));
+        lnb_h[(size_t) d] = bf16_bits(0.1f * uf(rng));
+    }
+    ck(cudaMemcpy(ln_w, lnw_h.data(), lnw_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "RAMKV store: h2d");
+    ck(cudaMemcpy(ln_b, lnb_h.data(), lnb_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "RAMKV store: h2d");
+    std::vector<float> kv((size_t) head_dim), vv2((size_t) head_dim), kraw_h((size_t) idx_dim);
+    cudaEvent_t ev = nullptr;
+    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "RAMKV store: event");
+    const int positions[] = {0, 5, 31, 63};
+    for (int pos : positions) {
+        for (int d = 0; d < head_dim; ++d) { kv[(size_t) d] = uf(rng); vv2[(size_t) d] = uf(rng); }
+        for (int d = 0; d < idx_dim; ++d) kraw_h[(size_t) d] = uf(rng);
+        ck(cudaMemcpy(kvec, kv.data(), kv.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV store: h2d");
+        ck(cudaMemcpy(vvec, vv2.data(), vv2.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV store: h2d");
+        ck(cudaMemcpy(kraw, kraw_h.data(), kraw_h.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV store: h2d");
+        std::string le;
+        // Host-position stores: VRAM reference and mapped pinned RAM-KV twin with the same inputs.
+        check(nc_kv_quant_store(kvec, vvec, head_dim, kv_block, pos, vk, vks, vv, vvs, le),
+              "RAMKV store: VRAM host-pos KV store");
+        check(nc_kv_quant_store_ram(kvec, vvec, head_dim, kv_block, pos, dk, dks, dv, dvs, le),
+              "RAMKV store: mapped host-pos KV store (fenced)");
+        check(nc_indexer_k_store(kraw, ln_w, ln_b, idx_dim, 1e-6f, pos, vike, vis, le),
+              "RAMKV store: VRAM host-pos indexer K store");
+        check(nc_indexer_k_store(kraw, ln_w, ln_b, idx_dim, 1e-6f, pos, dike, dis, le),
+              "RAMKV store: mapped host-pos indexer K store");
+        ck(cudaEventRecord(ev), "RAMKV store: event record");
+        ck(cudaEventSynchronize(ev), "RAMKV store: event sync");
+        // Host visibility (no extra cudaDeviceSynchronize): read the mapped pinned bytes directly after the event.
+        std::vector<uint8_t> hk((size_t) head_dim), hv((size_t) head_dim), hik((size_t) idx_dim);
+        std::vector<float> hks((size_t) nblocks), hvs((size_t) nblocks);
+        float his = 0.0f;
+        std::memcpy(hk.data(), hk_host + (size_t) pos * head_dim, hk.size());
+        std::memcpy(hv.data(), hv_host + (size_t) pos * head_dim, hv.size());
+        std::memcpy(hik.data(), hike_host + (size_t) pos * idx_dim, hik.size());
+        std::memcpy(hks.data(), hks_host + (size_t) pos * nblocks, hks.size() * sizeof(float));
+        std::memcpy(hvs.data(), hvs_host + (size_t) pos * nblocks, hvs.size() * sizeof(float));
+        std::memcpy(&his, his_host + (size_t) pos, sizeof(float));
+        // VRAM readback of the same rows.
+        std::vector<uint8_t> rk((size_t) head_dim), rv((size_t) head_dim), rik((size_t) idx_dim);
+        std::vector<float> rks((size_t) nblocks), rvs((size_t) nblocks);
+        float ris = 0.0f;
+        ck(cudaMemcpy(rk.data(), vk + (size_t) pos * head_dim, rk.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(rv.data(), vv + (size_t) pos * head_dim, rv.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(rks.data(), vks + (size_t) pos * nblocks, rks.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "RAMKV store: d2h");
+        ck(cudaMemcpy(rvs.data(), vvs + (size_t) pos * nblocks, rvs.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "RAMKV store: d2h");
+        ck(cudaMemcpy(rik.data(), vike + (size_t) pos * idx_dim, rik.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(&ris, vis + (size_t) pos, sizeof(float), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        check(same(hk.data(), rk.data(), hk.size()) && same(hv.data(), rv.data(), hv.size()) &&
+                  same(hks.data(), rks.data(), hks.size() * sizeof(float)) &&
+                  same(hvs.data(), rvs.data(), hvs.size() * sizeof(float)),
+              "RAMKV store: mapped pinned KV/scales host-visible and bitwise identical to VRAM (host-pos)");
+        check(same(hik.data(), rik.data(), hik.size()) && same(&his, &ris, sizeof(float)),
+              "RAMKV store: mapped pinned indexer K/scale host-visible and bitwise identical to VRAM (host-pos)");
+        // Device-position stores (raw inputs unchanged): VRAM and mapped pins, then compare host/mapped vs VRAM.
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "RAMKV store: pos h2d");
+        check(nc_kv_quant_store_dev(kvec, vvec, head_dim, kv_block, d_pos, vk, vks, vv, vvs, le),
+              "RAMKV store: VRAM dev-pos KV store");
+        check(nc_kv_quant_store_dev_ram(kvec, vvec, head_dim, kv_block, d_pos, dk, dks, dv, dvs, le),
+              "RAMKV store: mapped dev-pos KV store (fenced)");
+        check(nc_indexer_k_store_dev(kraw, ln_w, ln_b, idx_dim, 1e-6f, d_pos, vike, vis, le),
+              "RAMKV store: VRAM dev-pos indexer K store");
+        check(nc_indexer_k_store_dev(kraw, ln_w, ln_b, idx_dim, 1e-6f, d_pos, dike, dis, le),
+              "RAMKV store: mapped dev-pos indexer K store");
+        ck(cudaEventRecord(ev), "RAMKV store: event record");
+        ck(cudaEventSynchronize(ev), "RAMKV store: event sync");
+        std::memcpy(hk.data(), hk_host + (size_t) pos * head_dim, hk.size());
+        std::memcpy(hv.data(), hv_host + (size_t) pos * head_dim, hv.size());
+        std::memcpy(hik.data(), hike_host + (size_t) pos * idx_dim, hik.size());
+        std::memcpy(hks.data(), hks_host + (size_t) pos * nblocks, hks.size() * sizeof(float));
+        std::memcpy(hvs.data(), hvs_host + (size_t) pos * nblocks, hvs.size() * sizeof(float));
+        std::memcpy(&his, his_host + (size_t) pos, sizeof(float));
+        ck(cudaMemcpy(rk.data(), vk + (size_t) pos * head_dim, rk.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(rv.data(), vv + (size_t) pos * head_dim, rv.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(rks.data(), vks + (size_t) pos * nblocks, rks.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "RAMKV store: d2h");
+        ck(cudaMemcpy(rvs.data(), vvs + (size_t) pos * nblocks, rvs.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "RAMKV store: d2h");
+        ck(cudaMemcpy(rik.data(), vike + (size_t) pos * idx_dim, rik.size(), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        ck(cudaMemcpy(&ris, vis + (size_t) pos, sizeof(float), cudaMemcpyDeviceToHost), "RAMKV store: d2h");
+        check(same(hk.data(), rk.data(), hk.size()) && same(hv.data(), rv.data(), hv.size()) &&
+                  same(hks.data(), rks.data(), hks.size() * sizeof(float)) &&
+                  same(hvs.data(), rvs.data(), hvs.size() * sizeof(float)),
+              "RAMKV store: mapped pinned KV/scales host-visible and bitwise identical to VRAM (dev-pos)");
+        check(same(hik.data(), rik.data(), hik.size()) && same(&his, &ris, sizeof(float)),
+              "RAMKV store: mapped pinned indexer K/scale host-visible and bitwise identical to VRAM (dev-pos)");
+    }
+    // ---- Mapped selected publish: top-k ids (host-pos and dev-pos) -> mapped non-WC pinned, visible on the host and
+    //      equal to the device selected array.
+    {
+        std::vector<float> sc(300);
+        for (float& f : sc) f = uf(rng);
+        ck(cudaMemcpy(scores, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV publish: scores h2d");
+        std::string le;
+        const int k = 64;
+        check(nc_dsa_topk_gpu(scores, 300, k, ids, le), "RAMKV publish: host-pos top-k");
+        check(nc_ram_kv_publish_selected(ids, k, dsel, le), "RAMKV publish: mapped publish (host-pos top-k)");
+        ck(cudaEventRecord(ev), "RAMKV publish: event record");
+        ck(cudaEventSynchronize(ev), "RAMKV publish: event sync");
+        std::vector<int32_t> dev_ids((size_t) k), host_ids((size_t) k);
+        ck(cudaMemcpy(dev_ids.data(), ids, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost), "RAMKV publish: d2h");
+        std::memcpy(host_ids.data(), hsel, (size_t) k * sizeof(int32_t));
+        check(same(host_ids.data(), dev_ids.data(), (size_t) k * sizeof(int32_t)),
+              "RAMKV publish: mapped selected host-visible and equal to device selected (host-pos top-k)");
+        // Device-position top-k over the same scores.
+        const int pos = 299;
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), "RAMKV publish: pos h2d");
+        check(nc_dsa_topk_gpu_dev(scores, d_pos, k, 512, ids, le), "RAMKV publish: dev-pos top-k");
+        check(nc_ram_kv_publish_selected(ids, k, dsel, le), "RAMKV publish: mapped publish (dev-pos top-k)");
+        ck(cudaEventRecord(ev), "RAMKV publish: event record");
+        ck(cudaEventSynchronize(ev), "RAMKV publish: event sync");
+        ck(cudaMemcpy(dev_ids.data(), ids, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost), "RAMKV publish: d2h");
+        std::memcpy(host_ids.data(), hsel, (size_t) k * sizeof(int32_t));
+        check(same(host_ids.data(), dev_ids.data(), (size_t) k * sizeof(int32_t)),
+              "RAMKV publish: mapped selected host-visible and equal to device selected (dev-pos top-k)");
+    }
+    cudaEventDestroy(ev);
+    cudaFree(vk); cudaFree(vv); cudaFree(vks); cudaFree(vvs); cudaFree(vike); cudaFree(vis);
+    cudaFree(kvec); cudaFree(vvec); cudaFree(kraw); cudaFree(ln_w); cudaFree(ln_b); cudaFree(d_pos);
+    cudaFree(iota); cudaFree(ids); cudaFree(scores);
+    cudaFreeHost(hk_host); cudaFreeHost(hv_host); cudaFreeHost(hks_host); cudaFreeHost(hvs_host);
+    cudaFreeHost(hike_host); cudaFreeHost(his_host); cudaFreeHost(hsel);
+}
+
+// ---- Phase 3B.5c Task 3: compact-scratch sparse attention bitwise vs full cache (host-pos and dev-pos) ----------
+// Uses the iota selected + 4-region scratch mapping: gather the selected rows from pinned RAM KV into staging, one
+// bulk H2D into the VRAM scratch, then call the existing full-cache kernels with selected = iota (s = i -> row i).
+void test_sparse_compact_scratch_parity() {
+    using namespace slender::nemochonk;
+    const int n_heads = 16, head_dim = 256, kv_block = 128, dsa_topk = 2048, max_pos = 2304;
+    const float scale = 1.0f / std::sqrt((float) head_dim);
+    auto ck = [&](cudaError_t e, const char* what) { check(e == cudaSuccess, what); };
+    auto same = [](const void* a, const void* b, size_t n) { return std::memcmp(a, b, n) == 0; };
+    std::mt19937 rng(0x3B5C5u);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    const NcRamKvGeometry geo = nc_ram_kv_geometry(max_pos, 1, head_dim, kv_block, 128, dsa_topk);
+    check(geo.stage_bytes == 1081344 && geo.st_off_v == 524288 && geo.st_off_ksc == 1048576 &&
+              geo.st_off_vsc == 1064960,
+          "RAMKV compact attn: 4-region geometry");
+    uint8_t *k_cache = nullptr, *v_cache = nullptr, *scratch = nullptr;
+    float *k_scales = nullptr, *v_scales = nullptr, *q = nullptr;
+    float *out_full = nullptr, *out_comp = nullptr, *out_full_d = nullptr, *out_comp_d = nullptr, *split = nullptr;
+    float *d_kvec = nullptr, *d_vvec = nullptr;
+    int32_t *iota = nullptr, *ids_dev = nullptr, *d_pos = nullptr;
+    ck(cudaMalloc(&k_cache, (size_t) max_pos * head_dim), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&v_cache, (size_t) max_pos * head_dim), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&k_scales, (size_t) max_pos * 2 * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&v_scales, (size_t) max_pos * 2 * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&scratch, (size_t) geo.stage_bytes), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&q, (size_t) n_heads * head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&out_full, (size_t) n_heads * head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&out_comp, (size_t) n_heads * head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&out_full_d, (size_t) n_heads * head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&out_comp_d, (size_t) n_heads * head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&split, (size_t) 16 * 128 * 260 * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&d_kvec, (size_t) head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&d_vvec, (size_t) head_dim * sizeof(float)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&iota, (size_t) dsa_topk * sizeof(int32_t)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&ids_dev, (size_t) dsa_topk * sizeof(int32_t)), "RAMKV compact attn: alloc");
+    ck(cudaMalloc(&d_pos, sizeof(int32_t)), "RAMKV compact attn: alloc");
+    std::string e;
+    // Fill the full VRAM cache (the "mirror") with random rows.
+    std::vector<float> kv((size_t) head_dim), vv((size_t) head_dim);
+    for (int pos = 0; pos < max_pos; ++pos) {
+        for (int d = 0; d < head_dim; ++d) { kv[(size_t) d] = uf(rng); vv[(size_t) d] = uf(rng); }
+        ck(cudaMemcpy(d_kvec, kv.data(), kv.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV compact attn: h2d");
+        ck(cudaMemcpy(d_vvec, vv.data(), vv.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV compact attn: h2d");
+        check(nc_kv_quant_store(d_kvec, d_vvec, head_dim, kv_block, pos, k_cache, k_scales, v_cache, v_scales, e),
+              "RAMKV compact attn: fill full KV cache");
+    }
+    ck(cudaDeviceSynchronize(), "RAMKV compact attn: sync");
+    // Host copies of the full cache = pinned RAM KV contents (gather source).
+    std::vector<uint8_t> k_host((size_t) max_pos * head_dim), v_host((size_t) max_pos * head_dim);
+    std::vector<float> ks_host((size_t) max_pos * 2), vs_host((size_t) max_pos * 2);
+    ck(cudaMemcpy(k_host.data(), k_cache, k_host.size(), cudaMemcpyDeviceToHost), "RAMKV compact attn: d2h");
+    ck(cudaMemcpy(v_host.data(), v_cache, v_host.size(), cudaMemcpyDeviceToHost), "RAMKV compact attn: d2h");
+    ck(cudaMemcpy(ks_host.data(), k_scales, ks_host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+       "RAMKV compact attn: d2h");
+    ck(cudaMemcpy(vs_host.data(), v_scales, vs_host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+       "RAMKV compact attn: d2h");
+    // Random q.
+    std::vector<float> qh((size_t) n_heads * head_dim);
+    for (float& f : qh) f = uf(rng);
+    ck(cudaMemcpy(q, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice), "RAMKV compact attn: q h2d");
+    // Static VRAM iota for the compact path; ascending top-k style ids for the non-bypass full-cache reference.
+    check(nc_iota_i32(iota, dsa_topk, e), "RAMKV compact attn: static iota");
+    std::vector<int32_t> pool(2300);
+    for (int i = 0; i < 2300; ++i) pool[(size_t) i] = i;
+    std::shuffle(pool.begin(), pool.end(), rng);
+    pool.resize((size_t) dsa_topk);
+    std::sort(pool.begin(), pool.end());
+    std::vector<uint8_t> stage((size_t) geo.stage_bytes, 0);
+    auto run_case = [&](int pos, bool non_bypass, const char* what) {
+        std::string le;
+        const int sel_count = non_bypass ? dsa_topk : (pos + 1);
+        std::vector<int32_t> ids_host((size_t) sel_count);
+        for (int i = 0; i < sel_count; ++i) ids_host[(size_t) i] = non_bypass ? pool[(size_t) i] : (int32_t) i;
+        ck(cudaMemcpy(ids_dev, ids_host.data(), (size_t) sel_count * sizeof(int32_t), cudaMemcpyHostToDevice), what);
+        // pinned RAM KV -> 4-region staging (pure helper) -> one bulk H2D into the VRAM scratch.
+        nc_ram_kv_gather_rows(k_host.data(), v_host.data(), ks_host.data(), vs_host.data(), ids_host.data(), sel_count,
+                              geo, stage.data());
+        ck(cudaMemcpy(scratch, stage.data(), (size_t) geo.stage_bytes, cudaMemcpyHostToDevice), what);
+        ck(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice), what);
+        const int split_k = nc_m1_sp_split_k(sel_count);
+        const uint8_t* sc = scratch;
+        const uint8_t* skc = sc + geo.st_off_k;
+        const uint8_t* svc = sc + geo.st_off_v;
+        const float* sksc = reinterpret_cast<const float*>(sc + geo.st_off_ksc);
+        const float* svsc = reinterpret_cast<const float*>(sc + geo.st_off_vsc);
+        // Host-position full cache (selected = ids) vs compact scratch (selected = iota).
+        check(nc_sparse_attn(q, k_cache, k_scales, v_cache, v_scales, ids_dev, sel_count, n_heads, head_dim, kv_block,
+                             scale, out_full, le, nullptr, split, split_k),
+              what);
+        check(nc_sparse_attn(q, skc, sksc, svc, svsc, iota, sel_count, n_heads, head_dim, kv_block, scale, out_comp, le,
+                             nullptr, split, split_k),
+              what);
+        // Device-position full cache vs compact scratch.
+        check(nc_sparse_attn_dev(q, k_cache, k_scales, v_cache, v_scales, ids_dev, d_pos, dsa_topk, n_heads, head_dim,
+                                 kv_block, scale, out_full_d, le, nullptr, split, split_k, sel_count),
+              what);
+        check(nc_sparse_attn_dev(q, skc, sksc, svc, svsc, iota, d_pos, dsa_topk, n_heads, head_dim, kv_block, scale,
+                                 out_comp_d, le, nullptr, split, split_k, sel_count),
+              what);
+        ck(cudaDeviceSynchronize(), what);
+        std::vector<float> oh((size_t) n_heads * head_dim), oc((size_t) n_heads * head_dim),
+            odh((size_t) n_heads * head_dim), odc((size_t) n_heads * head_dim);
+        ck(cudaMemcpy(oh.data(), out_full, oh.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        ck(cudaMemcpy(oc.data(), out_comp, oc.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        ck(cudaMemcpy(odh.data(), out_full_d, odh.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        ck(cudaMemcpy(odc.data(), out_comp_d, odc.size() * sizeof(float), cudaMemcpyDeviceToHost), what);
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "RAMKV compact attn: %s host-pos compact scratch == full cache bitwise", what);
+        check(same(oh.data(), oc.data(), oh.size() * sizeof(float)), msg);
+        std::snprintf(msg, sizeof(msg), "RAMKV compact attn: %s dev-pos compact scratch == full cache bitwise", what);
+        check(same(odh.data(), odc.data(), odh.size() * sizeof(float)), msg);
+        std::snprintf(msg, sizeof(msg), "RAMKV compact attn: %s full cache host-pos == dev-pos bitwise", what);
+        check(same(oh.data(), odh.data(), oh.size() * sizeof(float)), msg);
+    };
+    run_case(50, false, "bypass non-split POS=50");
+    run_case(300, false, "bypass split POS=300");
+    run_case(2299, true, "non-bypass split POS=2299");
+    cudaFree(k_cache); cudaFree(v_cache); cudaFree(k_scales); cudaFree(v_scales); cudaFree(scratch);
+    cudaFree(q); cudaFree(out_full); cudaFree(out_comp); cudaFree(out_full_d); cudaFree(out_comp_d);
+    cudaFree(split); cudaFree(d_kvec); cudaFree(d_vvec); cudaFree(iota); cudaFree(ids_dev); cudaFree(d_pos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     (void) argc;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // unbuffered: a hang shows the last check reached in a raw log
     const std::filesystem::path work = find_work_dir(argv[0]);
     check(!work.empty(), "found nemochonk-work (params.json + index.json) from the test executable");
     NemochonkConfig cfg;
@@ -2936,10 +4131,22 @@ int main(int argc, char** argv) {
     test_sm80_fp16_blockdot();
     test_fused_router();
     test_cpu_expert();
+    test_cpu_pool_wave_park_topology();
     test_lookahead();
     test_lookahead_gpu_and_gate();
     test_vram_promotion(work);
+    test_vram_promote_gate_policy();
     test_sparse_dev_parity();
+    test_sparse_indexer_vec_long();
+    std::fprintf(stdout, "[t3] ram_kv policy/layout\n");
+    test_ram_kv_policy_and_layout();
+    std::fprintf(stdout, "[t3] ram_kv gather/pool\n");
+    test_ram_kv_gather_and_pool();
+    std::fprintf(stdout, "[t3] ram_kv stores/publish\n");
+    test_ram_kv_stores_and_publish();
+    std::fprintf(stdout, "[t3] sparse compact scratch parity\n");
+    test_sparse_compact_scratch_parity();
+    std::fprintf(stdout, "[t3] done\n");
     std::printf("nemochonk unit: %d checks passed\n", checks);
     return 0;
 }

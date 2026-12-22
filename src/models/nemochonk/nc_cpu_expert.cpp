@@ -23,9 +23,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -47,13 +51,29 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// WaitOnAddress/WakeByAddressAll (Windows 8+): the bounded-spin park primitive of the worker pool.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #include <windows.h>
+#if defined(_MSC_VER)
+// WaitOnAddress / WakeByAddressAll live in Synchronization.lib (Windows 8+); link it with the pool object.
+#pragma comment(lib, "Synchronization.lib")
+#endif
 #endif
 
 namespace slender::nemochonk {
 namespace {
 
 constexpr int kMaxJobs = 64;
+constexpr int kMaxThreads = 64;
+
+// Phase 3B.5c P9: monotonic nanosecond clock for the pool timing counters (called only when `prof` is on).
+inline uint64_t p9_now_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // Exact 2x E2M1 codebook (pair with scale * 0.5f, raw E8M0).  True weight = table * (0.5 * e8m0).
 alignas(32) constexpr int8_t kFp4E2M1x2Table[16] = {
@@ -139,8 +159,11 @@ const Isa& isa() {
 
 // ---- hybrid topology / pinning ---------------------------------------------------------------------------------
 
-std::vector<int> detect_p_cores() {
-    std::vector<int> out;
+// Returns the P-core logical CPU groups (hybrid: the SMT=2 cores when SMT is on, else the highest efficiency
+// class; uniform: every core).  Groups are sorted by lowest CPU id; ids inside each group are ascending.
+// i7-14700KF: groups {0,1},{2,3},...,{14,15} (P-cores); E-cores 16..27 are a lower efficiency class.
+std::vector<std::vector<int>> detect_p_core_groups_impl() {
+    std::vector<std::vector<int>> out;
 #if defined(_WIN32)
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -175,22 +198,91 @@ std::vector<int> detect_p_cores() {
                 if (info->Size == 0) break;
                 off += info->Size;
             }
-            // Hybrid: P-cores are the SMT=2 cores when SMT is on; if SMT is off (all cores 1 thread), fall back to
-            // the highest efficiency class.  Uniform CPU: every core qualifies.
-            for (const Core& c : cores) {
+            // Hybrid with SMT on: P-cores are the SMT cores; with SMT off every core has one thread, so use the
+            // highest efficiency class (P-cores on i7-14700KF: efficiency class 1; E-cores: 0).
+            for (Core& c : cores) {
                 const bool is_p = any_smt ? (c.ids.size() >= 2) : (c.eff == max_eff);
-                if (is_p) {
-                    for (int id : c.ids) out.push_back(id);
-                }
+                if (!is_p || c.ids.empty()) continue;
+                std::sort(c.ids.begin(), c.ids.end());
+                out.push_back(std::move(c.ids));
             }
         }
     }
 #endif
     if (out.empty()) {
         const unsigned hc = std::thread::hardware_concurrency();
-        for (unsigned i = 0; i < (hc > 0 ? hc : 1u); ++i) out.push_back((int) i);
+        for (unsigned i = 0; i < (hc > 0 ? hc : 1u); ++i) out.push_back(std::vector<int>{(int) i});
     }
+    std::sort(out.begin(), out.end(),
+              [](const std::vector<int>& a, const std::vector<int>& b) { return a.front() < b.front(); });
+    return out;
+}
+
+// Phase 3B.5c Task 3: E-core logical CPUs (i7-14700KF: 16..27).  Same Windows core enumeration as the P-core helper;
+// every core that is not a P-core (by the exact same predicate) is an E-core.  Empty when the CPU is uniform / has
+// no E-cores / topology cannot be read, so the gather pool falls back to unpinned worker threads.
+std::vector<int> detect_e_cores_impl() {
+    std::vector<int> out;
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                                             &len)) {
+            struct Core {
+                BYTE eff = 0;
+                std::vector<int> ids;
+            };
+            std::vector<Core> cores;
+            BYTE max_eff = 0;
+            bool any_smt = false;
+            size_t off = 0;
+            while (off < len) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) {
+                    Core c;
+                    c.eff = info->Processor.EfficiencyClass;
+                    if (c.eff > max_eff) max_eff = c.eff;
+                    if (info->Processor.GroupCount > 0) {
+                        const KAFFINITY mask = info->Processor.GroupMask[0].Mask;
+                        for (DWORD b = 0; b < 64; ++b) {
+                            if (mask & (1ULL << b)) c.ids.push_back((int) b);
+                        }
+                    }
+                    if (c.ids.size() >= 2) any_smt = true;
+                    cores.push_back(std::move(c));
+                }
+                if (info->Size == 0) break;
+                off += info->Size;
+            }
+            // P-core predicate identical to detect_p_core_groups_impl: SMT cores on a hybrid with SMT on, else the
+            // highest efficiency class.  Every logical CPU of a non-P core is an E-core logical CPU.
+            for (const Core& c : cores) {
+                const bool is_p = any_smt ? (c.ids.size() >= 2) : (c.eff == max_eff);
+                if (is_p) continue;
+                for (int id : c.ids) out.push_back(id);
+            }
+        }
+    }
+#endif
     std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Primary-first logical CPU order: first logical CPU of every core, then the second of every core, etc.
+// i7-14700KF: 0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15 (8T = one thread per physical P-core; 16T = full HT set).
+std::vector<int> order_primary_first_impl(const std::vector<std::vector<int>>& groups) {
+    std::vector<int> out;
+    size_t maxn = 0;
+    for (const std::vector<int>& g : groups) maxn = std::max(maxn, g.size());
+    for (size_t k = 0; k < maxn; ++k) {
+        for (const std::vector<int>& g : groups) {
+            if (k < g.size()) out.push_back(g[k]);
+        }
+    }
     return out;
 }
 
@@ -533,6 +625,224 @@ float dot_bf16_avx2(const uint16_t* w, const float* h, int n) {
 
 }  // namespace
 
+// ---- topology helpers (public; unit tests + pool construction) -------------------------------------------------
+
+std::vector<std::vector<int>> nc_cpu_detect_p_core_groups() { return detect_p_core_groups_impl(); }
+
+std::vector<int> nc_cpu_order_primary_first(const std::vector<std::vector<int>>& groups) {
+    return order_primary_first_impl(groups);
+}
+
+std::vector<int> nc_cpu_pool_cpus(int num_threads) {
+    const std::vector<std::vector<int>> groups = detect_p_core_groups_impl();
+    std::vector<int> order = order_primary_first_impl(groups);
+    // Default (0): one thread per physical P-core (the primary logical CPU of each core) — on i7-14700KF 8 threads
+    // on 8 physical P-cores.  Measured faster than 16T HT for the streamed decode CPU-expert phase (fewer wake/skew
+    // spikes and faster cold NVMe completion with the HT siblings free for I/O/OS; 32K fixed decode-64 A/B).
+    // An explicit positive count takes that many P-core logical CPUs in primary-first order (16 = all P-core
+    // logical CPUs, i.e. 8 physical cores x 2 HT threads on i7-14700KF).
+    int nt = num_threads;
+    if (nt <= 0) nt = (int) groups.size();
+    nt = std::max(1, std::min(nt, (int) order.size()));
+    order.resize((size_t) nt);
+    return order;
+}
+
+std::vector<int> nc_cpu_detect_e_cores() { return detect_e_cores_impl(); }
+
+// ---- Phase 3B.5c Task 3: pinned-RAM KV staging gather + E-core gather pool ---------------------------------------
+
+void nc_ram_kv_gather_rows_range(const uint8_t* k, const uint8_t* v, const float* ksc, const float* vsc,
+                                 const int32_t* ids, int i0, int i1, const NcRamKvGeometry& geo, uint8_t* staging) {
+    if (staging == nullptr || ids == nullptr) return;
+    if (i0 < 0) i0 = 0;
+    if (i1 > geo.dsa_topk) i1 = geo.dsa_topk;
+    if (i1 <= i0) return;
+    const int64_t hd = geo.head_dim;
+    const int64_t nb = geo.nblocks;
+    const int64_t scb = nb * 4;
+    if (hd <= 0 || scb <= 0 || geo.cap <= 0) return;
+    const uint8_t* ksc_b = reinterpret_cast<const uint8_t*>(ksc);
+    const uint8_t* vsc_b = reinterpret_cast<const uint8_t*>(vsc);
+    uint8_t* sk = staging + geo.st_off_k;
+    uint8_t* sv = staging + geo.st_off_v;
+    uint8_t* sks = staging + geo.st_off_ksc;
+    uint8_t* svs = staging + geo.st_off_vsc;
+    for (int i = i0; i < i1; ++i) {
+        const int32_t row = ids[i];
+        if (row < 0 || (int64_t) row >= geo.cap) continue;
+        std::memcpy(sk + (int64_t) i * hd, k + (int64_t) row * hd, (size_t) hd);
+        std::memcpy(sv + (int64_t) i * hd, v + (int64_t) row * hd, (size_t) hd);
+        std::memcpy(sks + (int64_t) i * scb, ksc_b + (int64_t) row * scb, (size_t) scb);
+        std::memcpy(svs + (int64_t) i * scb, vsc_b + (int64_t) row * scb, (size_t) scb);
+    }
+}
+
+namespace {
+
+inline void gather_relax() {
+#if defined(_MSC_VER)
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+constexpr int kGatherMaxThreads = 64;
+// Default bounded active spin before parking on WaitOnAddress: 30 ms.  During the long prefill (no gathers) the
+// workers park within 30 ms of starting and stay asleep.  During decode the gap between sparse-layer gathers is a
+// few ms (4-5 MoE blocks); the 30 ms window keeps the 8 E-core workers hot across those gaps (including the slower
+// graph-off PROFILE=1 path, where a 10 ms window parked them and the cold wake cost 2-3 ms per gather), so the
+// gather is the ~0.05-0.1 ms copy instead of the parked-wake latency.  SLENDER_NC_RAM_KV_SPIN_US overrides
+// (0 = park immediately, clamp 0..100000; diagnostics / A-B).
+constexpr int64_t kGatherDefaultSpinUs = 30000;
+constexpr int64_t kGatherMaxSpinUs = 100000;
+
+}  // namespace
+
+struct NcRamKvGatherPool::Impl {
+    int nt = 0;
+    bool pinned = false;
+    int64_t spin_us = kGatherDefaultSpinUs;
+    std::vector<int> cpus;
+    std::vector<std::thread> workers;
+    std::atomic<uint32_t> epoch{0};
+    std::atomic<int> done{0};
+    std::atomic<bool> stop{false};
+    // Job description: main writes before the epoch bump; workers read after observing it (release/acquire).
+    const uint8_t* jk = nullptr;
+    const uint8_t* jv = nullptr;
+    const float* jksc = nullptr;
+    const float* jvsc = nullptr;
+    const int32_t* jids = nullptr;
+    int jn = 0;
+    NcRamKvGeometry jgeo;
+    uint8_t* jstage = nullptr;
+#if !defined(_WIN32)
+    std::mutex mu;
+    std::condition_variable cv;
+#endif
+
+    void wake_all() {
+#if defined(_WIN32)
+        WakeByAddressAll(reinterpret_cast<PVOID>(&epoch));
+#else
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cv.notify_all();
+        }
+#endif
+    }
+
+    void worker(int w) {
+        if (pinned && w < (int) cpus.size()) pin_this_thread(cpus[(size_t) w]);
+        // Start at epoch 0 (not the current value): a worker thread that starts late must still observe and process
+        // the first job (epoch 1), otherwise the main thread would wait forever for its `done` increment.  The epoch
+        // only advances past a job after every worker has incremented `done` for it, so no job can be skipped.
+        uint32_t seen = 0;
+        for (;;) {
+            bool changed = false;
+            const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+            for (int s = 0; spin_us > 0; ++s) {
+                if (epoch.load(std::memory_order_acquire) != seen) {
+                    changed = true;
+                    break;
+                }
+                if (stop.load(std::memory_order_relaxed)) return;
+                if ((s & 127) == 127 && std::chrono::steady_clock::now() >= spin_until) break;
+                gather_relax();
+            }
+            if (!changed) {
+                if (stop.load(std::memory_order_acquire)) return;
+#if defined(_WIN32)
+                uint32_t cmp = seen;
+                WaitOnAddress(reinterpret_cast<volatile void*>(&epoch), &cmp, sizeof(uint32_t), INFINITE);
+                changed = epoch.load(std::memory_order_acquire) != seen;
+#else
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] {
+                        return epoch.load(std::memory_order_acquire) != seen || stop.load(std::memory_order_acquire);
+                    });
+                }
+                changed = epoch.load(std::memory_order_acquire) != seen;
+#endif
+            }
+            if (stop.load(std::memory_order_acquire)) return;
+            if (!changed) continue;
+            seen = epoch.load(std::memory_order_acquire);
+            const int n = jn;
+            const int i0 = (int) (((int64_t) n * (int64_t) w) / (int64_t) nt);
+            const int i1 = (int) (((int64_t) n * (int64_t) (w + 1)) / (int64_t) nt);
+            nc_ram_kv_gather_rows_range(jk, jv, jksc, jvsc, jids, i0, i1, jgeo, jstage);
+            done.fetch_add(1, std::memory_order_release);
+        }
+    }
+};
+
+NcRamKvGatherPool::NcRamKvGatherPool(const Options& opts) : impl_(std::make_unique<Impl>()) {
+    if (const char* sv = std::getenv("SLENDER_NC_RAM_KV_SPIN_US"); sv != nullptr && sv[0] != '\0') {
+        const long long v = std::atoll(sv);
+        impl_->spin_us = std::max<int64_t>(0, std::min<int64_t>(kGatherMaxSpinUs, (int64_t) v));
+    }
+    const std::vector<int> e_cores = nc_cpu_detect_e_cores();
+    const int requested = (opts.num_threads > 0) ? std::min(opts.num_threads, kGatherMaxThreads) : 8;
+    if (!e_cores.empty()) {
+        impl_->pinned = true;
+        impl_->nt = std::max(1, std::min(requested, (int) e_cores.size()));
+        impl_->cpus.assign(e_cores.begin(), e_cores.begin() + impl_->nt);
+    } else {
+        const unsigned hc = std::thread::hardware_concurrency();
+        impl_->pinned = false;
+        impl_->nt = std::max(1, std::min(requested, (int) (hc > 0 ? hc : 1u)));
+        impl_->cpus.clear();
+    }
+    impl_->workers.reserve((size_t) impl_->nt);
+    for (int w = 0; w < impl_->nt; ++w) impl_->workers.emplace_back([this, w] { impl_->worker(w); });
+}
+
+NcRamKvGatherPool::~NcRamKvGatherPool() {
+    if (!impl_) return;
+    impl_->stop.store(true, std::memory_order_release);
+    impl_->epoch.fetch_add(1, std::memory_order_release);
+    impl_->wake_all();
+    for (std::thread& t : impl_->workers) {
+        if (t.joinable()) t.join();
+    }
+    impl_->workers.clear();
+}
+
+int NcRamKvGatherPool::num_threads() const { return impl_ ? impl_->nt : 0; }
+bool NcRamKvGatherPool::pinned() const { return impl_ && impl_->pinned; }
+std::vector<int> NcRamKvGatherPool::cpus() const { return impl_ ? impl_->cpus : std::vector<int>{}; }
+
+void NcRamKvGatherPool::gather(const uint8_t* k, const uint8_t* v, const float* ksc, const float* vsc,
+                               const int32_t* ids, int n, const NcRamKvGeometry& geo, uint8_t* staging) {
+    if (!impl_ || impl_->nt <= 0 || n <= 0 || staging == nullptr || ids == nullptr) return;
+    if (n > geo.dsa_topk) n = geo.dsa_topk;
+    impl_->jk = k;
+    impl_->jv = v;
+    impl_->jksc = ksc;
+    impl_->jvsc = vsc;
+    impl_->jids = ids;
+    impl_->jn = n;
+    impl_->jgeo = geo;
+    impl_->jstage = staging;
+    impl_->done.store(0, std::memory_order_relaxed);
+    impl_->epoch.fetch_add(1, std::memory_order_release);
+    impl_->wake_all();
+    int spins = 0;
+    while (impl_->done.load(std::memory_order_acquire) < impl_->nt) {
+        gather_relax();
+        if (++spins >= 20000) {
+            spins = 0;
+            std::this_thread::yield();
+        }
+    }
+}
+
 // ---- test / bench hook -----------------------------------------------------------------------------------------
 
 bool nc_cpu_expert_gemv_col4(const uint8_t* mat_buf, const slender::kernels::StripLayout& layout, const float* x,
@@ -556,6 +866,8 @@ struct NcCpuExpertPool::Impl {
     struct Layer {
         const NcCpuExpertJob* jobs = nullptr;
         int num_jobs = 0;
+        const int* job_idx = nullptr;   // job slots to run (wave API); null = 0..num_jobs-1 (full layer)
+        int subset_n = 0;
         const slender::kernels::StripLayout* w1 = nullptr;
         const slender::kernels::StripLayout* w2 = nullptr;
         const int16_t* q_latent1 = nullptr;
@@ -566,13 +878,40 @@ struct NcCpuExpertPool::Impl {
     };
 
     int nt = 1;
+    bool prof = false;
+    int spin_us = 3000;              // bounded active spin before OS park (0 = park immediately)
+    int small_batch_threads = 0;     // 0 = off
+    int small_batch_max = 3;
     std::vector<int> cpus;
     std::vector<std::thread> workers;
     std::atomic<uint64_t> epoch{0};
     std::atomic<int> done{0};
     std::atomic<bool> stop{false};
+    // Active worker count for the current dispatch (written before the epoch bump; read after the acquire load of
+    // epoch).  Workers with tid >= active_nt skip the dispatch and never touch `done`; the main thread waits for
+    // `active_nt - 1` worker completions.  Lookahead always uses the full pool.
+    std::atomic<int> active_nt{1};
     SpinBarrier bar{1};
     Layer layer{};
+    // Main-thread pin: opt-in once (pin_main); restored by unpin_main()/the destructor.  Never set by default.
+    bool main_pinned_flag = false;
+    uintptr_t main_prev_mask = 0;
+#if !defined(_WIN32)
+    std::mutex park_mu;
+    std::condition_variable park_cv;
+#endif
+    // P9 per-dispatch worker timestamps (ns; steady_clock).  Active workers write their slots before
+    // done.fetch_add (release); the main thread reads them after observing done (acquire).  Only written when `prof`.
+    uint64_t p9_bump_ns = 0;
+    uint64_t p9_wake_ns[kMaxThreads] = {};
+    uint64_t p9_w1_start_ns[kMaxThreads] = {};
+    uint64_t p9_w1_end_ns[kMaxThreads] = {};
+    uint64_t p9_w2_start_ns[kMaxThreads] = {};
+    uint64_t p9_w2_end_ns[kMaxThreads] = {};
+    // P9 cumulative counters (ns), main thread only; all zero when `prof` is off.
+    uint64_t prof_wake_ns = 0, prof_pure_ns = 0, prof_barrier_ns = 0, prof_join_ns = 0, prof_quant_ns = 0,
+             prof_sum_ns = 0, prof_pin_ns = 0, prof_waves = 0;
+    int prof_last_active = 0;
     // Lookahead pool task (same epoch trigger as the expert layer): task_kind 0 = expert layer, 1 = lookahead scores.
     std::atomic<int> task_kind{0};
     const uint16_t* la_gate = nullptr;
@@ -590,7 +929,10 @@ struct NcCpuExpertPool::Impl {
     std::vector<float> sc_mid1, sc_mid2;  // [kMaxJobs][mid_chunks]
     std::vector<float> out_jobs;          // [kMaxJobs][ld]
 
-    Impl(std::vector<int> cpu_list, int n) : nt(std::max(1, n)), cpus(std::move(cpu_list)), bar(std::max(1, n)) {
+    Impl(std::vector<int> cpu_list, int n, bool p, int spin, int sb_threads, int sb_max)
+        : nt(std::max(1, n)), prof(p), spin_us(std::max(0, std::min(spin, 1000000))),
+          small_batch_threads(std::max(0, sb_threads)), small_batch_max(std::max(0, sb_max)),
+          cpus(std::move(cpu_list)), bar(std::max(1, n)) {
         if ((int) cpus.size() < nt) {
             cpus.resize((size_t) nt);
             for (int i = 0; i < nt; ++i) cpus[(size_t) i] = i;
@@ -606,10 +948,101 @@ struct NcCpuExpertPool::Impl {
     }
 
     ~Impl() {
+        // Wake every parked worker (bounded spin / WaitOnAddress park), join, then restore the main-thread mask.
         stop.store(true, std::memory_order_release);
         epoch.fetch_add(1, std::memory_order_release);
+        wake_all();
         for (std::thread& t : workers) {
             if (t.joinable()) t.join();
+        }
+        unpin_main_impl();
+    }
+
+    // ---- wake/park -------------------------------------------------------------------------------------------
+    void wake_all() {
+#if defined(_WIN32)
+        WakeByAddressAll(reinterpret_cast<PVOID>(&epoch));
+#else
+        {
+            std::lock_guard<std::mutex> lk(park_mu);
+        }
+        park_cv.notify_all();
+#endif
+    }
+    void pause_once() {
+#if defined(_MSC_VER)
+        _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    // Blocks until epoch != seen or stop; called only after the bounded active spin has expired.
+    void park_until_change(uint64_t seen) {
+#if defined(_WIN32)
+        while (epoch.load(std::memory_order_acquire) == seen && !stop.load(std::memory_order_acquire)) {
+            WaitOnAddress(reinterpret_cast<volatile VOID*>(&epoch), &seen, sizeof(seen), INFINITE);
+        }
+#else
+        std::unique_lock<std::mutex> lk(park_mu);
+        park_cv.wait(lk, [&] {
+            return epoch.load(std::memory_order_acquire) != seen || stop.load(std::memory_order_acquire);
+        });
+#endif
+    }
+
+    void unpin_main_impl() {
+        if (main_pinned_flag) {
+            restore_main_thread(main_prev_mask);
+            main_pinned_flag = false;
+        }
+    }
+
+    int active_threads_for(int num_jobs) const {
+        if (small_batch_threads > 0 && num_jobs <= small_batch_max) {
+            int a = small_batch_threads;
+            if (a < 1) a = 1;
+            if (a > nt) a = nt;
+            return a;
+        }
+        return nt;
+    }
+
+    // Shared dispatch body for run_layer / run_jobs: sets the layer + subset, bumps the epoch, runs the main
+    // worker slice, waits for the active workers, and (when prof) accumulates the P9 wake/pure/barrier/join/wave
+    // counters.  `active` is the active worker count (1..nt).
+    void dispatch(int active) {
+        active = std::max(1, std::min(active, nt));
+        bar.nt = active;
+        task_kind.store(0, std::memory_order_relaxed);
+        done.store(0, std::memory_order_relaxed);
+        active_nt.store(active, std::memory_order_relaxed);
+        if (prof) {
+            prof_last_active = active;
+            p9_bump_ns = p9_now_ns();
+        }
+        epoch.fetch_add(1, std::memory_order_release);
+        wake_all();
+        run_worker(0);
+        const uint64_t t_join0 = prof ? p9_now_ns() : 0;
+        while (done.load(std::memory_order_acquire) < active - 1) pause_once();
+        if (prof) prof_join_ns += p9_now_ns() - t_join0;
+        if (prof) {
+            // The acquire loads of `done` above synchronise the active workers' timestamp stores (release RMW).
+            uint64_t wmax = 0, pmax = 0;
+            for (int t = 0; t < active; ++t) {
+                const uint64_t w = p9_wake_ns[t] > p9_bump_ns ? p9_wake_ns[t] - p9_bump_ns : 0;
+                if (w > wmax) wmax = w;
+                const uint64_t p1 =
+                    p9_w1_end_ns[t] >= p9_w1_start_ns[t] ? p9_w1_end_ns[t] - p9_w1_start_ns[t] : 0;
+                const uint64_t p2 =
+                    p9_w2_end_ns[t] >= p9_w2_start_ns[t] ? p9_w2_end_ns[t] - p9_w2_start_ns[t] : 0;
+                if (p1 + p2 > pmax) pmax = p1 + p2;
+            }
+            prof_wake_ns += wmax;
+            prof_pure_ns += pmax;
+            if (active > 1 && p9_w2_start_ns[0] >= p9_w1_end_ns[0])
+                prof_barrier_ns += p9_w2_start_ns[0] - p9_w1_end_ns[0];
+            ++prof_waves;
         }
     }
 
@@ -641,19 +1074,27 @@ struct NcCpuExpertPool::Impl {
 
     void run_worker(int tid) {
         const Layer& L = layer;
+        const int ant = active_nt.load(std::memory_order_relaxed);
         const slender::kernels::StripLayout& w1 = *L.w1;
         const slender::kernels::StripLayout& w2 = *L.w2;
         const int rows1 = (int) w1.rows;
         const int blocks_per_job = (rows1 + 31) / 32;
-        const int total_blocks = L.num_jobs * blocks_per_job;
-        const int g0 = (int) ((int64_t) tid * total_blocks / nt);
-        const int g1 = (int) ((int64_t) (tid + 1) * total_blocks / nt);
+        const int total_blocks = L.subset_n * blocks_per_job;
+        const int g0 = (int) ((int64_t) tid * total_blocks / ant);
+        const int g1 = (int) ((int64_t) (tid + 1) * total_blocks / ant);
         const int64_t chunks1 = w1.chunks;
         const uint64_t w1_bytes = w1.total_bytes;
 
+        // P9: "wake" = from the epoch bump until this worker is about to issue its first vpdpwssd strip; the W1 loop
+        // (strips + interleaved relu2/quant) and the W2 loop are the pure-compute windows.  Off: no clock reads.
+        const uint64_t t_w1s = prof ? p9_now_ns() : 0;
+        if (prof) {
+            p9_wake_ns[tid] = t_w1s;
+            p9_w1_start_ns[tid] = t_w1s;
+        }
         // Phase 1: every job's W1 rows, 32 rows (2 strips) per block, then quantise that block for W2.
         for (int g = g0; g < g1; ++g) {
-            const int j = g / blocks_per_job;
+            const int j = L.job_idx[g / blocks_per_job];  // job slot in the full layer array (k order)
             const int b = g % blocks_per_job;
             const uint8_t* rec = L.jobs[j].rec;
             const uint8_t* w1c = rec + w1.low_codes_off;
@@ -678,17 +1119,20 @@ struct NcCpuExpertPool::Impl {
                             sc_mid1.data() + (size_t) j * (size_t) mid_chunks + (size_t) b,
                             sc_mid2.data() + (size_t) j * (size_t) mid_chunks + (size_t) b);
         }
-        if (nt > 1) bar.wait();
+        if (prof) p9_w1_end_ns[tid] = p9_now_ns();
+        if (ant > 1) bar.wait();
+        const uint64_t t_w2s = prof ? p9_now_ns() : 0;
+        if (prof) p9_w2_start_ns[tid] = t_w2s;
 
-        // Phase 2: every job's W2 strips; each job writes its own weighted output buffer.
+        // Phase 2: every job's W2 strips; each job writes its own weighted output buffer (slot j, stride ld).
         const int64_t rows2 = w2.rows;
         const int64_t chunks2 = w2.chunks;
         const int strips2 = (int) w2.strips;
-        const int total_strips = L.num_jobs * strips2;
-        const int s0 = (int) ((int64_t) tid * total_strips / nt);
-        const int s1 = (int) ((int64_t) (tid + 1) * total_strips / nt);
+        const int total_strips = L.subset_n * strips2;
+        const int s0 = (int) ((int64_t) tid * total_strips / ant);
+        const int s1 = (int) ((int64_t) (tid + 1) * total_strips / ant);
         for (int g = s0; g < s1; ++g) {
-            const int j = g / strips2;
+            const int j = L.job_idx[g / strips2];
             const int s = g % strips2;
             const uint8_t* w2buf = L.jobs[j].rec + w1_bytes;
             float y[16];
@@ -703,6 +1147,7 @@ struct NcCpuExpertPool::Impl {
             float* out = out_jobs.data() + (size_t) j * (size_t) ld + (size_t) r0;
             for (int r = 0; r < nr; ++r) out[r] = y[r];
         }
+        if (prof) p9_w2_end_ns[tid] = p9_now_ns();
     }
 
     void run_la_worker(int tid) {
@@ -722,26 +1167,51 @@ struct NcCpuExpertPool::Impl {
         }
     }
 
+    // Phase 3B.5c: bounded active spin then OS park.  After each dispatch a worker spins with `_mm_pause` for up to
+    // `spin_us` microseconds (default 3000: covers inter-layer gaps while NVMe/GPU work runs), then parks in
+    // WaitOnAddress (Win32) / a condition variable (portable) until the main thread's epoch bump + wake_all().
+    // `spin_us == 0` parks immediately (wake latency = OS wake); prefill / long idle gaps do not burn CPU.
     void worker_loop(int tid) {
         uint64_t seen = 0;
+        const uint64_t spin_ns = (uint64_t) spin_us * 1000ull;
         for (;;) {
             uint64_t cur = epoch.load(std::memory_order_acquire);
-            while (cur == seen) {
-#if defined(_MSC_VER)
-                _mm_pause();
-#elif defined(__x86_64__) || defined(__i386__)
-                __builtin_ia32_pause();
-#endif
-                cur = epoch.load(std::memory_order_acquire);
+            if (cur == seen) {
+                if (stop.load(std::memory_order_acquire)) break;
+                bool changed = false;
+                if (spin_ns > 0) {
+                    const uint64_t t0 = p9_now_ns();
+                    unsigned spins = 0;
+                    for (;;) {
+                        pause_once();
+                        cur = epoch.load(std::memory_order_acquire);
+                        if (cur != seen) {
+                            changed = true;
+                            break;
+                        }
+                        if (stop.load(std::memory_order_acquire)) break;
+                        if ((++spins & 0x3Fu) == 0 && p9_now_ns() - t0 >= spin_ns) break;
+                    }
+                }
+                if (!changed && cur == seen && !stop.load(std::memory_order_acquire)) {
+                    park_until_change(seen);
+                    cur = epoch.load(std::memory_order_acquire);
+                }
+                if (stop.load(std::memory_order_acquire)) break;
+                if (cur == seen) continue;
             }
-            if (stop.load(std::memory_order_acquire)) break;
             seen = cur;
-            if (task_kind.load(std::memory_order_relaxed) == 1) {
-                run_la_worker(tid);
-            } else {
-                run_worker(tid);
+            // Only `active_nt` workers take part in this dispatch; the rest loop straight back to spin/park and
+            // never increment `done` (the main thread waits for active_nt - 1 completions).
+            const int ant = active_nt.load(std::memory_order_relaxed);
+            if (tid < ant) {
+                if (task_kind.load(std::memory_order_relaxed) == 1) {
+                    run_la_worker(tid);
+                } else {
+                    run_worker(tid);
+                }
+                done.fetch_add(1, std::memory_order_release);
             }
-            done.fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -760,15 +1230,11 @@ struct NcCpuExpertPool::Impl {
         if ((int) la_scores.size() < num_experts) la_scores.resize((size_t) num_experts);
         task_kind.store(1, std::memory_order_relaxed);
         done.store(0, std::memory_order_relaxed);
+        active_nt.store(nt, std::memory_order_relaxed);  // lookahead always uses the full pool
         epoch.fetch_add(1, std::memory_order_release);
+        wake_all();
         run_la_worker(0);
-        while (done.load(std::memory_order_acquire) < nt - 1) {
-#if defined(_MSC_VER)
-            _mm_pause();
-#elif defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#endif
-        }
+        while (done.load(std::memory_order_acquire) < nt - 1) pause_once();
         // Same top-K selection (visit ascending expert id, strict '>' -> lower id wins ties) as nc_lookahead_topk_bf16.
         float best[64];
         int bid[64];
@@ -789,20 +1255,46 @@ struct NcCpuExpertPool::Impl {
         for (int i = 0; i < K; ++i) out_ids[i] = (i < n) ? bid[i] : 0;
     }
 
-    void run_layer(const NcCpuExpertJob* jobs, int num_jobs, const slender::kernels::StripLayout& w1,
-                   const slender::kernels::StripLayout& w2, const float* x_latent, bool bf16_clamp, float* out_sum) {
-        if (jobs == nullptr || num_jobs <= 0 || x_latent == nullptr || out_sum == nullptr) return;
+    void pin_main_impl() {
+        if (main_pinned_flag || cpus.empty()) return;
+        const uintptr_t prev = pin_main_thread(cpus[0]);
+        if (prev != 0) {
+            main_prev_mask = prev;
+            main_pinned_flag = true;
+        }
+    }
+
+    static bool valid_geometry(const slender::kernels::StripLayout& w1, const slender::kernels::StripLayout& w2) {
+        return w1.rows > 0 && w1.cols > 0 && w1.chunks > 0 && w2.rows > 0 && w2.rows % 16 == 0 && w2.chunks > 0 &&
+               w2.cols == w1.rows;
+    }
+
+    // Runs `subset_n` jobs (slots in `job_idx[]`) of the `num_jobs`-job layer.  Each queued job writes its own
+    // per-job scratch slot `j` (stride ld = w2.rows), exactly like the old run_layer; the active thread count
+    // follows the small-batch policy on the TOTAL job count `num_jobs`.  `quantize_latent=false` reuses the int16x2
+    // latent quantisation of the preceding call (second wave of the same layer).
+    void run_jobs(const NcCpuExpertJob* jobs, int num_jobs, const int* job_idx, int subset_n,
+                  const slender::kernels::StripLayout& w1, const slender::kernels::StripLayout& w2,
+                  const float* x_latent, bool bf16_clamp, bool quantize_latent) {
+        if (jobs == nullptr || num_jobs <= 0 || job_idx == nullptr || subset_n <= 0 || x_latent == nullptr) return;
         num_jobs = std::min(num_jobs, kMaxJobs);
-        if (w1.rows <= 0 || w1.cols <= 0 || w1.chunks <= 0 || w2.rows <= 0 || w2.rows % 16 != 0 || w2.chunks <= 0 ||
-            w2.cols != w1.rows) {
-            return;
+        if (!valid_geometry(w1, w2) || subset_n > num_jobs) return;
+        for (int g = 0; g < subset_n; ++g) {
+            const int j = job_idx[g];
+            if (j < 0 || j >= num_jobs) return;
         }
         const int nch_latent = (int) w1.chunks;
         ensure_scratch(w1, w2, num_jobs, nch_latent);
-        quant16x2_range(x_latent, (int) w1.cols, nch_latent, q_latent1.data(), q_latent2.data(), sc_latent1.data(),
-                        sc_latent2.data());
+        if (quantize_latent) {
+            const uint64_t t_quant0 = prof ? p9_now_ns() : 0;
+            quant16x2_range(x_latent, (int) w1.cols, nch_latent, q_latent1.data(), q_latent2.data(),
+                            sc_latent1.data(), sc_latent2.data());
+            if (prof) prof_quant_ns += p9_now_ns() - t_quant0;
+        }
         layer.jobs = jobs;
         layer.num_jobs = num_jobs;
+        layer.job_idx = job_idx;
+        layer.subset_n = subset_n;
         layer.w1 = &w1;
         layer.w2 = &w2;
         layer.q_latent1 = q_latent1.data();
@@ -810,39 +1302,58 @@ struct NcCpuExpertPool::Impl {
         layer.sc_latent1 = sc_latent1.data();
         layer.sc_latent2 = sc_latent2.data();
         layer.bf16_clamp = bf16_clamp;
-        task_kind.store(0, std::memory_order_relaxed);
-        done.store(0, std::memory_order_relaxed);
-        const uintptr_t prev = pin_main_thread(cpus[0]);
-        epoch.fetch_add(1, std::memory_order_release);
-        run_worker(0);
-        while (done.load(std::memory_order_acquire) < nt - 1) {
-#if defined(_MSC_VER)
-            _mm_pause();
-#elif defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#endif
-        }
-        restore_main_thread(prev);
-        // Sum per-job weighted outputs in job (rising k) order; out_sum may be mapped pinned host memory.
-        for (int r = 0; r < ld; ++r) {
+        dispatch(active_threads_for(num_jobs));
+    }
+
+    // Sums the per-job scratch in ascending job-slot order (the same ordered float sum as the old run_layer).
+    void sum_jobs(int num_jobs, int stride, float* out_sum) {
+        if (out_sum == nullptr || num_jobs <= 0 || stride <= 0 || stride != ld) return;
+        num_jobs = std::min(num_jobs, kMaxJobs);
+        const uint64_t t_sum0 = prof ? p9_now_ns() : 0;
+        for (int r = 0; r < stride; ++r) {
             float s = 0.0f;
-            for (int j = 0; j < num_jobs; ++j) s += out_jobs[(size_t) j * (size_t) ld + (size_t) r];
+            for (int j = 0; j < num_jobs; ++j) s += out_jobs[(size_t) j * (size_t) stride + (size_t) r];
             out_sum[r] = s;
         }
+        if (prof) prof_sum_ns += p9_now_ns() - t_sum0;
+    }
+
+    // Full-layer dispatch (existing API): all jobs in one wave, then the ordered sum into out_sum.
+    void run_layer(const NcCpuExpertJob* jobs, int num_jobs, const slender::kernels::StripLayout& w1,
+                   const slender::kernels::StripLayout& w2, const float* x_latent, bool bf16_clamp, float* out_sum) {
+        if (jobs == nullptr || num_jobs <= 0 || x_latent == nullptr || out_sum == nullptr) return;
+        num_jobs = std::min(num_jobs, kMaxJobs);
+        if (!valid_geometry(w1, w2)) return;
+        int idx[kMaxJobs];
+        for (int j = 0; j < num_jobs; ++j) idx[j] = j;
+        run_jobs(jobs, num_jobs, idx, num_jobs, w1, w2, x_latent, bf16_clamp, /*quantize_latent=*/true);
+        sum_jobs(num_jobs, ld, out_sum);
     }
 };
 
-NcCpuExpertPool::NcCpuExpertPool(int num_threads) {
-    std::vector<int> cpus = detect_p_cores();
-    int nt = num_threads;
-    if (nt <= 0) nt = (int) cpus.size();
-    nt = std::max(1, std::min(nt, (int) cpus.size()));
-    if ((int) cpus.size() < nt) {
-        cpus.resize((size_t) nt);
-        for (int i = 0; i < nt; ++i) cpus[(size_t) i] = i;
-    }
-    cpus.resize((size_t) nt);
-    impl_ = std::make_unique<Impl>(std::move(cpus), nt);
+static int env_int_or(const char* name, int def) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def;
+    return std::atoi(v);
+}
+
+NcCpuExpertPool::NcCpuExpertPool(int num_threads, bool prof) {
+    const int spin = env_int_or("SLENDER_NC_CPU_SPIN_US", 3000);
+    const int sbt = env_int_or("SLENDER_NC_CPU_SMALL_BATCH_THREADS", 0);
+    const int sbm = env_int_or("SLENDER_NC_CPU_SMALL_BATCH_MAX", 3);
+    std::vector<int> cpus = nc_cpu_pool_cpus(num_threads);
+    const int n = (int) cpus.size();
+    impl_ = std::make_unique<Impl>(std::move(cpus), n, prof, spin, sbt, sbm);
+}
+
+NcCpuExpertPool::NcCpuExpertPool(const Options& opts) {
+    const int spin = opts.spin_us >= 0 ? opts.spin_us : env_int_or("SLENDER_NC_CPU_SPIN_US", 3000);
+    const int sbt =
+        opts.small_batch_threads >= 0 ? opts.small_batch_threads : env_int_or("SLENDER_NC_CPU_SMALL_BATCH_THREADS", 0);
+    const int sbm = opts.small_batch_max >= 0 ? opts.small_batch_max : env_int_or("SLENDER_NC_CPU_SMALL_BATCH_MAX", 3);
+    std::vector<int> cpus = nc_cpu_pool_cpus(opts.num_threads);
+    const int n = (int) cpus.size();
+    impl_ = std::make_unique<Impl>(std::move(cpus), n, opts.prof, spin, sbt, sbm);
 }
 
 NcCpuExpertPool::~NcCpuExpertPool() = default;
@@ -851,12 +1362,48 @@ int NcCpuExpertPool::num_threads() const { return impl_ ? impl_->nt : 0; }
 
 bool NcCpuExpertPool::avx_vnni() const { return isa().avxvnni; }
 
+void NcCpuExpertPool::pin_main() {
+    if (impl_) impl_->pin_main_impl();
+}
+void NcCpuExpertPool::unpin_main() {
+    if (impl_) impl_->unpin_main_impl();
+}
+bool NcCpuExpertPool::main_pinned() const { return impl_ && impl_->main_pinned_flag; }
+
+NcCpuPoolProf NcCpuExpertPool::prof() const {
+    NcCpuPoolProf p;
+    if (!impl_) return p;
+    p.wake_ns = impl_->prof_wake_ns;
+    p.pure_ns = impl_->prof_pure_ns;
+    p.barrier_ns = impl_->prof_barrier_ns;
+    p.join_ns = impl_->prof_join_ns;
+    p.quant_ns = impl_->prof_quant_ns;
+    p.sum_ns = impl_->prof_sum_ns;
+    p.pin_ns = impl_->prof_pin_ns;
+    p.waves = impl_->prof_waves;
+    p.last_active = impl_->prof_last_active;
+    return p;
+}
+
 void NcCpuExpertPool::run_layer_col4_vpdpwssd(const NcCpuExpertJob* jobs, int num_jobs,
                                               const slender::kernels::StripLayout& w1_layout,
                                               const slender::kernels::StripLayout& w2_layout, const float* x_latent,
                                               bool bf16_clamp, float* out_sum) {
     if (!impl_) return;
     impl_->run_layer(jobs, num_jobs, w1_layout, w2_layout, x_latent, bf16_clamp, out_sum);
+}
+
+void NcCpuExpertPool::run_jobs_col4_vpdpwssd(const NcCpuExpertJob* jobs, int num_jobs, const int* job_idx,
+                                             int subset_n, const slender::kernels::StripLayout& w1_layout,
+                                             const slender::kernels::StripLayout& w2_layout, const float* x_latent,
+                                             bool bf16_clamp, bool quantize_latent) {
+    if (!impl_) return;
+    impl_->run_jobs(jobs, num_jobs, job_idx, subset_n, w1_layout, w2_layout, x_latent, bf16_clamp, quantize_latent);
+}
+
+void NcCpuExpertPool::sum_jobs_col4(int num_jobs, int ld, float* out_sum) {
+    if (!impl_) return;
+    impl_->sum_jobs(num_jobs, ld, out_sum);
 }
 
 void NcCpuExpertPool::run_expert_col4_vpdpwssd(const uint8_t* rec, const slender::kernels::StripLayout& w1_layout,

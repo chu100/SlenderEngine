@@ -133,6 +133,13 @@ bool nc_rmsnorm_gated(const float* y, const float* gate, const uint16_t* weight,
 // Sparse MQA + DSA: quantise/store one KV row, store one indexer key row, quantise indexer q + weights, score, attend.
 bool nc_kv_quant_store(const float* kvec, const float* vvec, int head_dim, int kv_block, int pos, uint8_t* k_cache,
                        float* k_scales, uint8_t* v_cache, float* v_scales, std::string& err, void* stream = nullptr);
+// Phase 3B.5c Task 3: KV quant/store into mapped pinned host KV (RAM-KV decode path); adds
+// `__threadfence_system()` so the host gather sees the row after the stream event.  Same arithmetic/bytes.
+bool nc_kv_quant_store_ram(const float* kvec, const float* vvec, int head_dim, int kv_block, int pos, uint8_t* k_cache,
+                           float* k_scales, uint8_t* v_cache, float* v_scales, std::string& err, void* stream = nullptr);
+// Phase 3B.5c Task 3: publish selected top-k ids to mapped non-WC pinned memory for the host gather (fenced).
+bool nc_ram_kv_publish_selected(const int32_t* selected, int n, int32_t* mapped_out, std::string& err,
+                                void* stream = nullptr);
 bool nc_indexer_k_store(const float* kraw, const uint16_t* ln_w, const uint16_t* ln_b, int idx_dim, float ln_eps,
                         int pos, uint8_t* cache, float* scales, std::string& err, void* stream = nullptr);
 bool nc_indexer_q_quant(const float* qraw, const float* weights, float wscale, int heads, int idx_dim,
@@ -438,14 +445,21 @@ bool nc_iota_i32_dev(int32_t* dst, const int32_t* d_pos, int max_n, std::string&
 bool nc_kv_quant_store_dev(const float* kvec, const float* vvec, int head_dim, int kv_block, const int32_t* d_pos,
                            uint8_t* k_cache, float* k_scales, uint8_t* v_cache, float* v_scales,
                            std::string& err, void* stream = nullptr);
+// Phase 3B.5c Task 3: device-position RAM-KV store twin (mapped pinned host KV, `__threadfence_system()`).
+bool nc_kv_quant_store_dev_ram(const float* kvec, const float* vvec, int head_dim, int kv_block, const int32_t* d_pos,
+                               uint8_t* k_cache, float* k_scales, uint8_t* v_cache, float* v_scales,
+                               std::string& err, void* stream = nullptr);
 bool nc_indexer_k_store_dev(const float* kraw, const uint16_t* ln_w, const uint16_t* ln_b, int idx_dim, float ln_eps,
                             const int32_t* d_pos, uint8_t* cache, float* scales,
                             std::string& err, void* stream = nullptr);
 bool nc_indexer_scores_dev(const uint8_t* qbytes, const float* wprime, int heads, int idx_dim,
                            const uint8_t* kcache, const float* kscales, const int32_t* d_pos, int max_n,
                            float* scores, std::string& err, void* stream = nullptr);
-bool nc_dsa_topk_gpu_dev(const float* scores, const int32_t* d_pos, int max_k, int32_t* out_ids,
+bool nc_dsa_topk_gpu_dev(const float* scores, const int32_t* d_pos, int max_k, int max_n, int32_t* out_ids,
                          std::string& err, void* stream = nullptr);
+// Phase 3B.5c: pre-allocates the exact multi-CTA top-k scratch (1 row x 32 splits) so a long-context dev-pos
+// top-k sequence can be captured into a local CUDA graph without a cudaMalloc inside the capture.
+bool nc_dsa_topk_mcta_prepare(std::string& err);
 bool nc_sparse_attn_dev(const float* q, const uint8_t* kcache, const float* kscales,
                         const uint8_t* vcache, const float* vscales, const int32_t* selected,
                         const int32_t* d_pos, int max_sel, int n_heads, int head_dim,

@@ -53,6 +53,7 @@
 #include "nc_pager.hpp"
 #include "nc_pal12_cache.hpp"
 #include "nc_prefill_seed.hpp"
+#include "nc_ram_kv.hpp"
 #include "nc_weights.hpp"
 
 namespace slender::nemochonk {
@@ -198,9 +199,12 @@ void resolve_host_embed(int flag_value, bool& out) {
 }
 
 /// Resolves the pinned RAM-cache budget in GiB: explicit CLI flag, explicit SLENDER_NC_RAM_CACHE_GIB, then the
-/// OOM-safe auto rule `clamp(available host RAM - 10 GiB, 0, 8 GiB)`.  Logs one line with the chosen budget, its
-/// source and (for auto) the measured available RAM, headroom and cap.  Never overrides an explicit value.
-bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
+/// OOM-safe auto rule `clamp(available host RAM - 10 GiB - extra_pinned_bytes, 0, 8 GiB)`.  `extra_pinned_bytes` is
+/// the pinned-RAM FP8 KV arena + staging + selected bytes when RAM KV is on (outside the expert cache; 0 otherwise),
+/// so the automatic rule never pins the last 10 GiB after the KV arena.  Logs one line with the chosen budget, its
+/// source and (for auto) the measured available RAM, headroom, extra pinned bytes and cap.  Explicit values are
+/// never overridden.
+bool resolve_ram_cache_gib(double flag_value, double extra_pinned_bytes, double& out, std::string& err) {
     if (flag_value >= 0.0) {
         if (!std::isfinite(flag_value)) {
             err = "NEMOCHONK: invalid ram_cache_gib option (expected a finite non-negative number of GiB)";
@@ -219,26 +223,29 @@ bool resolve_ram_cache_gib(double flag_value, double& out, std::string& err) {
         return true;
     }
     uint64_t avail_bytes = 0;
+    const double extra_gib = (extra_pinned_bytes > 0.0) ? (extra_pinned_bytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
     if (available_host_ram_bytes(avail_bytes)) {
         const double avail_gib = (double) avail_bytes / (1024.0 * 1024.0 * 1024.0);
-        const double raw_gib = avail_gib - kRamCacheHeadroomGib;
+        const double raw_gib = avail_gib - kRamCacheHeadroomGib - extra_gib;
         out = std::clamp(raw_gib, 0.0, kRamCacheAutoCapGib);
         if (raw_gib <= 0.0) {
             std::fprintf(stderr,
-                         "nemochonk: RAM cache: auto 0.00 GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
-                         "GiB, clamped to 0 = pure SSD streaming, %.2f GiB cap; override with --ram-cache-gib <N> or "
-                         "SLENDER_NC_RAM_CACHE_GIB)\n",
-                         avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+                         "nemochonk: RAM cache: auto 0.00 GiB (available host RAM %.2f GiB - %.2f GiB headroom - "
+                         "%.2f GiB pinned RAM KV = %.2f GiB, clamped to 0 = pure SSD streaming, %.2f GiB cap; "
+                         "override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
+                         avail_gib, kRamCacheHeadroomGib, extra_gib, raw_gib, kRamCacheAutoCapGib);
         } else if (raw_gib > kRamCacheAutoCapGib) {
             std::fprintf(stderr,
-                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
-                         "GiB, capped at %.2f GiB; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
-                         out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom - "
+                         "%.2f GiB pinned RAM KV = %.2f GiB, capped at %.2f GiB; override with --ram-cache-gib <N> or "
+                         "SLENDER_NC_RAM_CACHE_GIB)\n",
+                         out, avail_gib, kRamCacheHeadroomGib, extra_gib, raw_gib, kRamCacheAutoCapGib);
         } else {
             std::fprintf(stderr,
-                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom = %.2f "
-                         "GiB, %.2f GiB cap; override with --ram-cache-gib <N> or SLENDER_NC_RAM_CACHE_GIB)\n",
-                         out, avail_gib, kRamCacheHeadroomGib, raw_gib, kRamCacheAutoCapGib);
+                         "nemochonk: RAM cache: auto %.2f GiB (available host RAM %.2f GiB - %.2f GiB headroom - "
+                         "%.2f GiB pinned RAM KV = %.2f GiB, %.2f GiB cap; override with --ram-cache-gib <N> or "
+                         "SLENDER_NC_RAM_CACHE_GIB)\n",
+                         out, avail_gib, kRamCacheHeadroomGib, extra_gib, raw_gib, kRamCacheAutoCapGib);
         }
         return true;
     }
@@ -456,6 +463,7 @@ struct NcEngine::Impl {
         DP_LMHEAD,
         DP_MISC,
         DP_GRAPH_SEG,   // 3B.5b local graphs: static per-block GPU segments (front / mix / whole)
+        DP_RAM_KV,      // 3B.5c Task 3: pinned-RAM KV decode: mapped store/publish + host gate/gather + bulk H2D
         DP_COUNT
     };
     std::vector<DecodeProfSpan> dp_spans;
@@ -471,6 +479,108 @@ struct NcEngine::Impl {
     uint64_t dp_graph_kernels = 0;
     uint64_t dp_syncs = 0;
     double dp_span_ms = 0.0;
+    // Phase 3B.5c P9: host-timeline decomposition of the P-core CPU-expert phase.  Enabled when
+    // SLENDER_NC_CPU_PROF=1 OR SLENDER_NC_DECODE_PROFILE=1 (then P9 rows also appear under
+    // [NC_DECODE_PROFILE]); zero clock reads when off.  `cpu_phase_wall` spans from just after the router ids/weights
+    // host copy (graph-on: before pager.begin_layer()) to after the mode-A1 join launch; the 4 buckets + misc sum to
+    // it: wait_h_latent (host wall in cudaEventSynchronize(ev_latent)), pool_wake (max over active workers of
+    // epoch bump -> first vpdpwssd strip, summed over waves), vpdpwssd_pure (max over active workers of the W1 + W2
+    // loops, summed over waves), nvme_wait (all blocking DirectFile/IOCP waits and cold-path stream syncs inside the
+    // phase, including fetch_host drains and async prefetch waits), misc_dispatch (remainder: hot split, hot M1
+    // launch, fetch_host, promotion, lookahead, dispatch/quant, barrier/skew, sum, join).  old_wall is the legacy
+    // pool+join interval (old cpu_layer_wall).  misc is the balancing bucket so the buckets sum to cpu_phase_wall.
+    using P9Clock = std::chrono::steady_clock;
+    bool cpu_prof = false;
+    bool cpu_prof_layers = false;
+    uint64_t p9_tokens = 0, p9_layers = 0, p9_jobs = 0, p9_ready_jobs = 0, p9_cold_jobs = 0, p9_waves = 0;
+    double p9_phase_us = 0.0, p9_old_wall_us = 0.0, p9_wait_h_us = 0.0, p9_wake_us = 0.0, p9_pure_us = 0.0;
+    double p9_nvme_us = 0.0, p9_misc_us = 0.0;
+    double p9_pin_us = 0.0, p9_quant_us = 0.0, p9_fetch_us = 0.0, p9_promo_us = 0.0, p9_la_us = 0.0;
+    double p9_barrier_us = 0.0, p9_sum_us = 0.0, p9_join_us = 0.0;
+    struct P9Layer {
+        double phase_us = 0.0, old_wall_us = 0.0, wait_h_us = 0.0, wake_us = 0.0, pure_us = 0.0, nvme_us = 0.0;
+        double misc_us = 0.0, pin_us = 0.0, quant_us = 0.0, fetch_us = 0.0, promo_us = 0.0, la_us = 0.0;
+        double barrier_us = 0.0, sum_us = 0.0, join_us = 0.0;
+        int n_cpu = 0, n_ready = 0, n_cold = 0, waves = 0;
+    };
+    static double p9_us_since(P9Clock::time_point t) {
+        return std::chrono::duration<double, std::micro>(P9Clock::now() - t).count();
+    }
+    void p9_add_layer(const P9Layer& L, int ordinal) {
+        ++p9_layers;
+        p9_jobs += (uint64_t) L.n_cpu;
+        p9_ready_jobs += (uint64_t) L.n_ready;
+        p9_cold_jobs += (uint64_t) L.n_cold;
+        p9_waves += (uint64_t) L.waves;
+        p9_phase_us += L.phase_us;
+        p9_old_wall_us += L.old_wall_us;
+        p9_wait_h_us += L.wait_h_us;
+        p9_wake_us += L.wake_us;
+        p9_pure_us += L.pure_us;
+        p9_nvme_us += L.nvme_us;
+        p9_misc_us += L.misc_us;
+        p9_pin_us += L.pin_us;
+        p9_quant_us += L.quant_us;
+        p9_fetch_us += L.fetch_us;
+        p9_promo_us += L.promo_us;
+        p9_la_us += L.la_us;
+        p9_barrier_us += L.barrier_us;
+        p9_sum_us += L.sum_us;
+        p9_join_us += L.join_us;
+        if (cpu_prof_layers) {
+            std::fprintf(stderr,
+                         "[P9L] tok=%llu ord=%d n_cpu=%d ready=%d cold=%d waves=%d phase=%.1fus old=%.1fus | "
+                         "wait_h=%.1f wake=%.1f pure=%.1f nvme=%.1f misc=%.1f | "
+                         "pin=%.1f quant=%.1f fetch=%.1f promo=%.1f la=%.1f barrier=%.1f sum=%.1f join=%.1f\n",
+                         (unsigned long long) p9_tokens, ordinal, L.n_cpu, L.n_ready, L.n_cold, L.waves, L.phase_us,
+                         L.old_wall_us, L.wait_h_us, L.wake_us, L.pure_us, L.nvme_us, L.misc_us, L.pin_us,
+                         L.quant_us, L.fetch_us, L.promo_us, L.la_us, L.barrier_us, L.sum_us, L.join_us);
+        }
+    }
+    // P9 rows under the [NC_DECODE_PROFILE] block (ms/tok, us/layer, share of cpu_phase_wall).
+    void p9_print_rows(FILE* f) const {
+        const double inv_l = p9_layers > 0 ? 1.0 / (double) p9_layers : 0.0;
+        const double inv_t = p9_tokens > 0 ? 1.0 / (double) p9_tokens : 0.0;
+        const double denom = p9_phase_us > 0.0 ? p9_phase_us : 1.0;
+        auto row = [&](const char* name, double us) {
+            std::fprintf(f, "  %-18s: %7.3f ms/tok (%8.1f us/layer, %5.1f%%)\n", name, us * inv_t / 1000.0, us * inv_l,
+                         100.0 * us / denom);
+        };
+        row("p9_wait_h_latent", p9_wait_h_us);
+        row("p9_pool_wake", p9_wake_us);
+        row("p9_vpdpwssd_pure", p9_pure_us);
+        row("p9_nvme_wait", p9_nvme_us);
+        row("p9_misc_dispatch", p9_misc_us);
+        row("p9_cpu_phase", p9_phase_us);
+    }
+    // Machine-readable [P9_CPU] line: totals + ms/tok + us/layer + bucket shares + zero-residual check.
+    void p9_print_line(FILE* f) const {
+        const double inv_l = p9_layers > 0 ? 1.0 / (double) p9_layers : 0.0;
+        const double inv_t = p9_tokens > 0 ? 1.0 / (double) p9_tokens : 0.0;
+        const double denom = p9_phase_us > 0.0 ? p9_phase_us : 1.0;
+        const double resid_us = nc_p9_bucket_residual_us(p9_phase_us, p9_wait_h_us, p9_wake_us, p9_pure_us, p9_nvme_us,
+                                                         p9_misc_us);
+        const double resid_pct = nc_p9_bucket_residual_pct(p9_phase_us, p9_wait_h_us, p9_wake_us, p9_pure_us,
+                                                           p9_nvme_us, p9_misc_us);
+        std::fprintf(
+            f,
+            "[P9_CPU] tokens=%llu layers=%llu jobs=%llu jobs_tok=%.1f ready=%llu cold=%llu waves=%llu | "
+            "phase_wall=%.3fms/tok(%.1fus/layer) old_wall=%.3fms/tok(%.1fus/layer) | "
+            "wait_h_latent=%.3fms/tok(%.1fus/layer,%.1f%%) pool_wake=%.3fms/tok(%.1fus/layer,%.1f%%) "
+            "vpdpwssd_pure=%.3fms/tok(%.1fus/layer,%.1f%%) nvme_wait=%.3fms/tok(%.1fus/layer,%.1f%%) "
+            "misc_dispatch=%.3fms/tok(%.1fus/layer,%.1f%%) | resid=%.3f%%(%.2fus) | "
+            "sub_us_layer pin=%.1f quant=%.1f fetch=%.1f promo=%.1f la=%.1f barrier=%.1f sum=%.1f join=%.1f\n",
+            (unsigned long long) p9_tokens, (unsigned long long) p9_layers, (unsigned long long) p9_jobs,
+            p9_tokens > 0 ? (double) p9_jobs / (double) p9_tokens : 0.0, (unsigned long long) p9_ready_jobs,
+            (unsigned long long) p9_cold_jobs, (unsigned long long) p9_waves, p9_phase_us * inv_t / 1000.0,
+            p9_phase_us * inv_l, p9_old_wall_us * inv_t / 1000.0, p9_old_wall_us * inv_l, p9_wait_h_us * inv_t / 1000.0,
+            p9_wait_h_us * inv_l, 100.0 * p9_wait_h_us / denom, p9_wake_us * inv_t / 1000.0, p9_wake_us * inv_l,
+            100.0 * p9_wake_us / denom, p9_pure_us * inv_t / 1000.0, p9_pure_us * inv_l, 100.0 * p9_pure_us / denom,
+            p9_nvme_us * inv_t / 1000.0, p9_nvme_us * inv_l, 100.0 * p9_nvme_us / denom, p9_misc_us * inv_t / 1000.0,
+            p9_misc_us * inv_l, 100.0 * p9_misc_us / denom, resid_pct, resid_us, p9_pin_us * inv_l,
+            p9_quant_us * inv_l, p9_fetch_us * inv_l, p9_promo_us * inv_l, p9_la_us * inv_l, p9_barrier_us * inv_l,
+            p9_sum_us * inv_l, p9_join_us * inv_l);
+    }
     cudaEvent_t dp_tok_ev0 = nullptr;
     cudaEvent_t dp_tok_ev1 = nullptr;
     uint16_t* pal12_unpack_dev = nullptr;
@@ -584,6 +694,10 @@ struct NcEngine::Impl {
     // CPU BF16 predictor in the decode hot path anymore.
     std::unique_ptr<NcCpuExpertPool> cpu_pool;
     bool cpu_experts_requested = true;
+    // Phase 3B.5c: wave split of the CPU-expert phase (SLENDER_NC_CPU_WAVE_SPLIT=0 restores the old prefetch-all
+    // order).  RAM-ready experts run while this layer's exact cold reads are in flight; cold experts run after the
+    // reads complete.  Lookahead / promotion / hot-M1 / join semantics unchanged.
+    bool use_wave_split = true;
     bool cpu_experts_live = false;
     int lookahead_k = 10;
     bool lookahead_live = false;
@@ -616,7 +730,7 @@ struct NcEngine::Impl {
     uint64_t la_stat_tokens = 0;
     // Phase 3B.5b Task 2: rate-limited async decode VRAM promotion (SLENDER_NC_VRAM_PROMOTE, default ON).
     bool vram_promote_enabled = false;
-    int vram_promote_min_hits = 2;
+    int vram_promote_min_hits = 3;
     int vram_promote_max_per_tok = 3;
     int vram_promote_budget = 0;         // remaining promotions for the current decode token
     uint64_t la_stat_promoted = 0;
@@ -631,12 +745,67 @@ struct NcEngine::Impl {
     };
     std::vector<LocalGraphEntry> lg_front;  // MoE blocks: [prev MoE tail +] h_mix read + lookahead + router + latent D2H
     std::vector<LocalGraphEntry> lg_mix;    // MoE blocks: mixer + post-mixer write+rmsnorm + shared expert
+    // Phase 3B.5c Task 3: RAM-KV sparse blocks split the mixer into pre (proj + indexer + top-k + publish + KV store
+    // to pinned RAM, plus the pre event outside capture) and post (compact sparse attention on the H2D scratch + wo +
+    // post-mixer write/rmsnorm + shared expert); host gather/H2D sits between the two launches.
+    std::vector<LocalGraphEntry> lg_ram_pre;
+    std::vector<LocalGraphEntry> lg_ram_post;
     std::vector<LocalGraphEntry> lg_whole;  // non-MoE blocks: [prev MoE tail +] [h_mix read +] mixer + dense FFN + write
     std::vector<LocalGraphEntry> lg_lmhead; // lm_head: wide read + rmsnorm + output GEMV
     uint32_t* d_router_seq = nullptr;       // device mapped-router sequence counter (graphed router: GPU-issued seq)
     bool local_dp_tok = false;              // decode-profile instrumentation enabled for this local-graph token
     int local_dp_bucket = 0;                // cached sparse bucket for local_dp_tok
     bool local_dp_captured = false;         // a graph capture happened in this token (skip dp accounting)
+    // Phase 3B.5c Task 3: pinned-RAM FP8 KV for the sparse layers (150K flatness).  Resolved in open() before
+    // alloc_state: auto ON when the effective max context > 36,864; SLENDER_NC_RAM_KV=1/0 forces; invalid warns + auto;
+    // unsupported geometry / tensor-dump runs force OFF.  With RAM_KV ON the sparse layers' K/V/scales live in a pinned
+    // mapped host arena (ram_kv_geom.pinned_kv_bytes, outside the 10 GiB expert RAM cache) for decode; a VRAM mirror
+    // (same 4,224 B/tok layout) holds them during batched prefill and is copied D2H + freed at the first decode
+    // forward().  Indexer K stays in VRAM.  Decode: each sparse layer gathers its <=2,048 selected rows on the E-core
+    // pool into a pinned 4-region staging buffer, one bulk H2D into a VRAM scratch, and the existing full-cache
+    // attention kernels read the scratch via a static VRAM iota `selected` (bitwise identical to full-cache).
+    bool ram_kv_enabled = false;
+    bool ram_kv_forced = false;
+    bool ram_kv_auto_on = false;
+    bool ram_kv_geometry_ok = false;
+    int64_t ram_kv_effective_ctx = 0;
+    NcRamKvGeometry ram_kv_geom;
+    std::vector<int> sparse_layer_of_block;  // block index -> sparse ordinal, -1 for non-sparse blocks
+    std::vector<int> sparse_blocks;          // sparse ordinal -> block index
+    int ram_kv_n_sparse = 0;
+    uint8_t* h_ram_kv = nullptr;         // pinned mapped host KV arena (all sparse layers; cudaHostAllocMapped)
+    uint8_t* d_ram_kv = nullptr;         // device alias of h_ram_kv
+    uint8_t* d_ram_kv_mirror = nullptr;  // VRAM prefill mirror (same layout as h_ram_kv; freed at first decode)
+    bool ram_kv_mirror_live = false;
+    bool ram_kv_mirror_dirty = false;
+    int32_t* d_ram_kv_iota = nullptr;    // static VRAM iota selected 0..dsa_topk-1 (8 KiB), built once
+    uint8_t* d_ram_kv_scratch = nullptr; // VRAM 4-region scratch KV (2,048 rows, 1,081,344 B)
+    uint8_t* h_ram_kv_stage = nullptr;   // pinned host 4-region staging (1,081,344 B, cudaHostAllocDefault)
+    int32_t* h_ram_kv_sel = nullptr;     // mapped non-WC pinned selected publish (8 KiB)
+    int32_t* d_ram_kv_sel = nullptr;     // device alias of h_ram_kv_sel
+    std::vector<int32_t> ram_kv_iota_host;   // host identity ids 0..dsa_topk-1 (bypass gather ids)
+    cudaEvent_t ev_ram_pre = nullptr;
+    std::unique_ptr<NcRamKvGatherPool> ram_kv_pool;
+    struct RamKvLayerPtrs {
+        uint8_t* h_k = nullptr;
+        uint8_t* h_v = nullptr;
+        float* h_ksc = nullptr;
+        float* h_vsc = nullptr;
+        uint8_t* d_k = nullptr;
+        uint8_t* d_v = nullptr;
+        float* d_ksc = nullptr;
+        float* d_vsc = nullptr;
+    };
+    std::vector<RamKvLayerPtrs> ram_kv_layers;  // per sparse ordinal
+    // Host-side RAM-KV decode accounting (always accumulated; printed under [NC_DECODE_PROFILE] and at teardown).
+    uint64_t rk_tokens = 0;
+    uint64_t rk_layers = 0;
+    uint64_t rk_gathers = 0;
+    uint64_t rk_h2d_bytes = 0;
+    double rk_wait_ms = 0.0;
+    double rk_gather_ms = 0.0;
+    double rk_h2d_ms = 0.0;
+    double rk_mirror_d2h_ms = 0.0;
     // Phase 3B.5a Task 1: PAL12 sidecar cache (validated binary cache of the packed coalesced GDP arenas).
     //   SLENDER_NC_PAL12_CACHE=0 disables; an explicit path overrides the default "<bank dir>/nc_pal12_cache.bin".
     //   A cache hit uploads the cached arena bytes directly (bitwise identical to the cold pack); a miss/stale/corrupt
@@ -825,6 +994,8 @@ struct NcEngine::Impl {
     ~Impl() {
         // NC-4: stop the P-core worker threads first so no pool thread can touch pinned RAM during teardown.
         cpu_pool.reset();
+        // Phase 3B.5c Task 3: stop the E-core gather workers before freeing the pinned RAM KV arena / staging.
+        ram_kv_pool.reset();
         if (h_latent_pinned) { cudaFreeHost(h_latent_pinned); h_latent_pinned = nullptr; }
         if (h_cpu_partial) { cudaFreeHost(h_cpu_partial); h_cpu_partial = nullptr; d_cpu_partial = nullptr; }
         if (ev_latent) { cudaEventDestroy(ev_latent); ev_latent = nullptr; }
@@ -834,6 +1005,7 @@ struct NcEngine::Impl {
             for (int i = 0; i < DP_COUNT; ++i) gpu_sum += dp_ms[i];
             const double gap_ms = dp_wall_ms - gpu_sum;
             const double resid_ms = dp_wall_ms - (gpu_sum + gap_ms);
+            const double rk_tok = rk_tokens > 0 ? (double) rk_tokens : 1.0;
             std::fprintf(stderr,
                          "\n[NC_DECODE_PROFILE] tokens=%llu wall=%.3f ms/tok (%.2f tok/s) gpu_span=%.3f ms/tok gpu_sum=%.3f ms/tok\n"
                          "  gdp_proj        : %7.3f ms/tok\n"
@@ -851,6 +1023,8 @@ struct NcEngine::Impl {
                          "  lmhead          : %7.3f ms/tok\n"
                          "  misc            : %7.3f ms/tok\n"
                          "  graph_seg       : %7.3f ms/tok (local graph segments; graphs on)\n"
+                         "  ram_kv          : %7.3f ms/tok (gather=%.3f wait_event=%.3f h2d=%.3f ms/tok; "
+                         "layers/tok=%.1f, h2d_MB/tok=%.2f)\n"
                          "  host_launch_gap : %7.3f ms/tok (wall - gpu_sum; resid=%.3f%%)\n"
                          "  launches/tok    : %.1f (graph_launches=%.1f, graph_inner_kernels=%.1f, syncs/tok=%.1f)\n",
                          (unsigned long long) dp_tokens,
@@ -873,6 +1047,8 @@ struct NcEngine::Impl {
                          dp_ms[DP_LMHEAD] * inv,
                          dp_ms[DP_MISC] * inv,
                          dp_ms[DP_GRAPH_SEG] * inv,
+                         dp_ms[DP_RAM_KV] * inv, rk_gather_ms / rk_tok, rk_wait_ms / rk_tok, rk_h2d_ms / rk_tok,
+                         (double) rk_layers / rk_tok, (double) rk_h2d_bytes / rk_tok / (1024.0 * 1024.0),
                          gap_ms * inv,
                          dp_wall_ms > 0.0 ? (100.0 * resid_ms / dp_wall_ms) : 0.0,
                          (double) dp_launches * inv,
@@ -880,6 +1056,10 @@ struct NcEngine::Impl {
                          (double) dp_graph_kernels * inv,
                          (double) dp_syncs * inv);
         }
+        // Phase 3B.5c P9: P9 rows belong under [NC_DECODE_PROFILE] when both are on; the machine-readable [P9_CPU]
+        // line is always printed when P9 is enabled (SLENDER_NC_CPU_PROF=1 or SLENDER_NC_DECODE_PROFILE=1).
+        if (decode_profile && cpu_prof && p9_layers > 0) p9_print_rows(stderr);
+        if (cpu_prof && p9_layers > 0) p9_print_line(stderr);
         // Phase 3B.5a reporting: actual decode VRAM hit rate of the prefill seed vs. the oracle coverage of the same
         // VRAM slot budget over the experts decode actually chose.
         if (prefill_seed_enabled && decode_requests > 0 && pager.is_open() &&
@@ -922,6 +1102,18 @@ struct NcEngine::Impl {
                          (double) la_stat_promoted_bytes / (1024.0 * 1024.0), vram_promote_min_hits,
                          vram_promote_max_per_tok);
         }
+        // Phase 3B.5c Task 3: pinned-RAM KV decode accounting (gather / event wait / bulk H2D per token).
+        if (ram_kv_enabled && rk_tokens > 0) {
+            const double t = (double) rk_tokens;
+            std::fprintf(stderr,
+                         "nemochonk: NC-RAMKV decode: tokens=%llu layers=%llu (%.1f/tok) gathers=%llu gather=%.3f "
+                         "ms/tok wait_event=%.3f ms/tok h2d=%.3f ms/tok h2d_MB/tok=%.2f (total %.1f MB) "
+                         "mirror_d2h=%.1f ms\n",
+                         (unsigned long long) rk_tokens, (unsigned long long) rk_layers, (double) rk_layers / t,
+                         (unsigned long long) rk_gathers, rk_gather_ms / t, rk_wait_ms / t, rk_h2d_ms / t,
+                         (double) rk_h2d_bytes / t / (1024.0 * 1024.0),
+                         (double) rk_h2d_bytes / (1024.0 * 1024.0), rk_mirror_d2h_ms);
+        }
         for (DecodeProfSpan& sp : dp_spans) {
             if (sp.ev0) cudaEventDestroy(sp.ev0);
             if (sp.ev1) cudaEventDestroy(sp.ev1);
@@ -936,6 +1128,12 @@ struct NcEngine::Impl {
         if (h_tok_pos) { cudaFreeHost(h_tok_pos); h_tok_pos = nullptr; }
         if (h_argmax) { cudaFreeHost(h_argmax); h_argmax = nullptr; }
         if (h_logits_pinned) { cudaFreeHost(h_logits_pinned); h_logits_pinned = nullptr; }
+        // Phase 3B.5c Task 3: pinned RAM KV arena / staging / mapped selected + prefill event (mirror/scratch/iota
+        // are device allocations freed through `allocs` below; the mirror may already be freed at finalize).
+        if (h_ram_kv) { cudaFreeHost(h_ram_kv); h_ram_kv = nullptr; d_ram_kv = nullptr; }
+        if (h_ram_kv_stage) { cudaFreeHost(h_ram_kv_stage); h_ram_kv_stage = nullptr; }
+        if (h_ram_kv_sel) { cudaFreeHost(h_ram_kv_sel); h_ram_kv_sel = nullptr; d_ram_kv_sel = nullptr; }
+        if (ev_ram_pre) { cudaEventDestroy(ev_ram_pre); ev_ram_pre = nullptr; }
         for (FullTokGraphEntry& fe : full_tok_graphs) {
             if (fe.exec != nullptr) cudaGraphExecDestroy(fe.exec);
         }
@@ -965,6 +1163,14 @@ struct NcEngine::Impl {
             if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
         }
         lg_lmhead.clear();
+        for (LocalGraphEntry& e : lg_ram_pre) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_ram_pre.clear();
+        for (LocalGraphEntry& e : lg_ram_post) {
+            if (e.exec != nullptr) cudaGraphExecDestroy(e.exec);
+        }
+        lg_ram_post.clear();
         if (h_la_ids) { cudaFreeHost(h_la_ids); h_la_ids = nullptr; d_la_ids = nullptr; }
         if (h_la_scores) { cudaFreeHost(h_la_scores); h_la_scores = nullptr; d_la_scores = nullptr; }
         if (pal12_unpack_dev != nullptr) {
@@ -1941,6 +2147,237 @@ struct NcEngine::Impl {
         return nc_linear(x, L.w, L.in, L.out, y, err, stream);
     }
 
+    // ---- Phase 3B.5c Task 3: pinned-RAM FP8 KV lifecycle helpers ------------------------------------------------
+
+    /// True during decode: RAM KV is enabled and the prefill mirror has been finalized (freed); sparse attention
+    /// reads pinned RAM KV via the gather -> staging -> H2D -> scratch path.
+    bool ram_kv_decode() const { return ram_kv_enabled && !ram_kv_mirror_live; }
+
+    /// Points the 8 sparse blocks' k/v/scale caches at the VRAM prefill mirror (reserved tail of the pager slot block).
+    void repoint_ram_kv_caches_to_mirror() {
+        if (!ram_kv_enabled || d_ram_kv_mirror == nullptr) return;
+        for (int s = 0; s < ram_kv_n_sparse && s < (int) sparse_blocks.size(); ++s) {
+            const int bi = sparse_blocks[(size_t) s];
+            const size_t off = (size_t) s * (size_t) ram_kv_geom.layer_bytes;
+            k_cache[(size_t) bi] = d_ram_kv_mirror + off + (size_t) ram_kv_geom.off_k;
+            v_cache[(size_t) bi] = d_ram_kv_mirror + off + (size_t) ram_kv_geom.off_v;
+            k_scales[(size_t) bi] = reinterpret_cast<float*>(d_ram_kv_mirror + off + (size_t) ram_kv_geom.off_ksc);
+            v_scales[(size_t) bi] = reinterpret_cast<float*>(d_ram_kv_mirror + off + (size_t) ram_kv_geom.off_vsc);
+        }
+    }
+
+    /// Clears the sparse blocks' k/v/scale cache pointers after the mirror reservation is released: decode reads the
+    /// pinned host KV aliases / VRAM scratch, never a full VRAM cache; zero_state skips null sparse KV.
+    void clear_ram_kv_caches() {
+        if (!ram_kv_enabled) return;
+        for (int s = 0; s < ram_kv_n_sparse && s < (int) sparse_blocks.size(); ++s) {
+            const int bi = sparse_blocks[(size_t) s];
+            k_cache[(size_t) bi] = nullptr;
+            v_cache[(size_t) bi] = nullptr;
+            k_scales[(size_t) bi] = nullptr;
+            v_scales[(size_t) bi] = nullptr;
+        }
+    }
+
+    /// Finalizes the prefill mirror before the first decode token: copies the mirror -> pinned host KV when a batched
+    /// prefill wrote rows into it, releases the persistent tail reservation (the mirror region becomes ordinary VRAM
+    /// expert slots again, so `vram_slots` returns to the full auto count), clears the sparse full-cache pointers,
+    /// runs the prefill seed epilogue ONCE against the full slot block (per-chunk seeds were skipped while reserved),
+    /// and sets the decode NVMe/RAM-hit baselines after seeding.  Called from forward() so the prefill
+    /// logits/argmax are already computed.
+    bool finalize_ram_kv_for_decode(std::string& err) {
+        if (!ram_kv_enabled || !ram_kv_mirror_live || d_ram_kv_mirror == nullptr) return true;
+        const bool copy = ram_kv_mirror_dirty;
+        if (copy) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const cudaError_t ce = cudaMemcpyAsync(h_ram_kv, d_ram_kv_mirror, (size_t) ram_kv_geom.pinned_kv_bytes,
+                                                   cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("NEMOCHONK: RAM KV mirror -> pinned D2H failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = "NEMOCHONK: RAM KV mirror -> pinned D2H sync failed";
+                return false;
+            }
+            rk_mirror_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        // Release the reserved tail slots: the mirror region becomes ordinary expert slots again (SLRU cache reset
+        // to the full auto slot count) and the mirror is no longer touched.
+        pager.release_tail_reservation();
+        d_ram_kv_mirror = nullptr;
+        ram_kv_mirror_live = false;
+        ram_kv_mirror_dirty = false;
+        clear_ram_kv_caches();
+        std::fprintf(stderr,
+                     "nemochonk: NC-RAMKV: %s %.2f MiB in %.1f ms; reserved tail released (expert slots now %d, full); "
+                     "decode uses pinned RAM KV (extra pinned %.2f MiB, VRAM mirror 0 B)\n",
+                     copy ? "mirror -> pinned D2H" : "mirror dropped (no batched prefill rows)",
+                     copy ? (double) ram_kv_geom.pinned_kv_bytes / (1024.0 * 1024.0) : 0.0, rk_mirror_d2h_ms,
+                     pager.vram_slots(), (double) ram_kv_geom.pinned_total_bytes / (1024.0 * 1024.0));
+        if (copy) {
+            // Seed the full slot block from pinned RAM once (counts are cumulative across all prompt chunks;
+            // prefill_borrowed_tail stays true from the prefill borrow).  Replaces the chunk-end seeds that were
+            // skipped while the mirror was reserved, and sets decode_vram_hits_base.  Then start the decode NVMe /
+            // RAM-hit baselines so decode counters exclude the seed.
+            if (prefill_seed_enabled) {
+                if (!finish_prefill_seed(err)) return false;
+            } else {
+                decode_vram_hits_base = pager.vram_hits();
+            }
+            decode_nvme_base = pager.nvme_reads();
+            decode_ram_hits_base = pager.ram_hits();
+        }
+        return true;
+    }
+
+    /// Carves the prefill mirror from the pager's VRAM slot block tail at the first batched prefill (not extra VRAM):
+    /// reserves ceil(mirror/record) tail slots, points the sparse blocks' k/v/scale caches into the reserved region
+    /// and zeroes it (or restores the pinned prefix for a continuation chunk).  The reservation persists across all
+    /// prompt chunks and is released in finalize_ram_kv_for_decode() (first decode forward) or reset().
+    bool ensure_ram_kv_mirror(std::string& err) {
+        if (!ram_kv_enabled || ram_kv_mirror_live) return true;
+        if (!pager.is_open()) {
+            err = "NEMOCHONK: RAM KV prefill mirror requested before the pager is open";
+            return false;
+        }
+        const size_t kv_bytes = (size_t) ram_kv_geom.pinned_kv_bytes;
+        uint8_t* ptr = nullptr;
+        size_t slots = 0, bytes = 0;
+        if (!pager.reserve_tail_vram(kv_bytes, &ptr, &slots, &bytes, err)) return false;
+        if (ptr == nullptr || bytes < kv_bytes) {
+            err = "NEMOCHONK: RAM KV prefill mirror reservation too small for " + std::to_string(kv_bytes) + " bytes";
+            return false;
+        }
+        d_ram_kv_mirror = ptr;
+        ram_kv_mirror_live = true;
+        ram_kv_mirror_dirty = false;
+        repoint_ram_kv_caches_to_mirror();
+        cudaError_t ce = cudaSuccess;
+        if (position_val > 0) {
+            ce = cudaMemcpyAsync(d_ram_kv_mirror, h_ram_kv, kv_bytes, cudaMemcpyHostToDevice, stream);
+        } else {
+            ce = cudaMemsetAsync(d_ram_kv_mirror, 0, kv_bytes, stream);
+        }
+        if (ce != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV prefill mirror init failed";
+            return false;
+        }
+        std::fprintf(stderr,
+                     "nemochonk: NC-RAMKV: prefill mirror %.2f MiB carved from the pager VRAM slot tail: reserving %zu "
+                     "slot(s) (%.2f MiB of the slot block); usable expert slots %d during prefill -> %d after the "
+                     "first decode finalize\n",
+                     (double) kv_bytes / (1024.0 * 1024.0), slots, (double) bytes / (1024.0 * 1024.0),
+                     pager.vram_slots(), pager.vram_slots() + (int) slots);
+        return true;
+    }
+
+    /// Allocates the pinned mapped host KV arena (+ staging + mapped selected + static VRAM iota + VRAM scratch) and
+    /// the persistent E-core gather pool.  The sparse k/v/scale caches stay null until the first batched prefill
+    /// reserves the in-slot VRAM mirror (or decode reads the pinned host aliases / scratch directly).  The pinned
+    /// host device aliases are kept in ram_kv_layers for the decode gather.
+    bool alloc_ram_kv_state(std::string& err) {
+        if (!ram_kv_enabled) return true;
+        if (ram_kv_n_sparse <= 0 || ram_kv_geom.layer_bytes <= 0 || ram_kv_geom.pinned_kv_bytes <= 0) {
+            err = "NEMOCHONK: RAM KV enabled without sparse layers / usable geometry";
+            return false;
+        }
+        const size_t kv_bytes = (size_t) ram_kv_geom.pinned_kv_bytes;
+        const size_t stage_bytes = (size_t) ram_kv_geom.stage_bytes;
+        const size_t sel_bytes = (size_t) ram_kv_geom.sel_bytes;
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_ram_kv), kv_bytes, cudaHostAllocMapped) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV pinned host allocation failed (cudaHostAllocMapped)";
+            return false;
+        }
+        if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ram_kv), h_ram_kv, 0) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV mapped host device alias failed";
+            return false;
+        }
+        std::memset(h_ram_kv, 0, kv_bytes);
+        ram_kv_layers.assign((size_t) ram_kv_n_sparse, RamKvLayerPtrs{});
+        for (int s = 0; s < ram_kv_n_sparse; ++s) {
+            const size_t off = (size_t) s * (size_t) ram_kv_geom.layer_bytes;
+            RamKvLayerPtrs& rl = ram_kv_layers[(size_t) s];
+            rl.h_k = h_ram_kv + off + (size_t) ram_kv_geom.off_k;
+            rl.h_v = h_ram_kv + off + (size_t) ram_kv_geom.off_v;
+            rl.h_ksc = reinterpret_cast<float*>(h_ram_kv + off + (size_t) ram_kv_geom.off_ksc);
+            rl.h_vsc = reinterpret_cast<float*>(h_ram_kv + off + (size_t) ram_kv_geom.off_vsc);
+            rl.d_k = d_ram_kv + off + (size_t) ram_kv_geom.off_k;
+            rl.d_v = d_ram_kv + off + (size_t) ram_kv_geom.off_v;
+            rl.d_ksc = reinterpret_cast<float*>(d_ram_kv + off + (size_t) ram_kv_geom.off_ksc);
+            rl.d_vsc = reinterpret_cast<float*>(d_ram_kv + off + (size_t) ram_kv_geom.off_vsc);
+        }
+        // The prefill mirror is NOT allocated here: it is carved from the pager VRAM slot block tail at the first
+        // batched prefill (ensure_ram_kv_mirror), so it is never extra VRAM.  Only the 4-region scratch + static iota
+        // live in dedicated VRAM here (~1.04 MiB).
+        ram_kv_mirror_live = false;
+        ram_kv_mirror_dirty = false;
+        d_ram_kv_mirror = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&d_ram_kv_scratch), stage_bytes) != cudaSuccess ||
+            cudaMemset(d_ram_kv_scratch, 0, stage_bytes) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV VRAM scratch allocation failed";
+            return false;
+        }
+        allocs.push_back(d_ram_kv_scratch);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_ram_kv_stage), stage_bytes, cudaHostAllocDefault) !=
+            cudaSuccess) {
+            err = "NEMOCHONK: RAM KV pinned staging allocation failed";
+            return false;
+        }
+        std::memset(h_ram_kv_stage, 0, stage_bytes);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_ram_kv_sel), sel_bytes, cudaHostAllocMapped) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV mapped selected allocation failed";
+            return false;
+        }
+        if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ram_kv_sel), h_ram_kv_sel, 0) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV mapped selected device alias failed";
+            return false;
+        }
+        std::memset(h_ram_kv_sel, 0, sel_bytes);
+        if (cudaMalloc(reinterpret_cast<void**>(&d_ram_kv_iota), sel_bytes) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV static iota allocation failed";
+            return false;
+        }
+        allocs.push_back(d_ram_kv_iota);
+        if (!nc_iota_i32(d_ram_kv_iota, ram_kv_geom.dsa_topk, err, stream)) return false;
+        ram_kv_iota_host.resize((size_t) ram_kv_geom.dsa_topk);
+        for (int i = 0; i < ram_kv_geom.dsa_topk; ++i) ram_kv_iota_host[(size_t) i] = i;
+        if (cudaEventCreateWithFlags(&ev_ram_pre, cudaEventDisableTiming) != cudaSuccess) {
+            err = "NEMOCHONK: RAM KV prefill event creation failed";
+            return false;
+        }
+        ram_kv_pool = std::make_unique<NcRamKvGatherPool>(NcRamKvGatherPool::Options{});
+        const std::vector<int> cpus = ram_kv_pool->cpus();
+        std::string cpu_list;
+        for (size_t i = 0; i < cpus.size(); ++i) {
+            if (i) cpu_list += ",";
+            cpu_list += std::to_string(cpus[i]);
+        }
+        const double kv_mib = (double) kv_bytes / (1024.0 * 1024.0);
+        const double stage_mib = (double) stage_bytes / (1024.0 * 1024.0);
+        const double sel_kib = (double) sel_bytes / 1024.0;
+        const double idx_mib = (double) ram_kv_geom.idx_total_bytes / (1024.0 * 1024.0);
+        const double mirror_mib = (double) ram_kv_geom.mirror_bytes / (1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "nemochonk: NC-RAMKV: ON (%s; effective ctx %lld; auto threshold > %lld) | sparse layers %d, "
+                     "cap %lld | pinned RAM KV %.2f MiB (%zu B; %.0f B/tok, %lld B/row/layer) + staging %.2f MiB "
+                     "(%zu B) + selected %.2f KiB (%zu B) = extra pinned %.2f MiB (%zu B) | prefill mirror %.2f MiB "
+                     "carved from the pager VRAM slot tail at first batched prefill (not extra VRAM; released to the "
+                     "expert cache after the D2H) + VRAM scratch %.2f MiB + static iota %.2f KiB | indexer K stays "
+                     "VRAM %.2f MiB (%.0f B/tok)\n",
+                     ram_kv_forced ? "forced SLENDER_NC_RAM_KV=1" : "auto",
+                     (long long) ram_kv_effective_ctx, (long long) kNcRamKvAutoMinContext, ram_kv_n_sparse,
+                     (long long) ram_kv_geom.cap, kv_mib, kv_bytes, (double) ram_kv_geom.kv_per_tok,
+                     (long long) ram_kv_geom.kv_per_tok_per_layer, stage_mib, stage_bytes, sel_kib, sel_bytes,
+                     (double) ram_kv_geom.pinned_total_bytes / (1024.0 * 1024.0), (size_t) ram_kv_geom.pinned_total_bytes,
+                     mirror_mib, stage_mib, sel_kib, idx_mib, (double) ram_kv_geom.idx_per_tok);
+        std::fprintf(stderr,
+                     "nemochonk: NC-RAMKV gather pool: threads=%d pinned=%d cpus=%s (e_cores=%zu; P-cores untouched)\n",
+                     ram_kv_pool->num_threads(), ram_kv_pool->pinned() ? 1 : 0,
+                     cpu_list.empty() ? "none(unpinned)" : cpu_list.c_str(), nc_cpu_detect_e_cores().size());
+        return true;
+    }
+
     bool alloc_state(int max_context_opt, std::string& err) {
         int64_t cap = max_context_opt > 0 ? (int64_t) max_context_opt
                                           : (int64_t) std::min(cfg.max_position_embeddings, 8192);
@@ -1970,15 +2407,22 @@ struct NcEngine::Impl {
                     return false;
             } else {
                 const size_t hd = (size_t) cfg.head_dim;
-                if (!alloc_u8((size_t) cap * hd, &k_cache[b], err)) return false;
-                if (!alloc_u8((size_t) cap * hd, &v_cache[b], err)) return false;
-                if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &k_scales[b], err)) return false;
-                if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &v_scales[b], err)) return false;
+                if (!ram_kv_enabled) {
+                    // Native VRAM FP8 KV (528 B/row/layer).  With RAM-KV ON the sparse-layer KV lives in the pinned
+                    // host arena + VRAM prefill mirror allocated by alloc_ram_kv_state() below; the indexer K stays VRAM.
+                    if (!alloc_u8((size_t) cap * hd, &k_cache[b], err)) return false;
+                    if (!alloc_u8((size_t) cap * hd, &v_cache[b], err)) return false;
+                    if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &k_scales[b], err)) return false;
+                    if (!alloc_f32((size_t) cap * cfg.kv_scale_blocks(), &v_scales[b], err)) return false;
+                }
                 if (bw.has_indexer) {
                     if (!alloc_u8((size_t) cap * (size_t) cfg.dsa_head_dim, &idx_k_cache[b], err)) return false;
                     if (!alloc_f32((size_t) cap, &idx_k_scales[b], err)) return false;
                 }
             }
+        }
+        if (ram_kv_enabled) {
+            if (!alloc_ram_kv_state(err)) return false;
         }
         int max_inter = std::max(cfg.dense_ffn_dim, cfg.expert_hidden_dim);
         int max_quant_k = std::max(H, cfg.num_q_heads * cfg.head_dim);
@@ -2151,6 +2595,9 @@ struct NcEngine::Impl {
             const int max_split_k = 128;
             if (!alloc_f32((size_t) 16 * (size_t) max_split_k * 260, &m1_sp_split_scratch, err)) return false;
         }
+        // Phase 3B.5c: pre-allocate the exact multi-CTA top-k scratch (1 row x 32 splits) so the long-context
+        // dev-position top-k sequence can be captured into a local graph without a cudaMalloc inside the capture.
+        if (!nc_dsa_topk_mcta_prepare(err)) return false;
         {
             void* ptp = nullptr;
             void* par = nullptr;
@@ -2210,14 +2657,28 @@ struct NcEngine::Impl {
                     return false;
                 }
             } else {
-                if (cudaMemsetAsync(k_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
-                    cudaMemsetAsync(v_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
-                    cudaMemsetAsync(k_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
-                                    stream) != cudaSuccess ||
-                    cudaMemsetAsync(v_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
-                                    stream) != cudaSuccess) {
-                    err = "NEMOCHONK: KV cache memset failed";
-                    return false;
+                if (ram_kv_enabled) {
+                    // Pinned mapped host KV must be zeroed from the host (never cudaMemsetAsync); when the prefill
+                    // mirror is live it is zeroed on the stream as well so a later mirror->pinned D2H stays zero.
+                    const int si = sparse_layer_of_block[b];
+                    const size_t off = (size_t) si * (size_t) ram_kv_geom.layer_bytes;
+                    const size_t lb = (size_t) ram_kv_geom.layer_bytes;
+                    if (h_ram_kv != nullptr) std::memset(h_ram_kv + off, 0, lb);
+                    if (ram_kv_mirror_live && d_ram_kv_mirror != nullptr &&
+                        cudaMemsetAsync(d_ram_kv_mirror + off, 0, lb, stream) != cudaSuccess) {
+                        err = "NEMOCHONK: RAM KV mirror memset failed";
+                        return false;
+                    }
+                } else {
+                    if (cudaMemsetAsync(k_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
+                        cudaMemsetAsync(v_cache[b], 0, (size_t) capacity_val * cfg.head_dim, stream) != cudaSuccess ||
+                        cudaMemsetAsync(k_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
+                                        stream) != cudaSuccess ||
+                        cudaMemsetAsync(v_scales[b], 0, (size_t) capacity_val * cfg.kv_scale_blocks() * sizeof(float),
+                                        stream) != cudaSuccess) {
+                        err = "NEMOCHONK: KV cache memset failed";
+                        return false;
+                    }
                 }
                 if (bw.has_indexer) {
                     if (cudaMemsetAsync(idx_k_cache[b], 0, (size_t) capacity_val * cfg.dsa_head_dim, stream) !=
@@ -2229,6 +2690,18 @@ struct NcEngine::Impl {
                     }
                 }
             }
+        }
+        if (ram_kv_enabled) {
+            if (d_ram_kv_scratch != nullptr && ram_kv_geom.stage_bytes > 0 &&
+                cudaMemsetAsync(d_ram_kv_scratch, 0, (size_t) ram_kv_geom.stage_bytes, stream) != cudaSuccess) {
+                err = "NEMOCHONK: RAM KV scratch memset failed";
+                return false;
+            }
+            if (h_ram_kv_sel != nullptr && ram_kv_geom.sel_bytes > 0)
+                std::memset(h_ram_kv_sel, 0, (size_t) ram_kv_geom.sel_bytes);
+            if (h_ram_kv_stage != nullptr && ram_kv_geom.stage_bytes > 0)
+                std::memset(h_ram_kv_stage, 0, (size_t) ram_kv_geom.stage_bytes);
+            ram_kv_mirror_dirty = false;
         }
         if (m1_done_cnt != nullptr && cs_w2_layout.strips > 0) {
             if (cudaMemsetAsync(m1_done_cnt, 0, (size_t) cs_w2_layout.strips * sizeof(int32_t), stream) != cudaSuccess) {
@@ -2269,6 +2742,15 @@ bool NcEngine::Impl::forward(int32_t tok, std::string& err) {
         return false;
     }
     const bool dumping = dump.enabled();
+    // Phase 3B.5c Task 3: the first decode forward() after a batched prefill finalizes the RAM-KV mirror: copy the
+    // mirror rows (prompt + any batched chunks) into pinned RAM KV, free the VRAM mirror and switch sparse caches to
+    // the pinned host aliases.  Done here (not before the prefill logits/argmax, which forward_chunk_batched already
+    // computed) so prefill argmax / logits are unaffected.  With no batched prefill (token-by-token prompt) the
+    // mirror was never written: just free it and let the decode RAM-KV path handle the prompt rows.
+    if (ram_kv_enabled && ram_kv_mirror_live) {
+        if (!finalize_ram_kv_for_decode(err)) return false;
+    }
+    if (ram_kv_decode()) ++rk_tokens;
     // Phase 3B.5b: decode-token bookkeeping.  The lookahead/CPU-expert/promotion state is per request; only actual
     // decode tokens (cpu_experts_live is temporarily cleared around prompt chunks) count.
     if (lookahead_live && cpu_experts_live) ++la_stat_tokens;
@@ -2426,6 +2908,8 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
     };
     const bool dumping = dump.enabled();
     const bool dp_on = decode_profile && !dumping && !use_dev_pos;
+    // Phase 3B.5c P9: one token per decode forward with the CPU-expert path live.
+    if (cpu_prof && cpu_experts_live && !use_dev_pos && !dumping) ++p9_tokens;
     std::chrono::steady_clock::time_point dp_t0;
     if (dp_on) {
         dp_t0 = std::chrono::steady_clock::now();
@@ -2795,6 +3279,8 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             }
         } else {
             const SparseW& sp = bw.sparse;
+            const bool rk = ram_kv_decode();
+            const bool idx_bypass = use_idx_bypass && !dumping && (POS + 1) <= cfg.dsa_topk;
             auto lin_k = [&](const LinearW& L) -> int { return L.mxfp8 ? 2 : 1; };
             {
                 const int sp_ap = dp_begin(DP_ATTN_PROJ);
@@ -2807,7 +3293,6 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
             int sel_count = 0;
             if (sp.has_indexer) {
                 const int sp_ai = dp_begin(DP_ATTN_IDX_TOPK);
-                const bool idx_bypass = use_idx_bypass && !dumping && (POS + 1) <= cfg.dsa_topk;
                 if (idx_bypass) {
                     // Phase 3A.7 short-context bypass (seq_len <= dsa_topk): the indexer would select every
                     // prior position, so the identity ids are filled directly and q-norm / idx_wq_b /
@@ -2852,13 +3337,24 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         TRY_K(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                                     idx_k_cache[bi], idx_k_scales[bi], d_pos_ptr, graph_max_n_pos,
                                                     scores, err, stream));
-                        TRY_K(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, selected, err, stream));
+                        TRY_K(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, graph_max_n_pos, selected, err,
+                                                  stream));
+                        if (rk) {
+                            TRY_K(nc_ram_kv_publish_selected(selected, cfg.dsa_topk, d_ram_kv_sel, err, stream));
+                            dp_k(1);
+                        }
                         sel_count = cfg.dsa_topk;
                     } else if (!dumping) {
                         TRY_K(nc_indexer_scores(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                                 idx_k_cache[bi], idx_k_scales[bi], POS + 1, scores, err, stream));
                         const int kk = std::min(cfg.dsa_topk, POS + 1);
                         TRY_K(nc_dsa_topk_gpu(scores, POS + 1, kk, selected, err, stream));
+                        if (rk) {
+                            // Phase 3B.5c Task 3: publish the ascending top-k ids to mapped pinned memory for the
+                            // E-core gather (fenced); the stream event after the KV store covers both.
+                            TRY_K(nc_ram_kv_publish_selected(selected, kk, d_ram_kv_sel, err, stream));
+                            dp_k(1);
+                        }
                         dp_k(2);
                         sel_count = kk;
                     } else {
@@ -2914,12 +3410,76 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                 dp_end(sp_ai);
             }
             const int kv_block = cfg.kv_block_size();
-            const int sp_as = dp_begin(DP_ATTN_SP);
             const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
             // Phase 3A.7: adaptive Split-K from the active key count only: clamp(ceil(sel_count/32),1,64).
             // Dev-pos: sel_count is dsa_topk (the graph-wide active-key upper bound, 2048 -> 64 splits), so
             // each captured graph keeps a fixed split count; the kernel still clamps to *d_pos+1.
             const int sp_split_k = nc_m1_sp_split_k(sel_count);
+            if (rk) {
+                // Phase 3B.5c Task 3: pinned-RAM KV decode path (host-pos eager forward_body; graph-off PROFILE=1 /
+                // LOCAL_GRAPHS=0).  Order: KV store current row -> mapped pinned RAM (fenced) -> event -> host wait ->
+                // E-core gather selected rows into the 4-region staging -> one bulk H2D into the VRAM scratch ->
+                // existing full-cache sparse attention on the scratch with the static iota `selected` (bitwise same
+                // rows/order as the full-cache kernel).
+                const int si = sparse_layer_of_block[(size_t) b];
+                const RamKvLayerPtrs& rl = ram_kv_layers[(size_t) si];
+                const int sp_rk = dp_begin(DP_RAM_KV);
+                TRY_K(nc_kv_quant_store_ram(sk, sv, cfg.head_dim, kv_block, POS, rl.d_k, rl.d_ksc, rl.d_v, rl.d_vsc,
+                                            err, stream));
+                dp_k(1);
+                if (cudaEventRecord(ev_ram_pre, stream) != cudaSuccess) {
+                    err = "NEMOCHONK: RAM-KV pre event record failed";
+                    return false;
+                }
+                auto rk_t0 = std::chrono::steady_clock::now();
+                if (cudaEventSynchronize(ev_ram_pre) != cudaSuccess) {
+                    err = "NEMOCHONK: RAM-KV pre event sync failed";
+                    return false;
+                }
+                rk_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+                dp_s();
+                const bool pub = sp.has_indexer && !idx_bypass;
+                const int32_t* ids_src = pub ? h_ram_kv_sel : ram_kv_iota_host.data();
+                rk_t0 = std::chrono::steady_clock::now();
+                ram_kv_pool->gather(rl.h_k, rl.h_v, rl.h_ksc, rl.h_vsc, ids_src, sel_count, ram_kv_geom,
+                                    h_ram_kv_stage);
+                rk_gather_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+                ++rk_gathers;
+                ++rk_layers;
+                rk_t0 = std::chrono::steady_clock::now();
+                if (cudaMemcpyAsync(d_ram_kv_scratch, h_ram_kv_stage, (size_t) ram_kv_geom.stage_bytes,
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    err = "NEMOCHONK: RAM-KV staging H2D failed";
+                    return false;
+                }
+                rk_h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+                rk_h2d_bytes += (uint64_t) ram_kv_geom.stage_bytes;
+                dp_k(1);
+                dp_end(sp_rk);
+                const uint8_t* sc = d_ram_kv_scratch;
+                const uint8_t* skc = sc + (size_t) ram_kv_geom.st_off_k;
+                const uint8_t* svc = sc + (size_t) ram_kv_geom.st_off_v;
+                const float* sksc = reinterpret_cast<const float*>(sc + (size_t) ram_kv_geom.st_off_ksc);
+                const float* svsc = reinterpret_cast<const float*>(sc + (size_t) ram_kv_geom.st_off_vsc);
+                const int sp_as = dp_begin(DP_ATTN_SP);
+                if (use_dev_pos) {
+                    TRY_K(nc_sparse_attn_dev(sq, skc, sksc, svc, svsc, d_ram_kv_iota, d_pos_ptr, sel_count,
+                                             cfg.num_q_heads, cfg.head_dim, kv_block, attn_scale, s_attn, err, stream,
+                                             m1_sp_split_scratch, sp_split_k));
+                    dp_k(1);
+                } else {
+                    const bool use_sp_split = (m1_sp_split_scratch != nullptr && sel_count >= 128 &&
+                                               cfg.num_q_heads == 16 && cfg.head_dim == 256);
+                    TRY_K(nc_sparse_attn(sq, skc, sksc, svc, svsc, d_ram_kv_iota, sel_count, cfg.num_q_heads,
+                                         cfg.head_dim, kv_block, attn_scale, s_attn, err, stream,
+                                         use_sp_split ? m1_sp_split_scratch : nullptr,
+                                         use_sp_split ? sp_split_k : 1));
+                    dp_k(use_sp_split ? 2 : 1);
+                }
+                dp_end(sp_as);
+            } else {
+            const int sp_as = dp_begin(DP_ATTN_SP);
             if (use_dev_pos) {
                 TRY_K(nc_kv_quant_store_dev(sk, sv, cfg.head_dim, kv_block, d_pos_ptr, k_cache[bi], k_scales[bi],
                                             v_cache[bi], v_scales[bi], err, stream));
@@ -2938,6 +3498,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                 dp_k(use_sp_split ? 3 : 2);
             }
             dp_end(sp_as);
+            }
             const int sp_ao = dp_begin(DP_ATTN_PROJ);
             TRY_K(linear_apply(sp.wo, s_attn, mixer_out, err));
             dp_k(lin_k(sp.wo));
@@ -3172,6 +3733,17 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                     // non-VRAM expert runs directly on the P-core vpdpwssd pool against its RAM record.  No weight is
                     // copied over PCIe for the non-VRAM experts; their 3 KB weighted partial sum is published to
                     // NON-WC mapped pinned memory (Mode A1) and read by the GPU join kernel right before moe_tail.
+                    const bool p9 = cpu_prof;
+                    P9Clock::time_point p9_t0;
+                    NcCpuPoolProf p9_pool0{};
+                    uint64_t p9_nvme0 = 0;
+                    double p9_wait_h_us = 0.0, p9_fetch_us = 0.0, p9_promo_us = 0.0, p9_la_us = 0.0;
+                    double p9_join_us = 0.0;
+                    if (p9) {
+                        p9_t0 = P9Clock::now();
+                        p9_pool0 = cpu_pool->prof();
+                        p9_nvme0 = pager.io_wait_ns();
+                    }
                     const int sp_hot = dp_begin(DP_MOE_EXPERT_GPU);
                     NcMoeM1Batch batch;
                     batch.top_k = 0;
@@ -3224,6 +3796,8 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         dp_k(2);
                     }
                     dp_end(sp_hot);
+                    if (!use_wave_split) {
+                    // ---- legacy single-wave order (SLENDER_NC_CPU_WAVE_SPLIT=0) ----
                     // Exact cold misses for this layer (this also drains the previous layer's lookahead reads) run on
                     // the host while the GPU hot subset / mixer / shared expert execute.
                     if (n_cpu > 0) {
@@ -3239,6 +3813,7 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         if (!pager.wait_prefetch_async(err)) return false;
                     }
                     // Host pointers to this layer's CPU records (all RAM-resident after the exact prefetch).
+                    const P9Clock::time_point p9_fetch0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                     NcCpuExpertJob jobs[64];
                     for (int k = 0; k < n_cpu; ++k) {
                         const uint8_t* hrec = nullptr;
@@ -3246,34 +3821,46 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         jobs[k].rec = hrec;
                         jobs[k].route_weight = cpu_wts[k];
                     }
+                    if (p9) p9_fetch_us = p9_us_since(p9_fetch0);
                     // 3B.5b Task 2: rate-limited async VRAM promotion of hot RAM-resident experts.  Enqueued on the
                     // dedicated copy stream; it overlaps the CPU-expert layer and never blocks or syncs.  The
                     // expert becomes VRAM-visible on a later token once its copy event is observed complete.
-                    if (vram_promote_enabled) {
+                    // 3B.5c: only in early/mid MoE layers (never the last 4, where the H2D would overlap lm_head).
+                    if (vram_promote_enabled && nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                        const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                         int promoted = 0;
                         if (!pager.note_decode_layer(m.ordinal, ids_ptr, cfg.top_k, vram_promote_min_hits,
                                                      &vram_promote_budget, &promoted, err))
                             return false;
                         la_stat_promoted += (uint64_t) promoted;
                         la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                        if (p9) p9_promo_us = p9_us_since(p9_pr0);
                     }
                     // Wait for the router's latent D2H (stream-ordered right after the router; usually already done).
                     if (latent_copy_pending) {
+                        const P9Clock::time_point p9_w0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                         if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
                             err = "NEMOCHONK: CPU-expert latent sync failed";
                             return false;
                         }
+                        if (p9) p9_wait_h_us = p9_us_since(p9_w0);
                     }
                     // d=+1 cold-only lookahead for the next MoE ordinal: after this layer's exact reads, before the
                     // CPU layer, so its NVMe reads overlap the CPU layer + moe_tail + next router/mixer.
-                    if (!run_lookahead(false)) return false;
+                    {
+                        const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        if (!run_lookahead(false)) return false;
+                        if (p9) p9_la_us = p9_us_since(p9_l0);
+                    }
                     const int sp_cpu = dp_begin(DP_CPU_EXPERT_WAIT);
                     std::chrono::steady_clock::time_point t_cpu;
                     if (dp_on) t_cpu = std::chrono::steady_clock::now();
+                    const P9Clock::time_point p9_old0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                     if (n_cpu > 0) {
                         cpu_pool->run_layer_col4_vpdpwssd(jobs, n_cpu, cs_w1_layout, cs_w2_layout, h_latent_pinned,
                                                           /*bf16_clamp=*/true, h_cpu_partial);
                     }
+                    const P9Clock::time_point p9_j0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                     std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
                     // Mode A1 join: the GPU reads the non-WC mapped pinned partial sum directly (3 KB; no weight H2D).
                     if (n_cpu > 0) {
@@ -3284,8 +3871,188 @@ bool NcEngine::Impl::forward_body(int32_t tok, bool use_dev_pos, int graph_max_n
                         TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
                         dp_k(1);
                     }
+                    const P9Clock::time_point p9_end = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    if (p9) p9_join_us = p9_us_since(p9_j0);
                     if (dp_on) dp_cpu_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
                     dp_end(sp_cpu);
+                    if (p9) {
+                        P9Layer L;
+                        const NcCpuPoolProf p1 = cpu_pool->prof();
+                        L.phase_us = std::chrono::duration<double, std::micro>(p9_end - p9_t0).count();
+                        L.old_wall_us = std::chrono::duration<double, std::micro>(p9_end - p9_old0).count();
+                        L.wait_h_us = p9_wait_h_us;
+                        L.wake_us = (double) (p1.wake_ns - p9_pool0.wake_ns) / 1000.0;
+                        L.pure_us = (double) (p1.pure_ns - p9_pool0.pure_ns) / 1000.0;
+                        L.nvme_us = (double) (pager.io_wait_ns() - p9_nvme0) / 1000.0;
+                        L.misc_us = L.phase_us - L.wait_h_us - L.wake_us - L.pure_us - L.nvme_us;
+                        L.pin_us = (double) (p1.pin_ns - p9_pool0.pin_ns) / 1000.0;
+                        L.quant_us = (double) (p1.quant_ns - p9_pool0.quant_ns) / 1000.0;
+                        L.barrier_us = (double) (p1.barrier_ns - p9_pool0.barrier_ns) / 1000.0;
+                        L.sum_us = (double) (p1.sum_ns - p9_pool0.sum_ns) / 1000.0;
+                        L.join_us = (double) (p1.join_ns - p9_pool0.join_ns) / 1000.0 + p9_join_us;
+                        L.fetch_us = p9_fetch_us;
+                        L.promo_us = p9_promo_us;
+                        L.la_us = p9_la_us;
+                        L.n_cpu = n_cpu;
+                        L.n_ready = n_cpu;
+                        L.n_cold = 0;
+                        L.waves = n_cpu > 0 ? 1 : 0;
+                        p9_add_layer(L, m.ordinal);
+                    }
+                    } else {
+                    // ---- wave-split order (default): RAM-ready CPU experts run while this layer's exact cold reads
+                    //      are in flight; cold experts run after the reads complete.  Same hot split / had_hot / join,
+                    //      same CPU job k order, per-job arithmetic and ascending-j sum.
+                    int ready_idx[64], cold_idx[64], cold_ids[64];
+                    int n_ready = 0, n_cold = 0;
+                    for (int c = 0; c < n_cpu; ++c) {
+                        if (pager.is_ram_resident(m.ordinal, cpu_ids[c])) {
+                            ready_idx[n_ready++] = c;
+                        } else {
+                            cold_ids[n_cold] = cpu_ids[c];
+                            cold_idx[n_cold] = c;
+                            ++n_cold;
+                        }
+                    }
+                    NcCpuExpertJob jobs[64];
+                    // (1) Ready records: fetch_host drains any prior-layer lookahead batch on its first call (counted
+                    //     as NVMe wait) and pins each RAM-hit record at the current layer epoch.
+                    const int sp_pf = dp_begin(DP_MOE_PAGER_H2D);
+                    std::chrono::steady_clock::time_point t_pg;
+                    if (dp_on) t_pg = std::chrono::steady_clock::now();
+                    if (n_ready > 0) {
+                        const P9Clock::time_point p9_f0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        for (int g = 0; g < n_ready; ++g) {
+                            const int c = ready_idx[g];
+                            const uint8_t* hrec = nullptr;
+                            if (!pager.fetch_host(m.ordinal, cpu_ids[c], &hrec, err, nullptr)) return false;
+                            jobs[c].rec = hrec;
+                            jobs[c].route_weight = cpu_wts[c];
+                        }
+                        if (p9) p9_fetch_us += p9_us_since(p9_f0);
+                    } else {
+                        if (!pager.wait_prefetch_async(err)) return false;
+                    }
+                    // (2) Submit this layer's exact cold reads non-blocking; they run while the ready wave computes.
+                    if (n_cold > 0) {
+                        if (!pager.submit_cold_async(m.ordinal, cold_ids, n_cold, err)) return false;
+                    }
+                    if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                    dp_end(sp_pf);
+                    // (3) Promotion early when nothing is cold; otherwise after the cold records are fetched.
+                    //     3B.5c: gated to early/mid MoE layers only (never the last 4, which overlap lm_head).
+                    if (vram_promote_enabled && n_cold == 0 &&
+                        nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                        const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        int promoted = 0;
+                        if (!pager.note_decode_layer(m.ordinal, ids_ptr, cfg.top_k, vram_promote_min_hits,
+                                                     &vram_promote_budget, &promoted, err))
+                            return false;
+                        la_stat_promoted += (uint64_t) promoted;
+                        la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                        if (p9) p9_promo_us = p9_us_since(p9_pr0);
+                    }
+                    // (4) Latent D2H sync only when the CPU pool has work.
+                    if (n_cpu > 0 && latent_copy_pending) {
+                        const P9Clock::time_point p9_w0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
+                            err = "NEMOCHONK: CPU-expert latent sync failed";
+                            return false;
+                        }
+                        if (p9) p9_wait_h_us = p9_us_since(p9_w0);
+                    }
+                    // (5) Next-layer lookahead early when no cold batch occupies the async slot; otherwise after the
+                    //     cold batch drains, just before the cold wave.
+                    if (lookahead_live && n_cold == 0) {
+                        const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        if (!run_lookahead(false)) return false;
+                        if (p9) p9_la_us = p9_us_since(p9_l0);
+                    }
+                    const int sp_cpu = dp_begin(DP_CPU_EXPERT_WAIT);
+                    std::chrono::steady_clock::time_point t_cpu;
+                    if (dp_on) t_cpu = std::chrono::steady_clock::now();
+                    const P9Clock::time_point p9_old0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    int waves = 0;
+                    if (n_ready > 0) {
+                        cpu_pool->run_jobs_col4_vpdpwssd(jobs, n_cpu, ready_idx, n_ready, cs_w1_layout, cs_w2_layout,
+                                                         h_latent_pinned, /*bf16_clamp=*/true,
+                                                         /*quantize_latent=*/true);
+                        ++waves;
+                    }
+                    if (n_cold > 0) {
+                        if (dp_on) t_pg = std::chrono::steady_clock::now();
+                        if (!pager.wait_prefetch_async(err)) return false;
+                        if (dp_on) dp_pager_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                        const P9Clock::time_point p9_fc0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                        for (int g = 0; g < n_cold; ++g) {
+                            const int c = cold_idx[g];
+                            const uint8_t* hrec = nullptr;
+                            if (!pager.fetch_host(m.ordinal, cpu_ids[c], &hrec, err, nullptr)) return false;
+                            jobs[c].rec = hrec;
+                            jobs[c].route_weight = cpu_wts[c];
+                        }
+                        if (p9) p9_fetch_us += p9_us_since(p9_fc0);
+                        if (vram_promote_enabled && nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                            const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                            int promoted = 0;
+                            if (!pager.note_decode_layer(m.ordinal, ids_ptr, cfg.top_k, vram_promote_min_hits,
+                                                         &vram_promote_budget, &promoted, err))
+                                return false;
+                            la_stat_promoted += (uint64_t) promoted;
+                            la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                            if (p9) p9_promo_us = p9_us_since(p9_pr0);
+                        }
+                        if (lookahead_live) {
+                            const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                            if (!run_lookahead(false)) return false;
+                            if (p9) p9_la_us = p9_us_since(p9_l0);
+                        }
+                        cpu_pool->run_jobs_col4_vpdpwssd(jobs, n_cpu, cold_idx, n_cold, cs_w1_layout, cs_w2_layout,
+                                                         h_latent_pinned, /*bf16_clamp=*/true,
+                                                         /*quantize_latent=*/(n_ready == 0));
+                        ++waves;
+                    }
+                    if (n_cpu > 0) cpu_pool->sum_jobs_col4(n_cpu, cfg.expert_latent_dim, h_cpu_partial);
+                    const P9Clock::time_point p9_j0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
+                    // Mode A1 join: the GPU reads the non-WC mapped pinned partial sum directly (3 KB; no weight H2D).
+                    if (n_cpu > 0) {
+                        TRY_K(nc_cpu_partial_join(d_cpu_partial, routed_sum, cfg.expert_latent_dim, had_hot, err,
+                                                  stream));
+                        dp_k(1);
+                    } else if (!had_hot) {
+                        TRY_K(nc_zero(routed_sum, cfg.expert_latent_dim, err, stream));
+                        dp_k(1);
+                    }
+                    const P9Clock::time_point p9_end = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    if (p9) p9_join_us = p9_us_since(p9_j0);
+                    if (dp_on) dp_cpu_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
+                    dp_end(sp_cpu);
+                    if (p9) {
+                        P9Layer L;
+                        const NcCpuPoolProf p1 = cpu_pool->prof();
+                        L.phase_us = std::chrono::duration<double, std::micro>(p9_end - p9_t0).count();
+                        L.old_wall_us = std::chrono::duration<double, std::micro>(p9_end - p9_old0).count();
+                        L.wait_h_us = p9_wait_h_us;
+                        L.wake_us = (double) (p1.wake_ns - p9_pool0.wake_ns) / 1000.0;
+                        L.pure_us = (double) (p1.pure_ns - p9_pool0.pure_ns) / 1000.0;
+                        L.nvme_us = (double) (pager.io_wait_ns() - p9_nvme0) / 1000.0;
+                        L.misc_us = L.phase_us - L.wait_h_us - L.wake_us - L.pure_us - L.nvme_us;
+                        L.pin_us = (double) (p1.pin_ns - p9_pool0.pin_ns) / 1000.0;
+                        L.quant_us = (double) (p1.quant_ns - p9_pool0.quant_ns) / 1000.0;
+                        L.barrier_us = (double) (p1.barrier_ns - p9_pool0.barrier_ns) / 1000.0;
+                        L.sum_us = (double) (p1.sum_ns - p9_pool0.sum_ns) / 1000.0;
+                        L.join_us = (double) (p1.join_ns - p9_pool0.join_ns) / 1000.0 + p9_join_us;
+                        L.fetch_us = p9_fetch_us;
+                        L.promo_us = p9_promo_us;
+                        L.la_us = p9_la_us;
+                        L.n_cpu = n_cpu;
+                        L.n_ready = n_ready;
+                        L.n_cold = n_cold;
+                        L.waves = waves;
+                        p9_add_layer(L, m.ordinal);
+                    }
+                    }
                 } else if (can_grouped_m1) {
                     NcMoeM1Batch batch;
                     batch.top_k = cfg.top_k;
@@ -3607,6 +4374,8 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
     const int sp_use_split = sel_hint >= 128 ? 1 : 0;
     const int sp_gmax = sp_bucket > 0 ? sp_bucket : std::min((int) capacity_val, cfg.dsa_topk);
     const int32_t* d_pos_ptr = d_tok_pos + 1;
+    // Phase 3B.5c P9: one token per decode forward with the CPU-expert path live (prefill clears cpu_experts_live).
+    if (cpu_prof && cpu_live) ++p9_tokens;
 
     auto find_exec = [](const std::vector<LocalGraphEntry>& vec, uint64_t key) -> cudaGraphExec_t {
         for (const LocalGraphEntry& e : vec) {
@@ -3631,9 +4400,16 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
     if (dp_this) {
         for (size_t bi = 0; bi < blocks.size() && dp_this; ++bi) {
             if (blocks[bi].ffn == FfnKind::Moe) {
-                if (find_exec(lg_front, front_key((int) bi)) == nullptr ||
-                    find_exec(lg_mix, mix_key((int) bi)) == nullptr)
+                const bool rk_sparse = ram_kv_decode() && blocks[bi].mixer == MixerKind::SparseMqa;
+                if (find_exec(lg_front, front_key((int) bi)) == nullptr) {
                     dp_this = false;
+                } else if (rk_sparse) {
+                    if (find_exec(lg_ram_pre, mix_key((int) bi)) == nullptr ||
+                        find_exec(lg_ram_post, mix_key((int) bi)) == nullptr)
+                        dp_this = false;
+                } else if (find_exec(lg_mix, mix_key((int) bi)) == nullptr) {
+                    dp_this = false;
+                }
             } else if (find_exec(lg_whole, (uint64_t) bi) == nullptr) {
                 dp_this = false;
             }
@@ -3761,6 +4537,69 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
         return true;
     };
 
+    // ---- Phase 3B.5c Task 3: RAM-KV sparse mixer split into pre (proj + indexer + top-k + publish + current-row KV
+    //      store to pinned RAM) and post (compact sparse attention on the H2D scratch + wo + post-mixer write/RMSNorm
+    //      + shared expert).  Both are device-only and graph-capturable; the pre event is recorded outside capture and
+    //      the host gather/H2D happens between the pre and post launches.
+    auto run_sparse_pre_body = [&](const BlockW& bw, int bi) -> bool {
+        const SparseW& sp = bw.sparse;
+        TRY_L(linear_apply(sp.wq, h_mix, sq, err));
+        TRY_L(linear_apply(sp.wk, h_mix, sk, err));
+        TRY_L(linear_apply(sp.wv, h_mix, sv, err));
+        const bool idx_bypass = (POS + 1) <= cfg.dsa_topk;
+        if (sp.has_indexer) {
+            if (idx_bypass) {
+                TRY_L(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                TRY_L(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, d_pos_ptr,
+                                             idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], err, stream));
+                TRY_L(nc_iota_i32_dev(selected, d_pos_ptr, std::min((int) capacity_val, cfg.dsa_topk), err, stream));
+            } else {
+                TRY_L(nc_layernorm(h_mix, sp.qnorm_w, sp.qnorm_b, H, dsa_eps, idx_qin, err, stream));
+                TRY_L(linear_apply(sp.idx_wq_b, idx_qin, idx_qraw, err));
+                TRY_L(linear_apply(sp.idx_wk, h_mix, idx_kraw, err));
+                TRY_L(linear_apply(sp.idx_weights, h_mix, idx_weights, err));
+                const float wscale = (1.0f / std::sqrt((float) cfg.dsa_head_dim)) *
+                                     (1.0f / std::sqrt((float) cfg.dsa_indexer_heads));
+                TRY_L(nc_indexer_q_quant(idx_qraw, idx_weights, wscale, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                         idx_qbytes, idx_wprime, err, stream));
+                TRY_L(nc_indexer_k_store_dev(idx_kraw, sp.knorm_w, sp.knorm_b, cfg.dsa_head_dim, dsa_eps, d_pos_ptr,
+                                             idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], err, stream));
+                TRY_L(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
+                                            idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], d_pos_ptr, sp_gmax,
+                                            scores, err, stream));
+                TRY_L(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, sp_gmax, selected, err, stream));
+                // Publish the ascending top-k ids to mapped pinned memory for the E-core gather (fenced).
+                TRY_L(nc_ram_kv_publish_selected(selected, cfg.dsa_topk, d_ram_kv_sel, err, stream));
+            }
+        } else {
+            TRY_L(nc_iota_i32_dev(selected, d_pos_ptr, std::min((int) capacity_val, cfg.dsa_topk), err, stream));
+        }
+        const int kv_block = cfg.kv_block_size();
+        const int si = sparse_layer_of_block[(size_t) bi];
+        const RamKvLayerPtrs& rl = ram_kv_layers[(size_t) si];
+        TRY_L(nc_kv_quant_store_dev_ram(sk, sv, cfg.head_dim, kv_block, d_pos_ptr, rl.d_k, rl.d_ksc, rl.d_v, rl.d_vsc,
+                                        err, stream));
+        return true;
+    };
+
+    auto run_sparse_post_body = [&](const BlockW& bw, int bi) -> bool {
+        const SparseW& sp = bw.sparse;
+        const int kv_block = cfg.kv_block_size();
+        const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim);
+        const uint8_t* sc = d_ram_kv_scratch;
+        const uint8_t* skc = sc + (size_t) ram_kv_geom.st_off_k;
+        const uint8_t* svc = sc + (size_t) ram_kv_geom.st_off_v;
+        const float* sksc = reinterpret_cast<const float*>(sc + (size_t) ram_kv_geom.st_off_ksc);
+        const float* svsc = reinterpret_cast<const float*>(sc + (size_t) ram_kv_geom.st_off_vsc);
+        // Existing full-cache kernels read the staged 4-region scratch through the static iota `selected`
+        // (s = i -> row i = the i-th ascending selected key); same rows/order as the full-cache path -> bitwise equal.
+        TRY_L(nc_sparse_attn_dev(sq, skc, sksc, svc, svsc, d_ram_kv_iota, d_pos_ptr, cfg.dsa_topk, cfg.num_q_heads,
+                                 cfg.head_dim, kv_block, attn_scale, s_attn, err, stream, m1_sp_split_scratch, sp_split,
+                                 sel_hint));
+        TRY_L(linear_apply(sp.wo, s_attn, mixer_out, err));
+        return true;
+    };
+
     auto run_sparse_body = [&](const BlockW& bw, int bi) -> bool {
         const SparseW& sp = bw.sparse;
         TRY_L(linear_apply(sp.wq, h_mix, sq, err));
@@ -3787,7 +4626,7 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
                 TRY_L(nc_indexer_scores_dev(idx_qbytes, idx_wprime, cfg.dsa_indexer_heads, cfg.dsa_head_dim,
                                             idx_k_cache[(size_t) bi], idx_k_scales[(size_t) bi], d_pos_ptr, sp_gmax,
                                             scores, err, stream));
-                TRY_L(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, selected, err, stream));
+                TRY_L(nc_dsa_topk_gpu_dev(scores, d_pos_ptr, cfg.dsa_topk, sp_gmax, selected, err, stream));
             }
         } else {
             TRY_L(nc_iota_i32_dev(selected, d_pos_ptr, std::min((int) capacity_val, cfg.dsa_topk), err, stream));
@@ -3847,10 +4686,7 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
         return true;
     };
 
-    auto run_mix_body = [&](int bi) -> bool {
-        const BlockW& bw = blocks[(size_t) bi];
-        if (bw.mixer == MixerKind::Gdp) TRY_L(run_gdp_body(bw, bi));
-        else TRY_L(run_sparse_body(bw, bi));
+    auto run_mix_tail_body = [&](const BlockW& bw) -> bool {
         TRY_L(nc_wide_write_rmsnorm(S0, S1, S2, mixer_out, H, bw.ret_f[0], bw.ret_f[1], bw.ret_f[2], bw.write_f[0],
                                     bw.write_f[1], bw.write_f[2], bw.ffn_read_f[0], bw.ffn_read_f[1], bw.ffn_read_f[2],
                                     bw.ffn_norm, eps, h_ffn, err, stream));
@@ -3866,6 +4702,13 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
             TRY_L(linear_apply(m.shared_w2, act_buf, shared_out, err));
         }
         return true;
+    };
+
+    auto run_mix_body = [&](int bi) -> bool {
+        const BlockW& bw = blocks[(size_t) bi];
+        if (bw.mixer == MixerKind::Gdp) TRY_L(run_gdp_body(bw, bi));
+        else TRY_L(run_sparse_body(bw, bi));
+        return run_mix_tail_body(bw);
     };
 
     auto run_whole_body = [&](int bi) -> bool {
@@ -3949,6 +4792,7 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
             continue;
         }
         const MoeW& m = bw.moe;
+        const bool rk_sparse = ram_kv_decode() && bw.mixer == MixerKind::SparseMqa;
         const uint32_t seq_before = h_mapped_rseq[bi];
         {
             const int sp = dpb(DP_GRAPH_SEG);
@@ -3963,7 +4807,20 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
             cudaEventQuery(ev_router);
             dpe(sp);
         }
-        {
+        if (rk_sparse) {
+            // Phase 3B.5c Task 3: sparse mixer pre graph (proj + indexer + top-k + publish + KV store to pinned RAM).
+            // Launched before the poll/CPU branch so the GPU pre work overlaps the CPU-expert layer; the pre event is
+            // recorded outside capture and waited after the CPU/join branch.
+            const int sp = dpb(DP_GRAPH_SEG);
+            if (!run_or_capture(lg_ram_pre, mix_key((int) bi), [&]() { return run_sparse_pre_body(bw, (int) bi); }))
+                return false;
+            dpk(1);
+            if (cudaEventRecord(ev_ram_pre, stream) != cudaSuccess) {
+                err = "NEMOCHONK: RAM-KV pre event record failed";
+                return false;
+            }
+            dpe(sp);
+        } else {
             const int sp = dpb(DP_GRAPH_SEG);
             if (!run_or_capture(lg_mix, mix_key((int) bi), [&]() { return run_mix_body((int) bi); })) return false;
             dpk(1);
@@ -4012,6 +4869,17 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
                 ids_hoist[k] = (int) mrids[k];
                 w_hoist[k] = mrwts[k];
             }
+        }
+        // Phase 3B.5c P9: phase window starts just after the router ids/weights host copy (before begin_layer).
+        const bool p9 = cpu_prof && cpu_live;
+        P9Clock::time_point p9_t0;
+        NcCpuPoolProf p9_pool0{};
+        uint64_t p9_nvme0 = 0;
+        double p9_wait_h_us = 0.0, p9_fetch_us = 0.0, p9_promo_us = 0.0, p9_la_us = 0.0, p9_join_us = 0.0;
+        if (p9) {
+            p9_t0 = P9Clock::now();
+            p9_pool0 = cpu_pool->prof();
+            p9_nvme0 = pager.io_wait_ns();
         }
         pager.begin_layer();
         if (!cpu_live) {
@@ -4105,6 +4973,9 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
                 dpk(2);
             }
             dpe(sp_hot);
+            if (!use_wave_split) {
+            // ---- legacy single-wave order (SLENDER_NC_CPU_WAVE_SPLIT=0): prefetch all -> fetch -> promo ->
+            //      latent sync -> lookahead -> one CPU layer -> join.
             if (n_cpu > 0) {
                 const int sp_pf = dpb(DP_MOE_PAGER_H2D);
                 std::chrono::steady_clock::time_point t_pg;
@@ -4118,6 +4989,7 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
             } else {
                 if (!pager.wait_prefetch_async(err)) return false;
             }
+            const P9Clock::time_point p9_fetch0 = p9 ? P9Clock::now() : P9Clock::time_point{};
             NcCpuExpertJob jobs[64];
             for (int k = 0; k < n_cpu; ++k) {
                 const uint8_t* hrec = nullptr;
@@ -4125,27 +4997,40 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
                 jobs[k].rec = hrec;
                 jobs[k].route_weight = cpu_wts[k];
             }
-            if (vram_promote_enabled) {
+            if (p9) p9_fetch_us = p9_us_since(p9_fetch0);
+            if (vram_promote_enabled && nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
                 int promoted = 0;
                 if (!pager.note_decode_layer(m.ordinal, ids_hoist, top_k, vram_promote_min_hits, &vram_promote_budget,
                                              &promoted, err))
                     return false;
                 la_stat_promoted += (uint64_t) promoted;
                 la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                if (p9) p9_promo_us = p9_us_since(p9_pr0);
             }
             // Wait for the router's latent D2H (inside the front graph; usually already done by now).
-            if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
-                err = "NEMOCHONK: CPU-expert latent sync failed";
-                return false;
+            {
+                const P9Clock::time_point p9_w0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
+                    err = "NEMOCHONK: CPU-expert latent sync failed";
+                    return false;
+                }
+                if (p9) p9_wait_h_us = p9_us_since(p9_w0);
             }
-            if (la && !lookahead_step(m.ordinal, ids_hoist, top_k, err)) return false;
+            if (la) {
+                const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                if (!lookahead_step(m.ordinal, ids_hoist, top_k, err)) return false;
+                if (p9) p9_la_us = p9_us_since(p9_l0);
+            }
             const int sp_cpu = dpb(DP_CPU_EXPERT_WAIT);
             std::chrono::steady_clock::time_point t_cpu;
             if (dp_this) t_cpu = std::chrono::steady_clock::now();
+            const P9Clock::time_point p9_old0 = p9 ? P9Clock::now() : P9Clock::time_point{};
             if (n_cpu > 0) {
                 cpu_pool->run_layer_col4_vpdpwssd(jobs, n_cpu, cs_w1_layout, cs_w2_layout, h_latent_pinned,
                                                   /*bf16_clamp=*/true, h_cpu_partial);
             }
+            const P9Clock::time_point p9_j0 = p9 ? P9Clock::now() : P9Clock::time_point{};
             std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
             if (n_cpu > 0) {
                 TRY_L(nc_cpu_partial_join(d_cpu_partial, routed_sum, LD, had_hot, err, stream));
@@ -4154,10 +5039,238 @@ bool NcEngine::Impl::forward_local(int32_t tok, std::string& err) {
                 TRY_L(nc_zero(routed_sum, LD, err, stream));
                 dpk(1);
             }
+            const P9Clock::time_point p9_end = p9 ? P9Clock::now() : P9Clock::time_point{};
+            if (p9) p9_join_us = p9_us_since(p9_j0);
             if (dp_this)
                 dp_cpu_wall_ms +=
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
             dpe(sp_cpu);
+            if (p9) {
+                P9Layer L;
+                const NcCpuPoolProf p1 = cpu_pool->prof();
+                L.phase_us = std::chrono::duration<double, std::micro>(p9_end - p9_t0).count();
+                L.old_wall_us = std::chrono::duration<double, std::micro>(p9_end - p9_old0).count();
+                L.wait_h_us = p9_wait_h_us;
+                L.wake_us = (double) (p1.wake_ns - p9_pool0.wake_ns) / 1000.0;
+                L.pure_us = (double) (p1.pure_ns - p9_pool0.pure_ns) / 1000.0;
+                L.nvme_us = (double) (pager.io_wait_ns() - p9_nvme0) / 1000.0;
+                L.misc_us = L.phase_us - L.wait_h_us - L.wake_us - L.pure_us - L.nvme_us;
+                L.pin_us = (double) (p1.pin_ns - p9_pool0.pin_ns) / 1000.0;
+                L.quant_us = (double) (p1.quant_ns - p9_pool0.quant_ns) / 1000.0;
+                L.barrier_us = (double) (p1.barrier_ns - p9_pool0.barrier_ns) / 1000.0;
+                L.sum_us = (double) (p1.sum_ns - p9_pool0.sum_ns) / 1000.0;
+                L.join_us = (double) (p1.join_ns - p9_pool0.join_ns) / 1000.0 + p9_join_us;
+                L.fetch_us = p9_fetch_us;
+                L.promo_us = p9_promo_us;
+                L.la_us = p9_la_us;
+                L.n_cpu = n_cpu;
+                L.n_ready = n_cpu;
+                L.n_cold = 0;
+                L.waves = n_cpu > 0 ? 1 : 0;
+                p9_add_layer(L, m.ordinal);
+            }
+            } else {
+            // ---- wave-split order (default): RAM-ready CPU experts run while this layer's exact cold reads are in
+            //      flight; cold experts run after the reads complete.  Same hot split / had_hot / join, same CPU job
+            //      k order, per-job arithmetic and ascending-j sum (bit-identical CPU partial sum).
+            int ready_idx[64], cold_idx[64], cold_ids[64];
+            int n_ready = 0, n_cold = 0;
+            for (int c = 0; c < n_cpu; ++c) {
+                if (pager.is_ram_resident(m.ordinal, cpu_ids[c])) {
+                    ready_idx[n_ready++] = c;
+                } else {
+                    cold_ids[n_cold] = cpu_ids[c];
+                    cold_idx[n_cold] = c;
+                    ++n_cold;
+                }
+            }
+            NcCpuExpertJob jobs[64];
+            // (1) Ready records: fetch_host drains any prior-layer lookahead batch on its first call (counted as
+            //     NVMe wait) and pins each RAM-hit record at the current layer epoch.  With no ready jobs, drain
+            //     the prior batch explicitly before mixing new reads into the async counters.
+            const int sp_pf = dpb(DP_MOE_PAGER_H2D);
+            std::chrono::steady_clock::time_point t_pg;
+            if (dp_this) t_pg = std::chrono::steady_clock::now();
+            if (n_ready > 0) {
+                const P9Clock::time_point p9_f0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                for (int g = 0; g < n_ready; ++g) {
+                    const int c = ready_idx[g];
+                    const uint8_t* hrec = nullptr;
+                    if (!pager.fetch_host(m.ordinal, cpu_ids[c], &hrec, err, nullptr)) return false;
+                    jobs[c].rec = hrec;
+                    jobs[c].route_weight = cpu_wts[c];
+                }
+                if (p9) p9_fetch_us += p9_us_since(p9_f0);
+            } else {
+                if (!pager.wait_prefetch_async(err)) return false;
+            }
+            // (2) Submit this layer's exact cold reads non-blocking; they run while the ready wave computes.
+            if (n_cold > 0) {
+                if (!pager.submit_cold_async(m.ordinal, cold_ids, n_cold, err)) return false;
+            }
+            if (dp_this)
+                dp_pager_cpu_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+            dpe(sp_pf);
+            // (3) Promotion early when nothing is cold (all selected experts already RAM/VRAM-resident); otherwise
+            //     it runs after the cold records are fetched so every selected RAM expert is counted.  3B.5c:
+            //     gated to early/mid MoE layers only (never the last 4, which overlap lm_head).
+            if (vram_promote_enabled && n_cold == 0 && nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                int promoted = 0;
+                if (!pager.note_decode_layer(m.ordinal, ids_hoist, top_k, vram_promote_min_hits,
+                                             &vram_promote_budget, &promoted, err))
+                    return false;
+                la_stat_promoted += (uint64_t) promoted;
+                la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                if (p9) p9_promo_us = p9_us_since(p9_pr0);
+            }
+            // (4) Latent D2H sync only when the CPU pool has work (n_cpu == 0: skip entirely).
+            if (n_cpu > 0) {
+                const P9Clock::time_point p9_w0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                if (cudaEventSynchronize(ev_latent) != cudaSuccess) {
+                    err = "NEMOCHONK: CPU-expert latent sync failed";
+                    return false;
+                }
+                if (p9) p9_wait_h_us = p9_us_since(p9_w0);
+            }
+            // (5) Next-layer lookahead early when no cold batch occupies the async slot; otherwise it is submitted
+            //     after the cold batch drains, just before the cold wave (pending semantics preserved).
+            if (la && n_cold == 0) {
+                const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                if (!lookahead_step(m.ordinal, ids_hoist, top_k, err)) return false;
+                if (p9) p9_la_us = p9_us_since(p9_l0);
+            }
+            const int sp_cpu = dpb(DP_CPU_EXPERT_WAIT);
+            std::chrono::steady_clock::time_point t_cpu;
+            if (dp_this) t_cpu = std::chrono::steady_clock::now();
+            const P9Clock::time_point p9_old0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+            int waves = 0;
+            if (n_ready > 0) {
+                cpu_pool->run_jobs_col4_vpdpwssd(jobs, n_cpu, ready_idx, n_ready, cs_w1_layout, cs_w2_layout,
+                                                 h_latent_pinned, /*bf16_clamp=*/true, /*quantize_latent=*/true);
+                ++waves;
+            }
+            if (n_cold > 0) {
+                // Cold exact reads: wait for the submitted batch, fetch the RAM-hit host records, promote, submit
+                // the next-layer lookahead, then run the cold wave (reusing the ready wave's latent quantisation).
+                if (dp_this) t_pg = std::chrono::steady_clock::now();
+                if (!pager.wait_prefetch_async(err)) return false;
+                if (dp_this)
+                    dp_pager_cpu_ms +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pg).count();
+                const P9Clock::time_point p9_fc0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                for (int g = 0; g < n_cold; ++g) {
+                    const int c = cold_idx[g];
+                    const uint8_t* hrec = nullptr;
+                    if (!pager.fetch_host(m.ordinal, cpu_ids[c], &hrec, err, nullptr)) return false;
+                    jobs[c].rec = hrec;
+                    jobs[c].route_weight = cpu_wts[c];
+                }
+                if (p9) p9_fetch_us += p9_us_since(p9_fc0);
+                if (vram_promote_enabled && nc_vram_promote_layer_allowed(m.ordinal, cfg.n_moe_blocks)) {
+                    const P9Clock::time_point p9_pr0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    int promoted = 0;
+                    if (!pager.note_decode_layer(m.ordinal, ids_hoist, top_k, vram_promote_min_hits,
+                                                 &vram_promote_budget, &promoted, err))
+                        return false;
+                    la_stat_promoted += (uint64_t) promoted;
+                    la_stat_promoted_bytes += (uint64_t) promoted * (uint64_t) expert_layout.record_bytes;
+                    if (p9) p9_promo_us = p9_us_since(p9_pr0);
+                }
+                if (la) {
+                    const P9Clock::time_point p9_l0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+                    if (!lookahead_step(m.ordinal, ids_hoist, top_k, err)) return false;
+                    if (p9) p9_la_us = p9_us_since(p9_l0);
+                }
+                cpu_pool->run_jobs_col4_vpdpwssd(jobs, n_cpu, cold_idx, n_cold, cs_w1_layout, cs_w2_layout,
+                                                 h_latent_pinned, /*bf16_clamp=*/true,
+                                                 /*quantize_latent=*/(n_ready == 0));
+                ++waves;
+            }
+            if (n_cpu > 0) cpu_pool->sum_jobs_col4(n_cpu, LD, h_cpu_partial);
+            const P9Clock::time_point p9_j0 = p9 ? P9Clock::now() : P9Clock::time_point{};
+            std::atomic_thread_fence(std::memory_order_seq_cst);  // flush host stores before the join launch
+            if (n_cpu > 0) {
+                TRY_L(nc_cpu_partial_join(d_cpu_partial, routed_sum, LD, had_hot, err, stream));
+                dpk(1);
+            } else if (!had_hot) {
+                TRY_L(nc_zero(routed_sum, LD, err, stream));
+                dpk(1);
+            }
+            const P9Clock::time_point p9_end = p9 ? P9Clock::now() : P9Clock::time_point{};
+            if (p9) p9_join_us = p9_us_since(p9_j0);
+            if (dp_this)
+                dp_cpu_wall_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu).count();
+            dpe(sp_cpu);
+            if (p9) {
+                P9Layer L;
+                const NcCpuPoolProf p1 = cpu_pool->prof();
+                L.phase_us = std::chrono::duration<double, std::micro>(p9_end - p9_t0).count();
+                L.old_wall_us = std::chrono::duration<double, std::micro>(p9_end - p9_old0).count();
+                L.wait_h_us = p9_wait_h_us;
+                L.wake_us = (double) (p1.wake_ns - p9_pool0.wake_ns) / 1000.0;
+                L.pure_us = (double) (p1.pure_ns - p9_pool0.pure_ns) / 1000.0;
+                L.nvme_us = (double) (pager.io_wait_ns() - p9_nvme0) / 1000.0;
+                L.misc_us = L.phase_us - L.wait_h_us - L.wake_us - L.pure_us - L.nvme_us;
+                L.pin_us = (double) (p1.pin_ns - p9_pool0.pin_ns) / 1000.0;
+                L.quant_us = (double) (p1.quant_ns - p9_pool0.quant_ns) / 1000.0;
+                L.barrier_us = (double) (p1.barrier_ns - p9_pool0.barrier_ns) / 1000.0;
+                L.sum_us = (double) (p1.sum_ns - p9_pool0.sum_ns) / 1000.0;
+                L.join_us = (double) (p1.join_ns - p9_pool0.join_ns) / 1000.0 + p9_join_us;
+                L.fetch_us = p9_fetch_us;
+                L.promo_us = p9_promo_us;
+                L.la_us = p9_la_us;
+                L.n_cpu = n_cpu;
+                L.n_ready = n_ready;
+                L.n_cold = n_cold;
+                L.waves = waves;
+                p9_add_layer(L, m.ordinal);
+            }
+            }
+        }
+        if (rk_sparse) {
+            // Phase 3B.5c Task 3: wait for the sparse pre graph, gather the selected rows on the E-core pool into the
+            // pinned 4-region staging buffer, issue one bulk H2D into the VRAM scratch, then launch the post graph
+            // (compact sparse attention on the scratch + wo + post-mixer write/RMSNorm + shared expert).  Placed
+            // after the CPU/join branch so CPU experts still overlap the GPU pre work; had_hot/join/routed_sum and
+            // all pager/lookahead/promotion logic are unchanged.
+            const int si = sparse_layer_of_block[(size_t) bi];
+            const RamKvLayerPtrs& rl = ram_kv_layers[(size_t) si];
+            const bool idx_bypass = (POS + 1) <= cfg.dsa_topk;
+            const int n_sel = std::min(cfg.dsa_topk, POS + 1);
+            auto rk_t0 = std::chrono::steady_clock::now();
+            if (cudaEventSynchronize(ev_ram_pre) != cudaSuccess) {
+                err = "NEMOCHONK: RAM-KV pre event sync failed";
+                return false;
+            }
+            rk_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+            if (dp_this) dps();
+            const int sp_rk = dpb(DP_RAM_KV);
+            const int32_t* ids_src = idx_bypass ? ram_kv_iota_host.data() : h_ram_kv_sel;
+            rk_t0 = std::chrono::steady_clock::now();
+            ram_kv_pool->gather(rl.h_k, rl.h_v, rl.h_ksc, rl.h_vsc, ids_src, n_sel, ram_kv_geom, h_ram_kv_stage);
+            rk_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+            ++rk_gathers;
+            rk_t0 = std::chrono::steady_clock::now();
+            if (cudaMemcpyAsync(d_ram_kv_scratch, h_ram_kv_stage, (size_t) ram_kv_geom.stage_bytes,
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                err = "NEMOCHONK: RAM-KV staging H2D failed";
+                return false;
+            }
+            rk_h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rk_t0).count();
+            rk_h2d_bytes += (uint64_t) ram_kv_geom.stage_bytes;
+            dpk(1);
+            dpe(sp_rk);
+            ++rk_layers;
+            const int sp_post = dpb(DP_GRAPH_SEG);
+            if (!run_or_capture(lg_ram_post, mix_key((int) bi), [&]() {
+                    return run_sparse_post_body(bw, (int) bi) && run_mix_tail_body(bw);
+                }))
+                return false;
+            dpk(1);
+            dpe(sp_post);
         }
     }
 
@@ -4247,6 +5360,14 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     impl->use_pal12 = !(p12_env != nullptr && p12_env[0] == '0');
     const char* dp_env = std::getenv("SLENDER_NC_DECODE_PROFILE");
     impl->decode_profile = (dp_env != nullptr && dp_env[0] == '1');
+    // Phase 3B.5c P9 CPU-phase profiler: on with SLENDER_NC_CPU_PROF=1 or SLENDER_NC_DECODE_PROFILE=1.  Optional
+    // per-layer [P9L] lines with SLENDER_NC_CPU_PROF_LAYERS=1.  Off: zero clock reads in the CPU phase.
+    {
+        const char* cp_env = std::getenv("SLENDER_NC_CPU_PROF");
+        impl->cpu_prof = (cp_env != nullptr && cp_env[0] == '1') || impl->decode_profile;
+        const char* cpl_env = std::getenv("SLENDER_NC_CPU_PROF_LAYERS");
+        impl->cpu_prof_layers = (cpl_env != nullptr && cpl_env[0] == '1');
+    }
     const char* mr_env = std::getenv("SLENDER_NC_MAPPED_ROUTER");
     impl->use_mapped_router = !(mr_env != nullptr && mr_env[0] == '0');
     // Phase 3A.7: one-launch fused MoE router; =0 keeps the old rmsnorm+gate+top-k+down sequence for A/B.
@@ -4262,6 +5383,11 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
     // lookahead (K=10 default, 0 disables; P4 pruned K>=16, so the env is clamped to <= 12 for A/B only).
     const char* ce_env = std::getenv("SLENDER_NC_CPU_EXPERTS");
     impl->cpu_experts_requested = !(ce_env != nullptr && ce_env[0] == '0');
+    {
+        // Phase 3B.5c: CPU-expert wave split (default ON; =0 restores the legacy prefetch-all single-wave order).
+        const char* ws_env = std::getenv("SLENDER_NC_CPU_WAVE_SPLIT");
+        impl->use_wave_split = !(ws_env != nullptr && ws_env[0] == '0');
+    }
     {
         int k = 10;
         const char* lk_env = std::getenv("SLENDER_NC_LOOKAHEAD_K");
@@ -4290,7 +5416,13 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         // 3B.5b Task 2: async decode VRAM promotion (default ON; =0 opts out for clean A/B).
         const char* vp = std::getenv("SLENDER_NC_VRAM_PROMOTE");
         impl->vram_promote_enabled = !(vp != nullptr && vp[0] == '0');
-        impl->vram_promote_min_hits = 2;
+        // Phase 3B.5c A/B (3 interleaved reps each, 95B auto slots): MIN_HITS=3 raises 4K fixed decode-64 hits
+        // 67.2% -> 70.8% (+3.6 pp, meets the 70% target) and 32K fixed 73.4% -> 74.1% (+0.7 pp, mean 41.15 vs
+        // 42.86 ms, median 39.51 vs 44.12), and the 32K normal low-hit stream 19.6% -> 20.3% (NVMe 1731 vs 1709,
+        // cold 9.46 vs 9.27 MB/tok) at ~+2 ms mean on that stream; 4K fixed costs ~+1.6 ms mean.  Promotion count
+        // drops (4K fixed 184 vs 189; 32K fixed 176 vs 189; 32K normal 90 vs 93) because the promoted set is hotter.
+        // Default changed to 3 after that A/B; SLENDER_NC_VRAM_PROMOTE_MIN_HITS=2 restores the old default.
+        impl->vram_promote_min_hits = 3;
         if (const char* mh = std::getenv("SLENDER_NC_VRAM_PROMOTE_MIN_HITS"); mh != nullptr && mh[0] != '\0') {
             const int v = std::atoi(mh);
             if (v >= 1) impl->vram_promote_min_hits = v;
@@ -4343,6 +5475,65 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
         impl->pal12_cache_enabled = enabled && !path.empty();
         impl->pal12_cache_path = path;
     }
+    // Phase 3B.5c Task 3: resolve SLENDER_NC_RAM_KV (pinned-RAM FP8 KV for the sparse layers) before alloc_state, so
+    // the KV arena / prefill mirror are allocated there and the auto VRAM-slot formula can add the mirror bytes back.
+    // Auto ON iff the effective max context > 36,864 (4K / `--ctx 36864` runs stay on VRAM KV); `=1` forces ON, `=0`
+    // forces OFF; an invalid value warns and falls back to auto.  The synth 2x32 geometry and the tensor-dump path
+    // force OFF (the dump reference path keeps the full VRAM KV).  The effective capacity formula matches alloc_state.
+    {
+        int64_t cap = opts.max_context > 0 ? (int64_t) opts.max_context
+                                           : (int64_t) std::min(impl->cfg.max_position_embeddings, 8192);
+        if (cap > impl->cfg.max_position_embeddings) cap = impl->cfg.max_position_embeddings;
+        if (cap < 0) cap = 0;
+        impl->ram_kv_effective_ctx = cap;
+        std::vector<int> sparse_blocks;
+        for (const BlockDesc& bd : impl->cfg.blocks) {
+            if (bd.mixer == MixerKind::SparseMqa && bd.index >= 0 &&
+                bd.index < (int) impl->cfg.blocks.size())
+                sparse_blocks.push_back(bd.index);
+        }
+        std::sort(sparse_blocks.begin(), sparse_blocks.end());
+        sparse_blocks.erase(std::unique(sparse_blocks.begin(), sparse_blocks.end()), sparse_blocks.end());
+        impl->sparse_blocks = sparse_blocks;
+        impl->sparse_layer_of_block.assign(impl->cfg.blocks.size(), -1);
+        for (size_t s = 0; s < sparse_blocks.size(); ++s)
+            impl->sparse_layer_of_block[(size_t) sparse_blocks[s]] = (int) s;
+        const int n_sparse = (int) sparse_blocks.size();
+        const bool geo_ok = cap > 0 && n_sparse > 0 && impl->cfg.num_q_heads == 16 && impl->cfg.head_dim == 256 &&
+                            impl->cfg.kv_block_size() == 128 && impl->cfg.dsa_topk == 2048 &&
+                            impl->cfg.dsa_head_dim > 0 && impl->cfg.n_moe_blocks > 0;
+        const char* dump_env = std::getenv("SLENDER_NC_DUMP_TENSORS");
+        const bool dump_requested = (dump_env != nullptr && dump_env[0] != '\0');
+        const char* rk_env = std::getenv("SLENDER_NC_RAM_KV");
+        const NcRamKvPolicy pol = nc_ram_kv_policy(rk_env, cap, geo_ok && !dump_requested);
+        impl->ram_kv_geometry_ok = geo_ok;
+        impl->ram_kv_forced = pol.forced;
+        impl->ram_kv_auto_on = pol.auto_on;
+        impl->ram_kv_enabled = pol.enabled;
+        if (pol.invalid_env) {
+            std::fprintf(stderr,
+                         "nemochonk: NC-RAMKV: invalid SLENDER_NC_RAM_KV='%s' (expected 1 or 0); treating as auto "
+                         "(%s; effective ctx %lld)\n",
+                         rk_env, pol.auto_on ? "ON" : "OFF", (long long) cap);
+        }
+        if (impl->ram_kv_enabled) {
+            impl->ram_kv_n_sparse = n_sparse;
+            impl->ram_kv_geom = nc_ram_kv_geometry(cap, n_sparse, impl->cfg.head_dim, impl->cfg.kv_block_size(),
+                                                   impl->cfg.dsa_head_dim, impl->cfg.dsa_topk);
+        } else {
+            const char* why = "auto: effective ctx <= 36864";
+            if (pol.explicit_off) {
+                why = "explicit SLENDER_NC_RAM_KV=0";
+            } else if (!geo_ok) {
+                why = "geometry not supported (needs 16 heads x 256, kv_block 128, dsa_topk 2048, sparse blocks)";
+            } else if (dump_requested) {
+                why = "tensor dump path keeps VRAM KV";
+            }
+            std::fprintf(stderr, "nemochonk: NC-RAMKV: OFF (%s; effective ctx %lld; auto threshold > %lld; %s)\n",
+                         why, (long long) cap, (long long) kNcRamKvAutoMinContext,
+                         pol.forced ? "SLENDER_NC_RAM_KV=1 forced but gated off" : "no override");
+        }
+    }
     // load_weights() scopes the mmapped checkpoint to itself, so the 4 shard views are unmapped as soon as the trunk
     // upload + host-embed copy finish — before the pager allocates the RAM cache and before inference begins.
     impl->open_pre_ms = open_ms(t_open0);
@@ -4383,9 +5574,11 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             }
         }
         // RAM cache budget: explicit --ram-cache-gib/--ram, else SLENDER_NC_RAM_CACHE_GIB, else auto-sized from
-        // available host RAM (see resolve_ram_cache_gib).  Never overrides an explicit flag or env value.
+        // available host RAM (see resolve_ram_cache_gib).  Never overrides an explicit flag or env value.  The
+        // auto rule subtracts the extra pinned RAM-KV bytes (outside the 10 GiB expert cache) when RAM KV is on.
         double gib = 0.0;
-        if (!resolve_ram_cache_gib(opts.ram_cache_gib, gib, err)) return nullptr;
+        const double extra_pinned = impl->ram_kv_enabled ? (double) impl->ram_kv_geom.pinned_total_bytes : 0.0;
+        if (!resolve_ram_cache_gib(opts.ram_cache_gib, extra_pinned, gib, err)) return nullptr;
         const double bytes = gib * 1024.0 * 1024.0 * 1024.0;
         const size_t ram_bytes = bytes >= (double) std::numeric_limits<size_t>::max()
                                      ? std::numeric_limits<size_t>::max()
@@ -4411,6 +5604,33 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const size_t reserve = (size_t) (0.75 * 1024.0 * 1024.0 * 1024.0);
                     budget_bytes = (free_b > reserve) ? (free_b - reserve) : 0;
+                    // Phase 3B.5c Task 3: RAM-KV auto-slot budget.  The prefill mirror is carved from the reserved
+                    // tail of this same slot block (not extra VRAM) and released to the cache at the first decode
+                    // finalize, so the long-context budget is just (free VRAM - 0.75 GiB) with the RAM-KV-only
+                    // scratch + static iota (~1.04 MiB) added back: ~1,251 slots (vs ~1,056 with native VRAM KV).
+                    // At short ctx (<= 36,864) the removed native main KV is subtracted as well, so the slot count
+                    // equals RAM_KV=0 exactly (4K/32K parity: 1,292/1,237 -> same seed set and execution path).
+                    if (impl->ram_kv_enabled) {
+                        const int64_t adj = nc_ram_kv_slot_budget_adjust_bytes(
+                            impl->ram_kv_geom, impl->ram_kv_enabled, impl->ram_kv_effective_ctx);
+                        const bool long_ctx = impl->ram_kv_effective_ctx > kNcRamKvAutoMinContext;
+                        if (adj > 0) {
+                            budget_bytes += (size_t) adj;
+                        } else if (adj < 0) {
+                            const size_t sub = (size_t) (-adj);
+                            budget_bytes = (budget_bytes > sub) ? (budget_bytes - sub) : 0;
+                        }
+                        std::fprintf(stderr,
+                                     "nemochonk: NC-RAMKV: auto VRAM slot budget adjust %+.2f MiB (scratch+iota "
+                                     "%.2f MiB added back%s; effective ctx %lld; mirror %.2f MiB carved from the reserved "
+                                     "slot tail, not extra VRAM)\n",
+                                     (double) adj / (1024.0 * 1024.0),
+                                     (double) (impl->ram_kv_geom.stage_bytes + impl->ram_kv_geom.sel_bytes) /
+                                         (1024.0 * 1024.0),
+                                     long_ctx ? "" : " - native main KV so slots equal RAM_KV=0",
+                                     (long long) impl->ram_kv_effective_ctx,
+                                     (double) impl->ram_kv_geom.mirror_bytes / (1024.0 * 1024.0));
+                    }
                 }
             } else {
                 budget_bytes = (size_t) (vram_cache_gib * 1024.0 * 1024.0 * 1024.0);
@@ -4438,6 +5658,8 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
             return nullptr;
         }
         t_pager_ms = open_ms(t_open0);
+        // Phase 3B.5c P9: enable the pager's NVMe-wait accumulator only when the CPU profiler is on (zero cost off).
+        impl->pager.set_io_timing(impl->cpu_prof);
         // Phase 3A.7: all-VRAM zero-sync expert mode now also covers raw banks (local synth full-graph);
         // real 95B uses col4 and is unchanged. Raw all-VRAM is skipped when CodeStrips MXFP4 is enabled
         // (that opt-in path expects the host-record flow), and can be disabled with SLENDER_NC_RAW_ALLVRAM=0
@@ -4490,7 +5712,28 @@ std::unique_ptr<NcEngine> NcEngine::open(const NcOpenOptions& opts, std::string&
                     err = "NEMOCHONK: NC-4 mapped pinned device alias failed";
                     return nullptr;
                 }
-                impl->cpu_pool = std::make_unique<NcCpuExpertPool>(0);
+                // Phase 3B.5c pool configuration: thread count, bounded spin/park, small-batch thread policy.
+                // SLENDER_NC_CPU_THREADS=0 (default) = all P-core logical CPUs primary-first; SLENDER_NC_CPU_SPIN_US
+                // (default 3000; 0 = park immediately); SLENDER_NC_CPU_SMALL_BATCH_THREADS (default 0 = off) with
+                // SLENDER_NC_CPU_SMALL_BATCH_MAX (default 3 CPU jobs); pin the main thread once at open.
+                NcCpuExpertPool::Options po;
+                po.prof = impl->cpu_prof;
+                if (const char* v = std::getenv("SLENDER_NC_CPU_THREADS"); v != nullptr && v[0] != '\0')
+                    po.num_threads = std::atoi(v);
+                if (const char* v = std::getenv("SLENDER_NC_CPU_SPIN_US"); v != nullptr && v[0] != '\0')
+                    po.spin_us = std::atoi(v);
+                if (const char* v = std::getenv("SLENDER_NC_CPU_SMALL_BATCH_THREADS"); v != nullptr && v[0] != '\0')
+                    po.small_batch_threads = std::atoi(v);
+                if (const char* v = std::getenv("SLENDER_NC_CPU_SMALL_BATCH_MAX"); v != nullptr && v[0] != '\0')
+                    po.small_batch_max = std::atoi(v);
+                impl->cpu_pool = std::make_unique<NcCpuExpertPool>(po);
+                impl->cpu_pool->pin_main();  // pin once at open; restored by the pool destructor
+                std::fprintf(stderr,
+                             "nemochonk: NC-4 CPU pool: cpu_threads=%d spin_us=%d small_batch_threads=%d "
+                             "small_batch_max=%d wave_split=%d pin=open\n",
+                             impl->cpu_pool->num_threads(), po.spin_us >= 0 ? po.spin_us : 3000,
+                             po.small_batch_threads >= 0 ? po.small_batch_threads : 0,
+                             po.small_batch_max >= 0 ? po.small_batch_max : 3, impl->use_wave_split ? 1 : 0);
                 impl->cpu_experts_live = true;
                 std::fprintf(stderr,
                              "nemochonk: NC-4 CPU experts ON: %d P-core threads (%s), %zu pinned RAM slots; non-VRAM "
@@ -4661,6 +5904,14 @@ bool NcEngine::Impl::forward_chunk_batched(const int32_t* toks, int C, std::stri
     const int vd = cfg.gdp_v_head_dim;
     const int kv_block = cfg.kv_block_size();
     const int base_pos = (int) position_val;
+    // Phase 3B.5c Task 3: batched prefill reads/writes the sparse-layer KV in the VRAM mirror (the existing
+    // nc_kv_quant_store_batched / nc_sparse_attn_batched kernels are unchanged).  The mirror is held across all
+    // prompt chunks and is copied D2H + freed at the first decode forward().  A new batched prefill after a decode
+    // phase re-allocates the mirror lazily.
+    if (ram_kv_enabled) {
+        if (!ensure_ram_kv_mirror(err)) return false;
+        ram_kv_mirror_dirty = true;
+    }
     // Phase 3B.5a: a new prompt restarts the prefill frequency totals; a continuation chunk keeps accumulating.
     // Any retained RAM marks from an earlier chunk are released here so this chunk's streaming has the full cache,
     // and are re-established per layer from the cumulative counts.
@@ -5888,6 +7139,11 @@ bool NcEngine::forward_chunk(const int32_t* toks, int n, std::string& err) {
             }
             done += step;
         }
+        // Phase 3B.5c Task 3: while the RAM-KV prefill mirror is reserved in the VRAM slot tail, defer the seed
+        // epilogue.  A chunk-end seed would only see the reduced usable slot count (full - reserved) and the
+        // cumulative prompt counts are complete only after the last chunk; finalize_ram_kv_for_decode() runs the one
+        // full-slot seed from pinned RAM after releasing the reservation, then sets the decode NVMe/RAM-hit baselines.
+        if (impl_->ram_kv_enabled && impl_->ram_kv_mirror_live) return true;
         // Phase 3B.5a: the borrowed VRAM tail has been released by forward_chunk_batched (BorrowGuard); with the
         // prefill stream synced, pin the per-layer RAM retention set and bulk-seed the VRAM cache from it.
         if (impl_->prefill_seed_enabled && !impl_->finish_prefill_seed(err)) return false;
@@ -5909,6 +7165,16 @@ bool NcEngine::reset(std::string& err) {
         return false;
     }
     if (!impl_->zero_state(err)) return false;
+    // Phase 3B.5c Task 3: a reset releases any reserved RAM-KV prefill mirror (the pager tail slots return to the
+    // expert cache) and clears the sparse full-cache pointers; the pinned host KV was zeroed by zero_state.  The
+    // next batched prefill re-reserves the mirror; a token-by-token prompt uses the decode RAM-KV path directly.
+    if (impl_->ram_kv_mirror_live) {
+        impl_->pager.release_tail_reservation();
+        impl_->d_ram_kv_mirror = nullptr;
+        impl_->ram_kv_mirror_live = false;
+        impl_->ram_kv_mirror_dirty = false;
+        impl_->clear_ram_kv_caches();
+    }
     impl_->position_val = 0;
     impl_->prev_argmax = 0;
     std::fill(impl_->logits_host.begin(), impl_->logits_host.end(), 0.0f);

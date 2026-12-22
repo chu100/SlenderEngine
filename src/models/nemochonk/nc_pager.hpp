@@ -25,6 +25,15 @@ struct NcExpertLayout {
 
 NcExpertLayout make_expert_layout(const NemochonkConfig& cfg);
 
+/// Phase 3B.5c: layer gate for the async decode VRAM promotion hook.  Promotions are launched only from the
+/// early/mid MoE layers, never from the last 4 MoE layers: those run immediately before/overlapping lm_head's
+/// 1.6 GiB output_w read + logits D2H, where an async RAM->VRAM copy on copy_stream steals VRAM/PCIe bandwidth
+/// from lm_head.  For 95B (28 MoE blocks) this allows ordinals 0..23.  The pager itself is unchanged: the call
+/// sites simply skip note_decode_layer for gated layers (poll/budget/reset, seed and lookahead are untouched).
+inline bool nc_vram_promote_layer_allowed(int ordinal, int n_moe_blocks) {
+    return ordinal >= 0 && n_moe_blocks > 0 && ordinal < n_moe_blocks - 4;
+}
+
 /// Synchronous, deterministic expert-record reader.  Records stream from the bank with unbuffered DirectFile reads
 /// into a bounded pinned host cache (0 bytes = pure cold NVMe streaming through a single pinned staging record) and
 /// are copied into a ring of fixed VRAM staging slots.  The bytes handed to the device are the same in both modes,
@@ -64,6 +73,11 @@ public:
     bool fetch(int moe_block, int expert, const uint8_t** device_record, std::string& err, void* stream = nullptr);
     /// NC-4: read-only residency check (no cache touch, no stats, no async drain).
     bool is_vram_resident(int moe_block, int expert) const;
+    /// Phase 3B.5c: read-only RAM residency check (no touch, no stats, no async drain).  True when the expert has a
+    /// pinned RAM-cache slot (including a lookahead slot still being read or a promotion source; the caller must
+    /// have drained any prior async batch before reading the record).  Used to split a layer's CPU experts into the
+    /// RAM-ready wave and the cold wave.
+    bool is_ram_resident(int moe_block, int expert) const;
     /// NC-4: zero-copy VRAM hit.  Counts a vram hit and returns the device record pointer without draining any
     /// in-flight async lookahead prefetch, so hot GPU work can launch while speculative NVMe reads complete.
     /// Returns false when the expert is not VRAM-resident (leave `err` untouched).
@@ -81,12 +95,33 @@ public:
                           void* stream = nullptr);
     /// Restores full VRAM expert cache slot count after a borrowed-arena prefill completes.
     void restore_tail_vram();
+    /// Phase 3B.5c Task 3: persistently reserve the top VRAM cache slots for the RAM-KV prefill mirror (carved from
+    /// the slot block, so the mirror is not extra VRAM).  While reserved, the usable expert cache is
+    /// `full_vram_slots - reserved`; borrow_tail_vram() borrows below the reservation; the returned pointer is the
+    /// reserved region base (`vram_base + (full - reserved) * record_bytes`).  `want_bytes` -> reserved =
+    /// ceil(want_bytes / record_bytes); fails if that leaves fewer than 16 usable slots.  Call only while no borrow
+    /// is active; the SLRU cache is reset to the usable slot count.  release_tail_reservation() restores the full
+    /// slot count and resets the cache (call after the mirror has been copied to pinned RAM, before decode).
+    bool reserve_tail_vram(size_t want_bytes, uint8_t** out_ptr, size_t* out_slots, size_t* out_bytes,
+                           std::string& err);
+    /// Releases a persistent tail reservation: `vram_slots` returns to `full_vram_slots` and the cache is reset
+    /// (the former mirror region becomes ordinary expert slots).  No-op when nothing is reserved / not open.
+    void release_tail_reservation();
+    /// Reserved tail slot count (0 when none); `vram_slots()` is the usable count while reserved.
+    int reserved_tail_slots() const;
     /// When enabled during wide-chunk prefill, exclusive RAM->VRAM promotions skip D2H eviction swaps (0 wasted PCIe D2H).
     void set_streaming_no_d2h(bool enable);
     /// NC-4: Issues non-blocking background DirectFile reads into pinned RAM slots (e.g. d=+1/+2 lookahead)
     /// without waiting for completion; returns immediately. Call wait_prefetch_async() before using records.
     bool submit_prefetch_async(int moe_block, const int* experts, int count, std::string& err, void* stream = nullptr);
     bool wait_prefetch_async(std::string& err);
+    /// Phase 3B.5c: non-blocking submission of THIS layer's exact cold misses (wave-split path).  Drains any prior
+    /// async batch first (counted as an IO wait), then for each non-VRAM, non-RAM-resident expert acquires a RAM slot
+    /// pinned at the CURRENT layer epoch (so promotions / sibling evictions in this layer cannot steal it) and
+    /// submits its DirectFile read.  RAM hits are touched/pinned and skipped; VRAM hits are skipped.  Does not wait:
+    /// call wait_prefetch_async() before fetch_host() of the same experts.  Returns false when no evictable RAM slot
+    /// or on a submit error (an error the old blocking prefetch also raised).
+    bool submit_cold_async(int moe_block, const int* experts, int count, std::string& err);
     /// NC-4: non-blocking speculative lookahead prefetch.  Starts NVMe reads without ever calling
     /// cudaStreamSynchronize: uses a free pinned RAM slot, or evicts a slot that is not pinned by the current layer
     /// (older-epoch records have no in-flight consumer on the CPU-expert path); if every slot is pinned by the
@@ -159,6 +194,11 @@ public:
     uint64_t ram_hits() const;
     uint64_t vram_hits() const;
     uint64_t records_fetched() const;
+    /// Phase 3B.5c P9: accumulate the wall time spent blocked on DirectFile/NVMe waits (IOCP waits and cold-path
+    /// stream syncs) into `io_wait_ns()`.  Off by default (zero clock reads when off); the engine enables it when
+    /// SLENDER_NC_CPU_PROF=1 or SLENDER_NC_DECODE_PROFILE=1.
+    void set_io_timing(bool enable);
+    uint64_t io_wait_ns() const;
 
 private:
     struct Impl;
