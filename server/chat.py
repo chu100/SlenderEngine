@@ -743,7 +743,8 @@ class ChatFormatter:
 
     def format_prompt(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
                       add_generation_prompt: bool = True, enable_thinking: bool | None = None,
-                      reasoning_effort: str | None = None, store: bool = True) -> tuple[list[int], list[str], dict[str, Any]]:
+                      reasoning_effort: str | None = None, preserve_thinking: bool | None = None,
+                      store: bool = True) -> tuple[list[int], list[str], dict[str, Any]]:
         if not messages:
             raise ValueError("messages must be a non-empty list")
         if self.family == "mistral":
@@ -751,8 +752,12 @@ class ChatFormatter:
                 messages, tools=tools, add_generation_prompt=add_generation_prompt,
                 enable_thinking=enable_thinking, reasoning_effort=reasoning_effort, store=store)
         images, rendered_msgs, sentinel = [], [], "\U000F0EFF"
+        props = {t.get("name"): p.get("properties") for t in tools or [] if isinstance(t, dict) and isinstance(p := t.get("parameters"), dict)}
         for m in messages:
             mc = dict(m)
+            for k in ("reasoning_content", "reasoning"):
+                if mc.get(k) is not None:
+                    mc[k] = self._mark(mc[k])
             c = mc.get("content")
             if isinstance(c, list):
                 parts = []
@@ -781,7 +786,7 @@ class ChatFormatter:
                             try:
                                 parsed_args = json.loads(fn["arguments"])
                                 if isinstance(parsed_args, dict):
-                                    fn["arguments"] = parsed_args
+                                    fn["arguments"] = _schema_order(parsed_args, props.get(fn.get("name")))
                             except Exception:
                                 pass
                         tcc["function"] = fn
@@ -805,6 +810,8 @@ class ChatFormatter:
             kw["enable_thinking"] = think
         if mapped_effort is not None:
             kw["reasoning_effort"] = mapped_effort
+        if preserve_thinking is not None:
+            kw["preserve_thinking"] = preserve_thinking
         try:
             prompt = self.template.render(messages=rendered_msgs, tools=marked_tools, add_generation_prompt=add_generation_prompt, **kw)
         except TemplateRequestError:
@@ -825,6 +832,14 @@ class ChatFormatter:
             "prompt_text": clean, "think_style": self.think_style, "tool_format": self.tool_format,
             "think_prefilled": prefilled, "thinking": True if think is None else bool(think), "tools": ordered or [],
         }
+
+
+def _schema_order(args: dict[str, Any], props: Any) -> dict[str, Any]:
+    """Undo a client's key sorting of tool-call arguments (Hermes sends them sorted): a model writes parameters in
+    the order of the tool schema, and replaying them in another order stops the KV cache at that tool call."""
+    if not isinstance(props, dict) or list(args) != sorted(args):
+        return args
+    return {**{k: args[k] for k in props if k in args}, **{k: v for k, v in args.items() if k not in props}}
 
 
 def _extract_image_src(part: dict[str, Any]) -> str | None:
@@ -867,6 +882,12 @@ def normalize_openai_messages(req: dict[str, Any]) -> tuple[list[dict[str, Any]]
         for k in ("name", "tool_call_id", "tool_calls"):
             if m.get(k):
                 entry[k] = m[k]
+        # Qwen3.5+/Qwen4 templates write earlier reasoning back inside <think> (preserve_thinking, on by default).
+        # Without it the model loses its own plan between tool calls, and every turn is prefilled again.
+        if entry["role"] == "assistant":
+            for k in ("reasoning_content", "reasoning"):
+                if m.get(k) is not None:
+                    entry[k] = m[k]
         msgs.append(entry)
     opts: dict[str, Any] = {}
     if req.get("reasoning_effort") is not None:
@@ -876,6 +897,8 @@ def normalize_openai_messages(req: dict[str, Any]) -> tuple[list[dict[str, Any]]
         opts["enable_thinking"] = bool(ctk["enable_thinking"])
     elif "enable_thinking" in req:
         opts["enable_thinking"] = bool(req["enable_thinking"])
+    if ctk.get("preserve_thinking") is not None:
+        opts["preserve_thinking"] = bool(ctk["preserve_thinking"])
     return msgs, _normalize_tools(req.get("tools")), opts
 
 
