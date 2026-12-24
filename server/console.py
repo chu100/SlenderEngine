@@ -13,7 +13,8 @@ _VALID_LEVELS = frozenset({"quiet", "normal", "verbose"})
 
 _SIGNAL_RE = re.compile(
     r"slenderengine:\s*auto:|weights|vram|resident(\s+complement)?|expert|dflash2?|mtp|lora|"
-    r"vision|mmproj|asymmetric\s+tp|tp\d*\s+p2p|graphs?\s+captured|ready|error|failed|warning:|warn",
+    r"vision|mmproj|asymmetric\s+tp|tp\d*\s+p2p|graphs?\s+captured|ready|error|failed|warning:|warn|"
+    r"hipblaslt|tuning enabled|draft head",
     re.IGNORECASE,
 )
 _ERR_RE = re.compile(r"\b(error|failed)\b", re.IGNORECASE)

@@ -64,6 +64,17 @@ def test_resolve_log_level_and_cli_flags(monkeypatch: pytest.MonkeyPatch):
     assert parse_args(["--verbose"]).log_level == "verbose"
 
 
+def test_normal_level_forwards_startup_signal_lines():
+    # Lines an operator uses to verify a tuned build (table loaded, draft
+    # head) must survive the default "normal" level, not only "verbose".
+    stream = _TtyStringIO(tty=False)
+    c = ConsoleLog("normal", stream=stream)
+    assert c.forward_engine_line(
+        "prefill gemm: hipBLASLt tuning enabled (N rows, gfx11xx, version N)")
+    assert c.forward_engine_line("slenderengine: draft head over N tokens")
+    assert not c.forward_engine_line("some routine engine chatter")
+
+
 def test_ansi_color_tty_and_no_color(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
 
