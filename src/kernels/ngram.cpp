@@ -498,7 +498,7 @@ namespace {
 
 #if !defined(_WIN32)
 constexpr uint64_t kPleShmHeaderBytes = 4096;
-constexpr char kPleShmMagic[16] = "SLENDER-PLE-V1\0\0";
+constexpr char kPleShmMagic[16] = "SLENDER-PLE-V1";
 constexpr uint32_t kPleShmVersion = 1;
 constexpr uint32_t kPleShmStateEmpty = 0;
 constexpr uint32_t kPleShmStateReady = 1;
