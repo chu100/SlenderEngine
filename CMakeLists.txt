@@ -3153,6 +3153,11 @@ if(SLENDER_NATIVE_EXPERTS)
       target_include_directories(slender_mmq BEFORE PRIVATE ${_slender_tq_overlay_dir} ${_slender_tq_overlay_dir}/include)
     endif()
     target_compile_definitions(slender_mmq PRIVATE GGML_USE_HIP=1)
+    # moe_prefill_kq_hip.hip picks its RDNA3 WMMA kernel on the host.  slender_mmq does not link slender_hip_runtime,
+    # so it needs the macro here too; without it that kernel is never launched.
+    if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
+      target_compile_definitions(slender_mmq PRIVATE SLENDER_WMMA_GFX11=1)
+    endif()
     if(SLENDER_MMQ_KQUANTS)
       target_compile_definitions(slender_mmq PRIVATE SLENDER_MMQ_KQUANTS=1)
     endif()

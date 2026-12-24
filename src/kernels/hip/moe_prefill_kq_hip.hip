@@ -39,9 +39,14 @@ namespace {
 using slender::prefill::fused::Batch;
 using slender::prefill::fused::NativeGeom;
 
-#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+// Host pass: clang defines __gfxNNNN__ for the device pass only, so a guard on those macros alone compiles the WMMA launch
+// out of the host code and the RDNA2 kernels run on RDNA3 (the trap src/prefill/wmma_gemm.cu documents).  SLENDER_WMMA_GFX11
+// comes from the build (cmake/hip_backend.cmake) and is the same in both passes; __amdgcn_processor__ exists in the device
+// pass only, so device code is unchanged, also in a multi-architecture build.
+#if ((defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__)) && \
-    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)) || \
+    (!defined(__amdgcn_processor__) && defined(SLENDER_WMMA_GFX11))
 #define SLENDER_HIP_MOE_W11 1
 #else
 #define SLENDER_HIP_MOE_W11 0
