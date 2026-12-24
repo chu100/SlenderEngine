@@ -133,6 +133,37 @@ void cpu_attn_ref(const float* q, const std::vector<k::Nvfp4KvRow>& k_rows, cons
     }
 }
 
+// The NVFP4 prompt-attention kernels this build can run on the card, and how the test picks one.
+struct PathSpec { int id; const char* name; int min_cc; };
+#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+// hip_qsa_prompt_attn_nvfp4_launch reads SLENDER_QSA_NVFP4_WMMA on every call: empty = the WMMA kernel on gfx11 / gfx12
+// (the wheel elsewhere), 0 = the wheel kernel everywhere.
+const PathSpec kPromptPaths[] = {{1, "wheel", 0}, {0, "auto", 0}};
+int prompt_cc() { return 0; }
+void set_prompt_path(int id) {
+#if defined(_WIN32)
+    _putenv_s("SLENDER_QSA_NVFP4_WMMA", id == 1 ? "0" : "");
+#else
+    setenv("SLENDER_QSA_NVFP4_WMMA", id == 1 ? "0" : "", 1);
+#endif
+}
+#else
+const PathSpec kPromptPaths[] = {
+    {1, "fp4", 120},
+    {3, "fp8", 89},
+    {2, "imma", 80},
+    {0, "auto", 80},
+};
+int prompt_cc() {
+    int dev_id = 0;
+    cudaDeviceProp prop{};
+    ck(cudaGetDevice(&dev_id), "cudaGetDevice");
+    ck(cudaGetDeviceProperties(&prop, dev_id), "cudaGetDeviceProperties");
+    return prop.major * 10 + prop.minor;
+}
+void set_prompt_path(int id) { k::qsa_prompt_attn_nvfp4_set_path(id); }
+#endif
+
 void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     const int H = (int) s.n_head, HKV = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size;
@@ -293,34 +324,24 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
 #endif
     }
 
-    // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across Phase 2 fast paths (CUDA sm_80+; HIP uses universal FP32 NVFP4 kernels)
+    // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across the fast paths (CUDA sm_80+, HIP wave32).
+    // HIP has had its own kernels since 2026-12-11; this test still expected it to refuse, so nothing checked them.
     float d_pa = 0.0f, d_pag = 0.0f;
-#if defined(SLENDER_USE_HIP) || defined(SLENDER_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+#if defined(SLENDER_HIP_GFX906)
     {
         const bool pa_ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, nq, nullptr);
         const bool pag_ok = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16,
                                                            (int64_t) H * D, nq, nullptr);
         if (pa_ok || pag_ok) {
-            std::fprintf(stderr, "FAIL [%s]: expected HIP prompt_attn_batch(_gated) to refuse CUDA-only NVFP4 TC path\n", label);
+            std::fprintf(stderr, "FAIL [%s]: expected prompt_attn_batch(_gated) to refuse NVFP4 on gfx906\n", label);
             ++g_fail;
         }
     }
 #else
-    int dev_id = 0;
-    cudaDeviceProp prop{};
-    ck(cudaGetDevice(&dev_id), "cudaGetDevice");
-    ck(cudaGetDeviceProperties(&prop, dev_id), "cudaGetDeviceProperties");
-    const int cc = prop.major * 10 + prop.minor;
-    struct PathSpec { int id; const char* name; int min_cc; };
-    const PathSpec paths[] = {
-        {1, "fp4", 120},
-        {3, "fp8", 89},
-        {2, "imma", 80},
-        {0, "auto", 80},
-    };
-    for (const auto& ps : paths) {
+    const int cc = prompt_cc();
+    for (const auto& ps : kPromptPaths) {
         if (cc < ps.min_cc) continue;
-        k::qsa_prompt_attn_nvfp4_set_path(ps.id);
+        set_prompt_path(ps.id);
         // Test nq=4 (exercises 8q union kernel on G=8, 1q on G=12) AND nq=1 (exercises 1q kernel on G=8 too)
         const int test_nqs[2] = {nq, 1};
         for (int ti = 0; ti < 2; ++ti) {
@@ -380,7 +401,7 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
             }
         }
     }
-    k::qsa_prompt_attn_nvfp4_set_path(0);
+    set_prompt_path(0);
 #endif
 
     std::printf("  [%s] step=%g batch=%g rows=%g shared=%g prompt(auto)=%g prompt_gated(auto)=%g\n",
@@ -389,6 +410,100 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
     cudaFree(d_k); cudaFree(d_v); cudaFree(d_pt); cudaFree(d_K); cudaFree(d_V);
     cudaFree(d_q); cudaFree(d_qf); cudaFree(d_ids); cudaFree(d_steps);
     cudaFree(d_scr); cudaFree(d_out); cudaFree(d_o16);
+}
+
+// The prompt attention at the width the engine really runs: a 2,048-cell selection plus the open block's cells (65
+// chunks), scattered over a reversed page map, one row narrower than the rest.  Ungated and gated, vs the FP64 reference.
+void run_prompt_wide(const k::QsaShapes& s, const char* label, std::mt19937& rng) {
+#if !defined(SLENDER_HIP_GFX906)
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int H = (int) s.n_head, HKV = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size;
+    const int n_cells = 6000, cap = 2051, nq = 5;
+    const int n_pages = (n_cells + P - 1) / P;
+    const size_t n_rows = (size_t) n_pages * HKV * P, n_out = (size_t) nq * H * D;
+    std::vector<int32_t> h_pt((size_t) n_pages);
+    for (int i = 0; i < n_pages; ++i) h_pt[(size_t) i] = n_pages - 1 - i;
+    std::vector<float> h_K((size_t) n_cells * HKV * D), h_V(h_K.size());
+    for (size_t i = 0; i < h_K.size(); ++i) { h_K[i] = nd(rng); h_V[i] = nd(rng) * 0.7f; }
+    std::vector<float> h_q(n_out), h_qf(2 * n_out);
+    for (float& x : h_q) x = nd(rng);
+    for (float& x : h_qf) x = nd(rng);
+    std::vector<int32_t> h_ids((size_t) nq * cap, 0), h_steps((size_t) nq * k::kStepCount, 0), all((size_t) n_cells);
+    for (int i = 0; i < n_cells; ++i) all[(size_t) i] = i;
+    for (int qi = 0; qi < nq; ++qi) {
+        const int w = qi == 1 ? cap - 13 : cap;
+        std::shuffle(all.begin(), all.end(), rng);
+        std::copy(all.begin(), all.begin() + w, h_ids.begin() + (size_t) qi * cap);
+        std::sort(h_ids.begin() + (size_t) qi * cap, h_ids.begin() + (size_t) qi * cap + w);
+        int32_t* st = &h_steps[(size_t) qi * k::kStepCount];
+        st[k::kStepPos] = n_cells - 1;
+        st[k::kStepNKv] = n_cells;
+        st[k::kStepNBid] = n_cells / P;
+        st[k::kStepWidth] = w;
+    }
+    uint8_t* d_k = dalloc<uint8_t>(n_rows * sizeof(k::Nvfp4KvRow));
+    uint8_t* d_v = dalloc<uint8_t>(n_rows * sizeof(k::Nvfp4KvRow));
+    int32_t* d_pt = dalloc<int32_t>(h_pt.size());
+    float *d_K = dalloc<float>(h_K.size()), *d_V = dalloc<float>(h_V.size());
+    float *d_q = dalloc<float>(h_q.size()), *d_qf = dalloc<float>(h_qf.size()), *d_out = dalloc<float>(n_out);
+    int32_t *d_ids = dalloc<int32_t>(h_ids.size()), *d_steps = dalloc<int32_t>(h_steps.size());
+    uint16_t* d_o16 = dalloc<uint16_t>(n_out);
+    ck(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, cudaMemcpyHostToDevice), "wide pt");
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * 4, cudaMemcpyHostToDevice), "wide K");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * 4, cudaMemcpyHostToDevice), "wide V");
+    ck(cudaMemcpy(d_q, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice), "wide q");
+    ck(cudaMemcpy(d_qf, h_qf.data(), h_qf.size() * 4, cudaMemcpyHostToDevice), "wide qf");
+    ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "wide ids");
+    ck(cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "wide steps");
+    k::kv_append_nvfp4(d_k, d_v, d_pt, 0, n_cells, d_K, d_V, s, nullptr);
+    ck(cudaDeviceSynchronize(), "wide append");
+    std::vector<k::Nvfp4KvRow> ref_k(n_rows), ref_v(n_rows);
+    ck(cudaMemcpy(ref_k.data(), d_k, n_rows * sizeof(k::Nvfp4KvRow), cudaMemcpyDeviceToHost), "wide k d2h");
+    ck(cudaMemcpy(ref_v.data(), d_v, n_rows * sizeof(k::Nvfp4KvRow), cudaMemcpyDeviceToHost), "wide v d2h");
+    std::vector<float> ref(n_out);
+    for (int qi = 0; qi < nq; ++qi)
+        cpu_attn_ref(&h_q[(size_t) qi * H * D], ref_k, ref_v, h_pt, &h_ids[(size_t) qi * cap],
+                     h_steps[(size_t) qi * k::kStepCount + k::kStepWidth], s, &ref[(size_t) qi * H * D]);
+    k::QsaAttnPools pools{};
+    pools.k_nvfp4 = d_k; pools.v_nvfp4 = d_v; pools.page_table = d_pt;
+    const int cc = prompt_cc();
+    for (const auto& ps : kPromptPaths) {
+        if (cc < ps.min_cc) continue;
+        set_prompt_path(ps.id);
+        std::vector<float> got(n_out, NAN);
+        std::vector<uint16_t> got16(n_out);
+        ck(cudaMemset(d_out, 0xFF, n_out * 4), "wide out");   // NaN: an output the kernel skips is a failure
+        ck(cudaMemset(d_o16, 0xFF, n_out * 2), "wide o16");
+        const bool ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, nq, nullptr);
+        const bool ok16 = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16, (int64_t) H * D, nq,
+                                                         nullptr);
+        ck(cudaDeviceSynchronize(), "wide attention");
+        ck(cudaMemcpy(got.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost), "wide out d2h");
+        ck(cudaMemcpy(got16.data(), d_o16, n_out * 2, cudaMemcpyDeviceToHost), "wide o16 d2h");
+        float e32 = 0.0f, e16 = 0.0f;
+        size_t bad = 0;
+        for (size_t i = 0; i < n_out; ++i) {
+            const size_t row = i / (size_t) D, d = i % (size_t) D;
+            const float gate = h_qf[row * 2 * D + D + d];
+            const float want16 = k::f32_from_f16(k::f16_from_f32(ref[i] * (1.0f / (1.0f + std::exp(-gate)))));
+            const float g16 = k::f32_from_f16(got16[i]);
+            if (!std::isfinite(got[i]) || !std::isfinite(g16)) { ++bad; continue; }
+            e32 = (std::max)(e32, std::fabs(got[i] - ref[i]));
+            e16 = (std::max)(e16, std::fabs(g16 - want16));
+        }
+        std::printf("  [%s] width=%d path=%-5s prompt=%g prompt_gated=%g\n", label, cap, ps.name, e32, e16);
+        if (!ok || !ok16 || bad != 0 || e32 > 1e-3f || e16 > 2e-3f) {
+            std::fprintf(stderr, "FAIL [%s width=%d path=%s]: ran=%d/%d not_finite=%zu max_diff=%g gated=%g\n", label, cap,
+                         ps.name, (int) ok, (int) ok16, bad, e32, e16);
+            ++g_fail;
+        }
+    }
+    set_prompt_path(0);
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_pt); cudaFree(d_K); cudaFree(d_V); cudaFree(d_q); cudaFree(d_qf);
+    cudaFree(d_out); cudaFree(d_ids); cudaFree(d_steps); cudaFree(d_o16);
+#else
+    (void) s; (void) label; (void) rng;
+#endif
 }
 
 void test_snapshot(bool streamed, bool idx_fp16, std::mt19937& rng) {
@@ -618,14 +733,15 @@ void run_bench(std::mt19937& rng) {
             k::qsa_prompt_attn_batch_gated(d_qp, p8, d_idp, d_stp, w_p, s, d_qf, d_o16, (int64_t) H * D, nq_p, nullptr);
         }, 3, 10);
         std::printf("  PREFILL (%s, nq=%d, w=%d): int8=%.3fms", sparse ? "sparse" : "dense ", nq_p, w_p, t8);
-        for (auto [pid, pname] : std::initializer_list<std::pair<int, const char*>>{{1, "fp4"}, {3, "fp8"}, {2, "imma"}}) {
-            k::qsa_prompt_attn_nvfp4_set_path(pid);
+        for (const auto& ps : kPromptPaths) {
+            if (prompt_cc() < ps.min_cc) continue;
+            set_prompt_path(ps.id);
             const float tp = bench_ms([&]() {
                 k::qsa_prompt_attn_batch_gated(d_qp, p4, d_idp, d_stp, w_p, s, d_qf, d_o16, (int64_t) H * D, nq_p, nullptr);
             }, 3, 10);
-            std::printf(" | %s=%.3fms (%.2fx)", pname, tp, t8 / tp);
+            std::printf(" | %s=%.3fms (%.2fx)", ps.name, tp, t8 / tp);
         }
-        k::qsa_prompt_attn_nvfp4_set_path(0);
+        set_prompt_path(0);
         std::printf("\n");
     }
 
@@ -920,6 +1036,8 @@ int main(int argc, char** argv) {
     std::printf("[4-6/7] Verifying decode + shared + prompt (ungated & gated) attention (G=8 & G=12)...\n");
     run_attn_suite(c::qsa_shapes(c::kQwen435BGeometry), "G=8 Qwen4-35B-A3B", rng);
     run_attn_suite(c::qsa_shapes(c::kCompiledGeometry), "G=12 Flash-Next", rng);
+    run_prompt_wide(c::qsa_shapes(c::kQwen435BGeometry), "G=8 Qwen4-35B-A3B", rng);
+    run_prompt_wide(c::qsa_shapes(c::kCompiledGeometry), "G=12 Flash-Next", rng);
 
     // -------------------------------------------------------------------------
     // [7/7] conversation_snapshot save/restore/copy (resident & streamed, idx_fp16 off & on)
