@@ -11423,8 +11423,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
         lb.acc = (float*) ptr_of(2);
         if (need_mixed_h) {
             lb.mixed_h = (uint16_t*) ptr_of(3);
-            lb.xa = nullptr;
-            lb.xa_bytes = 0;
+            // A pack with some FP16 layers (gate type != up type) and some fused ones: every layer writes this buffer in its own
+            // format right before it reads it, on the same stream, so both views can share it.  lm_layer_fused checks the size.
+            // With xa left null the three mixed layers of a Q4_K_XL pack put all 40 layers on the FP16 path.
+            lb.xa = any_fused ? (void*) lb.mixed_h : nullptr;
+            lb.xa_bytes = any_fused ? best_vram.sz[3] : 0;
         } else if (any_fused) {
             lb.mixed_h = nullptr;
             lb.xa = ptr_of(3);
@@ -11465,8 +11468,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap, int64_t ma
         lb.acc = (float*) carve_b((size_t) s_use * N * 4);
         if (need_mixed_h) {
             lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
-            lb.xa = nullptr;
-            lb.xa_bytes = 0;
+            lb.xa = any_fused ? (void*) lb.mixed_h : nullptr;   // as above: shared with the fused layers
+            lb.xa_bytes = any_fused ? align256((size_t) s_use * N * 2) : 0;
         } else if (any_fused) {
             lb.mixed_h = nullptr;
             lb.xa = carve_b(xa_b);
