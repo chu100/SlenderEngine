@@ -15,6 +15,23 @@
 #include <cstring>
 #include <vector>
 
+// hipBLAS 3.0 (ROCm 7) removed hipblasDatatype_t: aType/bType/cType now take hipDataType and the GEMM compute type
+// takes hipblasComputeType_t.  Keep the ROCm 6 headers working too, where hipblasGemmEx still takes hipblasDatatype_t
+// for both.  hipblasVersionMajor comes from hipblas-version.h, which hipblas.h includes.
+#if defined(hipblasVersionMajor) && hipblasVersionMajor >= 3
+using blas_datatype_t = hipDataType;
+#define SLENDER_BLAS_R_16F HIP_R_16F
+#define SLENDER_BLAS_R_16B HIP_R_16BF
+#define SLENDER_BLAS_R_32F HIP_R_32F
+#define SLENDER_BLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
+#else
+using blas_datatype_t = hipblasDatatype_t;
+#define SLENDER_BLAS_R_16F HIPBLAS_R_16F
+#define SLENDER_BLAS_R_16B HIPBLAS_R_16B
+#define SLENDER_BLAS_R_32F HIPBLAS_R_32F
+#define SLENDER_BLAS_COMPUTE_32F HIPBLAS_R_32F
+#endif
+
 #define CHECK_HIP(call)                                                                                              \
     do {                                                                                                             \
         const hipError_t err = (call);                                                                               \
@@ -108,11 +125,11 @@ int run_shape(const Shape& sh, hipblasHandle_t blas, hipStream_t stream) {
 
     const float alpha = 1.0f;
     const float beta = sh.beta;
-    const hipblasDatatype_t dt = sh.bf16 ? HIPBLAS_R_16B : HIPBLAS_R_16F;
+    const blas_datatype_t dt = sh.bf16 ? SLENDER_BLAS_R_16B : SLENDER_BLAS_R_16F;
     CHECK_BLAS(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, sh.N, sh.T, sh.K, &alpha,
                              dW, dt, sh.K, dX, dt, static_cast<int>(ldx), &beta,
-                             dY_ref, HIPBLAS_R_32F, static_cast<int>(ldy),
-                             HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
+                             dY_ref, SLENDER_BLAS_R_32F, static_cast<int>(ldy),
+                             SLENDER_BLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
 
     const bool ok = sh.bf16
                         ? slender::kernels::hip_dense_gemm_bf16(dX, dW, dY_hip, sh.T, sh.N, sh.K, ldx, ldy, beta, stream)
@@ -158,8 +175,8 @@ int run_shape(const Shape& sh, hipblasHandle_t blas, hipStream_t stream) {
     for (int it = 0; it < kIters; ++it) {
         CHECK_BLAS(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, sh.N, sh.T, sh.K, &alpha,
                                  dW, dt, sh.K, dX, dt, static_cast<int>(ldx), &beta,
-                                 dY_ref, HIPBLAS_R_32F, static_cast<int>(ldy),
-                                 HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
+                                 dY_ref, SLENDER_BLAS_R_32F, static_cast<int>(ldy),
+                                 SLENDER_BLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
     }
     CHECK_HIP(hipEventRecord(e1, stream));
     CHECK_HIP(hipEventSynchronize(e1));
